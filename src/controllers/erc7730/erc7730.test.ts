@@ -360,6 +360,45 @@ describe('Erc7730Controller', () => {
     expect(controller.emittedErrors).toEqual([])
   })
 
+  test('finds the format of a typed message in an include that loops, after another lookup', async () => {
+    const OTHER_CONTRACT = '0x4444444444444444444444444444444444444444'
+    const LOOP_A = 'registry/test/eip712-LoopA.json'
+    const LOOP_B = 'registry/test/eip712-LoopB.json'
+    const controller = makeController(
+      makeRegistry({
+        eip712Index: {
+          [`eip155:1:${VERIFYING_CONTRACT}`]: [LOOP_A],
+          [`eip155:1:${OTHER_CONTRACT}`]: [LOOP_B]
+        },
+        descriptors: {
+          // A includes B, and B includes A: only A has the format
+          [LOOP_A]: {
+            includes: LOOP_B,
+            display: { formats: { 'Order(uint256 amount)': { intent: 'Place order', fields: [] } } }
+          },
+          [LOOP_B]: { includes: LOOP_A }
+        }
+      })
+    )
+    const makeMessage = (verifyingContract: string) =>
+      ({
+        content: {
+          kind: 'typedMessage',
+          types: { Order: [{ name: 'amount', type: 'uint256' }] },
+          domain: { chainId: 1, verifyingContract },
+          message: { amount: '1' },
+          primaryType: 'Order'
+        },
+        chainId: 1n
+      }) as unknown as Message
+
+    // Reads the formats of B while A is on the chain of includes, which leaves out those of A
+    await controller.getDescriptorForMessage(makeMessage(VERIFYING_CONTRACT))
+    const descriptor = await controller.getDescriptorForMessage(makeMessage(OTHER_CONTRACT))
+
+    expect(descriptor?.path).toBe(LOOP_B)
+  })
+
   test('returns no descriptor for a typed message the registry does not have', async () => {
     const controller = makeController(makeRegistry())
     const message = {

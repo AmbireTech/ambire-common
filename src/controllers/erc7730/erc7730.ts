@@ -331,7 +331,9 @@ export class Erc7730Controller extends EventEmitter {
         .flatMap((includePath) => this.#getEip712Formats(includePath, nextChain)),
       ...Object.keys(descriptor.display?.formats ?? {})
     ]
-    this.#eip712Formats.set(path, formats)
+    // Cached only when read from the start of a chain: an include read further down leaves out
+    // the descriptors already on the chain, which another lookup of it must not
+    if (!chain.size) this.#eip712Formats.set(path, formats)
 
     return formats
   }
