@@ -58,6 +58,9 @@ function throwInvalidRegistryData(): never {
   throw new Error('Invalid ERC-7730 registry data')
 }
 
+/** The rules of a field's `visible` object that hold a list of values */
+const VISIBLE_RULE_VALUE_LISTS = ['mustMatch', 'mustBe', 'ifNotIn'] as const
+
 const validateDescriptorField = (field: unknown): field is Erc7730Field => {
   if (!isPlainObject(field)) throwInvalidRegistryData()
 
@@ -69,6 +72,16 @@ const validateDescriptorField = (field: unknown): field is Erc7730Field => {
     throwInvalidRegistryData()
   if (descriptorField.format !== undefined && typeof descriptorField.format !== 'string') {
     throwInvalidRegistryData()
+  }
+
+  // A list of values that is not a list would be read as no rule: the field would show, and a
+  // `mustMatch` condition would be skipped
+  const { visible } = descriptorField
+  if (isPlainObject(visible)) {
+    const hasInvalidValueList = VISIBLE_RULE_VALUE_LISTS.some(
+      (rule) => visible[rule] !== undefined && !Array.isArray(visible[rule])
+    )
+    if (hasInvalidValueList) throwInvalidRegistryData()
   }
 
   const { encryption } = descriptorField
