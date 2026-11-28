@@ -288,6 +288,20 @@ describe('buildRegistry', () => {
     })
   })
 
+  test.each([[''], [['']]])(
+    'fails for a descriptor that includes an empty path (%j)',
+    (includes) => {
+      const upstream = withIndexes(
+        { 'registry/a/calldata-A.json': descriptor({ includes }) },
+        { [KEY]: 'registry/a/calldata-A.json' }
+      )
+
+      expect(getProblems(upstream)).toEqual([
+        'registry/a/calldata-A.json: it includes an empty path'
+      ])
+    }
+  )
+
   test('fails when the registry has no indexes', () => {
     expect(getProblems(upstreamOf({}))).toEqual([
       `The registry has no ${CALLDATA_INDEX_FILE}`,

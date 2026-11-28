@@ -147,6 +147,11 @@ export const getDescriptorProblem = (descriptor: unknown): string | null => {
     return 'it is not a valid descriptor'
   }
 
+  const { includes } = descriptor
+  if (includes === '' || (Array.isArray(includes) && includes.includes(''))) {
+    return 'it includes an empty path'
+  }
+
   return null
 }
 
