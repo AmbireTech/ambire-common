@@ -1,3 +1,4 @@
+import { declareSupportedSchema } from '../../../test/mocks/erc7730Registry'
 import { IProvidersController } from '../../interfaces/provider'
 import { IUiController } from '../../interfaces/ui'
 import { Message } from '../../interfaces/userRequest'
@@ -8,7 +9,6 @@ import {
   Erc7730ResolvedDescriptor
 } from '../../libs/humanizer/erc7730/types'
 import { Erc7730Controller } from './erc7730'
-import { declareSupportedSchema } from '../../../test/mocks/erc7730Registry'
 
 /** Runtime code of a real SafeProxy v1.4.1, so a mocked provider looks like a deployed Safe.
  * The proxy version is fixed here on purpose: its keccak256 must match a hash in

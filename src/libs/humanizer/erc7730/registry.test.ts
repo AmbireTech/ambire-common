@@ -10,6 +10,7 @@ import {
   SAFE_PROXY_V1_4_1_RUNTIME_CODE
 } from '../../../controllers/erc7730/testDescriptors'
 import { AccountOp } from '../../accountOp/accountOp'
+import { validateDescriptor } from './descriptor'
 import { getEip712EncodeTypeHashFromString } from './eip712'
 import { resolveErc7730Call, selectEip712DescriptorPath } from './registry'
 import { EMPTY_ERC7730_KNOWN, Erc7730Registry } from './types'
@@ -398,6 +399,48 @@ describe('ERC-7730 test helpers', () => {
 
     expect(descriptor?.path).toBe(safePath)
     expect(provider.getCode).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('validateDescriptor', () => {
+  const withVisible = (visible: unknown) => ({
+    display: {
+      formats: { 'test(uint256 amount)': { fields: [{ path: 'amount', visible }] } }
+    }
+  })
+
+  test.each([
+    'always',
+    { mustMatch: [0] },
+    { mustBe: ['0'] },
+    { ifNotIn: [] },
+    { mustMatch: [0], ifNotIn: [1] }
+  ])('accepts the visibility rule %j', (visible) => {
+    expect(validateDescriptor(withVisible(visible))).toBe(true)
+  })
+
+  test.each([
+    { mustMatch: 0 },
+    { mustMatch: '0' },
+    { mustBe: { 0: 0 } },
+    { ifNotIn: null },
+    { mustMatch: [0], ifNotIn: 1 }
+  ])('refuses the visibility rule %j, whose values are not a list', (visible) => {
+    expect(() => validateDescriptor(withVisible(visible))).toThrow('Invalid ERC-7730 registry data')
+  })
+
+  test('refuses a rule with values that are not a list in a nested field', () => {
+    const descriptor = {
+      display: {
+        formats: {
+          'test((uint256 amount) order)': {
+            fields: [{ path: 'order', fields: [{ path: 'amount', visible: { mustMatch: 0 } }] }]
+          }
+        }
+      }
+    }
+
+    expect(() => validateDescriptor(descriptor)).toThrow('Invalid ERC-7730 registry data')
   })
 })
 

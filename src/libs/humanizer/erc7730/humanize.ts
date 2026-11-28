@@ -123,10 +123,14 @@ const toBigIntOrNull = (value: unknown): bigint | null => {
 
 /**
  * Numbers are compared as text, since a decoded transaction holds them as a `bigint` while a
- * descriptor writes them as a number or as a string
+ * descriptor writes them as a number or as a string. A whole number is written in full, as
+ * `toString` writes 1e21 and above with an exponent
  */
 const normalizeComparableValue = (value: unknown): string | boolean | null => {
-  if (typeof value === 'bigint' || typeof value === 'number') return value.toString()
+  if (typeof value === 'bigint') return value.toString()
+  if (typeof value === 'number') {
+    return Number.isInteger(value) ? BigInt(value).toString() : value.toString()
+  }
   if (typeof value === 'string') return value.toLowerCase()
   if (typeof value === 'boolean' || value === null) return value
 
