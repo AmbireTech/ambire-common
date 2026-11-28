@@ -2,8 +2,6 @@ import { Wallet, ZeroAddress } from 'ethers'
 
 import { afterEach, describe, expect, jest, test } from '@jest/globals'
 
-import { declareSupportedSchema } from '../../../test/mocks/erc7730Registry'
-
 import {
   blacklistedDapp,
   customDapp,
@@ -18,6 +16,7 @@ import {
 import { suppressConsole } from '../../../test/helpers/console'
 import { makeMainController } from '../../../test/helpers/mainController'
 import { mockUiManager } from '../../../test/helpers/ui'
+import { declareSupportedSchema } from '../../../test/mocks/erc7730Registry'
 import { InternalSigner } from '../../../test/keystore'
 import { Session } from '../../classes/session'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
