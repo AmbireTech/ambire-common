@@ -237,7 +237,7 @@ describe('buildRegistry', () => {
     const PATH = 'registry/b/eip712-B.json'
     const withEip712Entry = (
       entry: Record<string, unknown>,
-      files = { [PATH]: permitDescriptor() }
+      files: Record<string, unknown> = { [PATH]: permitDescriptor() }
     ) => withIndexes(files, {}, { [OTHER_KEY]: { Permit: [{ path: PATH, ...entry }] } })
 
     test('accepts hashes in any letter case', () => {
