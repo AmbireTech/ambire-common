@@ -4,6 +4,7 @@ import { declareSupportedSchema } from '../../../test/mocks/erc7730Registry'
 import { IUiController } from '../../interfaces/ui'
 import { Message } from '../../interfaces/userRequest'
 import { AccountOp } from '../../libs/accountOp/accountOp'
+import { ERC7730_DESCRIPTOR_WAIT_MS } from '../../libs/humanizer/erc7730/consts'
 import { Erc7730Registry } from '../../libs/humanizer/erc7730/types'
 import { Erc7730Controller } from './erc7730'
 import { SAFE_PROXY_V1_4_1_RUNTIME_CODE } from './testDescriptors'
@@ -418,6 +419,42 @@ describe('Erc7730Controller', () => {
       await expect(controller.getDescriptorsForAccountOp(proxyAccountOp)).resolves.toEqual({})
       expect(controller.emittedErrors).toHaveLength(1)
     })
+
+    test.each([
+      [
+        'fails',
+        async () => {
+          throw new Error('RPC unavailable')
+        }
+      ],
+      // Never settles, so the read times out
+      ['times out', () => new Promise<string>(() => {})]
+    ])(
+      'does not name the Safe address in the error it reports when a read %s',
+      async (_, getCode) => {
+        jest.useFakeTimers()
+        try {
+          const provider = { getCode: jest.fn(getCode), getStorage: jest.fn(async () => '0x') }
+          const controller = makeController(proxyRegistry, {
+            providers: { '1': provider },
+            initialLoadPromise: undefined
+          })
+
+          const lookup = controller.getDescriptorsForAccountOp(proxyAccountOp)
+          await jest.advanceTimersByTimeAsync(ERC7730_DESCRIPTOR_WAIT_MS)
+          await lookup
+
+          expect(controller.emittedErrors.length).toBeGreaterThan(0)
+          controller.emittedErrors.forEach(({ message, error }) => {
+            expect(`${message} ${error.message}`.toLowerCase()).not.toContain(
+              PROXY_ADDRESS.slice(2)
+            )
+          })
+        } finally {
+          jest.useRealTimers()
+        }
+      }
+    )
 
     test('does not read the chain when no provider is available', async () => {
       const controller = makeController(proxyRegistry)

@@ -98,8 +98,8 @@ export class Erc7730Controller extends EventEmitter {
 
   /**
    * A descriptor by its path in the registry. Throws if it isn't there, is of a version of
-   * ERC-7730 the wallet doesn't support or isn't valid. The errors don't name the path: they are reported, and it would tell which contract the user was about
-   * to use
+   * ERC-7730 the wallet doesn't support or isn't valid. The errors are reported, so they name no
+   * descriptor path
    */
   #readDescriptor(registryPath: string): Erc7730Descriptor {
     const descriptor = getOwn(this.#registry.descriptors, registryPath)
@@ -121,8 +121,8 @@ export class Erc7730Controller extends EventEmitter {
 
   /**
    * A descriptor by the path the registry wrote it with, validated the first time it is used, or
-   * null if it isn't in the registry, isn't of a supported version or isn't valid. That is reported only the first time, as the
-   * calls of an accountOp are humanized again on every update of it.
+   * null if it isn't in the registry, isn't of a supported version or isn't valid. That is reported
+   * only the first time, as the calls of an accountOp are humanized again on every update of it.
    */
   #getDescriptor(pathOrUrl: string): Erc7730Descriptor | null {
     // Index entries are written without a leading slash, `includes` resolve to one
@@ -156,7 +156,7 @@ export class Erc7730Controller extends EventEmitter {
         ]),
       {
         timeoutMs: ERC7730_DESCRIPTOR_WAIT_MS,
-        message: `Timed out fetching Safe singleton: ${safeAddress}`
+        message: 'Timed out fetching a Safe singleton'
       }
     )
 
@@ -195,7 +195,8 @@ export class Erc7730Controller extends EventEmitter {
       })
       .catch((error: any) => {
         this.emitError({
-          message: `Something went wrong while reading the details of the Safe account ${safeAddress}. Its transactions will still be readable, just with less detail.`,
+          message:
+            'Something went wrong while reading the details of a Safe account. Its transactions will still be readable, just with less detail.',
           level: 'silent',
           error
         })
