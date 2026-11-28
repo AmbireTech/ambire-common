@@ -1,5 +1,6 @@
 import { describe, expect, test } from '@jest/globals'
 
+import { getEip712EncodeTypeHashFromString } from '../../src/libs/humanizer/erc7730/eip712'
 import {
   buildRegistry,
   CALLDATA_INDEX_FILE,
@@ -16,6 +17,15 @@ const OTHER_KEY = 'eip155:10:0x2222222222222222222222222222222222222222'
 const descriptor = (extra: Record<string, unknown> = {}) => ({
   $schema: SCHEMA,
   display: { formats: { 'transfer(address to,uint256 amount)': { intent: 'Send', fields: [] } } },
+  ...extra
+})
+
+const PERMIT_FORMAT =
+  'Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)'
+const PERMIT_HASH = getEip712EncodeTypeHashFromString(PERMIT_FORMAT)
+const permitDescriptor = (extra: Record<string, unknown> = {}) => ({
+  $schema: SCHEMA,
+  display: { formats: { [PERMIT_FORMAT]: { intent: 'Permit', fields: [] } } },
   ...extra
 })
 
@@ -50,11 +60,15 @@ describe('buildRegistry', () => {
         'registry/a/calldata-A.json': descriptor({ includes: 'common-A.json' }),
         'registry/a/common-A.json': { $schema: SCHEMA, metadata: { owner: 'A' } },
         'registry/b/eip712-B.json': descriptor({ includes: '../../ercs/eip712-permit.json' }),
-        'ercs/eip712-permit.json': descriptor(),
+        'ercs/eip712-permit.json': permitDescriptor(),
         'registry/unused/calldata-Unused.json': descriptor()
       },
       { [KEY]: 'registry/a/calldata-A.json' },
-      { [OTHER_KEY]: { Permit: [{ path: 'registry/b/eip712-B.json', encodeTypeHashes: ['0x1'] }] } }
+      {
+        [OTHER_KEY]: {
+          Permit: [{ path: 'registry/b/eip712-B.json', encodeTypeHashes: [PERMIT_HASH] }]
+        }
+      }
     )
 
     const registry = buildRegistry(upstream)
@@ -217,6 +231,61 @@ describe('buildRegistry', () => {
     const registry = buildRegistry(withIndexes(files, { [KEY]: 'registry/a/level-0.json' }))
 
     expect(Object.keys(registry.descriptors)).toHaveLength(8)
+  })
+
+  describe('typed message formats of the EIP-712 index', () => {
+    const PATH = 'registry/b/eip712-B.json'
+    const withEip712Entry = (
+      entry: Record<string, unknown>,
+      files = { [PATH]: permitDescriptor() }
+    ) => withIndexes(files, {}, { [OTHER_KEY]: { Permit: [{ path: PATH, ...entry }] } })
+
+    test('accepts hashes in any letter case', () => {
+      expect(
+        getProblems(
+          withEip712Entry({ encodeTypeHashes: [PERMIT_HASH.toUpperCase().replace('0X', '0x')] })
+        )
+      ).toEqual([])
+    })
+
+    test('accepts an entry without hashes when the descriptor has a format of its type', () => {
+      expect(getProblems(withEip712Entry({}))).toEqual([])
+    })
+
+    test('fails for a hash that no format of the type has', () => {
+      const otherHash = getEip712EncodeTypeHashFromString('Permit(address owner)')
+
+      expect(getProblems(withEip712Entry({ encodeTypeHashes: [PERMIT_HASH, otherHash] }))).toEqual([
+        `${EIP712_INDEX_FILE} (${OTHER_KEY}) (Permit): ${PATH}: no format of Permit has the encoded type hash ${otherHash}`
+      ])
+    })
+
+    test('fails for a hash of a format of another type', () => {
+      const upstream = withIndexes(
+        { [PATH]: permitDescriptor() },
+        {},
+        { [OTHER_KEY]: { Order: [{ path: PATH, encodeTypeHashes: [PERMIT_HASH] }] } }
+      )
+
+      expect(getProblems(upstream)).toEqual([
+        `${EIP712_INDEX_FILE} (${OTHER_KEY}) (Order): ${PATH}: it has no format for Order`
+      ])
+    })
+
+    test('fails for an entry without hashes when the descriptor has no format of its type', () => {
+      expect(getProblems(withEip712Entry({}, { [PATH]: descriptor() }))).toEqual([
+        `${EIP712_INDEX_FILE} (${OTHER_KEY}) (Permit): ${PATH}: it has no format for Permit`
+      ])
+    })
+
+    test('finds the format in a descriptor the entry includes', () => {
+      const files = {
+        [PATH]: { $schema: SCHEMA, includes: '../../ercs/eip712-permit.json' },
+        'ercs/eip712-permit.json': permitDescriptor()
+      }
+
+      expect(getProblems(withEip712Entry({ encodeTypeHashes: [PERMIT_HASH] }, files))).toEqual([])
+    })
   })
 
   test('fails when the registry has no indexes', () => {

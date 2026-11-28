@@ -2,10 +2,12 @@ import { isHexString } from 'ethers'
 
 import { SUPPORTED_ERC7730_SCHEMA_FILES } from '../../src/libs/humanizer/erc7730/consts'
 import {
+  getEip712FormatPrimaryType,
   getIncludes,
   getSchemaFileName,
   validateDescriptor
 } from '../../src/libs/humanizer/erc7730/descriptor'
+import { getEip712EncodeTypeHashFromString } from '../../src/libs/humanizer/erc7730/eip712'
 import { Erc7730CalldataIndex, Erc7730Eip712Index } from '../../src/libs/humanizer/erc7730/types'
 import { getRegistryKey, isPlainObject } from '../../src/libs/humanizer/erc7730/utils'
 
@@ -149,6 +151,30 @@ export const getDescriptorProblem = (descriptor: unknown): string | null => {
 }
 
 /**
+ * Why the wallet would not find the format of a typed message upstream indexed, or null if it
+ * would. The bundled index keeps only the paths, and the wallet finds the format by the primary
+ * type and the hash of its encoded type among the descriptor's format keys (its includes' too). So
+ * every hash upstream lists must be the hash of one of those keys, and a primary type listed with
+ * no hashes must have a format
+ */
+const getEip712EntryProblem = (
+  formats: string[],
+  primaryType: string,
+  encodeTypeHashes: string[] = []
+): string | null => {
+  const formatsOfPrimaryType = formats.filter(
+    (format) => getEip712FormatPrimaryType(format) === primaryType
+  )
+  if (!formatsOfPrimaryType.length) return `it has no format for ${primaryType}`
+
+  const formatHashes = new Set(formatsOfPrimaryType.map(getEip712EncodeTypeHashFromString))
+  const unmatchedHashes = encodeTypeHashes.filter((hash) => !formatHashes.has(hash.toLowerCase()))
+  if (!unmatchedHashes.length) return null
+
+  return `no format of ${primaryType} has the encoded type hash ${unmatchedHashes.join(', ')}`
+}
+
+/**
  * The registry the wallet ships with: the indexes of the upstream registry and every descriptor
  * they point at, with everything those include. Throws a `RegistryBuildError` with every problem
  * found - a missing, invalid or unsupported descriptor, a missing include or an invalid index
@@ -226,6 +252,13 @@ export const buildRegistry = (upstream: UpstreamFiles): BuiltRegistry => {
   })
 
   const eip712Index: Eip712IndexByPrimaryType = {}
+  /** The entries of upstream's EIP-712 index, checked against the formats once all are read */
+  const eip712Entries: {
+    reference: string
+    primaryType: string
+    path: string
+    encodeTypeHashes?: string[]
+  }[] = []
   Object.entries(readIndex(EIP712_INDEX_FILE)).forEach(([key, entriesByPrimaryType]) => {
     const reference = `${EIP712_INDEX_FILE} (${key})`
     if (!isRegistryKey(key)) problems.push(`${reference}: the key is not written as expected`)
@@ -241,7 +274,10 @@ export const buildRegistry = (upstream: UpstreamFiles): BuiltRegistry => {
         return
       }
 
-      entries.forEach(({ path }) => load(path, `${reference} (${primaryType})`))
+      entries.forEach(({ path, encodeTypeHashes }) => {
+        load(path, `${reference} (${primaryType})`)
+        eip712Entries.push({ reference, primaryType, path, encodeTypeHashes })
+      })
       indexEntry[primaryType] = entries.map(({ path }) => path)
     })
     eip712Index[key] = indexEntry
@@ -261,6 +297,26 @@ export const buildRegistry = (upstream: UpstreamFiles): BuiltRegistry => {
       return [path, { ...descriptor, includes }]
     })
   )
+
+  /** The typed message format keys of a descriptor and of everything it includes */
+  const getFormats = (path: string, chain: ReadonlySet<string> = new Set()): string[] => {
+    const descriptor = descriptorsWithResolvedIncludes[path]
+    if (!descriptor || chain.has(path)) return []
+
+    const nextChain = new Set(chain).add(path)
+    const display = isPlainObject(descriptor.display) ? descriptor.display : {}
+    const ownFormats = isPlainObject(display.formats) ? Object.keys(display.formats) : []
+
+    return [
+      ...getIncludes(descriptor).flatMap((includePath) => getFormats(includePath, nextChain)),
+      ...ownFormats
+    ]
+  }
+  eip712Entries.forEach(({ reference, primaryType, path, encodeTypeHashes }) => {
+    const problem = getEip712EntryProblem(getFormats(path), primaryType, encodeTypeHashes)
+    if (problem) problems.push(`${reference} (${primaryType}): ${path}: ${problem}`)
+  })
+  if (problems.length) throw new RegistryBuildError(problems)
   return {
     calldataIndex: sortByKey(calldataIndex),
     eip712Index: sortByKey(eip712Index),
