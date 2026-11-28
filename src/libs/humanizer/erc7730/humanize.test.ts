@@ -276,9 +276,13 @@ describe('encrypted values', () => {
 })
 
 describe('conditional visibility rules', () => {
-  const getRowLabelsWithRule = (path: string, visible: Erc7730Field['visible']) => {
+  const getRowLabelsWithRule = (
+    path: string,
+    visible: Erc7730Field['visible'],
+    call: Call = depositCall
+  ) => {
     const humanizedCall = humanizeCallWithErc7730(
-      depositCall,
+      call,
       8453n as AccountOp['chainId'],
       RECEIVER,
       {
@@ -346,7 +350,37 @@ describe('conditional visibility rules', () => {
       'Send shares to'
     ])
   })
+
+  describe('numbers of 1e21 and above', () => {
+    const LARGE_ASSETS = 10n ** 21n
+    const largeDepositCall: Call = {
+      ...depositCall,
+      data: encodeFunctionData({
+        abi: parseAbi(['function deposit(uint256 assets, address receiver)']),
+        args: [LARGE_ASSETS, RECEIVER]
+      })
+    }
+
+    test('matches one written as a number', () => {
+      expect(getRowLabelsWithRule('assets', { mustMatch: [1e21] }, largeDepositCall)).toEqual(
+        APPLIES
+      )
+    })
+
+    test('matches one written as a string', () => {
+      expect(
+        getRowLabelsWithRule('assets', { mustMatch: [LARGE_ASSETS.toString()] }, largeDepositCall)
+      ).toEqual(APPLIES)
+    })
+
+    test('does not match another one', () => {
+      expect(getRowLabelsWithRule('assets', { mustMatch: [1e22] }, largeDepositCall)).toBe(
+        DOES_NOT_APPLY
+      )
+    })
+  })
 })
+
 describe('token tickers', () => {
   const bridgeAbi = parseAbi(['function bridge(address token, uint256 amount)'])
   const NATIVE_E_ADDRESS = '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE'
