@@ -573,7 +573,9 @@ export const applyAmendments = (
         Object.keys(getFormats(original)).sort()
       )
     ) {
-      problems.push(`${reference}: it changes the typed message formats, which upstream indexed the contracts by`)
+      problems.push(
+        `${reference}: it changes the typed message formats, which upstream indexed the contracts by`
+      )
       return
     }
     const problem = getDescriptorProblem(first.descriptor)
