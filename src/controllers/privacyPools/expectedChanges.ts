@@ -59,8 +59,8 @@ export type ChangeAmounts = {
 
 /**
  * Deposits, withdrawals and ragequits that were sent but are not in the notes yet. The balance
- * adds them, so it shows the new amount right away. Each one is deleted after the sync that
- * follows its transaction.
+ * adds them, so it shows the new amount right away. Each one is deleted once a sync confirms the
+ * notes reflect it.
  *
  * Another sync, for example from opening the account, may read the new notes first. To avoid
  * counting the amount twice, a change is ignored as soon as the notes include it.
@@ -140,6 +140,18 @@ export class PrivacyPoolsExpectedChanges implements PhraseScopedModule {
   /** Forgets a change. Returns whether it was still there. */
   delete(id: number): boolean {
     return this.#changes.delete(id)
+  }
+
+  /** Deletes changes reflected by the account's newly synced notes. */
+  reconcileSyncedNotes(seedId: string, chainId: string, notes: PrivacyPoolsNote[]) {
+    this.#changes.forEach((change, id) => {
+      if (
+        change.seedId === seedId &&
+        change.chainId === chainId &&
+        this.#isShownInNotes(change, notes)
+      )
+        this.#changes.delete(id)
+    })
   }
 
   /**
