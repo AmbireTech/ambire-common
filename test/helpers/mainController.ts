@@ -5,7 +5,7 @@ import { EventEmitterRegistryController } from '@/controllers/eventEmitterRegist
 import { networks as predefinedNetworks } from '../../src/consts/networks'
 import { AccountsController } from '../../src/controllers/accounts/accounts'
 import { DappsController } from '../../src/controllers/dapps/dapps'
-import { MainController } from '../../src/controllers/main/main'
+import { MainController, MainControllerOptions } from '../../src/controllers/main/main'
 import { NetworksController } from '../../src/controllers/networks/networks'
 import { PhishingController } from '../../src/controllers/phishing/phishing'
 import { PortfolioController } from '../../src/controllers/portfolio/portfolio'
@@ -58,7 +58,9 @@ export interface MakeMainControllerOpts {
   overrides?: {
     appVersion?: string
     platform?: Platform
+    /** Saved as the choices of the user before the controller is created */
     featureFlags?: Partial<FeatureFlags>
+    options?: Partial<MainControllerOptions>
     liFiApiKey?: string
     cowSwapApiKey?: string
     bungeeApiKey?: string
@@ -175,25 +177,15 @@ export const makeMainController = async (
       await wait(1)
     })
 
-  const initialFeatureFlags: Partial<FeatureFlags> = {
-    withContinuousUpdatesController: !skipContinuousUpdates,
-    ...overrides.featureFlags
-  }
-
-  // MainController takes no flags from its callers, so only a subclass can set the starting values
-  class MainControllerWithFeatureFlags extends MainController {
-    // The registry and the UI know the controller by its class name
-    override get name() {
-      return 'MainController'
-    }
-
-    protected override getInitialFeatureFlags() {
-      return initialFeatureFlags
-    }
+  // MainController takes no flags from its callers: like in the apps, the flags are the saved
+  // choices of the user. Flags that a test saved itself win
+  if (overrides.featureFlags) {
+    const savedFlags = await storageCtrl.get('flags', {})
+    await storageCtrl.set('flags', { ...overrides.featureFlags, ...savedFlags })
   }
 
   const { uiManager, eventEmitter, getWindowId } = mockUiManager()
-  const mainCtrl = new MainControllerWithFeatureFlags({
+  const mainCtrl = new MainController({
     appVersion: overrides.appVersion ?? '1.0.0',
     platform: overrides.platform ?? 'browser-webkit',
     storageAPI: storage,
@@ -208,7 +200,11 @@ export const makeMainController = async (
     externalSignerControllers: overrides.externalSignerControllers ?? {},
     uiManager,
     eventEmitterRegistry,
-    privacyPoolsCircuitsBaseUrl: ''
+    privacyPoolsCircuitsBaseUrl: '',
+    options: {
+      withContinuousUpdatesController: !skipContinuousUpdates,
+      ...overrides.options
+    }
   })
 
   // Disable simulation in requests' signAccountOps

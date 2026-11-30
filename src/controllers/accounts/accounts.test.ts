@@ -590,7 +590,7 @@ describe('AccountsController feature flags', () => {
   // starting with the default flags, so it must not be removed.
   test('does not finish loading until the saved feature flags load', async () => {
     const { storage, releaseRead } = makeStorageWithSlowFlags({ ambireSmartAccounts: false })
-    const featureFlags = new FeatureFlagsController({}, storage)
+    const featureFlags = new FeatureFlagsController(storage)
     const { accountsCtrl } = await makeAccountsController({ featureFlags, awaitInitialLoad: false })
     const load = track(accountsCtrl.initialLoadPromise!)
     await flushPromises()

@@ -1,5 +1,6 @@
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
 import { BIP44_STANDARD_DERIVATION_TEMPLATE } from '../../consts/derivation'
+import { FEATURE_FLAG_NAMES } from '../../consts/featureFlags'
 import { IAccountPickerController } from '../../interfaces/accountPicker'
 import { Dapp } from '../../interfaces/dapp'
 import { Domains } from '../../interfaces/domains'
@@ -106,6 +107,7 @@ export class StorageController extends EventEmitter implements IStorageControlle
       await this.#removeTokenRecordsWithoutChainId() // As of the Manage Tokens crash fix
       await this.#removeErc7730RegistryCache() // As of the bundled ERC-7730 registry release
       await this.#removeClearSigningFeatureFlag() // As of the bundled ERC-7730 registry release
+      await this.#removeUnknownFeatureFlags() // As of the MainController options release
     } catch (error) {
       // Reported, because a failed migration skips all the ones after it on every start — and
       // the failure is invisible in the meantime, which for #indexSentToHistoryFromAccountsOps
@@ -269,6 +271,28 @@ export class StorageController extends EventEmitter implements IStorageControlle
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
       const { clearSigning, ...currentFlags } = flags
       await this.#storage.set('flags', currentFlags)
+    }
+
+    await this.#markMigrationPassed(MIGRATION_KEY)
+  }
+
+  /**
+   * The saved flags kept every flag, so they still hold the options that each product sets for
+   * itself (now `MainControllerOptions`) and the flags that were removed or renamed. Only the
+   * current feature flags stay.
+   */
+  async #removeUnknownFeatureFlags() {
+    const MIGRATION_KEY = 'removeUnknownFeatureFlags'
+    if (this.#passedMigrations.has(MIGRATION_KEY)) return
+
+    const flags: Record<string, unknown> | null = await this.#storage.get('flags', null)
+    const knownFlagNames: string[] = FEATURE_FLAG_NAMES
+    const hasUnknownFlags = !!flags && Object.keys(flags).some((f) => !knownFlagNames.includes(f))
+    if (flags && hasUnknownFlags) {
+      const knownFlags = Object.fromEntries(
+        Object.entries(flags).filter(([flag]) => knownFlagNames.includes(flag))
+      )
+      await this.#storage.set('flags', knownFlags)
     }
 
     await this.#markMigrationPassed(MIGRATION_KEY)

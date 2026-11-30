@@ -7,7 +7,6 @@ import {
   BIP44_LEDGER_DERIVATION_TEMPLATE,
   BIP44_STANDARD_DERIVATION_TEMPLATE
 } from '@/consts/derivation'
-import { FeatureFlags } from '@/consts/featureFlags'
 import { HARDWARE_WALLET_DEVICE_NAMES } from '@/consts/hardwareWallets'
 import humanizerInfo from '@/consts/humanizer/humanizerInfo.json'
 import { LOCKED_EXTENSION_PORTFOLIO_UPDATE_INTERVAL } from '@/consts/intervals'
@@ -126,6 +125,7 @@ import { SafeResults, toCallsUserRequest, toSigMessageUserRequests } from '@/lib
 import { isNetworkReady } from '@/libs/selectedAccount/selectedAccount'
 import { CowSwapAPI } from '@/services/cowswap/api'
 import { LiFiAPI } from '@/services/lifi/api'
+import { DEFAULT_RESOLVERS, NameResolver, NameServiceId } from '@/services/nameResolvers'
 import { paymasterFactory } from '@/services/paymaster'
 import { SocketV3API } from '@/services/socketv3/api'
 import { AmbireIdbDatabase } from '@/services/storage/idbDatabase'
@@ -142,6 +142,50 @@ import { withTimeout } from '@/utils/with-timeout'
 type AccountsUpdate = {
   accountsToAdd: Account[]
   accountAddressesToRemove: Account['addr'][]
+}
+
+/**
+ * Options that a product sets for itself when it creates the `MainController`. Unlike the feature
+ * flags, the user can't change them, they are not saved and they never change at runtime.
+ */
+export interface MainControllerOptions {
+  /** Create the `TransactionManagerController` */
+  withTransactionManagerController: boolean
+  /** Create the `EmailVaultController` */
+  withEmailVaultController: boolean
+  /** Create the `ContinuousUpdatesController`, which keeps the data up to date in the background */
+  withContinuousUpdatesController: boolean
+  /** Start with the testnets instead of the mainnets */
+  testnetMode: boolean
+  /** Resolve Namoshi names (.btc, .citrea) on Citrea */
+  namoshiDomains: boolean
+  /** Resolve GNS names (.gwei) on Ethereum */
+  gnsDomains: boolean
+}
+
+/**
+ * The options every product uses today. A product can pass other values in the `options` prop of
+ * the `MainController`, for example to set them per platform.
+ */
+export const DEFAULT_MAIN_CONTROLLER_OPTIONS: Readonly<MainControllerOptions> = {
+  withTransactionManagerController: false,
+  withEmailVaultController: true,
+  withContinuousUpdatesController: true,
+  testnetMode: false,
+  // @TODO: Introduce a setting and flip to false
+  namoshiDomains: true,
+  gnsDomains: true
+}
+
+/** The name services the options turn on, in the order of `DEFAULT_RESOLVERS` */
+const getEnabledResolvers = (options: MainControllerOptions): NameResolver[] => {
+  const isNameServiceEnabled: Record<NameServiceId, boolean> = {
+    ens: true,
+    namoshi: options.namoshiDomains,
+    gns: options.gnsDomains
+  }
+
+  return DEFAULT_RESOLVERS.filter((resolver) => isNameServiceEnabled[resolver.id])
 }
 
 export class MainController extends EventEmitter implements IMainController {
@@ -260,18 +304,6 @@ export class MainController extends EventEmitter implements IMainController {
     return this.#continuousUpdates
   }
 
-  /**
-   * The flag values the controller starts with, until the stored values load. The constructor
-   * reads some flags (for example `testnetMode` and `withEmailVaultController`) before the stored
-   * values can load, so these values decide them.
-   * Production uses the defaults. Only a subclass can change this (see `makeMainController` in
-   * `test/helpers/mainController.ts`), so an app cannot start with other values than the ones
-   * the user can see and change.
-   */
-  protected getInitialFeatureFlags(): Partial<FeatureFlags> {
-    return {}
-  }
-
   constructor({
     eventEmitterRegistry,
     appVersion,
@@ -290,7 +322,8 @@ export class MainController extends EventEmitter implements IMainController {
     privacyPoolsCircuitsBaseUrl,
     privacyPoolsProverFactory,
     privacyPoolsMerkleTreeBuilder,
-    idb
+    idb,
+    options
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
     appVersion: string
@@ -313,8 +346,11 @@ export class MainController extends EventEmitter implements IMainController {
     /** Where to build Privacy Pools' large Merkle trees if not here - see `PrivacyPoolsController`. */
     privacyPoolsMerkleTreeBuilder?: MerkleTreeBuilder
     idb?: AmbireIdbDatabase
+    /** Overrides `DEFAULT_MAIN_CONTROLLER_OPTIONS` */
+    options?: Partial<MainControllerOptions>
   }) {
     super(eventEmitterRegistry)
+    const mainOptions: MainControllerOptions = { ...DEFAULT_MAIN_CONTROLLER_OPTIONS, ...options }
     this.#storageAPI = storageAPI
     this.#appVersion = appVersion
     this.fetch = fetch
@@ -325,11 +361,7 @@ export class MainController extends EventEmitter implements IMainController {
       eventEmitterRegistry,
       storage: this.storage
     })
-    this.featureFlags = new FeatureFlagsController(
-      this.getInitialFeatureFlags(),
-      this.storage,
-      eventEmitterRegistry
-    )
+    this.featureFlags = new FeatureFlagsController(this.storage, eventEmitterRegistry)
     this.ui = new UiController({ eventEmitterRegistry, uiManager })
     this.invite = new InviteController({
       eventEmitterRegistry,
@@ -347,9 +379,7 @@ export class MainController extends EventEmitter implements IMainController {
     this.#externalSignerControllers = externalSignerControllers
     this.networks = new NetworksController({
       eventEmitterRegistry,
-      defaultNetworksMode: this.featureFlags.isFeatureEnabled('testnetMode')
-        ? 'testnet'
-        : 'mainnet',
+      defaultNetworksMode: mainOptions.testnetMode ? 'testnet' : 'mainnet',
       storage: this.storage,
       fetch,
       relayerUrl,
@@ -576,7 +606,7 @@ export class MainController extends EventEmitter implements IMainController {
       this.verification,
       platform
     )
-    if (this.featureFlags.isFeatureEnabled('withEmailVaultController')) {
+    if (mainOptions.withEmailVaultController) {
       this.emailVault = new EmailVaultController(
         this.storage,
         this.fetch,
@@ -802,6 +832,7 @@ export class MainController extends EventEmitter implements IMainController {
       defaultNetworksMode: this.networks.defaultNetworksMode,
       storage: this.storage,
       featureFlags: this.featureFlags,
+      resolvers: getEnabledResolvers(mainOptions),
       getNetwork: (chainId: bigint) => this.networks.allNetworks.find((n) => n.chainId === chainId)
     })
 
@@ -811,7 +842,7 @@ export class MainController extends EventEmitter implements IMainController {
       featureFlags: this.featureFlags
     })
 
-    if (this.featureFlags.isFeatureEnabled('withTransactionManagerController')) {
+    if (mainOptions.withTransactionManagerController) {
       // TODO: [WIP] - The manager should be initialized with transfer and swap and bridge controller dependencies.
       this.transactionManager = new TransactionManagerController({
         eventEmitterRegistry,
@@ -887,7 +918,7 @@ export class MainController extends EventEmitter implements IMainController {
       this.initialLoadPromise = undefined
     })
 
-    if (this.featureFlags.isFeatureEnabled('withContinuousUpdatesController')) {
+    if (mainOptions.withContinuousUpdatesController) {
       this.#continuousUpdates = new ContinuousUpdatesController({
         eventEmitterRegistry,
         // Pass a read-only proxy of the main instance to ContinuousUpdatesController.

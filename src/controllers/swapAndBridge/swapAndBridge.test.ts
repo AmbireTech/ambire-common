@@ -222,7 +222,7 @@ const bannerCtrl = new BannerController(
   }),
   surveyCtrl,
   '1.0.0',
-  new FeatureFlagsController({}, storageCtrl)
+  new FeatureFlagsController(storageCtrl)
 )
 const selectedAccountCtrl = new SelectedAccountController({
   storage: storageCtrl,
@@ -235,7 +235,7 @@ const selectedAccountCtrl = new SelectedAccountController({
 const addressBookCtrl = new AddressBookController(storageCtrl, accountsCtrl, selectedAccountCtrl)
 
 const callRelayer = relayerCall.bind({ url: '', fetch })
-const featureFlagsCtrl = new FeatureFlagsController({}, storageCtrl)
+const featureFlagsCtrl = new FeatureFlagsController(storageCtrl)
 const erc7730Ctrl = new Erc7730Controller({
   registry: EMPTY_ERC7730_REGISTRY,
   providers: providersCtrl,

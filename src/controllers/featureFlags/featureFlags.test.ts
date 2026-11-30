@@ -8,7 +8,7 @@ import { FeatureFlagsController } from './featureFlags'
 describe('FeatureFlagsController', () => {
   test('uses the default flags until the saved flags load', async () => {
     const { storage, releaseRead } = makeStorageWithSlowFlags({ tokenPrices: false })
-    const ctrl = new FeatureFlagsController({}, storage)
+    const ctrl = new FeatureFlagsController(storage)
 
     // Anything that reads a flag before the load ends sees the default, so it must await the load
     expect(ctrl.initialLoadPromise).toBeDefined()
@@ -23,7 +23,7 @@ describe('FeatureFlagsController', () => {
 
   test('does not send an update before the saved flags load', async () => {
     const { storage, releaseRead } = makeStorageWithSlowFlags({ tokenPrices: false })
-    const ctrl = new FeatureFlagsController({}, storage)
+    const ctrl = new FeatureFlagsController(storage)
     const flagsInUpdates: boolean[] = []
     ctrl.onUpdate(() => flagsInUpdates.push(ctrl.flags.tokenPrices))
 
@@ -39,7 +39,7 @@ describe('FeatureFlagsController', () => {
 
   test('clears the load promise when the load ends', async () => {
     const { storage, releaseRead } = makeStorageWithSlowFlags({})
-    const ctrl = new FeatureFlagsController({}, storage)
+    const ctrl = new FeatureFlagsController(storage)
 
     releaseRead()
     await ctrl.initialLoadPromise
@@ -47,34 +47,50 @@ describe('FeatureFlagsController', () => {
     expect(ctrl.initialLoadPromise).toBeUndefined()
   })
 
-  test('the flags given to the constructor replace the defaults', async () => {
-    const { storage, releaseRead } = makeStorageWithSlowFlags(null)
-    const ctrl = new FeatureFlagsController({ testnetMode: true }, storage)
-
-    expect(ctrl.isFeatureEnabled('testnetMode')).toBe(true)
+  test('the saved flags replace the defaults, the rest stay', async () => {
+    const { storage, releaseRead } = makeStorageWithSlowFlags({ gasTank: false })
+    const ctrl = new FeatureFlagsController(storage)
 
     releaseRead()
     await ctrl.initialLoadPromise
 
-    expect(ctrl.isFeatureEnabled('testnetMode')).toBe(true)
-    expect(ctrl.flags).toEqual({ ...defaultFeatureFlags, testnetMode: true })
+    expect(ctrl.flags).toEqual({ ...defaultFeatureFlags, gasTank: false })
   })
 
-  test('the saved flags replace the constructor flags and the defaults, the rest stay', async () => {
-    const { storage, releaseRead } = makeStorageWithSlowFlags({ testnetMode: false })
-    const ctrl = new FeatureFlagsController({ testnetMode: true, gasTank: false }, storage)
+  test('ignores saved names that are not feature flags and saved values that are not booleans', async () => {
+    const { storage, releaseRead } = makeStorageWithSlowFlags({
+      testnetMode: true,
+      clearSigning: false,
+      tokenPrices: 'false',
+      gasTank: false
+    })
+    const ctrl = new FeatureFlagsController(storage)
 
     releaseRead()
     await ctrl.initialLoadPromise
 
-    expect(ctrl.isFeatureEnabled('testnetMode')).toBe(false)
-    expect(ctrl.isFeatureEnabled('gasTank')).toBe(false)
-    expect(ctrl.isFeatureEnabled('tokenPrices')).toBe(defaultFeatureFlags.tokenPrices)
+    expect(ctrl.flags).toEqual({ ...defaultFeatureFlags, gasTank: false })
+  })
+
+  test('saves only feature flags', async () => {
+    const { storage, releaseRead } = makeStorageWithSlowFlags(null)
+    const ctrl = new FeatureFlagsController(storage)
+    releaseRead()
+    await ctrl.initialLoadPromise
+
+    await ctrl.setFeatureFlags({ gasTank: false, testnetMode: true } as any)
+    await ctrl.setFeatureFlag('testnetMode' as any, true)
+
+    expect(ctrl.flags).toEqual({ ...defaultFeatureFlags, gasTank: false })
+    expect(storage.set).toHaveBeenLastCalledWith('flags', {
+      ...defaultFeatureFlags,
+      gasTank: false
+    })
   })
 
   test('is not ready until the saved flags load, and the update that ends the load says it is ready', async () => {
     const { storage, releaseRead } = makeStorageWithSlowFlags({ tokenPrices: false })
-    const ctrl = new FeatureFlagsController({}, storage)
+    const ctrl = new FeatureFlagsController(storage)
     const isReadyInUpdates: boolean[] = []
     ctrl.onUpdate(() => isReadyInUpdates.push(ctrl.isReady))
 
@@ -89,7 +105,7 @@ describe('FeatureFlagsController', () => {
 
   test('is not ready while a flag is set before the saved flags load', async () => {
     const { storage, releaseRead } = makeStorageWithSlowFlags({})
-    const ctrl = new FeatureFlagsController({}, storage)
+    const ctrl = new FeatureFlagsController(storage)
 
     // A state sent now must not look ready to the UI
     expect(JSON.parse(JSON.stringify(ctrl)).isReady).toBe(false)
@@ -108,7 +124,7 @@ describe('FeatureFlagsController', () => {
       }),
       set: jest.fn(async () => {})
     } as unknown as IStorageController
-    const ctrl = new FeatureFlagsController({}, storage)
+    const ctrl = new FeatureFlagsController(storage)
     const load = ctrl.initialLoadPromise
     const updates: boolean[] = []
     ctrl.onUpdate(() => updates.push(ctrl.isReady))
@@ -122,7 +138,7 @@ describe('FeatureFlagsController', () => {
 
   test('is ready with the default flags when nothing is saved yet', async () => {
     const { storage, releaseRead } = makeStorageWithSlowFlags(null)
-    const ctrl = new FeatureFlagsController({}, storage)
+    const ctrl = new FeatureFlagsController(storage)
 
     releaseRead()
     await ctrl.initialLoadPromise
