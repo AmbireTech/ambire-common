@@ -10,7 +10,9 @@ import {
   SAFE_PROXY_V1_4_1_RUNTIME_CODE
 } from '../../../controllers/erc7730/testDescriptors'
 import { AccountOp } from '../../accountOp/accountOp'
-import { resolveErc7730Call, resolveIncludePath } from './registry'
+import { validateDescriptor } from './descriptor'
+import { getEip712EncodeTypeHashFromString } from './eip712'
+import { resolveErc7730Call, selectEip712DescriptorPath } from './registry'
 import { EMPTY_ERC7730_KNOWN, Erc7730Registry } from './types'
 
 describe('ERC-7730 registry', () => {
@@ -35,16 +37,7 @@ describe('ERC-7730 registry', () => {
     const registry: Erc7730Registry = {
       calldataIndex: {},
       eip712Index: {
-        [`eip155:8453:${safeSingleton}`]: {
-          SafeTx: [
-            {
-              path: registryPath,
-              encodeTypeHashes: [
-                '0xbb8310d486368db6bd6f849402fdd73ad53d316b5a4b2644ad6efe0f941286d8'
-              ]
-            }
-          ]
-        }
+        [`eip155:8453:${safeSingleton}`]: [registryPath]
       },
       descriptors: {
         [registryPath]: {
@@ -154,16 +147,7 @@ describe('ERC-7730 registry', () => {
     const registry: Erc7730Registry = {
       calldataIndex: {},
       eip712Index: {
-        [`eip155:8453:${safeSingleton}`]: {
-          SafeTx: [
-            {
-              path: registryPath,
-              encodeTypeHashes: [
-                '0xbb8310d486368db6bd6f849402fdd73ad53d316b5a4b2644ad6efe0f941286d8'
-              ]
-            }
-          ]
-        }
+        [`eip155:8453:${safeSingleton}`]: [registryPath]
       },
       descriptors: {
         [registryPath]: {
@@ -337,9 +321,7 @@ describe('ERC-7730 registry', () => {
     const registry: Erc7730Registry = {
       calldataIndex: {},
       eip712Index: {
-        [`eip155:1:${verifyingContract}`]: {
-          Permit: [{ path: registryPath }]
-        }
+        [`eip155:1:${verifyingContract}`]: [registryPath]
       },
       descriptors: {
         [registryPath]: {
@@ -420,40 +402,81 @@ describe('ERC-7730 test helpers', () => {
   })
 })
 
-describe('resolveIncludePath', () => {
-  const PARENT_PATH = 'registry/morpho/calldata-vault.json'
-
-  test('resolves an include next to the descriptor that includes it', () => {
-    expect(resolveIncludePath('common-VaultV1.json', PARENT_PATH)).toBe(
-      '/registry/morpho/common-VaultV1.json'
-    )
-    expect(resolveIncludePath('./common-VaultV1.json', `/${PARENT_PATH}`)).toBe(
-      '/registry/morpho/common-VaultV1.json'
-    )
+describe('validateDescriptor', () => {
+  const withVisible = (visible: unknown) => ({
+    display: {
+      formats: { 'test(uint256 amount)': { fields: [{ path: 'amount', visible }] } }
+    }
   })
 
-  test('goes up a folder for each `..`', () => {
-    expect(resolveIncludePath('../../ercs/eip712-erc2612-permit.json', PARENT_PATH)).toBe(
-      '/ercs/eip712-erc2612-permit.json'
-    )
+  test.each([
+    'always',
+    { mustMatch: [0] },
+    { mustBe: ['0'] },
+    { ifNotIn: [] },
+    { mustMatch: [0], ifNotIn: [1] }
+  ])('accepts the visibility rule %j', (visible) => {
+    expect(validateDescriptor(withVisible(visible))).toBe(true)
   })
 
-  test('resolves an include with a leading slash from the root of the registry', () => {
-    expect(resolveIncludePath('/ercs/calldata-erc20-tokens.json', PARENT_PATH)).toBe(
-      '/ercs/calldata-erc20-tokens.json'
-    )
+  test.each([
+    { mustMatch: 0 },
+    { mustMatch: '0' },
+    { mustBe: { 0: 0 } },
+    { ifNotIn: null },
+    { mustMatch: [0], ifNotIn: 1 }
+  ])('refuses the visibility rule %j, whose values are not a list', (visible) => {
+    expect(() => validateDescriptor(withVisible(visible))).toThrow('Invalid ERC-7730 registry data')
   })
 
-  test('keeps the plain file name, unlike a URL', () => {
-    expect(resolveIncludePath('common a.json', PARENT_PATH)).toBe('/registry/morpho/common a.json')
-    expect(resolveIncludePath('common#1.json', PARENT_PATH)).toBe('/registry/morpho/common#1.json')
-    expect(resolveIncludePath('common?v=1.json', PARENT_PATH)).toBe(
-      '/registry/morpho/common?v=1.json'
-    )
-    expect(resolveIncludePath('commön.json', PARENT_PATH)).toBe('/registry/morpho/commön.json')
+  test('refuses a rule with values that are not a list in a nested field', () => {
+    const descriptor = {
+      display: {
+        formats: {
+          'test((uint256 amount) order)': {
+            fields: [{ path: 'order', fields: [{ path: 'amount', visible: { mustMatch: 0 } }] }]
+          }
+        }
+      }
+    }
+
+    expect(() => validateDescriptor(descriptor)).toThrow('Invalid ERC-7730 registry data')
+  })
+})
+
+describe('selectEip712DescriptorPath', () => {
+  const ORDER_V1 = 'Order(uint256 amount)'
+  const ORDER_V2 = 'Order(uint256 amount,uint256 deadline)'
+  const candidates = [
+    { path: 'v1.json', formats: [ORDER_V1, 'Cancel(bytes uid)'] },
+    { path: 'v2.json', formats: [ORDER_V2] },
+    { path: 'permit.json', formats: ['Permit(address spender)'] }
+  ]
+
+  test('picks the descriptor with a format of the message type', () => {
+    expect(
+      selectEip712DescriptorPath(candidates, 'Order', getEip712EncodeTypeHashFromString(ORDER_V2))
+    ).toBe('v2.json')
+    expect(
+      selectEip712DescriptorPath(candidates, 'Order', getEip712EncodeTypeHashFromString(ORDER_V1))
+    ).toBe('v1.json')
   })
 
-  test('never goes above the root of the registry', () => {
-    expect(resolveIncludePath('../../../../../outside.json', PARENT_PATH)).toBe('/outside.json')
+  test('picks none for a type no format has, or of another primary type', () => {
+    expect(
+      selectEip712DescriptorPath(
+        candidates,
+        'Order',
+        getEip712EncodeTypeHashFromString('Order(uint256 price)')
+      )
+    ).toBe(null)
+    expect(
+      selectEip712DescriptorPath(candidates, 'Permit', getEip712EncodeTypeHashFromString(ORDER_V1))
+    ).toBe(null)
+  })
+
+  test('without a type hash, picks only the sole descriptor of the primary type', () => {
+    expect(selectEip712DescriptorPath(candidates, 'Permit', null)).toBe('permit.json')
+    expect(selectEip712DescriptorPath(candidates, 'Order', null)).toBe(null)
   })
 })

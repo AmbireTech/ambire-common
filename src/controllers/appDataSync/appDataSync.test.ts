@@ -7,7 +7,7 @@ import { LedgerSigner } from '../../../test/keystore'
 import { makeMainController } from '../../../test/helpers/mainController'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
 import { BIP44_STANDARD_DERIVATION_TEMPLATE } from '../../consts/derivation'
-import { USER_FEATURE_FLAGS } from '../../consts/featureFlags'
+import { FEATURE_FLAG_NAMES } from '../../consts/featureFlags'
 import {
   APP_DATA_SYNC_PAYLOAD_VERSION,
   AppDataSyncExportOptions,
@@ -344,7 +344,6 @@ describe('AppDataSyncController', () => {
     })
 
     const importingDevice = await makeImportingDevice({ withPassword: true })
-    await importingDevice.featureFlags.setFeatureFlags({ testnetMode: true })
     await importingDevice.networks.mergeNetworks([{ ...otherNetwork!, disabled: true }])
     // The Address Book has no contacts without a selected account
     await importingDevice.accounts.addAccounts([accounts[3]!])
@@ -364,9 +363,7 @@ describe('AppDataSyncController', () => {
       gasTank: false,
       erc4337: false,
       tokenPrices: false,
-      ledgerSigningReports: true,
-      // Not a privacy opt-out, so it stays as this device has it
-      testnetMode: true
+      ledgerSigningReports: true
     })
 
     const contactNames = Object.fromEntries(
@@ -429,8 +426,7 @@ describe('AppDataSyncController', () => {
 
     const { settings } = parseAppDataSyncPayload(getBytes(payload))
 
-    expect(Object.keys(settings!.featureFlags).sort()).toEqual([...USER_FEATURE_FLAGS].sort())
-    expect(settings!.featureFlags).not.toHaveProperty('testnetMode')
+    expect(Object.keys(settings!.featureFlags).sort()).toEqual([...FEATURE_FLAG_NAMES].sort())
   })
 
   test('sends no settings, networks or contacts unless the user chose them', async () => {

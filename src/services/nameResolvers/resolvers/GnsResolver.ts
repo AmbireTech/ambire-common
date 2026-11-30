@@ -12,8 +12,7 @@ export class GnsResolver extends EnsCompatibleResolver {
       id: 'gns',
       label: 'GNS',
       universalResolver: GNS_UNIVERSAL_RESOLVER,
-      chainId: ETHEREUM_CHAIN_ID,
-      featureFlag: 'gnsDomains'
+      chainId: ETHEREUM_CHAIN_ID
     })
   }
 

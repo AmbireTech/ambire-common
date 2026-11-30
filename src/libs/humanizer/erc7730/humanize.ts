@@ -41,7 +41,11 @@ import {
   getWarning,
   uintToAddress
 } from '../utils'
-import { MAX_DISPLAYED_NESTED_CALLDATA_DEPTH, SAFE_TX_PRIMARY_TYPE } from './consts'
+import {
+  getErc7730RegistryPath,
+  MAX_DISPLAYED_NESTED_CALLDATA_DEPTH,
+  SAFE_TX_PRIMARY_TYPE
+} from './consts'
 import { getEip712EncodeType, getEip712EncodeTypeHashFromString } from './eip712'
 import {
   Erc7730Descriptor,
@@ -117,10 +121,18 @@ const toBigIntOrNull = (value: unknown): bigint | null => {
   return null
 }
 
-const normalizeComparableValue = (value: unknown): string | number | boolean | null => {
+/**
+ * Numbers are compared as text, since a decoded transaction holds them as a `bigint` while a
+ * descriptor writes them as a number or as a string. A whole number is written in full, as
+ * `toString` writes 1e21 and above with an exponent
+ */
+const normalizeComparableValue = (value: unknown): string | boolean | null => {
   if (typeof value === 'bigint') return value.toString()
+  if (typeof value === 'number') {
+    return Number.isInteger(value) ? BigInt(value).toString() : value.toString()
+  }
   if (typeof value === 'string') return value.toLowerCase()
-  if (typeof value === 'number' || typeof value === 'boolean' || value === null) return value
+  if (typeof value === 'boolean' || value === null) return value
 
   return String(value)
 }
@@ -132,10 +144,11 @@ const getVisibility = (rule: Erc7730VisibleRule | undefined, value: unknown): Vi
   if (!rule || rule === 'always' || rule === 'optional') return { visible: true, valid: true }
   if (rule === 'never') return { visible: false, valid: true }
 
-  if (rule.mustBe) {
+  const requiredValues = rule.mustMatch ?? rule.mustBe
+  if (requiredValues) {
     return {
       visible: false,
-      valid: rule.mustBe.some((expectedValue) => matchesPrimitive(value, expectedValue))
+      valid: requiredValues.some((expectedValue) => matchesPrimitive(value, expectedValue))
     }
   }
 
@@ -648,6 +661,19 @@ const formatFieldValue = (
     }
   }
 
+  // A token's ticker: its icon and symbol, with no amount. The zero address and 0xEeee… are the
+  // native token of the network, as in the other token formats
+  if (field.format === 'tokenTicker') {
+    const tokenAddress = typeof value === 'bigint' ? uintToAddress(value) : value
+    if (typeof tokenAddress === 'string' && isAddress(tokenAddress)) {
+      return [
+        getToken(eToNative(tokenAddress), 0n, getChainIdFromField(field, context, base), {
+          isTickerOnly: true
+        })
+      ]
+    }
+  }
+
   if (field.format === 'amount') {
     const amount = toBigIntOrNull(value)
     const tokenAddress = getTokenAddressFromField(field, context, base) || ZeroAddress
@@ -748,8 +774,8 @@ const getNestedErc7730CalldataValue = (
   }
   context.collectedNestedCalls?.push(nestedCall)
 
-  // The descriptor of the contract the embedded call actually goes to, fetched for it by the
-  // registry. The descriptor of the call that carries it stands in only when both go to the same
+  // The descriptor of the contract the embedded call actually goes to, looked up for it through
+  // the registry. The descriptor of the call that carries it stands in only when both go to the same
   // contract, which is the one case where it describes the embedded call too. For any other
   // contract the embedded call is left to the plain humanizer modules further down, rather than
   // described by a format of an unrelated contract that happens to share a selector.
@@ -1122,7 +1148,9 @@ const interpolateIntentParts = (
     // An encrypted amount is formatted as its fallback text, never as a token
     if (
       !matchingField.encryption &&
-      (matchingField.format === 'amount' || matchingField.format === 'tokenAmount') &&
+      (matchingField.format === 'amount' ||
+        matchingField.format === 'tokenAmount' ||
+        matchingField.format === 'tokenTicker') &&
       !formattedValue.some((item) => item.type === 'token')
     ) {
       return null
@@ -1173,8 +1201,18 @@ const formatToVisualizations = (
   ]
 }
 
+/**
+ * Whether a descriptor is one of 1inch's, by its path in the registry (`registry/1inch/...`), also
+ * when Ambire amended it (`ambire-change/registry/1inch/...`) or wrote it (`ambire-new/...`)
+ */
+const isOneInchDescriptor = (descriptorPath?: string) => {
+  if (!descriptorPath) return false
+
+  return getErc7730RegistryPath(descriptorPath).startsWith('registry/1inch/')
+}
+
 const isOneInchFillOrderFormat = (formatKey: string, descriptorPath?: string) =>
-  !!descriptorPath?.includes('registry/1inch/') && formatKey.startsWith('fillOrder(')
+  isOneInchDescriptor(descriptorPath) && formatKey.startsWith('fillOrder(')
 
 const hasResolvableTokenReference = (field: Erc7730Field, context: FormatContext): boolean => {
   const resolvedField = resolveFieldReference(field, context)
@@ -1207,7 +1245,7 @@ const hideOneInchMinimumReceiveWithoutToken = (
   context: FormatContext,
   fullVisualization: HumanizerVisualization[]
 ): HumanizerVisualization[] => {
-  if (!context.descriptorPath?.includes('registry/1inch/')) return fullVisualization
+  if (!isOneInchDescriptor(context.descriptorPath)) return fullVisualization
 
   const minimumReceiveField = match.format.fields
     ?.map((field) => resolveFieldReference(field, context))
@@ -1645,7 +1683,7 @@ export const humanizeCallWithErc7730 = (
   nativeAssetSymbol?: string,
   /**
    * Set only by the registry, which runs the formatting to find out which calls are embedded in
-   * this one so it can fetch a descriptor for each of them.
+   * this one so it can ask for a descriptor for each of them.
    */
   collectedNestedCalls?: Call[]
 ): IrCall | null => {

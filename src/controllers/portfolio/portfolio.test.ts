@@ -4609,6 +4609,23 @@ describe('Portfolio Controller ', () => {
       })
     })
 
+    const exchangeListFetches = () =>
+      jest
+        .mocked(exchangeListFetchOverride)
+        .mock.calls.filter(([input]) => String(input) === EXCHANGE_LIST_URL)
+
+    test('does not call the price API when the user opted out of token prices', async () => {
+      const { controller } = await prepareTest({
+        fetchOverride: exchangeListFetchOverride,
+        featureFlags: { tokenPrices: false }
+      })
+
+      await loadExchangeList(controller)
+
+      expect(exchangeListFetches()).toHaveLength(0)
+      expect(controller.exchangeListUpdatedAt).toBeNull()
+    })
+
     test('the serialized state leaves out what the UI never reads', async () => {
       const { controller } = await prepareTest({ fetchOverride: exchangeListFetchOverride })
       await loadExchangeList(controller)

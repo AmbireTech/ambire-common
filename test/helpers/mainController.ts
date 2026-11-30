@@ -24,6 +24,7 @@ import type {
   Key,
   KeystoreSignerType
 } from '../../src/interfaces/keystore'
+import type { MainControllerOptions } from '../../src/interfaces/main'
 import type { Platform } from '../../src/interfaces/platform'
 import type { Storage } from '../../src/interfaces/storage'
 export interface MakeMainControllerOpts {
@@ -58,7 +59,9 @@ export interface MakeMainControllerOpts {
   overrides?: {
     appVersion?: string
     platform?: Platform
+    /** Saved as the choices of the user before the controller is created */
     featureFlags?: Partial<FeatureFlags>
+    options?: Partial<MainControllerOptions>
     liFiApiKey?: string
     cowSwapApiKey?: string
     bungeeApiKey?: string
@@ -175,9 +178,11 @@ export const makeMainController = async (
       await wait(1)
     })
 
-  const featureFlags: Partial<FeatureFlags> = {
-    withContinuousUpdatesController: !skipContinuousUpdates,
-    ...overrides.featureFlags
+  // MainController takes no flags from its callers: like in the apps, the flags are the saved
+  // choices of the user. Flags that a test saved itself win
+  if (overrides.featureFlags) {
+    const savedFlags = await storageCtrl.get('flags', {})
+    await storageCtrl.set('flags', { ...overrides.featureFlags, ...savedFlags })
   }
 
   const { uiManager, eventEmitter, getWindowId } = mockUiManager()
@@ -192,12 +197,15 @@ export const makeMainController = async (
     cowSwapApiKey: overrides.cowSwapApiKey ?? '',
     bungeeApiKey: overrides.bungeeApiKey ?? '',
     uniswapApiKey: overrides.uniswapApiKey ?? '',
-    featureFlags,
     keystoreSigners: overrides.keystoreSigners ?? { internal: KeystoreSigner },
     externalSignerControllers: overrides.externalSignerControllers ?? {},
     uiManager,
     eventEmitterRegistry,
-    privacyPoolsCircuitsBaseUrl: ''
+    privacyPoolsCircuitsBaseUrl: '',
+    options: {
+      withContinuousUpdatesController: !skipContinuousUpdates,
+      ...overrides.options
+    }
   })
 
   // Disable simulation in requests' signAccountOps
