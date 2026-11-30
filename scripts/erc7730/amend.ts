@@ -55,9 +55,9 @@ export type Amendment = {
   /** Why the descriptor is changed, and when the change can be dropped */
   reason: string
   /**
-   * Registry keys (`eip155:{chainId}:{address}`) the upstream index points at the descriptor, and
-   * must keep pointing at it. Only a check: every key that uses the descriptor gets the amended
-   * copy. Use an add, with the upstream path, for a key the upstream index doesn't have
+   * Registry keys (`eip155:{chainId}:{address}`) in the upstream `deployments` of the descriptor,
+   * which must keep listing them. Only a check: every key that uses the descriptor gets the amended
+   * copy. Use an add, with the upstream path, for a key the upstream `deployments` don't list
    */
   addresses: string[]
   amend: (context: AmendContext) => void
@@ -574,7 +574,7 @@ export const applyAmendments = (
       )
     ) {
       problems.push(
-        `${reference}: it changes the typed message formats, which upstream indexed the contracts by`
+        `${reference}: it changes the typed message formats, by which the contracts are indexed`
       )
       return
     }
