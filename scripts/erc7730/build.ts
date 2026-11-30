@@ -20,9 +20,8 @@ import { getRegistryKey, isPlainObject } from '../../src/libs/humanizer/erc7730/
 // reads nothing itself, so that the tests can run it on their own files: see
 // `scripts/updateErc7730Registry.ts` for where the files come from.
 //
-// The indexes are built from the `deployments` of the descriptors in `registry/`, not read from
-// upstream's index files: the descriptors are what upstream reviews, while its index files are
-// written by a bot. A contract that two descriptors claim fails the build.
+// The indexes are built from the `deployments` of the descriptors, not read from upstream's index
+// files, which a bot writes after the descriptors are merged.
 //
 // The wallet knows each descriptor by its path in the upstream registry (e.g.
 // `registry/uniswap/calldata-X.json` or `ercs/calldata-erc20-tokens.json`). Each `includes` is
@@ -38,9 +37,8 @@ export type UpstreamFiles = {
 }
 
 /**
- * `eip155:{chainId}:{verifyingContract}` -> primary type -> the paths of the descriptors with a
- * format of it. The build checks Ambire's EIP-712 adds against it per primary type; the bundled
- * index keeps only the paths (see `toEip712PathIndex`)
+ * `eip155:{chainId}:{verifyingContract}` -> primary type -> the paths of the descriptors for it. The build checks Ambire's EIP-712 adds against it per primary type; the
+ * bundled index keeps only the paths (see `toEip712PathIndex`)
  */
 export type Eip712IndexByPrimaryType = Record<string, Record<string, string[]>>
 
@@ -70,36 +68,24 @@ export const toEip712PathIndex = (index: Eip712IndexByPrimaryType): Erc7730Eip71
     )
   )
 
-/** The folder of the upstream registry with a folder of descriptors for each project */
-export const INDEXED_FOLDER = 'registry'
-
-/** The subfolders of a project folder that hold no descriptors: test cases and auditor attestations */
-export const NON_DESCRIPTOR_FOLDERS: ReadonlySet<string> = new Set(['tests', 'testsv2', 'sigs'])
-
-/** The file name prefixes of the descriptors that are indexed. Other files are only included */
-export const INDEXED_FILE_PREFIXES = ['calldata-', 'eip712-'] as const
+/** The folders of a project of the registry that hold no descriptors: tests and attestations */
+const NON_DESCRIPTOR_FOLDERS = ['tests', 'testsv2', 'sigs']
 
 /**
- * What a file of `registry/` is, by the layout of the upstream registry: its descriptors are in
- * `registry/<project>/`, and `registry/<project>/tests|testsv2|sigs/` hold the rest. A file anywhere
- * else is unexpected, so that a descriptor in a new place fails the build instead of being left out
+ * Whether a file of the upstream registry is a descriptor to index by its `deployments`:
+ * `registry/<project>/calldata-*.json` or `eip712-*.json`. Other files are only included. Throws for
+ * a file of `registry/` in a place the registry does not use, so that a descriptor there fails the
+ * build instead of being left out
  */
-export const getRegistryFileKind = (
-  path: string
-): 'indexed' | 'included' | 'ignored' | 'unexpected' => {
-  const segments = path.split('/')
-  if (segments[0] !== INDEXED_FOLDER) return 'ignored'
-
-  const [, project, folderOrFile, fileInFolder] = segments
-  if (!project) return 'unexpected'
-  if (segments.length === 4 && NON_DESCRIPTOR_FOLDERS.has(folderOrFile!) && fileInFolder) {
-    return 'ignored'
+export const isIndexedDescriptorPath = (path: string): boolean => {
+  const [root, project, name, fileInFolder, ...rest] = path.split('/')
+  if (root !== 'registry') return false
+  if (fileInFolder && !rest.length && NON_DESCRIPTOR_FOLDERS.includes(name!)) return false
+  if (!project || fileInFolder !== undefined || !name?.endsWith('.json')) {
+    throw new Error(`${path} is not where the registry keeps its descriptors`)
   }
-  if (segments.length !== 3 || !folderOrFile?.endsWith('.json')) return 'unexpected'
 
-  return INDEXED_FILE_PREFIXES.some((prefix) => folderOrFile.startsWith(prefix))
-    ? 'indexed'
-    : 'included'
+  return name.startsWith('calldata-') || name.startsWith('eip712-')
 }
 
 /** Thrown with every problem found, so that one run lists all of them */
@@ -161,29 +147,23 @@ export const resolveIncludePath = (includePath: string, parentPath: string): str
 }
 
 /**
- * The registry keys of a `deployments` list, or why the list is not written as
- * `[{ chainId, address }]` with a positive whole chain id and a 20 byte address
+ * The registry keys of a `deployments` list. Throws unless it is written as `[{ chainId, address }]`
+ * with a positive whole chain id and a 20 byte address
  */
-export const getDeploymentKeys = (
-  deployments: unknown
-): { keys: string[]; problem?: never } | { keys?: never; problem: string } => {
-  if (!Array.isArray(deployments)) return { problem: 'it is not a list' }
+export const getDeploymentKeys = (deployments: unknown): string[] => {
+  if (!Array.isArray(deployments)) throw new Error('it is not a list')
 
-  const keys = new Set<string>()
-  for (const deployment of deployments) {
-    if (!isPlainObject(deployment)) return { problem: 'an entry is not a JSON object' }
-
-    const { chainId, address } = deployment
+  return deployments.map((deployment) => {
+    const { chainId, address } = isPlainObject(deployment) ? deployment : {}
     if (typeof chainId !== 'number' || !Number.isSafeInteger(chainId) || chainId <= 0) {
-      return { problem: `the chain id ${JSON.stringify(chainId)} is not a positive whole number` }
+      throw new Error(`the chain id ${JSON.stringify(chainId)} is not a positive whole number`)
     }
     if (typeof address !== 'string' || !isHexString(address, 20)) {
-      return { problem: `the address ${JSON.stringify(address)} is not 20 bytes of hex` }
+      throw new Error(`the address ${JSON.stringify(address)} is not 20 bytes of hex`)
     }
-    keys.add(getRegistryKey(chainId, address))
-  }
 
-  return { keys: [...keys] }
+    return getRegistryKey(chainId, address)
+  })
 }
 
 /** Why a descriptor can't be bundled, or null if it can */
@@ -210,11 +190,11 @@ export const getDescriptorProblem = (descriptor: unknown): string | null => {
 }
 
 /**
- * The registry the wallet ships with: the descriptors of `registry/` indexed by their
+ * The registry the wallet ships with: the descriptors of the upstream registry, indexed by their
  * `deployments`, with everything they include. Throws a `RegistryBuildError` with every problem
- * found - a missing, invalid or unsupported descriptor, a missing include, includes that loop, a
- * `deployments` list not written as expected, or a contract that two descriptors claim - instead of
- * leaving anything out, so that a change upstream is never dropped unnoticed.
+ * found - a missing, invalid or unsupported descriptor, a missing include, a file in an unexpected
+ * place, invalid `deployments` or a contract that two descriptors claim - instead of leaving
+ * anything out, so that a change upstream is never dropped unnoticed.
  */
 export const buildRegistry = (upstream: UpstreamFiles): BuiltRegistry => {
   const problems: string[] = []
@@ -256,26 +236,16 @@ export const buildRegistry = (upstream: UpstreamFiles): BuiltRegistry => {
     })
   }
 
-  const pathsByKind = {
-    indexed: [] as string[],
-    included: [] as string[],
-    unexpected: [] as string[]
-  }
-  ;[...upstream.paths].sort().forEach((path) => {
-    const kind = getRegistryFileKind(path)
-    if (kind !== 'ignored') pathsByKind[kind].push(path)
+  const indexedPaths = [...upstream.paths].sort().filter((path) => {
+    try {
+      return isIndexedDescriptorPath(path)
+    } catch (error) {
+      problems.push(error instanceof Error ? error.message : String(error))
+      return false
+    }
   })
-  pathsByKind.unexpected.forEach((path) =>
-    problems.push(
-      `${path} is not where the registry keeps its files (\`${INDEXED_FOLDER}/<project>/<file>.json\`, or ${[...NON_DESCRIPTOR_FOLDERS].join(', ')} in a project folder)`
-    )
-  )
-  const registryPaths = pathsByKind.indexed
-  if (!registryPaths.length)
-    problems.push(`The registry has no descriptors in ${INDEXED_FOLDER}/`)
-    // Every file of a project folder is read, also one that nothing includes: a file that can't be
-    // read could be one that should be used
-  ;[...registryPaths, ...pathsByKind.included].forEach((path) => load(path, INDEXED_FOLDER))
+  if (!indexedPaths.length) problems.push('The registry has no descriptors')
+  indexedPaths.forEach((path) => load(path, 'registry'))
 
   if (problems.length) throw new RegistryBuildError(problems)
 
@@ -291,166 +261,87 @@ export const buildRegistry = (upstream: UpstreamFiles): BuiltRegistry => {
       return [path, { ...descriptor, includes }]
     })
   )
-  const getResolvedIncludes = (path: string) =>
-    getIncludes(descriptorsWithResolvedIncludes[path] ?? {})
 
-  // Includes that loop are refused, so that every descriptor merges to one result. Each path is
-  // searched once, so that includes shared by many descriptors don't make the search slow
-  const loopSearch = new Map<string, 'searching' | 'done'>()
-  const loopingPaths = new Set<string>()
-  const findLoops = (path: string) => {
-    const state = loopSearch.get(path)
-    if (state === 'done') return
-    if (state === 'searching') {
-      loopingPaths.add(path)
-      return
-    }
-    loopSearch.set(path, 'searching')
-    getResolvedIncludes(path).forEach(findLoops)
-    loopSearch.set(path, 'done')
-  }
-  Object.keys(descriptorsWithResolvedIncludes).sort().forEach(findLoops)
-  ;[...loopingPaths]
-    .sort()
-    .forEach((path) => problems.push(`${path}: its includes loop back to it`))
-  if (problems.length) throw new RegistryBuildError(problems)
-
-  /** A descriptor merged with everything it includes, the same way the wallet merges it */
+  /** A descriptor merged with everything it includes, as the wallet merges it */
   const mergedDescriptors = new Map<string, Erc7730Descriptor>()
+  const merging = new Set<string>()
   const getMerged = (path: string): Erc7730Descriptor => {
     const cached = mergedDescriptors.get(path)
     if (cached) return cached
+    if (merging.has(path)) throw new RegistryBuildError([`${path}: its includes loop back to it`])
 
+    merging.add(path)
     const descriptor = descriptorsWithResolvedIncludes[path] as Erc7730Descriptor
-    const mergedIncludes = getResolvedIncludes(path).reduce<Erc7730Descriptor>(
+    const included = getIncludes(descriptor).reduce<Erc7730Descriptor>(
       (merged, includePath) => mergeDescriptors(merged, getMerged(includePath)),
       {}
     )
-    const merged = mergeDescriptors(mergedIncludes, descriptor)
+    const merged = mergeDescriptors(included, descriptor)
+    merging.delete(path)
     mergedDescriptors.set(path, merged)
 
     return merged
   }
 
-  // Maps, as the keys and primary types come from upstream: a primary type such as `__proto__`
-  // must not reach the prototype of an object
-  const calldataIndex = new Map<string, string>()
-  const eip712Index = new Map<string, Map<string, Set<string>>>()
-  /** Registry key -> encoded type hash -> the descriptor with that format, to find two of them */
-  const eip712FormatOwners = new Map<string, Map<string, string>>()
-
-  const addCalldataKeys = (path: string, keys: string[]) => {
-    keys.forEach((key) => {
-      const existing = calldataIndex.get(key)
-      if (existing !== undefined && existing !== path) {
-        problems.push(`${key} is in the deployments of both ${existing} and ${path}`)
-        return
-      }
-      calldataIndex.set(key, path)
-    })
-  }
-
-  const addEip712Keys = (path: string, keys: string[], formats: string[]) => {
-    if (!formats.length) {
-      problems.push(`${path}: it has typed message deployments but no format`)
-      return
-    }
-    const invalidFormats = formats.filter((format) => !getEip712FormatPrimaryType(format))
-    if (invalidFormats.length) {
-      problems.push(
-        `${path}: its typed message formats ${invalidFormats.join(', ')} are not written as \`Type(...)\``
-      )
-      return
-    }
-
-    keys.forEach((key) => {
-      const pathsByPrimaryType = eip712Index.get(key) ?? new Map<string, Set<string>>()
-      const formatOwners = eip712FormatOwners.get(key) ?? new Map<string, string>()
-      formats.forEach((format) => {
-        const hash = getEip712EncodeTypeHashFromString(format)
-        const owner = formatOwners.get(hash)
-        if (owner !== undefined && owner !== path) {
-          problems.push(`${key}: both ${owner} and ${path} describe ${format}`)
-          return
-        }
-        formatOwners.set(hash, path)
-
-        const primaryType = getEip712FormatPrimaryType(format)!
-        pathsByPrimaryType.set(
-          primaryType,
-          (pathsByPrimaryType.get(primaryType) ?? new Set()).add(path)
-        )
-      })
-      eip712Index.set(key, pathsByPrimaryType)
-      eip712FormatOwners.set(key, formatOwners)
-    })
-  }
-
-  registryPaths.forEach((path) => {
-    const merged = getMerged(path)
-    const context = isPlainObject(merged.context) ? merged.context : {}
-    const places = [
-      { name: 'context.contract.deployments', place: context.contract, kind: 'calldata' },
-      { name: 'context.eip712.deployments', place: context.eip712, kind: 'eip712' }
-    ] as const
-
-    const listedPlaces = places.filter(
-      ({ place }) => isPlainObject(place) && place.deployments !== undefined
-    )
-    if (listedPlaces.length > 1) {
+  const calldataIndex: Erc7730CalldataIndex = {}
+  const eip712Index: Eip712IndexByPrimaryType = {}
+  /** Registry key -> encoded type hash -> the descriptor with that typed message format */
+  const eip712FormatPaths: Record<string, Record<string, string>> = {}
+  indexedPaths.forEach((path) => {
+    const { context = {}, display } = getMerged(path)
+    const { contract, eip712 } = context
+    const calldataDeployments = isPlainObject(contract) ? contract.deployments : undefined
+    const eip712Deployments = isPlainObject(eip712) ? eip712.deployments : undefined
+    if (calldataDeployments !== undefined && eip712Deployments !== undefined) {
       problems.push(`${path}: it has both contract and typed message deployments`)
       return
     }
 
-    places.forEach(({ name, place, kind }) => {
-      // A descriptor with no list is not indexed for that kind, e.g. one that only others include
-      if (!isPlainObject(place) || place.deployments === undefined) return
+    try {
+      if (calldataDeployments !== undefined) {
+        getDeploymentKeys(calldataDeployments).forEach((key) => {
+          const existing = calldataIndex[key]
+          if (existing && existing !== path) {
+            problems.push(`${key} is in the deployments of both ${existing} and ${path}`)
+          }
+          calldataIndex[key] = path
+        })
+      }
+      if (eip712Deployments === undefined) return
 
-      const { keys, problem } = getDeploymentKeys(place.deployments)
-      if (problem !== undefined) {
-        problems.push(`${path}: ${name}: ${problem}`)
+      const formats = Object.keys(display?.formats ?? {})
+      if (!formats.length || !formats.every(getEip712FormatPrimaryType)) {
+        problems.push(
+          `${path}: its typed message formats are missing or not written as \`Type(...)\``
+        )
         return
       }
-      if (kind === 'calldata') addCalldataKeys(path, keys)
-      else addEip712Keys(path, keys, Object.keys(merged.display?.formats ?? {}))
-    })
+      getDeploymentKeys(eip712Deployments).forEach((key) => {
+        // No prototype, as the primary types come from upstream (e.g. `__proto__`)
+        eip712Index[key] ??= Object.create(null)
+        eip712FormatPaths[key] ??= {}
+        formats.forEach((format) => {
+          const hash = getEip712EncodeTypeHashFromString(format)
+          const existing = eip712FormatPaths[key]![hash]
+          if (existing && existing !== path) {
+            problems.push(`${key}: both ${existing} and ${path} describe ${format}`)
+          }
+          eip712FormatPaths[key]![hash] = path
+          const paths = (eip712Index[key]![getEip712FormatPrimaryType(format)!] ??= [])
+          if (!paths.includes(path)) paths.push(path)
+        })
+      })
+    } catch (error) {
+      const name = calldataDeployments !== undefined ? 'contract' : 'eip712'
+      problems.push(
+        `${path}: context.${name}.deployments: ${error instanceof Error ? error.message : error}`
+      )
+    }
   })
-
   if (problems.length) throw new RegistryBuildError(problems)
-
-  // Only the indexed descriptors are bundled, with everything they include
-  const bundledPaths = new Set<string>()
-  const bundle = (path: string) => {
-    if (bundledPaths.has(path)) return
-    bundledPaths.add(path)
-    getResolvedIncludes(path).forEach(bundle)
-  }
-  calldataIndex.forEach(bundle)
-  eip712Index.forEach((pathsByPrimaryType) =>
-    pathsByPrimaryType.forEach((paths) => paths.forEach(bundle))
-  )
-
   return {
-    calldataIndex: sortByKey(Object.fromEntries(calldataIndex)),
-    eip712Index: sortByKey(
-      Object.fromEntries(
-        [...eip712Index].map(([key, pathsByPrimaryType]) => [
-          key,
-          sortByKey(
-            Object.fromEntries(
-              [...pathsByPrimaryType].map(([primaryType, paths]) => [
-                primaryType,
-                [...paths].sort()
-              ])
-            )
-          )
-        ])
-      )
-    ),
-    descriptors: sortByKey(
-      Object.fromEntries(
-        Object.entries(descriptorsWithResolvedIncludes).filter(([path]) => bundledPaths.has(path))
-      )
-    )
+    calldataIndex: sortByKey(calldataIndex),
+    eip712Index: sortByKey(eip712Index),
+    descriptors: sortByKey(descriptorsWithResolvedIncludes)
   }
 }
