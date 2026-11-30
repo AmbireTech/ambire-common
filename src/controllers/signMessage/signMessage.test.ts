@@ -16,6 +16,7 @@ import {
 import { suppressConsole } from '../../../test/helpers/console'
 import { makeMainController } from '../../../test/helpers/mainController'
 import { mockUiManager } from '../../../test/helpers/ui'
+import { declareSupportedSchema } from '../../../test/mocks/erc7730Registry'
 import { InternalSigner } from '../../../test/keystore'
 import { Session } from '../../classes/session'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
@@ -146,7 +147,11 @@ const { uiManager } = mockUiManager()
 const uiCtrl = new UiController({ uiManager })
 
 const makeErc7730Controller = (registry: Erc7730Registry, providers?: IProvidersController) =>
-  new Erc7730Controller({ registry, providers, ui: uiCtrl })
+  new Erc7730Controller({
+    registry: declareSupportedSchema(registry),
+    providers,
+    ui: uiCtrl
+  })
 
 describe('SignMessageController', () => {
   let signMessageController: ISignMessageController
@@ -429,7 +434,7 @@ describe('SignMessageController', () => {
     const typedMessageToSign = createPermitTypedMessage()
     const registry: Erc7730Registry = {
       calldataIndex: {},
-      eip712Index: { [`eip155:1:${usdc}`]: { Permit: [{ path: registryPath }] } },
+      eip712Index: { [`eip155:1:${usdc}`]: [registryPath] },
       descriptors: {
         [registryPath]: {
           display: {
@@ -506,7 +511,7 @@ describe('SignMessageController', () => {
     const registryPath = 'registry/permit/eip712-permit-ethereum-usdc.json'
     const registry: Erc7730Registry = {
       calldataIndex: {},
-      eip712Index: { [`eip155:1:${usdc}`]: { Permit: [{ path: registryPath }] } },
+      eip712Index: { [`eip155:1:${usdc}`]: [registryPath] },
       descriptors: {
         [registryPath]: {
           display: {
@@ -605,16 +610,7 @@ describe('SignMessageController', () => {
     const registry: Erc7730Registry = {
       calldataIndex: {},
       eip712Index: {
-        [`eip155:10:${aggregationRouter}`]: {
-          Order: [
-            {
-              path: registryPath,
-              encodeTypeHashes: [
-                '0x3af21ec5a20011b88d3b7b4ed7c806cef05a5980cf34974bcd53566a131f7e4c'
-              ]
-            }
-          ]
-        }
+        [`eip155:10:${aggregationRouter}`]: [registryPath]
       },
       descriptors: {
         [registryPath]: {
