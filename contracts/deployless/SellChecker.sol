@@ -1,26 +1,10 @@
 // SPDX-License-Identifier: agpl-3.0
 pragma solidity ^0.8.19;
 
+import './PoolFinder.sol';
+
 interface ISellCheckerToken {
   function balanceOf(address account) external view returns (uint256);
-}
-
-interface ISellCheckerV2Factory {
-  function getPair(address tokenA, address tokenB) external view returns (address);
-}
-
-interface ISellCheckerV3Factory {
-  function getPool(address tokenA, address tokenB, uint24 fee) external view returns (address);
-}
-
-/// Velodrome v2, Aerodrome and their forks
-interface ISellCheckerSolidlyFactory {
-  function getPool(address tokenA, address tokenB, bool stable) external view returns (address);
-}
-
-/// Velodrome's and Aerodrome's concentrated liquidity (Slipstream)
-interface ISellCheckerSlipstreamFactory {
-  function getPool(address tokenA, address tokenB, int24 tickSpacing) external view returns (address);
 }
 
 /// A Uniswap v2 pair, or a Solidly pool, which swaps the same way
@@ -59,13 +43,18 @@ interface ISellCheckerConcentratedPool {
  * ones that keep part of what is sold, by measuring what arrives in the pool. It can't catch a
  * token that blocks only some sellers chosen later, or whose selling fee is raised later.
  */
-contract SellChecker {
+contract SellChecker is PoolFinder {
   // Each sale gets at most this much gas, so one token can't use up the gas of the others
   uint256 private constant SALE_GAS_LIMIT = 3_000_000;
   // With less gas than this left, no further sale is tried
   uint256 private constant MIN_SALE_GAS = 500_000;
+  // With less gas than this left, no further token is checked: finding its pools takes up to
+  // about 1M gas (every factory, fee and tick spacing, against each paired token), plus a sale
+  uint256 private constant MIN_TOKEN_GAS = 1_500_000;
   // Left for finishing the loop and returning the results
   uint256 private constant GAS_RESERVE = 200_000;
+  // The most gas reading the owner's balance of a token may take
+  uint256 private constant BALANCE_GAS_LIMIT = 100_000;
   // The lowest and highest prices a Uniswap v3 swap can move to, plus and minus one
   uint160 private constant MIN_SQRT_PRICE_LIMIT = 4295128740;
   uint160 private constant MAX_SQRT_PRICE_LIMIT =
@@ -75,55 +64,17 @@ contract SellChecker {
   uint256 private constant V2_AMOUNT_IN_AFTER_FEE = 990;
   uint256 private constant BPS = 10_000;
 
-  /// How the factory looks up the pool of two tokens. The same values as `PriceGetter`'s
-  enum FactoryKind {
-    /// `getPair(tokenA, tokenB)`
-    UniswapV2,
-    /// `getPool(tokenA, tokenB, fee)`, for each fee in `params`
-    UniswapV3,
-    /// `getPool(tokenA, tokenB, stable)`, for both a stable and a volatile pool
-    Solidly,
-    /// `getPool(tokenA, tokenB, tickSpacing)`, for each tick spacing in `params`
-    Slipstream,
-    /// Curve's factories. Their pools aren't sold into.
-    Curve
-  }
-
-  struct PoolFactory {
-    address factory;
-    FactoryKind kind;
-    /// The fees (UniswapV3) or tick spacings (Slipstream) to look up pools for
-    uint256[] params;
-  }
-
-  /// Where to look for a token's pools. The same as `PriceGetter`'s
-  struct PoolSearch {
-    address wrappedNative;
-    /// USD stablecoins
-    address[] stablecoins;
-    PoolFactory[] factories;
-  }
-
-  enum PoolKind {
-    /// Uniswap v2 and its forks
-    Pair,
-    /// Velodrome v2, Aerodrome and their forks
-    Solidly,
-    /// Uniswap v3 and its forks
-    Concentrated
-  }
-
-  struct Pool {
+  /// A pool to sell into
+  struct SalePool {
     address pool;
-    PoolKind kind;
+    FactoryKind kind;
     /// The token the pool pays out for the sold one
     address pairedToken;
-    /// How much of `pairedToken` the pool holds
-    uint256 reserve;
   }
 
   enum SaleStatus {
-    /// The token has no pool to be sold into, or no sale could tell (e.g. too little to sell)
+    /// The account holds none of the token, the token has no pool to be sold into, or no sale
+    /// could tell (e.g. too little to sell)
     Unknown,
     /// A sale went through
     Sold,
@@ -152,61 +103,145 @@ contract SellChecker {
   /**
    * @param owner the account whose tokens are sold. It must have approved this contract.
    * @param tokens the tokens to sell
-   * @param amounts how much of each token to sell, in the order of `tokens`
+   * @param amounts how much of each token to sell at most, in the order of `tokens`. Less is sold
+   * when the owner holds less, e.g. when the transaction that brought them in now gets fewer.
    * @param search where to look for each token's pools
    * @return checks what selling each token did, in the order of `tokens`
+   * @return checkedCount how many tokens, from the start of `tokens`, were checked before the gas
+   * the call was given ran low. The rest were not checked and should be asked for again.
    */
   function checkSales(
     address owner,
     address[] calldata tokens,
     uint256[] calldata amounts,
     PoolSearch calldata search
-  ) external returns (SaleCheck[] memory checks) {
+  ) external returns (SaleCheck[] memory checks, uint256 checkedCount) {
     checks = new SaleCheck[](tokens.length);
 
-    for (uint256 i = 0; i < tokens.length; i++) {
-      Pool[] memory pools = findPools(tokens[i], search);
-      checks[i] = checkSale(owner, tokens[i], amounts[i], pools);
+    for (; checkedCount < tokens.length; checkedCount++) {
+      if (gasleft() < MIN_TOKEN_GAS + GAS_RESERVE) break;
+
+      (SaleCheck memory check, bool isChecked) = checkSale(
+        owner,
+        tokens[checkedCount],
+        amounts[checkedCount],
+        search
+      );
+      if (!isChecked) break;
+
+      checks[checkedCount] = check;
     }
   }
 
-  /// Sells the token into its pools, deepest first, until a sale goes through
+  /**
+   * Sells the token into its pools, deepest first, until a sale goes through
+   * @return check what selling the token did
+   * @return isChecked false when the gas ran low before a sale could tell, so the token should
+   * be asked for again in a call with more gas
+   */
   function checkSale(
     address owner,
     address token,
     uint256 amount,
-    Pool[] memory pools
-  ) internal returns (SaleCheck memory check) {
+    PoolSearch calldata search
+  ) internal returns (SaleCheck memory check, bool isChecked) {
+    uint256 amountToSell = getAmountToSell(owner, token, amount);
+    if (amountToSell == 0) return (check, true);
+
+    SalePool[] memory pools = findSalePools(token, search);
     bool hasFailedSale;
 
     for (uint256 i = 0; i < pools.length; i++) {
       if (pools[i].pool == address(0)) continue;
 
       uint256 available = gasleft();
-      if (available < MIN_SALE_GAS + GAS_RESERVE) break;
+      if (available < MIN_SALE_GAS + GAS_RESERVE) return (check, false);
 
       uint256 saleGas = available - GAS_RESERVE - available / 64;
       if (saleGas > SALE_GAS_LIMIT) saleGas = SALE_GAS_LIMIT;
 
       uint256 gasBeforeSale = gasleft();
-      try this.sell{ gas: saleGas }(owner, token, amount, pools[i]) returns (uint256 sellFeeBps) {
+      (bool isSold, bytes32 result, uint256 resultSize) = callWithShortResult(
+        address(this),
+        saleGas,
+        abi.encodeCall(this.sell, (owner, token, amountToSell, pools[i])),
+        false
+      );
+      if (isSold) {
         check.status = SaleStatus.Sold;
-        check.sellFeeBps = sellFeeBps;
-        return check;
-      } catch (bytes memory reason) {
-        // A sale that ran out of gas or that tells nothing doesn't count as a failed one
-        bool ranOutOfGas = gasBeforeSale - gasleft() >= saleGas;
-        if (ranOutOfGas || isInconclusiveSale(reason)) continue;
-
-        hasFailedSale = true;
+        check.sellFeeBps = uint256(result);
+        return (check, true);
       }
+
+      bool ranOutOfGas = gasBeforeSale - gasleft() >= saleGas;
+      // With less than the full allowance, the sale may go through with more gas, so the token
+      // is asked for again rather than reported
+      if (ranOutOfGas && saleGas < SALE_GAS_LIMIT) return (check, false);
+      // A sale that needs more than the full allowance, or that tells nothing, doesn't count as a
+      // failed one
+      bool isInconclusive = resultSize == 4 && bytes4(result) == InconclusiveSale.selector;
+      if (ranOutOfGas || isInconclusive) continue;
+
+      hasFailedSale = true;
     }
 
     if (hasFailedSale) check.status = SaleStatus.Failed;
+    return (check, true);
   }
 
-  function isInconclusiveSale(bytes memory reason) internal pure returns (bool) {
-    return reason.length == 4 && bytes4(reason) == InconclusiveSale.selector;
+  /**
+   * `amount`, or what the owner holds when it's less. 0 when the balance can't be read, e.g. the
+   * token has no code or returns something that isn't a number.
+   */
+  function getAmountToSell(
+    address owner,
+    address token,
+    uint256 amount
+  ) internal returns (uint256) {
+    (bool success, bytes32 result, uint256 resultSize) = callWithShortResult(
+      token,
+      BALANCE_GAS_LIMIT,
+      abi.encodeCall(ISellCheckerToken.balanceOf, (owner)),
+      true
+    );
+    if (!success || resultSize < 32) return 0;
+
+    uint256 balance = uint256(result);
+    return balance < amount ? balance : amount;
+  }
+
+  /**
+   * Calls `target` with at most `gasLimit` gas, keeping only the first 32 bytes of what it
+   * returns or reverts with. A token is called this way, directly or through a sale, so that it
+   * can't make the whole check fail: a high-level call's return data that can't be decoded
+   * reverts the caller, past any `catch`, and copying a huge return or revert payload costs the
+   * caller gas.
+   */
+  function callWithShortResult(
+    address target,
+    uint256 gasLimit,
+    bytes memory data,
+    bool isStatic
+  ) internal returns (bool success, bytes32 result, uint256 resultSize) {
+    // Writes only to the scratch space, so the memory Solidity manages is left as it was
+    // solhint-disable-next-line no-inline-assembly
+    assembly ("memory-safe") {
+      switch isStatic
+      case 0 {
+        success := call(gasLimit, target, 0, add(data, 32), mload(data), 0, 0)
+      }
+      default {
+        success := staticcall(gasLimit, target, add(data, 32), mload(data), 0, 0)
+      }
+      resultSize := returndatasize()
+      let copied := resultSize
+      if gt(copied, 32) {
+        copied := 32
+      }
+      mstore(0, 0)
+      returndatacopy(0, 0, copied)
+      result := mload(0)
+    }
   }
 
   /**
@@ -218,10 +253,11 @@ contract SellChecker {
     address owner,
     address token,
     uint256 amount,
-    Pool memory pool
+    SalePool memory pool
   ) external returns (uint256 sellFeeBps) {
     if (msg.sender != address(this)) revert NotCalledBySelf();
-    if (pool.kind == PoolKind.Concentrated) return sellToConcentratedPool(owner, token, amount, pool);
+    if (pool.kind == FactoryKind.UniswapV3 || pool.kind == FactoryKind.Slipstream)
+      return sellToConcentratedPool(owner, token, amount, pool);
 
     return sellToPair(owner, token, amount, pool);
   }
@@ -230,7 +266,7 @@ contract SellChecker {
     address owner,
     address token,
     uint256 amount,
-    Pool memory pool
+    SalePool memory pool
   ) internal returns (uint256 sellFeeBps) {
     uint256 poolBalanceBefore = ISellCheckerToken(token).balanceOf(pool.pool);
     transferFrom(token, owner, pool.pool, amount);
@@ -256,14 +292,14 @@ contract SellChecker {
   }
 
   function getPairAmountOut(
-    Pool memory pool,
+    SalePool memory pool,
     address token,
     uint256 amountIn,
     uint256 reserveIn,
     uint256 reserveOut
   ) internal view returns (uint256) {
     // A Solidly pool's own quote, less 0.1%, so that rounding doesn't get the sale rejected
-    if (pool.kind == PoolKind.Solidly)
+    if (pool.kind == FactoryKind.Solidly)
       return (ISellCheckerSolidlyPool(pool.pool).getAmountOut(amountIn, token) * 999) / 1000;
 
     uint256 amountInAfterFee = amountIn * V2_AMOUNT_IN_AFTER_FEE;
@@ -274,7 +310,7 @@ contract SellChecker {
     address owner,
     address token,
     uint256 amount,
-    Pool memory pool
+    SalePool memory pool
   ) internal returns (uint256) {
     // 0.1% is held back to pay with, as tokens that move a wei or two less than asked (e.g. stETH)
     // would otherwise get the payment rejected
@@ -333,112 +369,37 @@ contract SellChecker {
 
   /**
    * The token's deepest pool against the wrapped native token, then against each stablecoin, on
-   * the factories whose pools can be sold into. A slot is left empty when there's no such pool.
+   * the factories whose pools can be sold into (Curve's can't). A slot is left empty when there's
+   * no such pool.
    */
-  function findPools(
+  function findSalePools(
     address token,
     PoolSearch calldata search
-  ) internal view returns (Pool[] memory pools) {
-    pools = new Pool[](search.stablecoins.length + 1);
+  ) internal view returns (SalePool[] memory pools) {
+    pools = new SalePool[](search.stablecoins.length + 1);
     if (search.wrappedNative != token)
-      pools[0] = findDeepestPool(search.factories, token, search.wrappedNative);
+      pools[0] = toSalePool(
+        findDeepestPool(search.factories, token, search.wrappedNative, false),
+        search.wrappedNative
+      );
 
     for (uint256 i = 0; i < search.stablecoins.length; i++) {
-      if (search.stablecoins[i] == token) continue;
+      address stablecoin = search.stablecoins[i];
+      if (stablecoin == token) continue;
 
-      pools[i + 1] = findDeepestPool(search.factories, token, search.stablecoins[i]);
+      pools[i + 1] = toSalePool(
+        findDeepestPool(search.factories, token, stablecoin, false),
+        stablecoin
+      );
     }
   }
 
-  function findDeepestPool(
-    PoolFactory[] calldata factories,
-    address token,
+  function toSalePool(
+    FoundPool memory found,
     address pairedToken
-  ) internal view returns (Pool memory deepest) {
-    for (uint256 i = 0; i < factories.length; i++) {
-      Pool memory pool = findFactoryDeepestPool(factories[i], token, pairedToken);
-      if (pool.reserve > deepest.reserve) deepest = pool;
-    }
-  }
+  ) internal pure returns (SalePool memory pool) {
+    if (found.pool == address(0)) return pool;
 
-  function findFactoryDeepestPool(
-    PoolFactory calldata poolFactory,
-    address token,
-    address pairedToken
-  ) internal view returns (Pool memory deepest) {
-    if (poolFactory.kind == FactoryKind.UniswapV2) {
-      try ISellCheckerV2Factory(poolFactory.factory).getPair(token, pairedToken) returns (
-        address pool
-      ) {
-        return toPool(pool, PoolKind.Pair, pairedToken);
-      } catch {
-        return deepest;
-      }
-    }
-
-    if (poolFactory.kind == FactoryKind.Solidly) {
-      for (uint256 i = 0; i < 2; i++) {
-        try ISellCheckerSolidlyFactory(poolFactory.factory).getPool(token, pairedToken, i == 1) returns (
-          address pool
-        ) {
-          Pool memory solidlyPool = toPool(pool, PoolKind.Solidly, pairedToken);
-          if (solidlyPool.reserve > deepest.reserve) deepest = solidlyPool;
-        } catch {}
-      }
-      return deepest;
-    }
-
-    if (poolFactory.kind == FactoryKind.Curve) return deepest;
-
-    for (uint256 i = 0; i < poolFactory.params.length; i++) {
-      address pool = getConcentratedPool(poolFactory, token, pairedToken, poolFactory.params[i]);
-      Pool memory concentratedPool = toPool(pool, PoolKind.Concentrated, pairedToken);
-      if (concentratedPool.reserve > deepest.reserve) deepest = concentratedPool;
-    }
-  }
-
-  /// The UniswapV3 or Slipstream pool for the fee or tick spacing, or no address
-  function getConcentratedPool(
-    PoolFactory calldata poolFactory,
-    address token,
-    address pairedToken,
-    uint256 param
-  ) internal view returns (address) {
-    if (poolFactory.kind == FactoryKind.UniswapV3) {
-      try ISellCheckerV3Factory(poolFactory.factory).getPool(token, pairedToken, uint24(param)) returns (
-        address pool
-      ) {
-        return pool;
-      } catch {
-        return address(0);
-      }
-    }
-
-    try
-      ISellCheckerSlipstreamFactory(poolFactory.factory).getPool(
-        token,
-        pairedToken,
-        int24(int256(param))
-      )
-    returns (address pool) {
-      return pool;
-    } catch {
-      return address(0);
-    }
-  }
-
-  /// The pool with how much of `pairedToken` it holds, or an empty one when it holds none
-  function toPool(
-    address poolAddress,
-    PoolKind kind,
-    address pairedToken
-  ) internal view returns (Pool memory pool) {
-    if (poolAddress == address(0) || poolAddress.code.length == 0) return pool;
-
-    try ISellCheckerToken(pairedToken).balanceOf(poolAddress) returns (uint256 reserve) {
-      if (reserve == 0) return pool;
-
-      pool = Pool({ pool: poolAddress, kind: kind, pairedToken: pairedToken, reserve: reserve });
-    } catch {}
+    pool = SalePool({ pool: found.pool, kind: found.kind, pairedToken: pairedToken });
   }
 }

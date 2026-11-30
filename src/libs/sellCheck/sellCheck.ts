@@ -4,9 +4,10 @@ import SellChecker from '../../../contracts/compiled/SellChecker.json'
 import { getRpcTokenPriceConfig, SpotPriceConfig } from '../../consts/rpcTokenPrices'
 import { RPCProvider } from '../../interfaces/provider'
 import isSameAddr from '../../utils/isSameAddr'
-import { AccountOp } from '../accountOp/accountOp'
+import { paginate } from '../../utils/paginate'
+import { AccountOp, getSignableCalls } from '../accountOp/accountOp'
 import { TokenResult } from '../portfolio/interfaces'
-import { isCuratedToken } from '../tokenPrices/rpcTokenPrices'
+import { getPoolSearch, isCuratedToken } from '../tokenPrices/rpcTokenPrices'
 import { getEthSimulateV1Params } from '../tracer/ethSimulatev1'
 
 /**
@@ -21,12 +22,21 @@ export const SELL_CHECKER_ADDRESS = '0x000000000000000000000000000000000005E11C'
 export const SELL_CHECK_BLOCKS_LATER = 5
 /** How many seconds after the latest block the sale is simulated at, for time-based cooldowns */
 export const SELL_CHECK_SECONDS_LATER = 120
+/**
+ * The most gas each token's approval of the sell checker may take, well above a normal approval.
+ * Without a limit, a call in the simulation gets all the gas left in its block, so a token whose
+ * approval burns it all would leave none for the sale and fail the request for every token in it.
+ */
+export const APPROVAL_GAS_LIMIT = 500_000
 /** A token that keeps at least this share of a sale (in basis points) has a high selling fee */
 export const HIGH_SELL_FEE_BPS = 1000
 /** A token that keeps at least this share of a sale (in basis points) can't really be sold */
 export const CANNOT_SELL_FEE_BPS = 9000
-/** The most incoming tokens checked for one transaction, to keep the simulation small */
-export const MAX_TOKENS_TO_CHECK_SALES = 5
+/**
+ * The most tokens asked for in one request. The requests run in parallel, and the contract stops
+ * earlier when the request runs low on gas, so that the rest are asked for again.
+ */
+export const TOKENS_PER_SELL_CHECK = 10
 
 /** The values of `SellChecker.SaleStatus` */
 enum SaleStatus {
@@ -63,7 +73,7 @@ type SaleCheck = { status: bigint; sellFeeBps: bigint }
 type SimulationBlock = {
   blockOverrides?: { number: string; time: string }
   stateOverrides?: Record<string, { balance?: string; code?: string }>
-  calls: { from: string; to?: string; value: string; data: string }[]
+  calls: { from: string; to?: string; value: string; data: string; gas?: string }[]
 }
 
 /**
@@ -77,11 +87,27 @@ type SimulatedCall = { status: string; returnData: string; error?: { message?: s
 /** A block of an `eth_simulateV1` response */
 export type SimulatedBlock = { calls: SimulatedCall[] }
 
+/** What one sell check request found */
+export type SellCheckResult = {
+  /** The risky tokens among the checked ones */
+  risks: IncomingTokenSaleRisk[]
+  /**
+   * How many of the tokens, from the start of the request's, were checked before the request ran
+   * low on gas. The rest should be asked for again.
+   */
+  checkedCount: number
+}
+
+/** The risky tokens, and why some tokens weren't checked, if any weren't */
+export type IncomingTokenSalesResult = {
+  risks: IncomingTokenSaleRisk[]
+  error: Error | null
+}
+
 /**
  * The tokens the transaction adds to the account that are worth checking: on a network whose
  * main DEXes we know (see `SpotPriceConfig.poolFactories`), and not the native token, its wrapped
- * version, a stablecoin we price as $1, one of our curated tokens or a DeFi position's. At most
- * MAX_TOKENS_TO_CHECK_SALES of them.
+ * version, a stablecoin we price as $1, one of our curated tokens or a DeFi position's.
  */
 export const getIncomingTokensToCheckSales = (
   tokens: TokenResult[],
@@ -108,14 +134,30 @@ export const getIncomingTokensToCheckSales = (
         !token.flags.defiTokenType &&
         !isKnownToken(token.address)
     )
-    .slice(0, MAX_TOKENS_TO_CHECK_SALES)
     .map((token) => ({ address: token.address, amount: token.simulationAmount! }))
 }
 
 /**
+ * What the sale check depends on, to run it once for each: the transaction's calls and the
+ * incoming tokens, without their amounts. These change with almost every simulation (e.g. a
+ * swap's output moves with the pool's price), and the check sells at most what the account holds,
+ * so a slightly different amount changes nothing, while checking again would cost requests and
+ * hide the warning until it's done.
+ */
+export const getIncomingTokenSalesCheckKey = (
+  accountOp: AccountOp,
+  tokens: TokenToCheckSale[]
+): string =>
+  JSON.stringify(
+    { calls: getSignableCalls(accountOp), tokens: tokens.map(({ address }) => address) },
+    (_, value) => (typeof value === 'bigint' ? value.toString() : value)
+  )
+
+/**
  * The `eth_simulateV1` request that runs the transaction on top of `latestBlock`, then,
  * SELL_CHECK_BLOCKS_LATER blocks later, approves the sell checker for each token and has it sell
- * what the transaction added. Null when the transaction has no calls to simulate.
+ * what the transaction added, or what the account holds when the transaction now adds less. Null
+ * when the transaction has no calls to simulate.
  */
 export const getSellCheckRequest = ({
   accountOp,
@@ -143,20 +185,12 @@ export const getSellCheckRequest = ({
         }
       : block
   )
-  const poolSearch = {
-    wrappedNative: spotPrices.wrappedNative,
-    stablecoins: spotPrices.stablecoins,
-    factories: spotPrices.poolFactories.map(({ factory, kind, params }) => ({
-      factory,
-      kind,
-      params: params.map(BigInt)
-    }))
-  }
   const approvals = tokens.map(({ address }) => ({
     from: accountOp.accountAddr,
     to: address,
     value: '0x0',
-    data: erc20Interface.encodeFunctionData('approve', [SELL_CHECKER_ADDRESS, MaxUint256])
+    data: erc20Interface.encodeFunctionData('approve', [SELL_CHECKER_ADDRESS, MaxUint256]),
+    gas: toQuantity(APPROVAL_GAS_LIMIT)
   }))
   const sellCheck = {
     from: accountOp.accountAddr,
@@ -166,7 +200,7 @@ export const getSellCheckRequest = ({
       accountOp.accountAddr,
       tokens.map(({ address }) => address),
       tokens.map(({ amount }) => amount),
-      poolSearch
+      getPoolSearch(spotPrices)
     ])
   }
 
@@ -205,30 +239,85 @@ const toSaleRisk = (address: string, check: SaleCheck): IncomingTokenSaleRisk | 
 }
 
 /**
- * The risky tokens, from the response to the request of `getSellCheckRequest`. Throws when the
- * sell check itself failed, which tells nothing about the tokens.
+ * What the request of `getSellCheckRequest` found about `tokens`. Throws when the sell check
+ * itself failed, which tells nothing about the tokens.
  */
 export const parseSellCheckResponse = (
   response: SimulatedBlock[],
   tokens: TokenToCheckSale[]
-): IncomingTokenSaleRisk[] => {
+): SellCheckResult => {
   const sellCheck = response.at(-1)?.calls.at(-1)
   if (!sellCheck) throw new Error('The sell check returned no result')
   if (sellCheck.status !== '0x1')
     throw new Error(`The sell check failed: ${sellCheck.error?.message || 'no reason given'}`)
 
-  const [checks] = sellCheckerInterface.decodeFunctionResult('checkSales', sellCheck.returnData)
+  const [checks, checkedCount] = sellCheckerInterface.decodeFunctionResult(
+    'checkSales',
+    sellCheck.returnData
+  )
+  const checkedTokens = tokens.slice(0, Number(checkedCount))
 
-  return tokens
-    .map(({ address }, index) => toSaleRisk(address, checks[index]))
-    .filter((risk): risk is IncomingTokenSaleRisk => !!risk)
+  return {
+    risks: checkedTokens
+      .map(({ address }, index) => toSaleRisk(address, checks[index]))
+      .filter((risk): risk is IncomingTokenSaleRisk => !!risk),
+    checkedCount: checkedTokens.length
+  }
+}
+
+const toError = (error: unknown): Error =>
+  error instanceof Error ? error : new Error('The sell check failed')
+
+/**
+ * Checks the tokens, asking again for those the contract didn't get to before a request ran low
+ * on gas. A request that checks nothing means its first token needs more gas than the RPC gives a
+ * request, so that token is left unchecked and the rest are asked for again. Two in a row mean
+ * the RPC gives too little gas for any token, and the rest are left unchecked.
+ */
+export const checkPageSales = async (
+  requestSales: (tokens: TokenToCheckSale[]) => Promise<SellCheckResult>,
+  tokens: TokenToCheckSale[]
+): Promise<IncomingTokenSalesResult> => {
+  const risks: IncomingTokenSaleRisk[] = []
+  let remainingTokens = tokens
+  let error: Error | null = null
+  let hasCheckedNothing = false
+
+  while (remainingTokens.length) {
+    let result: SellCheckResult
+    try {
+      result = await requestSales(remainingTokens)
+    } catch (requestError) {
+      error = toError(requestError)
+      break
+    }
+
+    if (!result.checkedCount) {
+      if (hasCheckedNothing) {
+        error = new Error('Not enough gas to check whether some incoming tokens can be sold')
+        break
+      }
+
+      hasCheckedNothing = true
+      error = new Error(`${remainingTokens[0]!.address} needs more gas to check than allowed`)
+      remainingTokens = remainingTokens.slice(1)
+      continue
+    }
+
+    hasCheckedNothing = false
+    risks.push(...result.risks)
+    remainingTokens = remainingTokens.slice(result.checkedCount)
+  }
+
+  return { risks, error }
 }
 
 /**
  * Simulates selling each token the transaction adds to the account, a few blocks after it, into
- * the token's deepest pools on the network's main DEXes. Uses `eth_simulateV1`, so it throws on
- * an RPC that doesn't support it. A token with no pool on those DEXes is never reported, as the
- * check can't tell anything about it.
+ * the token's deepest pools on the network's main DEXes, in pages of TOKENS_PER_SELL_CHECK. Uses
+ * `eth_simulateV1`, so on an RPC that doesn't support it no token is checked and the error is
+ * returned. A token with no pool on those DEXes is never reported, as the check can't tell
+ * anything about it. Throws when the latest block can't be read.
  */
 export const checkIncomingTokenSales = async ({
   provider,
@@ -238,17 +327,28 @@ export const checkIncomingTokenSales = async ({
   provider: RPCProvider
   accountOp: AccountOp
   tokens: TokenToCheckSale[]
-}): Promise<IncomingTokenSaleRisk[]> => {
+}): Promise<IncomingTokenSalesResult> => {
   const spotPrices = getRpcTokenPriceConfig(accountOp.chainId)?.spotPrices
-  if (!spotPrices || !tokens.length) return []
+  if (!spotPrices || !tokens.length) return { risks: [], error: null }
 
   const latestBlock = await provider.getBlock('latest')
   if (!latestBlock) throw new Error('The latest block is unavailable')
 
-  const request = getSellCheckRequest({ accountOp, tokens, spotPrices, latestBlock })
-  if (!request) return []
+  // Each request runs the transaction again, on top of the same block
+  const requestSales = async (pageTokens: TokenToCheckSale[]): Promise<SellCheckResult> => {
+    const request = getSellCheckRequest({ accountOp, tokens: pageTokens, spotPrices, latestBlock })
+    if (!request) return { risks: [], checkedCount: pageTokens.length }
 
-  const response: SimulatedBlock[] = await provider.send('eth_simulateV1', request)
+    const response: SimulatedBlock[] = await provider.send('eth_simulateV1', request)
 
-  return parseSellCheckResponse(response, tokens)
+    return parseSellCheckResponse(response, pageTokens)
+  }
+  const pageResults = await Promise.all(
+    paginate(tokens, TOKENS_PER_SELL_CHECK).map((page) => checkPageSales(requestSales, page))
+  )
+
+  return {
+    risks: pageResults.flatMap(({ risks }) => risks),
+    error: pageResults.find(({ error }) => error)?.error || null
+  }
 }

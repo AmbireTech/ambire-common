@@ -156,6 +156,7 @@ import {
 } from '../../libs/safe/safe'
 import {
   checkIncomingTokenSales,
+  getIncomingTokenSalesCheckKey,
   getIncomingTokensToCheckSales,
   IncomingTokenSaleRisk
 } from '../../libs/sellCheck/sellCheck'
@@ -536,7 +537,10 @@ export class SignAccountOpController
    */
   incomingTokenSaleRisks: IncomingTokenSaleRisk[] = []
 
-  /** The calls and incoming tokens the latest sale check ran for, so that it runs once for them */
+  /**
+   * The calls and incoming tokens (not their amounts) the latest sale check ran for, so that it
+   * runs once for them
+   */
   #incomingTokenSalesCheckKey: string | null = null
 
   // the calculated gas used for the transaction estimation
@@ -2687,7 +2691,8 @@ export class SignAccountOpController
    * Checks whether the tokens the transaction adds to the account can be sold, from the latest
    * portfolio simulation. It runs once for each set of calls and incoming tokens, as the result
    * doesn't change between the re-estimations, and in the background, after the simulation and
-   * estimation are done. Throws when the check fails. See `checkIncomingTokenSales`
+   * estimation are done. Throws when the check can't start (e.g. the latest block can't be read).
+   * See `checkIncomingTokenSales`
    */
   async #checkIncomingTokenSales() {
     if (!this.canUpdate()) return
@@ -2699,10 +2704,7 @@ export class SignAccountOpController
       portfolioNetworkState?.result && !portfolioNetworkState.criticalError
         ? getIncomingTokensToCheckSales(portfolioNetworkState.result.tokens, this.accountOp.chainId)
         : []
-    const checkKey = JSON.stringify(
-      { calls: getSignableCalls(this.accountOp), tokens },
-      (_, value) => (typeof value === 'bigint' ? value.toString() : value)
-    )
+    const checkKey = getIncomingTokenSalesCheckKey(this.accountOp, tokens)
     if (checkKey === this.#incomingTokenSalesCheckKey) return
 
     this.#incomingTokenSalesCheckKey = checkKey
@@ -2713,11 +2715,18 @@ export class SignAccountOpController
     }
     if (!tokens.length) return
 
-    const risks = await checkIncomingTokenSales({
+    const { risks, error } = await checkIncomingTokenSales({
       provider: this.provider,
       accountOp: this.accountOp,
       tokens
     })
+    // Some tokens weren't checked, so they have nothing to warn about. The rest still count
+    if (error)
+      this.emitError({
+        level: 'silent',
+        message: 'Error in signAccountOp.checkIncomingTokenSales',
+        error
+      })
     // The calls or the incoming tokens changed while the check ran
     if (checkKey !== this.#incomingTokenSalesCheckKey) return
 

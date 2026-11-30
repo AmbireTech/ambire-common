@@ -2,7 +2,12 @@ import { formatUnits, ZeroAddress } from 'ethers'
 
 import PriceGetter from '../../../contracts/compiled/PriceGetter.json'
 import { getPrivacyPoolsChainConfig } from '../../consts/privacyPools'
-import { getRpcTokenPriceConfig, RpcTokenPriceConfig } from '../../consts/rpcTokenPrices'
+import {
+  getRpcTokenPriceConfig,
+  PoolFactoryKind,
+  RpcTokenPriceConfig,
+  SpotPriceConfig
+} from '../../consts/rpcTokenPrices'
 import { Network } from '../../interfaces/network'
 import { RPCProvider } from '../../interfaces/provider'
 import isSameAddr from '../../utils/isSameAddr'
@@ -97,6 +102,30 @@ const toError = (error: unknown, network: Network): Error =>
 export const isCuratedToken = (address: string, chainId: bigint): boolean =>
   !!getFeeToken(address, chainId) ||
   !!getPrivacyPoolsChainConfig(chainId)?.assets.some((asset) => isSameAddr(asset.address, address))
+
+/** Where the deployless contracts that read pools look for a token's pools: `PoolFinder.PoolSearch` */
+export type PoolSearch = {
+  wrappedNative: string
+  stablecoins: string[]
+  factories: { factory: string; kind: PoolFactoryKind; params: bigint[] }[]
+}
+
+/**
+ * The network's `PoolSearch`, from its config, as `PriceGetter` and `SellChecker` take it. Empty
+ * lists without a config. `wrappedNative` defaults to the config's.
+ */
+export const getPoolSearch = (
+  spotPrices: SpotPriceConfig | undefined,
+  wrappedNative = spotPrices?.wrappedNative
+): PoolSearch => ({
+  wrappedNative: wrappedNative || ZeroAddress,
+  stablecoins: spotPrices?.stablecoins || [],
+  factories: (spotPrices?.poolFactories || []).map(({ factory, kind, params }) => ({
+    factory,
+    kind,
+    params: params.map(BigInt)
+  }))
+})
 
 /** The native token and its wrapped version, both priced by the native token's feed */
 const isNativeOrWrappedNative = (address: string, wrappedNative: string | undefined): boolean =>
@@ -233,15 +262,7 @@ export const getRpcTokenPrices = async ({
   const priceGetter = fromDescriptor(provider, PriceGetter, !network.rpcNoStateOverride)
   // Where the contract looks for each token's pools. Empty without the aggregator, as no token
   // other than the native one is asked for.
-  const poolSearch = {
-    wrappedNative: wrappedNative || ZeroAddress,
-    stablecoins: spotPrices?.stablecoins || [],
-    factories: (spotPrices?.poolFactories || []).map(({ factory, kind, params }) => ({
-      factory,
-      kind,
-      params: params.map(BigInt)
-    }))
-  }
+  const poolSearch = getPoolSearch(spotPrices, wrappedNative)
   // The call has its own timeout (see `Deployless.call`)
   const call = async (tokens: string[]): Promise<[GetPricesResult, number]> => {
     const [nativePrice, rates, checkedCount]: PriceGetterResult = await priceGetter.call(
