@@ -7,6 +7,11 @@ import { ERC7730_AMBIRE_CHANGE_PATH_PREFIX } from '../src/libs/humanizer/erc7730
 import { applyAmendments } from './erc7730/amend'
 import { amendments } from './erc7730/amendments'
 import { buildRegistry, BundledRegistry, UpstreamFiles } from './erc7730/build'
+import {
+  MIN_UPSTREAM_COMMIT_AGE_MS,
+  selectUpstreamCommit,
+  UpstreamCommitChoice
+} from './erc7730/commit'
 
 // Regenerates the ERC-7730 ("clear signing") registry the wallet ships with: the indexes and the
 // descriptors of https://github.com/ethereum/clear-signing-erc7730-registry. The wallet reads
@@ -15,8 +20,8 @@ import { buildRegistry, BundledRegistry, UpstreamFiles } from './erc7730/build'
 // registry every week, so run this from time to time with
 // `npm run humanizer:update:erc7730Registry` and commit the changes. It is NOT called at runtime.
 //
-// It reads the latest commit of the registry's main branch. It does not wait for a commit to get
-// older: a delay would still ship a bad descriptor that upstream removed within the delay. An
+// It reads the newest commit of the registry's main branch that is at least 14 days old, and that
+// comes after the commit the bundled registry was built from (see `selectUpstreamCommit`). An
 // update that passes is not reviewed: the checks of the build stop an unexpected upstream change,
 // so they fail on the slightest unexpected case.
 //
@@ -74,19 +79,21 @@ const git = (directory: string, args: string[]) =>
   })
 
 /**
- * Clones the latest commit of the registry repository. Bare, as the files are read from git
- * itself: the registry has files whose paths differ only in case, which a case-insensitive file
- * system (macOS) would check out as one file
+ * Clones the main branch of the registry repository, with its history, and chooses the commit to
+ * build from (see `selectUpstreamCommit`). Bare, as the files are read from git itself: the
+ * registry has files whose paths differ only in case, which a case-insensitive file system (macOS)
+ * would check out as one file
  */
-const cloneRegistry = (directory: string): { source: Source; files: UpstreamFiles } => {
+const cloneRegistry = (
+  directory: string,
+  previousCommit?: string
+): { choice: UpstreamCommitChoice; source: Source; files: UpstreamFiles } => {
   execFileSync(
     'git',
     [
       'clone',
       '--quiet',
       '--bare',
-      '--depth',
-      '1',
       '--single-branch',
       '--branch',
       REGISTRY_BRANCH,
@@ -96,13 +103,32 @@ const cloneRegistry = (directory: string): { source: Source; files: UpstreamFile
     { stdio: 'inherit' }
   )
 
-  const commit = git(directory, ['rev-parse', REGISTRY_BRANCH]).trim()
+  const history = git(directory, ['log', '--first-parent', '--format=%H %ct', REGISTRY_BRANCH])
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      const [hash = '', seconds = ''] = line.split(' ')
+      return { hash, time: Number(seconds) * 1000 }
+    })
+  const isAncestor = (ancestor: string, descendant: string) => {
+    try {
+      git(directory, ['merge-base', '--is-ancestor', ancestor, descendant])
+      return true
+    } catch (error: any) {
+      // 1 means "not an ancestor"; anything else, e.g. a commit that is not in the clone, is a failure
+      if (error.status === 1) return false
+      throw new Error(`Can't tell whether ${ancestor} comes before ${descendant}: ${error.message}`)
+    }
+  }
+  const choice = selectUpstreamCommit({ history, previousCommit, isAncestor, now: Date.now() })
+  const { hash: commit } = choice.commit
   const date = git(directory, ['show', '-s', '--format=%cI', commit]).trim()
   const paths = new Set(
     git(directory, ['ls-tree', '-r', '--name-only', commit]).split('\n').filter(Boolean)
   )
 
   return {
+    choice,
     source: { repository: REGISTRY_REPOSITORY_URL, commit, date },
     files: {
       paths,
@@ -338,7 +364,17 @@ const run = async () => {
       readOwnDescriptors(),
       readPreviousRegistry()
     ])
-    const { source: upstreamSource, files } = cloneRegistry(registryDirectory)
+    const {
+      choice,
+      source: upstreamSource,
+      files
+    } = cloneRegistry(registryDirectory, previous?.source?.commit)
+    if (choice.kind === 'upToDate') {
+      console.log(
+        `The bundled registry is built from ${previous?.source?.commit?.slice(0, 7)}, which is not older than ${choice.commit.hash.slice(0, 7)}, the newest commit of the registry that is ${MIN_UPSTREAM_COMMIT_AGE_MS / 86400000} days old. Nothing to update`
+      )
+      return
+    }
     const {
       registry: { calldataIndex, eip712Index, descriptors },
       notes
