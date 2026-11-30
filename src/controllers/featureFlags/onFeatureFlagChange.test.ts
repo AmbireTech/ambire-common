@@ -9,7 +9,7 @@ const createFeatureFlags = async (storedFlags?: { tokenPrices: boolean }) => {
   const storage = new StorageController(produceMemoryStore())
   if (storedFlags) await storage.set('flags', storedFlags)
 
-  return new FeatureFlagsController({}, storage)
+  return new FeatureFlagsController(storage)
 }
 
 describe('onFeatureFlagChange', () => {

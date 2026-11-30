@@ -427,6 +427,8 @@ export class PortfolioController
   }
 
   async updateExchangeList() {
+    await this.#featureFlags.initialLoadPromise
+
     if (
       !this.#featureFlags.isFeatureEnabled('tokenPrices') ||
       this.#exchangeState.isLoading ||
