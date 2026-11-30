@@ -632,6 +632,29 @@ describe('Networks Controller - add or update network info', () => {
     )
   })
 
+  test('an RPC change does not take the network info fetched through another RPC of the same network', async () => {
+    const { controller, harness, useTempProvider } = await buildForNetworkInfo()
+    const infoRun = controller.setNetworkToAddOrUpdate({ chainId: 1n, rpcUrl: RPC_URL_A })
+    harness.release(RPC_URL_A)
+    await infoRun
+    const nativeAssetIdBefore = controller.allNetworks.find((n) => n.chainId === 1n)?.nativeAssetId
+    const tempProviderCallsBefore = useTempProvider.mock.calls.length
+
+    // RPC_URL_B is never released, so the fresh info for it stays pending
+    await controller.updateNetwork({ selectedRpcUrl: RPC_URL_B }, 1n)
+
+    // The selected RPC is checked on its own, instead of taking what RPC_URL_A returned
+    expect(useTempProvider).toHaveBeenCalledTimes(tempProviderCallsBefore + 1)
+    expect(useTempProvider.mock.calls[tempProviderCallsBefore]![0]).toMatchObject({
+      chainId: 1n,
+      rpcUrl: RPC_URL_B
+    })
+    // Taking it would have set the B ids the fetch stub returns for any chain other than A
+    const nativeAssetIdAfter = controller.allNetworks.find((n) => n.chainId === 1n)?.nativeAssetId
+    expect(nativeAssetIdAfter).not.toBe(NATIVE_ASSET_ID_B)
+    expect(nativeAssetIdAfter).toBe(nativeAssetIdBefore)
+  })
+
   describe('addNetwork before the network info resolved', () => {
     // `statuses.addNetwork` is reset to INITIAL by `withStatus` once it returns, so the
     // transitions have to be recorded as they are emitted.
