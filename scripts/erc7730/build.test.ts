@@ -341,7 +341,7 @@ describe('buildRegistry', () => {
           'registry/b/eip712-B.json': eip712Descriptor([KEY])
         })
       ).toEqual([
-        `${KEY}: both registry/a/eip712-A.json and registry/b/eip712-B.json describe ${PERMIT_FORMAT}`
+        `${KEY}: both registry/a/eip712-A.json and registry/b/eip712-B.json describe ${JSON.stringify(PERMIT_FORMAT)}`
       ])
     })
 
@@ -385,8 +385,19 @@ describe('buildRegistry', () => {
       expect(
         getProblems({ 'registry/a/eip712-A.json': eip712Descriptor([KEY], ['Permit']) })
       ).toEqual([
-        'registry/a/eip712-A.json: its typed message formats Permit are not written as `Type(...)`'
+        'registry/a/eip712-A.json: its typed message formats "Permit" are not written as `Type(...)`'
       ])
+    })
+
+    test('names a format with control characters escaped', () => {
+      const problems = getProblems({
+        'registry/a/eip712-A.json': eip712Descriptor([KEY], ['\u001b[2KPermit'])
+      })
+
+      expect(problems).toEqual([
+        'registry/a/eip712-A.json: its typed message formats "\\u001b[2KPermit" are not written as `Type(...)`'
+      ])
+      expect(problems.join('')).not.toContain('\u001b')
     })
 
     test('keeps a primary type named `__proto__` as an entry, not as the prototype', () => {

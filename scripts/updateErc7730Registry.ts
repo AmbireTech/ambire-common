@@ -16,8 +16,9 @@ import { buildRegistry, BundledRegistry, UpstreamFiles } from './erc7730/build'
 // `npm run humanizer:update:erc7730Registry` and commit the changes. It is NOT called at runtime.
 //
 // It reads the latest commit of the registry's main branch. It does not wait for a commit to get
-// older: a delay would still ship a bad descriptor that upstream removed within the delay, and
-// every update is reviewed as a diff of `registry.json` before it is merged.
+// older: a delay would still ship a bad descriptor that upstream removed within the delay. An
+// update that passes is not reviewed: the checks of the build stop an unexpected upstream change,
+// so they fail on the slightest unexpected case.
 //
 // The indexes are built from the `deployments` of the descriptors in `registry/<project>/`, not
 // read from the registry's index files. Only those descriptors (and the ones they include) are

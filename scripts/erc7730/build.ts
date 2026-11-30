@@ -271,10 +271,11 @@ export const buildRegistry = (upstream: UpstreamFiles): BuiltRegistry => {
     )
   )
   const registryPaths = pathsByKind.indexed
-  if (!registryPaths.length)
+  if (!registryPaths.length) {
     problems.push(`The registry has no descriptors in ${INDEXED_FOLDER}/`)
-    // Every file of a project folder is read, also one that nothing includes: a file that can't be
-    // read could be one that should be used
+  }
+  // Every file of a project folder is read, also one that nothing includes: a file that can't be
+  // read could be one that should be used
   ;[...registryPaths, ...pathsByKind.included].forEach((path) => load(path, INDEXED_FOLDER))
 
   if (problems.length) throw new RegistryBuildError(problems)
@@ -358,7 +359,7 @@ export const buildRegistry = (upstream: UpstreamFiles): BuiltRegistry => {
     const invalidFormats = formats.filter((format) => !getEip712FormatPrimaryType(format))
     if (invalidFormats.length) {
       problems.push(
-        `${path}: its typed message formats ${invalidFormats.join(', ')} are not written as \`Type(...)\``
+        `${path}: its typed message formats ${invalidFormats.map((format) => JSON.stringify(format)).join(', ')} are not written as \`Type(...)\``
       )
       return
     }
@@ -370,7 +371,8 @@ export const buildRegistry = (upstream: UpstreamFiles): BuiltRegistry => {
         const hash = getEip712EncodeTypeHashFromString(format)
         const owner = formatOwners.get(hash)
         if (owner !== undefined && owner !== path) {
-          problems.push(`${key}: both ${owner} and ${path} describe ${format}`)
+          // Written as JSON, so that a format key can't send control characters to the terminal
+          problems.push(`${key}: both ${owner} and ${path} describe ${JSON.stringify(format)}`)
           return
         }
         formatOwners.set(hash, path)

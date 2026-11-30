@@ -13,8 +13,10 @@ change here as a security change.
   the descriptors in `registry/<project>/` (`calldata-*.json`, `eip712-*.json`), not read from
   upstream's `index.*.json`, which a bot writes. The build fails if two descriptors claim the same
   contract (for typed messages: the same format of the same contract), or if a file of `registry/`
-  is anywhere but `registry/<project>/` or its `tests/`, `testsv2/` and `sigs/` folders. Review
-  the `registry.json` diff of every update: it is the only check of what upstream changed.
+  is anywhere but `registry/<project>/` or its `tests/`, `testsv2/` and `sigs/` folders.
+- An update that passes is not reviewed: the checks of the build are what stops an unexpected
+  upstream change. So the build fails on the slightest unexpected case, and a failed update is
+  fixed by hand (see section 5). Never loosen a check only to make an update pass.
 - There are three kinds of change:
   - **amend** (`amendCalldataDescriptors`, `amendEip712Descriptors`): changes an upstream
     descriptor. The result is bundled as `ambire-change/<descriptor path>`, so it is clear which
