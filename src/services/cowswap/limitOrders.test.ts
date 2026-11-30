@@ -10,7 +10,6 @@ import {
   buildAppData,
   buildLimitOrderAppData,
   computeOrderUid,
-  getEthFlowOrderData,
   getPartnerFeeBpsFromAppData,
   isAmbireLimitOrderAppData,
   isCowSwapAccountOrder,
@@ -146,28 +145,6 @@ describe('CoW Swap limit order helpers', () => {
     expect(isCowSwapAccountOrder(null)).toBe(false)
   })
 
-  it('rebuilds the ETH-flow order data with the real expiry of the order', () => {
-    const order = makeAccountOrder({
-      validTo: 2 ** 32 - 1,
-      receiver: null,
-      partiallyFillable: false,
-      ethflowData: { userValidTo: 1900000000 }
-    })
-    if (!isCowSwapAccountOrder(order)) throw new Error('Invalid fixture')
-
-    expect(getEthFlowOrderData(order)).toEqual({
-      buyToken: weth,
-      receiver: ZeroAddress,
-      sellAmount: '1000000',
-      buyAmount: '600000000000000',
-      appData: order.appData,
-      feeAmount: '0',
-      validTo: 1900000000,
-      partiallyFillable: false,
-      quoteId: 0
-    })
-  })
-
   it('reads the Ambire fee an order carries from its app data', () => {
     expect(getPartnerFeeBpsFromAppData(buildLimitOrderAppData({ feeBps: 40 }).fullAppData)).toBe(40)
     expect(getPartnerFeeBpsFromAppData(buildLimitOrderAppData({}).fullAppData)).toBe(0)
@@ -202,13 +179,6 @@ describe('CoW Swap limit order helpers', () => {
       'variableDebtEthUSDT',
       'ZRX'
     ])
-  })
-
-  it('has no ETH-flow order data for a regular order', () => {
-    const order = makeAccountOrder()
-    if (!isCowSwapAccountOrder(order)) throw new Error('Invalid fixture')
-
-    expect(getEthFlowOrderData(order)).toBeNull()
   })
 })
 
@@ -246,22 +216,20 @@ describe('CowSwapAPI limit orders', () => {
       expect(quoteId).toBe(7)
     })
 
-    it('quotes the native token as an ETH-flow order selling the wrapped token', async () => {
+    it('does not quote the native token, which a limit order sells as its wrapped version', async () => {
       const fetch = makeQuoteFetch()
       const api = new CowSwapAPI({ fetch: fetch as any, apiKey })
 
-      await api.getLimitOrderMarketQuote({
-        chainId: 1,
-        sellToken: ZeroAddress,
-        buyToken: usdc,
-        sellAmount: 10n ** 18n,
-        owner: userAddress
-      })
-
-      const request = JSON.parse((fetch.mock.calls[0] as any)[1].body)
-      expect(request.sellToken).toBe(weth)
-      expect(request.signingScheme).toBe('eip1271')
-      expect(request.onchainOrder).toBe(true)
+      await expect(
+        api.getLimitOrderMarketQuote({
+          chainId: 1,
+          sellToken: ZeroAddress,
+          buyToken: usdc,
+          sellAmount: 10n ** 18n,
+          owner: userAddress
+        })
+      ).rejects.toThrow('sold as its wrapped version')
+      expect(fetch).not.toHaveBeenCalled()
     })
 
     it('rejects a quote for other tokens than requested', async () => {
@@ -322,7 +290,7 @@ describe('CowSwapAPI limit orders', () => {
       const fetch = jest.fn(async () => makeResponse(orderUid))
       const api = new CowSwapAPI({ fetch: fetch as any, apiKey })
 
-      await api.submitLimitOrder({ chainId: 1, order, orderUid, isEthFlow: false })
+      await api.submitLimitOrder({ chainId: 1, order, orderUid })
 
       const [url, init] = fetch.mock.calls[0] as any
       expect(url).toContain('/mainnet/api/v1/orders')
@@ -338,9 +306,7 @@ describe('CowSwapAPI limit orders', () => {
         apiKey
       })
 
-      await expect(
-        api.submitLimitOrder({ chainId: 1, order, orderUid, isEthFlow: false })
-      ).resolves.toBeUndefined()
+      await expect(api.submitLimitOrder({ chainId: 1, order, orderUid })).resolves.toBeUndefined()
     })
 
     it('rejects an order ID that CoW Swap answers with a different one', async () => {
@@ -351,9 +317,9 @@ describe('CowSwapAPI limit orders', () => {
         apiKey
       })
 
-      await expect(
-        api.submitLimitOrder({ chainId: 1, order, orderUid, isEthFlow: false })
-      ).rejects.toThrow('returned a different order')
+      await expect(api.submitLimitOrder({ chainId: 1, order, orderUid })).rejects.toThrow(
+        'returned a different order'
+      )
     })
 
     it('never sends an order that no longer matches the ID the transaction pre-signs', async () => {
@@ -367,8 +333,7 @@ describe('CowSwapAPI limit orders', () => {
           chainId: 1,
           // A lower receive amount than the one the order ID commits to
           order: { ...order, buyAmount: '1' },
-          orderUid,
-          isEthFlow: false
+          orderUid
         })
       ).rejects.toThrow('details changed')
       expect(fetch).not.toHaveBeenCalled()
@@ -390,30 +355,9 @@ describe('CowSwapAPI limit orders', () => {
       const api = new CowSwapAPI({ fetch: fetch as any, apiKey })
 
       await expect(
-        api.submitLimitOrder({ chainId: 1, order: tamperedOrder, orderUid, isEthFlow: false })
+        api.submitLimitOrder({ chainId: 1, order: tamperedOrder, orderUid })
       ).rejects.toThrow('details are invalid')
       expect(fetch).not.toHaveBeenCalled()
-    })
-
-    it('only uploads the app data of an ETH-flow order, which its transaction creates', async () => {
-      const order = makeOrder({
-        sellToken: weth,
-        buyToken: usdc,
-        partiallyFillable: false,
-        signingScheme: 'eip1271'
-      })
-      const orderUid = computeOrderUid({ chainId: 1, order, owner: userAddress, isEthFlow: true })
-      const fetch = jest.fn(async (_url: any, init: any) =>
-        makeResponse({ fullAppData: JSON.parse(init.body).fullAppData })
-      )
-      const api = new CowSwapAPI({ fetch: fetch as any, apiKey })
-
-      await api.submitLimitOrder({ chainId: 1, order, orderUid, isEthFlow: true })
-
-      expect(fetch).toHaveBeenCalledTimes(1)
-      const [url, init] = fetch.mock.calls[0] as any
-      expect(url).toContain(`/app_data/${order.appDataHash}`)
-      expect(init.method).toBe('PUT')
     })
   })
 
@@ -432,8 +376,13 @@ describe('CowSwapAPI limit orders', () => {
         })
       })
       const malformedOrder = { ...makeAccountOrder(), sellAmount: undefined }
+      // Sold the native token through the ETH-flow contract, which limit orders don't do
+      const ethFlowOrder = makeAccountOrder({
+        uid: `0x${'55'.repeat(56)}`,
+        ethflowData: { userValidTo: 1900000000 }
+      })
       const fetch = jest.fn(async () =>
-        makeResponse([limitOrder, swapOrder, otherAppOrder, malformedOrder])
+        makeResponse([limitOrder, swapOrder, otherAppOrder, malformedOrder, ethFlowOrder])
       )
       const api = new CowSwapAPI({ fetch: fetch as any, apiKey })
 

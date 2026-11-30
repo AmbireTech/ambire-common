@@ -371,25 +371,12 @@ export const isCowSwapAccountOrder = (value: unknown): value is CowSwapAccountOr
 }
 
 /**
- * The ETH-flow order data the ETH-flow contract hashes, rebuilt from an order CoW Swap returned.
- * Cancelling an ETH-flow order needs it, as the contract finds the order by this data. The quote
- * ID isn't part of the hash, so any value works for it
+ * Whether CoW Swap listed an order created by sending the native token to its ETH-flow contract.
+ * A limit order sells the native token as its wrapped version instead, so the wallet doesn't make
+ * these, and one made before isn't a limit order it can show or cancel
  */
-export const getEthFlowOrderData = (order: CowSwapAccountOrder) => {
-  if (!order.ethflowData) return null
-
-  return {
-    buyToken: order.buyToken,
-    receiver: order.receiver || ZeroAddress,
-    sellAmount: order.sellAmount,
-    buyAmount: order.buyAmount,
-    appData: order.appData,
-    feeAmount: order.feeAmount,
-    validTo: order.ethflowData.userValidTo,
-    partiallyFillable: order.partiallyFillable,
-    quoteId: 0
-  }
-}
+export const isEthFlowAccountOrder = (order: unknown): boolean =>
+  typeof order === 'object' && order !== null && 'ethflowData' in order && !!order.ethflowData
 
 /** Picks the fields of an order we submit to CoW Swap that its order ID commits to. */
 export const getCowSwapOrderStruct = (order: CowSwapOrderCreation): CowSwapOrderStruct => ({
@@ -489,8 +476,7 @@ export const getOpenLimitOrdersSellAmount = (
 ): bigint =>
   orders.reduce((total, order) => {
     const isWaiting = order.status === 'open' || !!waitingOrderUids?.has(order.uid)
-    // An ETH order sends the ETH with it, so it doesn't use a permission
-    if (!isWaiting || order.ethflowData) return total
+    if (!isWaiting) return total
     if (order.sellToken.toLowerCase() !== sellToken.toLowerCase()) return total
 
     const remaining = BigInt(order.sellAmount) - BigInt(order.executedSellAmount)

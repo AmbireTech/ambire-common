@@ -83,7 +83,6 @@ import { getSanitizedAmount } from '../../libs/transfer/amount'
 import { CowSwapAPI } from '../../services/cowswap/api'
 import {
   COWSWAP_BUY_NATIVE_TOKEN_ADDRESS,
-  COWSWAP_ETH_FLOW_ADDRESS,
   COWSWAP_SETTLEMENT_ADDRESS,
   COWSWAP_SUPPORTED_CHAINS,
   COWSWAP_VAULT_RELAYER_ADDRESS
@@ -91,9 +90,7 @@ import {
 import {
   buildLimitOrderAppData,
   computeOrderUid,
-  ethFlowInterface,
   getCowSwapOrderStruct,
-  getEthFlowOrderData,
   getOpenLimitOrdersSellAmount,
   getPartnerFeeBpsFromAppData,
   getWrappedNativeTokenAddress,
@@ -287,12 +284,6 @@ const getOrderStatus = ({
 }): LimitOrderStatus | null => {
   const hasFilledPart = BigInt(order.executedSellAmount) > 0n
 
-  // CoW Swap refused an ETH-flow order after its transaction created it. The native token stays
-  // in the ETH-flow contract until the order is cancelled
-  const isStillWaiting = ['presignaturePending', 'open', 'expired'].includes(order.status)
-  if (order.onchainOrderData?.placementError && isStillWaiting) {
-    return isCancelling ? 'cancelling' : 'rejected'
-  }
   if (order.status === 'presignaturePending') return isPlacing ? 'placing' : null
   if (order.status === 'open' && isCancelling) return 'cancelling'
   if (order.status === 'open') return hasFilledPart ? 'partiallyFilled' : 'open'
@@ -308,9 +299,10 @@ const getOrderStatus = ({
 
 /**
  * Builds, places and cancels CoW Swap limit orders, and lists the ones the selected account
- * placed from Ambire. An order is sent to CoW Swap first and becomes active with a transaction:
- * a pre-sign, or creating it with the native token through the ETH-flow contract. Cancelling is
- * a transaction too, so it works for smart accounts, which can't sign orders as messages
+ * placed from Ambire. An order is sent to CoW Swap first and becomes active with a transaction
+ * that pre-signs it. The native token is sold as its wrapped version, wrapped in the same
+ * transaction. Cancelling is a transaction too, so it works for smart accounts, which can't sign
+ * orders as messages
  */
 export class LimitOrdersController extends EventEmitter {
   #callRelayer: BindedRelayerCall
@@ -386,7 +378,7 @@ export class LimitOrdersController extends EventEmitter {
   /** The orders of `ordersAccountAddr` as CoW Swap returned them, per network */
   #accountOrders = new Map<number, CowSwapAccountOrder[]>()
 
-  /** Orders whose pre-sign or ETH-flow transaction was broadcast this session */
+  /** Orders whose pre-sign transaction was broadcast this session */
   #placingOrderUids = new Set<string>()
 
   #portfolioUpdate: (chainIds: bigint[]) => void
@@ -1344,11 +1336,10 @@ export class LimitOrdersController extends EventEmitter {
       this.#scheduleMarketQuoteUpdate()
     }
 
-    if (!this.fromSelectedToken) {
-      await this.#selectDefaultFromToken()
-      return
-    }
+    if (!this.fromSelectedToken) await this.#selectDefaultFromToken()
 
+    // The screen shows the form once its session is listed, so it's sent even when the account
+    // has no token to sell, e.g. an empty account, and picking one sent nothing
     this.emitUpdate()
   }
 
@@ -2078,7 +2069,7 @@ export class LimitOrdersController extends EventEmitter {
 
     const { network, provider } = this.#getNetworkAndProvider(chainId)
     // The native token is wrapped in the same transaction and the order sells the wrapped
-    // version, like any token. CoW Swap's ETH-flow contract isn't used for new orders
+    // version, like any token
     const isNativeSold = fromToken.address.toLowerCase() === ZeroAddress.toLowerCase()
     const sellTokenAddress = this.#getOrderSellTokenAddress(fromToken.address, chainId)
 
@@ -2129,7 +2120,7 @@ export class LimitOrdersController extends EventEmitter {
     if (isStale()) return
 
     try {
-      await this.#cowSwapApi.submitLimitOrder({ chainId, order, orderUid, isEthFlow: false })
+      await this.#cowSwapApi.submitLimitOrder({ chainId, order, orderUid })
     } catch (error: any) {
       const { message } = getHumanReadableSwapAndBridgeError(error)
       throw new EmittableError({ level: 'major', message, error })
@@ -2568,7 +2559,7 @@ export class LimitOrdersController extends EventEmitter {
         error: new SwapAndBridgeError('The order to cancel was not found.')
       })
     }
-    const cancellableStatuses: LimitOrderStatus[] = ['open', 'partiallyFilled', 'rejected']
+    const cancellableStatuses: LimitOrderStatus[] = ['open', 'partiallyFilled']
     if (!cancellableStatuses.includes(listedOrder.status)) {
       throw new EmittableError({
         level: 'major',
@@ -2576,14 +2567,7 @@ export class LimitOrdersController extends EventEmitter {
         error: new SwapAndBridgeError(`Cannot cancel an order with status ${listedOrder.status}.`)
       })
     }
-    const call = this.#getCancelCall(order)
-    if (!call) {
-      throw new EmittableError({
-        level: 'major',
-        message: 'Unable to cancel this order. Please try again later.',
-        error: new SwapAndBridgeError('Missing the ETH-flow data of the order to cancel.')
-      })
-    }
+    const call = LimitOrdersController.#getCancelCall(order)
 
     return { order, listedOrder, call }
   }
@@ -2653,20 +2637,9 @@ export class LimitOrdersController extends EventEmitter {
     this.emitUpdate()
   }
 
-  #getCancelCall(order: CowSwapAccountOrder): Call | null {
-    if (order.ethflowData) {
-      const ethFlowOrderData = getEthFlowOrderData(order)
-      if (!ethFlowOrderData) return null
-
-      return {
-        id: `${order.uid}-cancel`,
-        to: COWSWAP_ETH_FLOW_ADDRESS,
-        value: 0n,
-        data: ethFlowInterface.encodeFunctionData('invalidateOrder', [ethFlowOrderData])
-      }
-    }
-
-    // Lets the humanizer show which order gets cancelled, after it checks it matches the ID
+  static #getCancelCall(order: CowSwapAccountOrder): Call {
+    // Lets the humanizer show which order gets cancelled, after it checks it matches the ID, and
+    // the activity tell the wallet's own limit order cancellations apart from other apps' ones
     const cowSwapOrder: CowSwapOrderStruct = {
       sellToken: order.sellToken,
       buyToken: order.buyToken,
@@ -2921,8 +2894,7 @@ export class LimitOrdersController extends EventEmitter {
    * balance. Null for an order that needs neither
    */
   static #getRemainingSellAmountNeedingPermission(order: CowSwapAccountOrder): bigint | null {
-    // The ETH-flow contract holds what an ETH-flow order sells, so it needs no permission
-    if (order.status !== 'open' || order.ethflowData) return null
+    if (order.status !== 'open') return null
     const remaining = BigInt(order.sellAmount) - BigInt(order.executedSellAmount)
 
     return remaining > 0n ? remaining : null
@@ -3342,12 +3314,9 @@ export class LimitOrdersController extends EventEmitter {
     )
   }
 
-  #getOrderToken(chainId: number, address: string, isNativeSold = false): LimitOrderToken | null {
-    // An ETH-flow order sells the native token, and CoW Swap marks a bought native token with
-    // a placeholder address
-    const isNative =
-      isNativeSold || address.toLowerCase() === COWSWAP_BUY_NATIVE_TOKEN_ADDRESS.toLowerCase()
-    if (isNative) {
+  #getOrderToken(chainId: number, address: string): LimitOrderToken | null {
+    // CoW Swap marks a bought native token with a placeholder address
+    if (address.toLowerCase() === COWSWAP_BUY_NATIVE_TOKEN_ADDRESS.toLowerCase()) {
       const network = this.#networks.networks.find((n) => Number(n.chainId) === chainId)
 
       return {
@@ -3380,8 +3349,7 @@ export class LimitOrdersController extends EventEmitter {
         if (status !== 'placing') this.#placingOrderUids.delete(order.uid)
         if (status !== 'cancelling') this.#cancellingOrderUids.delete(order.uid)
 
-        const isEthFlow = !!order.ethflowData
-        const sellToken = this.#getOrderToken(chainId, order.sellToken, isEthFlow)
+        const sellToken = this.#getOrderToken(chainId, order.sellToken)
         const buyToken = this.#getOrderToken(chainId, order.buyToken)
         // Without its decimals, the order's amounts can't be shown correctly
         if (!sellToken || !buyToken) return
@@ -3402,9 +3370,8 @@ export class LimitOrdersController extends EventEmitter {
           buyAmount: order.buyAmount,
           executedSellAmount: order.executedSellAmount,
           executedBuyAmount: order.executedBuyAmount,
-          validTo: order.ethflowData?.userValidTo ?? order.validTo,
+          validTo: order.validTo,
           createdAt: new Date(order.creationDate).getTime(),
-          isEthFlow,
           partiallyFillable: order.partiallyFillable,
           feeBps: getPartnerFeeBpsFromAppData(order.fullAppData),
           fillIssue,

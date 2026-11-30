@@ -88,8 +88,6 @@ export type LimitOrderStatus =
   | 'cancelling'
   | 'cancelled'
   | 'expired'
-  /** CoW Swap refused an order created onchain. Cancelling it returns the native token */
-  | 'rejected'
 
 export type LimitOrderToken = {
   chainId: number
@@ -115,7 +113,6 @@ export type LimitOrder = {
   validTo: number
   /** Unix milliseconds */
   createdAt: number
-  isEthFlow: boolean
   partiallyFillable: boolean
   /** The Ambire fee the order carries, in basis points */
   feeBps: number

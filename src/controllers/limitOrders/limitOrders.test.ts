@@ -180,26 +180,6 @@ describe('LimitOrdersController My orders', () => {
     })
   })
 
-  it('shows an ETH-flow order CoW Swap refused as not accepted, until it is cancelled', async () => {
-    const refusedOrder = {
-      sellToken: weth,
-      buyToken: usdc,
-      ethflowData: { userValidTo: 1900000000 },
-      onchainOrderData: { placementError: 'QuoteNotFound' }
-    }
-    let orders = [makeOrder({ ...refusedOrder, status: 'open' })]
-    const { controller } = makeController(() => orders)
-
-    await controller.updateOrders()
-    expect(controller.orders[0]?.status).toBe('rejected')
-    // The ETH-flow order sells the native token, not WETH
-    expect(controller.orders[0]?.sellToken.symbol).toBe('ETH')
-
-    orders = [makeOrder({ ...refusedOrder, status: 'cancelled' })]
-    await controller.updateOrders()
-    expect(controller.orders[0]?.status).toBe('cancelled')
-  })
-
   it('drops the orders of an account the user switched away from during a refresh', async () => {
     let resolveOrders: (orders: CowSwapAccountOrder[]) => void = () => {}
     const pendingOrders = new Promise<CowSwapAccountOrder[]>((resolve) => {
@@ -1133,6 +1113,9 @@ describe('LimitOrdersController form in a popup that closes', () => {
         balanceAffectingErrors: [],
         onUpdate: jest.fn()
       },
+      // Opening the form reads the fee from the portfolio and the networks the account can use
+      portfolio: { getAccountPortfolioState: () => ({}) },
+      accounts: { accountStates: {} },
       networks: { networks: [{ chainId: 1n, name: 'Ethereum', nativeAssetSymbol: 'ETH' }] },
       providers: { providers: {} },
       ui,
@@ -1150,6 +1133,18 @@ describe('LimitOrdersController form in a popup that closes', () => {
 
     return { controller, openView, closeView }
   }
+
+  it('tells the screen it opened when the account has no token to sell', async () => {
+    const { controller } = makeControllerWithViews()
+    const sessionIdsSentToUI: string[][] = []
+    controller.onUpdate(() => sessionIdsSentToUI.push([...controller.sessionIds]))
+
+    // An empty account, so there's no token to pick for the form
+    await controller.initForm('popup')
+
+    // The screen shows the form once its session is in the state the UI gets
+    expect(sessionIdsSentToUI.some((sessionIds) => sessionIds.includes('popup'))).toBe(true)
+  })
 
   it('keeps a filled form when the popup closes, and opens the popup on it again', async () => {
     const { controller, openView, closeView } = makeControllerWithViews()
@@ -1317,17 +1312,9 @@ describe('LimitOrdersController orders that cannot fill', () => {
     expect(controller.orders[0]?.fillIssue).toBeNull()
   })
 
-  it('does not check ETH-flow or finished orders, which need no permission', async () => {
+  it('does not check finished orders, which need no permission', async () => {
     const { controller, call } = makeControllerWithToken(
-      [
-        makeOrder({
-          uid: `0x${'31'.repeat(56)}`,
-          sellToken: weth,
-          buyToken: usdc,
-          ethflowData: { userValidTo: 1900000000 }
-        }),
-        makeOrder({ uid: `0x${'32'.repeat(56)}`, status: 'fulfilled' })
-      ],
+      [makeOrder({ uid: `0x${'32'.repeat(56)}`, status: 'fulfilled' })],
       { allowance: 0n, balance: 0n }
     )
 

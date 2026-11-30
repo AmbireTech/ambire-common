@@ -15,6 +15,7 @@ import {
   getWrappedNativeTokenAddress,
   isAmbireLimitOrderAppData,
   isCowSwapAccountOrder,
+  isEthFlowAccountOrder,
   isCowSwapTokenListEntry,
   normalizeBuyTokenAddress,
   normalizeCowSwapToken,
@@ -135,9 +136,24 @@ export class CowSwapAPI implements SwapProvider {
 
   supportedChains: SwapProvider['supportedChains'] = null
 
-  constructor({ fetch, apiKey }: { fetch: Fetch; apiKey: string }) {
+  /**
+   * Whether the wallet offers limit orders (the `withLimitOrdersController` feature flag). Only
+   * then does a swap ask about the account's limit orders, see `#getSwapMinimumApprovalAmount`
+   */
+  #withLimitOrders: boolean
+
+  constructor({
+    fetch,
+    apiKey,
+    withLimitOrders = false
+  }: {
+    fetch: Fetch
+    apiKey: string
+    withLimitOrders?: boolean
+  }) {
     this.#fetch = fetch
     this.#apiHeaders = { ...this.#headers, 'X-API-Key': apiKey }
+    this.#withLimitOrders = withLimitOrders
   }
 
   async updateHealth() {
@@ -938,8 +954,8 @@ export class CowSwapAPI implements SwapProvider {
 
   /**
    * Today's market for selling `sellAmount` of `sellToken` for `buyToken`, the reference of a
-   * limit order. `sellToken` is the zero address for the native token, which is sold through
-   * the ETH-flow contract. Returns:
+   * limit order. `sellToken` is an ERC-20 token: a limit order sells the native token as its
+   * wrapped version. Returns:
    * - `marketBuyAmount` - what the sell amount gets at the market price after CoW Swap's network
    *   cost and protocol fee, before the Ambire fee. Today's price for a limit order: the price the
    *   user sets is compared to this one, as it's what the order really gets at that price. For a
@@ -972,15 +988,14 @@ export class CowSwapAPI implements SwapProvider {
     if (sellAmount <= 0n) {
       throw new SwapAndBridgeProviderApiError('Unable to fetch the price. Enter an amount first.')
     }
-    const isEthFlow = sellTokenAddress.toLowerCase() === ZeroAddress.toLowerCase()
-    const wrappedNativeTokenAddress = getWrappedNativeTokenAddress(chainId)
-    if (isEthFlow && !wrappedNativeTokenAddress) {
+    // A limit order sells the native token as its wrapped version, see the limit orders controller
+    if (sellTokenAddress.toLowerCase() === ZeroAddress.toLowerCase()) {
       throw new SwapAndBridgeProviderApiError(
-        'CoW Swap cannot sell the network native token on this network.'
+        'Unable to fetch the price. The native token is sold as its wrapped version.'
       )
     }
 
-    const sellToken = getAddress(isEthFlow ? wrappedNativeTokenAddress! : sellTokenAddress)
+    const sellToken = getAddress(sellTokenAddress)
     const buyToken = normalizeBuyTokenAddress(buyTokenAddress)
     const owner = getAddress(ownerAddress)
     const { fullAppData, appDataHash } = buildLimitOrderAppData({ feeBps })
@@ -995,8 +1010,7 @@ export class CowSwapAPI implements SwapProvider {
       appData: fullAppData,
       appDataHash,
       priceQuality: 'optimal',
-      signingScheme: isEthFlow ? 'eip1271' : 'presign',
-      ...(isEthFlow ? { onchainOrder: true, verificationGasLimit: 0 } : {})
+      signingScheme: 'presign'
     }
     const response = await this.#fetchWithTimeout(this.#getApiUrl(chainId, '/quote'), {
       method: 'POST',
@@ -1078,24 +1092,21 @@ export class CowSwapAPI implements SwapProvider {
   }
 
   /**
-   * Sends a limit order to CoW Swap before the transaction that activates it. A pre-sign order
-   * waits inactive until the transaction pre-signs it. An ETH-flow order is created by its
-   * transaction, so only its app data is sent, for CoW Swap to know the Ambire fee
+   * Sends a limit order to CoW Swap before the transaction that activates it. The order waits
+   * inactive until the transaction pre-signs it
    */
   async submitLimitOrder({
     chainId,
     order,
-    orderUid,
-    isEthFlow
+    orderUid
   }: {
     chainId: number
     order: CowSwapOrderCreation
     orderUid: string
-    isEthFlow: boolean
   }): Promise<void> {
     let computedOrderUid: string
     try {
-      computedOrderUid = computeOrderUid({ chainId, order, owner: order.from, isEthFlow })
+      computedOrderUid = computeOrderUid({ chainId, order, owner: order.from, isEthFlow: false })
     } catch {
       throw new SwapAndBridgeProviderApiError(
         'Unable to place the order because its details are invalid.'
@@ -1110,11 +1121,6 @@ export class CowSwapAPI implements SwapProvider {
       throw new SwapAndBridgeProviderApiError(
         'Unable to place the order because its details are invalid.'
       )
-    }
-
-    if (isEthFlow) {
-      await this.#uploadAppData(chainId, order.appDataHash, order.appData)
-      return
     }
 
     const response = await this.#fetchWithTimeout(this.#getApiUrl(chainId, '/orders'), {
@@ -1154,7 +1160,8 @@ export class CowSwapAPI implements SwapProvider {
 
   /**
    * The limit orders `owner` placed from Ambire on `chainId`, newest first. Orders placed from
-   * other apps and Ambire swaps, which are CoW Swap orders too, are left out
+   * other apps and Ambire swaps, which are CoW Swap orders too, are left out, and so are orders
+   * that sold the native token through the ETH-flow contract (see `isEthFlowAccountOrder`)
    */
   async getAccountLimitOrders({
     chainId,
@@ -1180,7 +1187,9 @@ export class CowSwapAPI implements SwapProvider {
 
     const limitOrders = orders.filter(
       (order): order is CowSwapAccountOrder =>
-        isCowSwapAccountOrder(order) && isAmbireLimitOrderAppData(order.fullAppData)
+        isCowSwapAccountOrder(order) &&
+        isAmbireLimitOrderAppData(order.fullAppData) &&
+        !isEthFlowAccountOrder(order)
     )
     this.#accountLimitOrdersCache.set(getAccountLimitOrdersCacheKey(chainId, owner), {
       fetchedAt: Date.now(),
@@ -1207,6 +1216,9 @@ export class CowSwapAPI implements SwapProvider {
     sellToken: string
     sellAmount: string
   }): Promise<string> {
+    // Without limit orders in the wallet, there are none to cover, and the account isn't asked about
+    if (!this.#withLimitOrders) return sellAmount
+
     try {
       const cached = this.#accountLimitOrdersCache.get(
         getAccountLimitOrdersCacheKey(chainId, owner)

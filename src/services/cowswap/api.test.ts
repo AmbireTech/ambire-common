@@ -522,6 +522,17 @@ describe('CowSwapAPI', () => {
     expect(signed).toBe(true)
   })
 
+  it('does not ask about limit orders when the wallet does not offer them', async () => {
+    const fetch = makeQuoteFetch()
+    const api = new CowSwapAPI({ fetch: fetch as any, apiKey: cowSwapApiKey })
+    const route = (await api.quote(makeQuoteParams())).routes[0]!
+
+    const transaction = await api.startRoute(route)
+
+    expect(fetch.mock.calls.filter(([url]) => isAccountOrdersUrl(url))).toHaveLength(0)
+    expect(transaction.approvalData?.minimumApprovalAmount).toBe('1000000')
+  })
+
   it('asks for a permission that also covers the open limit orders selling the same token', async () => {
     const limitOrder = (overrides: Record<string, unknown>) => ({
       uid: `0x${'11'.repeat(56)}`,
@@ -551,7 +562,11 @@ describe('CowSwapAPI', () => {
         limitOrder({ uid: `0x${'33'.repeat(56)}`, sellToken: tokenOut })
       ])
     )
-    const api = new CowSwapAPI({ fetch: fetch as any, apiKey: cowSwapApiKey })
+    const api = new CowSwapAPI({
+      fetch: fetch as any,
+      apiKey: cowSwapApiKey,
+      withLimitOrders: true
+    })
     const route = (await api.quote(makeQuoteParams())).routes[0]!
 
     const transaction = await api.startRoute(route)
@@ -561,7 +576,11 @@ describe('CowSwapAPI', () => {
 
   it('reuses the account limit orders for a while, as a swap is quoted again and again', async () => {
     const fetch = makeQuoteFetch()
-    const api = new CowSwapAPI({ fetch: fetch as any, apiKey: cowSwapApiKey })
+    const api = new CowSwapAPI({
+      fetch: fetch as any,
+      apiKey: cowSwapApiKey,
+      withLimitOrders: true
+    })
     const route = (await api.quote(makeQuoteParams())).routes[0]!
 
     await api.startRoute(route)
@@ -591,7 +610,11 @@ describe('CowSwapAPI', () => {
       invalidated: false
     }
     const fetch = makeQuoteFetch(undefined, async () => makeResponse([pendingOrder]))
-    const api = new CowSwapAPI({ fetch: fetch as any, apiKey: cowSwapApiKey })
+    const api = new CowSwapAPI({
+      fetch: fetch as any,
+      apiKey: cowSwapApiKey,
+      withLimitOrders: true
+    })
     const route = (await api.quote(makeQuoteParams())).routes[0]!
 
     await api.startRoute(route)
@@ -602,7 +625,11 @@ describe('CowSwapAPI', () => {
 
   it('asks for the swap amount only when the open limit orders cannot be checked', async () => {
     const fetch = makeQuoteFetch(undefined, async () => makeResponse({}, false, 500))
-    const api = new CowSwapAPI({ fetch: fetch as any, apiKey: cowSwapApiKey })
+    const api = new CowSwapAPI({
+      fetch: fetch as any,
+      apiKey: cowSwapApiKey,
+      withLimitOrders: true
+    })
     const route = (await api.quote(makeQuoteParams())).routes[0]!
 
     const transaction = await api.startRoute(route)

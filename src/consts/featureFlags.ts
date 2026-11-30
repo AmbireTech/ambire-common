@@ -2,6 +2,12 @@ export interface FeatureFlags {
   withTransactionManagerController: boolean
   withEmailVaultController: boolean
   withContinuousUpdatesController: boolean
+  /**
+   * Builds the LimitOrdersController and turns on everything about limit orders, e.g. a CoW Swap
+   * swap's permission covering the open limit orders. Off, the wallet sends no request and keeps
+   * no state for them. The app decides (e.g. only its preview builds), as the feature isn't public
+   */
+  withLimitOrdersController: boolean
   testnetMode: boolean
   tokenAndDefiAutoDiscovery: boolean
   apiForFunctionSelectors: boolean
@@ -77,6 +83,7 @@ export const defaultFeatureFlags: FeatureFlags = {
   withTransactionManagerController: false,
   withEmailVaultController: true,
   withContinuousUpdatesController: true,
+  withLimitOrdersController: false,
   testnetMode: false,
   tokenAndDefiAutoDiscovery: true,
   apiForFunctionSelectors: true,
@@ -108,6 +115,7 @@ export const featureFlagScopes = {
   withTransactionManagerController: 'internal',
   withEmailVaultController: 'internal',
   withContinuousUpdatesController: 'internal',
+  withLimitOrdersController: 'internal',
   testnetMode: 'internal',
   tokenAndDefiAutoDiscovery: 'user',
   apiForFunctionSelectors: 'user',

@@ -21,7 +21,6 @@ export type CowSwapAccountOrder = {
   receiver: string | null
   sellAmount: string
   buyAmount: string
-  /** For an ETH-flow order, the maximum uint32. Its real expiry is `ethflowData.userValidTo` */
   validTo: number
   /** The hash of the app data */
   appData: string
@@ -33,10 +32,6 @@ export type CowSwapAccountOrder = {
   executedSellAmount: string
   executedBuyAmount: string
   invalidated: boolean
-  /** Set only for orders created by sending the native token to the ETH-flow contract */
-  ethflowData?: { userValidTo: number } | null
-  /** Set for orders created onchain. `placementError` means CoW Swap refused the order */
-  onchainOrderData?: { placementError?: string | null } | null
 }
 
 export type CowSwapTrade = {

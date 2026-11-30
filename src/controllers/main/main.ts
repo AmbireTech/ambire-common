@@ -201,7 +201,8 @@ export class MainController extends EventEmitter implements IMainController {
 
   swapAndBridge: ISwapAndBridgeController
 
-  limitOrders: ILimitOrdersController
+  /** Only built when limit orders are on, see the `withLimitOrdersController` feature flag */
+  limitOrders?: ILimitOrdersController
 
   transactionManager?: ITransactionManagerController
 
@@ -688,7 +689,11 @@ export class MainController extends EventEmitter implements IMainController {
     })
     const SocketProvider = new SocketV3API({ fetch, apiKey: bungeeApiKey })
     const UniswapProvider = new UniswapAPI({ fetch, apiKey: uniswapApiKey })
-    const CowSwapProvider = new CowSwapAPI({ fetch, apiKey: cowSwapApiKey })
+    const CowSwapProvider = new CowSwapAPI({
+      fetch,
+      apiKey: cowSwapApiKey,
+      withLimitOrders: this.featureFlags.isFeatureEnabled('withLimitOrdersController')
+    })
     this.swapAndBridge = new SwapAndBridgeController({
       eventEmitterRegistry,
       callRelayer: this.callRelayer,
@@ -746,49 +751,51 @@ export class MainController extends EventEmitter implements IMainController {
       onBroadcastFailed: this.#handleBroadcastFailed.bind(this),
       ui: this.ui
     })
-    this.limitOrders = new LimitOrdersController({
-      eventEmitterRegistry,
-      callRelayer: this.callRelayer,
-      accounts: this.accounts,
-      keystore: this.keystore,
-      portfolio: this.portfolio,
-      externalSignerControllers: this.#externalSignerControllers,
-      providers: this.providers,
-      selectedAccount: this.selectedAccount,
-      networks: this.networks,
-      activity: this.activity,
-      signAccountOpPreference: this.signAccountOpPreference,
-      featureFlags: this.featureFlags,
-      platform,
-      phishing: this.phishing,
-      dapps: this.dapps,
-      erc7730: this.erc7730,
-      contractInfo: this.contractInfo,
-      relayerUrl,
-      // The same instance as the swaps', so both share its token list cache
-      cowSwapApi: CowSwapProvider,
-      onBroadcastSuccess: this.commonHandlerForBroadcastSuccess.bind(this),
-      onBroadcastFailed: this.#handleBroadcastFailed.bind(this),
-      ui: this.ui,
-      requestSignatureInWindow: (userRequestParams) =>
-        this.requests.build({
-          type: 'calls',
-          params: { userRequestParams, executionType: 'open-request-window' }
-        }),
-      storage: this.storage,
-      portfolioUpdate: (chainIds) => {
-        const networks = this.networks.networks.filter((n) => chainIds.includes(n.chainId))
-        if (!networks.length) return
+    if (this.featureFlags.isFeatureEnabled('withLimitOrdersController')) {
+      this.limitOrders = new LimitOrdersController({
+        eventEmitterRegistry,
+        callRelayer: this.callRelayer,
+        accounts: this.accounts,
+        keystore: this.keystore,
+        portfolio: this.portfolio,
+        externalSignerControllers: this.#externalSignerControllers,
+        providers: this.providers,
+        selectedAccount: this.selectedAccount,
+        networks: this.networks,
+        activity: this.activity,
+        signAccountOpPreference: this.signAccountOpPreference,
+        featureFlags: this.featureFlags,
+        platform,
+        phishing: this.phishing,
+        dapps: this.dapps,
+        erc7730: this.erc7730,
+        contractInfo: this.contractInfo,
+        relayerUrl,
+        // The same instance as the swaps', so both share its token list cache
+        cowSwapApi: CowSwapProvider,
+        onBroadcastSuccess: this.commonHandlerForBroadcastSuccess.bind(this),
+        onBroadcastFailed: this.#handleBroadcastFailed.bind(this),
+        ui: this.ui,
+        requestSignatureInWindow: (userRequestParams) =>
+          this.requests.build({
+            type: 'calls',
+            params: { userRequestParams, executionType: 'open-request-window' }
+          }),
+        storage: this.storage,
+        portfolioUpdate: (chainIds) => {
+          const networks = this.networks.networks.filter((n) => chainIds.includes(n.chainId))
+          if (!networks.length) return
 
-        this.updateSelectedAccountPortfolio({ networks }).catch((error) =>
-          this.emitError({
-            level: 'silent',
-            message: 'Failed to refresh the portfolio after a limit order filled',
-            error
-          })
-        )
-      }
-    })
+          this.updateSelectedAccountPortfolio({ networks }).catch((error) =>
+            this.emitError({
+              level: 'silent',
+              message: 'Failed to refresh the portfolio after a limit order filled',
+              error
+            })
+          )
+        }
+      })
+    }
     this.appDataSync = new AppDataSyncController({
       eventEmitterRegistry,
       keystore: this.keystore,
@@ -1513,7 +1520,7 @@ export class MainController extends EventEmitter implements IMainController {
     // Every deposit into a Privacy Pools account, however signed, is broadcast through here
     this.privacyPools.onAccountOpBroadcast(submittedAccountOp)
     // So are the limit orders placed or cancelled from the signing window (Safe accounts)
-    this.limitOrders.onAccountOpBroadcast(submittedAccountOp)
+    this.limitOrders?.onAccountOpBroadcast(submittedAccountOp)
     await this.ui.notification.create({
       title:
         // different count can happen only on isBasicAccountBroadcastingMultiple
@@ -1559,7 +1566,7 @@ export class MainController extends EventEmitter implements IMainController {
       signAccountOp = this.transfer.signAccountOpController
     } else if (
       type === 'one-click-limit-order' &&
-      this.limitOrders.signAccountOpController &&
+      this.limitOrders?.signAccountOpController &&
       this.limitOrders.signAccountOpController.fromRequestId === fromRequestId
     ) {
       signAccountOp = this.limitOrders.signAccountOpController
@@ -1642,7 +1649,7 @@ export class MainController extends EventEmitter implements IMainController {
       isSignAndBroadcastInProgressOnThisAccountAndChain = true
     } else if (
       type !== 'one-click-limit-order' &&
-      this.limitOrders.signAccountOpController &&
+      this.limitOrders?.signAccountOpController &&
       isSameChainAndSender(
         this.limitOrders.signAccountOpController.accountOp,
         signAccountOp.accountOp
@@ -2261,7 +2268,7 @@ export class MainController extends EventEmitter implements IMainController {
               // Refreshes the limit orders whose permission was given back, without waiting
               // for their next scheduled refresh
               finalizedAccountOps.length
-                ? this.limitOrders.onAccountOpsFinalized(finalizedAccountOps)
+                ? this.limitOrders?.onAccountOpsFinalized(finalizedAccountOps)
                 : undefined,
               ...otherAccountsToUpdate.map(async ([portfolioAccountAddr, chainIds]) => {
                 // A fee payer has a new nonce and a recipient a new balance, and the
