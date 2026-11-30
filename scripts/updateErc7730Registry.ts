@@ -19,10 +19,12 @@ import { buildRegistry, BundledRegistry, UpstreamFiles } from './erc7730/build'
 // older: a delay would still ship a bad descriptor that upstream removed within the delay, and
 // every update is reviewed as a diff of `registry.json` before it is merged.
 //
-// Only the descriptors the indexes point at (and the ones they include) are kept; the tests and
-// the rest of the registry are left out. The update fails, and writes nothing, if any of these
-// descriptors is missing, invalid or of a version of ERC-7730 the wallet doesn't support (see
-// `buildRegistry`). Then Ambire's changes and own descriptors are applied (see
+// The indexes are built from the `deployments` of the descriptors in `registry/<project>/`, not
+// read from the registry's index files. Only those descriptors (and the ones they include) are
+// kept; the tests, attestations and the rest of the registry are left out. The update fails, and
+// writes nothing, if a descriptor is missing, invalid or of a version of ERC-7730 the wallet
+// doesn't support, if a file is in a place the registry does not use, or if two descriptors claim
+// the same contract (see `buildRegistry`). Then Ambire's changes and own descriptors are applied (see
 // `scripts/erc7730/amendments.ts` and `applyAmendments`), which fail the update in the same way
 // once an upstream change makes one of them wrong or no longer needed.
 //

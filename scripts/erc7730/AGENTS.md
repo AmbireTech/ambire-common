@@ -9,8 +9,12 @@ change here as a security change.
 
 - `npm run humanizer:update:erc7730Registry` builds `src/consts/erc7730/registry.json` from the
   latest commit of the upstream registry (https://github.com/ethereum/clear-signing-erc7730-registry),
-  then applies Ambire's changes (see `amend.ts`). Review the `registry.json` diff of every update:
-  it is the only check of what upstream changed.
+  then applies Ambire's changes (see `amend.ts`). The indexes are built from the `deployments` of
+  the descriptors in `registry/<project>/` (`calldata-*.json`, `eip712-*.json`), not read from
+  upstream's `index.*.json`, which a bot writes. The build fails if two descriptors claim the same
+  contract (for typed messages: the same format of the same contract), or if a file of `registry/`
+  is anywhere but `registry/<project>/` or its `tests/`, `testsv2/` and `sigs/` folders. Review
+  the `registry.json` diff of every update: it is the only check of what upstream changed.
 - There are three kinds of change:
   - **amend** (`amendCalldataDescriptors`, `amendEip712Descriptors`): changes an upstream
     descriptor. The result is bundled as `ambire-change/<descriptor path>`, so it is clear which
@@ -94,7 +98,7 @@ the descriptor, not only the ones in `addresses`.
   - `expectMatches(label, items, <exact count>)`; use `{ min }` only if the count changes often.
   - `expectEqual` for single values (the old format, old label, a key that must not exist yet).
   - Select fields by their **old** value, so the amend fails once upstream changes it.
-- EIP-712 amends must keep the format keys: upstream indexed the contracts by them, and the wallet
+- EIP-712 amends must keep the format keys: the contracts are indexed by them, and the wallet
   finds the format of a message by its primary type and encoded type hash.
 - A key can be in only one change (an amend's `addresses`, an add, or own `deployments`).
 - Put large data (formats, enums) in `amendments/<project>.json`.

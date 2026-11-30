@@ -333,7 +333,7 @@ describe('applyAmendments: amends', () => {
     expect(
       getProblems({ amendEip712Descriptors: { 'permit/eip712-Permit.json': amendment } })
     ).toEqual([
-      'The amend of permit/eip712-Permit.json (test): it changes the typed message formats, which upstream indexed the contracts by'
+      'The amend of permit/eip712-Permit.json (test): it changes the typed message formats, by which the contracts are indexed'
     ])
   })
 })
