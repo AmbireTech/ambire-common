@@ -13,6 +13,8 @@ import {
   hexlify,
   keccak256,
   Mnemonic,
+  toUtf8Bytes,
+  toUtf8String,
   Wallet
 } from 'ethers'
 
@@ -64,7 +66,9 @@ import {
   ReadyToAddKeys,
   SigningAuthResult,
   StoredKey,
-  StoredKeystoreSeed
+  StoredKeystoreSeed,
+  StoredLatticeSession,
+  SyncedSeed
 } from '../../interfaces/keystore'
 import { Platform } from '../../interfaces/platform'
 import { PrivacyProviderId } from '../../interfaces/privateAccount'
@@ -128,6 +132,19 @@ const getSyncedSeedFields = ({
 /** Tells apart the keystore's privacy key requests of each phrase and provider */
 const getPrivacyRequestKey = (seedId: KeystoreSeed['id'], providerId: PrivacyProviderId) =>
   `${seedId}:${providerId}`
+
+/** The `version` of a saved Lattice1 session (see `StoredLatticeSession`) this app writes and reads */
+const LATTICE_SESSION_VERSION = 1
+
+/**
+ * The encrypted part of a saved Lattice1 session, or null when this app can't read the entry
+ * (another version, or not a session at all). Throws when it looks encrypted but is malformed.
+ */
+const getLatticeSessionPayload = (stored: StoredLatticeSession): AESGCMEncrypted | null => {
+  if (stored?.version !== LATTICE_SESSION_VERSION) return null
+
+  return tryParseGcmPayload(stored.encrypted)
+}
 
 const KEYSTORE_UNEXPECTED_ERROR_MESSAGE =
   'Keystore unexpected error. If the problem persists, please contact support.'
@@ -198,6 +215,16 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
   #storage: IStorageController
 
   #keystoreSeeds: StoredKeystoreSeed[] = []
+
+  /** The saved GridPlus Lattice1 session, still encrypted. Read through `getLatticeSession` */
+  #latticeSession: StoredLatticeSession | null = null
+
+  /**
+   * Saving and removing the Lattice1 session, chained so they apply in the order they were
+   * called: the SDK saves on every change without waiting, and a slower save finishing last
+   * would otherwise bring back an older session
+   */
+  #latticeSessionChanges: Promise<void> = Promise.resolve()
 
   /**
    * Whether the stored recovery phrases have been read. False if reading failed, when `seeds` may
@@ -287,10 +314,11 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
   async #load() {
     try {
-      const [keystoreSeeds, keyStoreUid, keystoreKeys] = await Promise.all([
+      const [keystoreSeeds, keyStoreUid, keystoreKeys, latticeSession] = await Promise.all([
         this.#storage.get('keystoreSeeds', []),
         this.#storage.get('keyStoreUid', null),
-        this.#storage.get('keystoreKeys', [])
+        this.#storage.get('keystoreKeys', []),
+        this.#storage.get('keystoreLatticeSession', null)
       ])
       this.keyStoreUid = keyStoreUid
       this.#keystoreSeeds = keystoreSeeds.map((s) => {
@@ -302,6 +330,7 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
       })
       this.areSeedsLoaded = true
       this.#keystoreKeys = keystoreKeys
+      this.#latticeSession = latticeSession
     } catch (e: any) {
       this.emitError({
         message:
@@ -341,6 +370,11 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
   get hasTempSeed() {
     return !!this.#tempSeed
+  }
+
+  /** Whether the temp seed is a phrase the wallet generated (not one the user entered) */
+  get isTempSeedNew() {
+    return !!this.#tempSeed?.notBackedUp
   }
 
   get isReadyToStoreKeys() {
@@ -1800,19 +1834,24 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
   }
 
   /**
-   * Takes over the keys and seeds exported by another Ambire product. The password of
-   * that other device unwraps its main key, which is used only to decrypt the synced
-   * data in memory - everything is then re-encrypted with this device's main key.
+   * Decrypts the keys and seeds exported by another Ambire product. The password of that
+   * other device unwraps its main key, which is used only to decrypt the synced data in
+   * memory. Nothing is stored here: the account picker holds what this returns until the
+   * user adds the synced accounts, which stores it with this device's main key (see
+   * `addSyncedSeeds`). The synced keys' `fromSeedId` point to the returned seeds' ids.
    *
    * Intentionally not wrapped in `withStatus` and lets errors propagate, because the
-   * MainController orchestrates the whole migration (and must not add the accounts if
+   * AppDataSyncController orchestrates the whole sync (and must not prepare the accounts if
    * this fails).
    *
    * The password is required even without anything encrypted in the payload (hardware
    * wallet keys only, or no keys at all), as unwrapping the main key is how the user
    * confirms the sync came from their other device.
    */
-  async importFromSync(payload: AppDataSyncPayload, password: string) {
+  async decryptSyncPayload(
+    payload: AppDataSyncPayload,
+    password: string
+  ): Promise<{ keys: ReadyToAddKeys; seeds: SyncedSeed[] }> {
     await this.initialLoadPromise
 
     const { secret, keys, seeds } = payload
@@ -1825,15 +1864,14 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     const exportedMainKey = await this.#unwrapSyncedMainKey(secretKey, secret.aesEncrypted)
 
     try {
-      // Seeds first, so the keys below can be linked to the seed they were derived from
-      const syncedSeedIds: { [exportedSeedId: string]: StoredKeystoreSeed['id'] } = {}
+      const syncedSeeds: SyncedSeed[] = []
       for (const seed of seeds) {
         const { seed: decryptedSeed, seedPassphrase } = await decryptStoredSeed(
           exportedMainKey,
           seed
         )
 
-        syncedSeedIds[seed.id] = await this.#storeSyncedSeed({
+        syncedSeeds.push({
           id: seed.id,
           seed: decryptedSeed,
           seedPassphrase,
@@ -1842,12 +1880,12 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
           // A passphrase that isn't saved doesn't travel, so its fingerprint comes instead
           passphraseFingerprint: seed.passphraseFingerprint,
           passphraseLabel: seed.passphraseLabel,
-          isSynced: true,
           hdPathTemplate: seed.hdPathTemplate,
           notBackedUp: seed.notBackedUp
         })
       }
 
+      const syncedSeedIds = new Set(seeds.map(({ id }) => id))
       const internalKeys: ReadyToAddKeys['internal'] = []
       const externalKeys: ReadyToAddKeys['external'] = []
 
@@ -1858,8 +1896,6 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
         }
 
         const { fromSeedId, ...restMeta } = key.meta
-        // Drop the reference if the seed didn't come along, so it doesn't dangle
-        const syncedFromSeedId = fromSeedId ? syncedSeedIds[fromSeedId] : undefined
 
         internalKeys.push({
           addr: key.addr,
@@ -1867,22 +1903,43 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
           label: key.label,
           dedicatedToOneSA: key.dedicatedToOneSA,
           privateKey: hexlify(await decryptWithKey(exportedMainKey, key.privKey)),
-          meta: syncedFromSeedId ? { ...restMeta, fromSeedId: syncedFromSeedId } : restMeta
+          // Drop the reference if the seed didn't come along, so it doesn't dangle
+          meta: fromSeedId && syncedSeedIds.has(fromSeedId) ? { ...restMeta, fromSeedId } : restMeta
         })
       }
 
-      // Both queue themselves until the keystore is ready to store keys, which is what
-      // makes syncing before the device password is set (onboarding) work
-      await this.#addKeys(internalKeys)
-      await this.#addKeysExternallyStored(externalKeys)
+      return { keys: { internal: internalKeys, external: externalKeys }, seeds: syncedSeeds }
     } finally {
-      // Everything is re-encrypted with this device's main key by now, so the key derived
-      // from the other device's password is of no further use and gets wiped. Its main key
-      // itself is a non-extractable handle that goes out of scope with this method, so
-      // there are no bytes of it left to wipe
+      // Everything is decrypted by now, so the key derived from the other device's password
+      // is of no further use and gets wiped. Its main key itself is a non-extractable handle
+      // that goes out of scope with this method, so there are no bytes of it left to wipe
       secretKey.fill(0)
-      this.emitUpdate()
     }
+  }
+
+  /**
+   * Stores the seeds a sync brought (see `decryptSyncPayload`) and returns the synced keys
+   * linked to the ids the seeds are stored with, which differ from the other device's ones
+   * when this device has a phrase already. Called before the keys are added, so the keys
+   * can be linked to the seed they were derived from.
+   */
+  async addSyncedSeeds(
+    seeds: SyncedSeed[],
+    internalKeys: ReadyToAddKeys['internal']
+  ): Promise<ReadyToAddKeys['internal']> {
+    await this.initialLoadPromise
+
+    const storedSeedIds: { [syncedSeedId: string]: StoredKeystoreSeed['id'] } = {}
+    for (const seed of seeds) {
+      storedSeedIds[seed.id] = await this.#storeSyncedSeed({ ...seed, isSynced: true })
+    }
+    this.emitUpdate()
+
+    return internalKeys.map((key) => {
+      const storedSeedId = key.meta.fromSeedId ? storedSeedIds[key.meta.fromSeedId] : undefined
+
+      return storedSeedId ? { ...key, meta: { ...key.meta, fromSeedId: storedSeedId } } : key
+    })
   }
 
   /**
@@ -1938,6 +1995,95 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
     // @ts-expect-error TODO: Figure out the correct type definition
     return new SignerInitializer(key)
+  }
+
+  /**
+   * Encrypts and saves the session of a paired GridPlus Lattice1 (the gridplus-sdk client
+   * data), replacing the one saved before. It holds the key the Lattice was paired with, so it
+   * stays encrypted and on this device - it is not part of the app data sync. Throws when
+   * locked, for the Lattice controller to handle.
+   */
+  async saveLatticeSession(session: string) {
+    await this.initialLoadPromise
+    if (!session) throw new Error('keystore: no Lattice session to save')
+
+    return this.#queueLatticeSessionChange(async () => {
+      if (!this.isUnlocked || !this.#mainKey) throw new Error('keystore: not unlocked')
+
+      const encrypted = await encryptWithKey(this.#mainKey, toUtf8Bytes(session))
+      await this.#setLatticeSession({ version: LATTICE_SESSION_VERSION, encrypted })
+    })
+  }
+
+  /**
+   * The saved GridPlus Lattice1 session, decrypted, or null when there is none. A saved session
+   * this app can't read (damaged, or saved by another version) is removed and reported, and
+   * null is returned, so the user connects the Lattice again. Throws when locked.
+   */
+  async getLatticeSession(): Promise<string | null> {
+    await this.initialLoadPromise
+    // So a session that is being replaced or removed is never returned
+    await this.#latticeSessionChanges
+    if (!this.isUnlocked || !this.#mainKey) throw new Error('keystore: not unlocked')
+
+    const storedSession = this.#latticeSession
+    if (!storedSession) return null
+
+    let failedStep = 'read the format of'
+    try {
+      const payload = getLatticeSessionPayload(storedSession)
+      if (!payload) throw new Error('keystore: unsupported Lattice session format')
+
+      failedStep = 'decrypt'
+      const decrypted = await decryptWithKey(this.#mainKey, payload)
+      failedStep = 'decode'
+      return toUtf8String(decrypted)
+    } catch {
+      // The original error isn't reported, as the decoding ones can include the decrypted bytes
+      this.emitError({
+        level: 'silent',
+        message: 'The saved Lattice1 connection could not be read, so it was removed.',
+        error: new Error(`keystore: could not ${failedStep} the saved Lattice session`)
+      })
+      await this.#queueLatticeSessionChange(async () => {
+        // A session saved meanwhile is a new one, not the one that couldn't be read
+        if (this.#latticeSession !== storedSession) return
+
+        await this.#setLatticeSession(null)
+      })
+      return null
+    }
+  }
+
+  /**
+   * Removes the saved GridPlus Lattice1 session, e.g. when the user connects another Lattice or
+   * the pairing was removed on the device. Works when locked, as nothing gets decrypted.
+   */
+  async removeLatticeSession() {
+    await this.initialLoadPromise
+
+    return this.#queueLatticeSessionChange(() => this.#setLatticeSession(null))
+  }
+
+  /** Runs a change of the saved Lattice1 session after the ones called before it */
+  #queueLatticeSessionChange(change: () => Promise<void>): Promise<void> {
+    const result = this.#latticeSessionChanges.then(change)
+    // The caller gets a failed change's error through `result`, while the queue moves on
+    this.#latticeSessionChanges = result.catch(() => undefined)
+
+    return result
+  }
+
+  async #setLatticeSession(session: StoredLatticeSession | null) {
+    // In memory first, so a read made meanwhile already sees it
+    this.#latticeSession = session
+
+    if (!session) {
+      await this.#storage.remove('keystoreLatticeSession')
+      return
+    }
+
+    await this.#storage.set('keystoreLatticeSession', session)
   }
 
   async getSavedSeed(id: string): Promise<KeystoreSeed> {

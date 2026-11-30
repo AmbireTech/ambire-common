@@ -1397,6 +1397,18 @@ describe('app data sync between two devices', () => {
     }
   })
 
+  /** Decrypts a sync payload and stores what it carries, like adding the synced accounts does */
+  const importFromSync = async (
+    keystore: IKeystoreController,
+    payload: Parameters<IKeystoreController['decryptSyncPayload']>[0],
+    password: string
+  ) => {
+    const { keys, seeds } = await keystore.decryptSyncPayload(payload, password)
+    const internalKeys = await keystore.addSyncedSeeds(seeds, keys.internal)
+    await keystore.addKeys(internalKeys)
+    await keystore.addKeysExternallyStored(keys.external)
+  }
+
   const buildPayload = (keyAddrs: string[]) =>
     exportingKeystore
       .exportForSync(keyAddrs)
@@ -1472,7 +1484,8 @@ describe('app data sync between two devices', () => {
 
     // The key still signs on the other device, it is just no longer tied to a seed
     await importingKeystore.addSecret('password', importingPass, '', true)
-    await importingKeystore.importFromSync(
+    await importFromSync(
+      importingKeystore,
       { v: 1 as const, accounts: [], ...exported },
       exportingPass
     )
@@ -1495,7 +1508,7 @@ describe('app data sync between two devices', () => {
     await importingKeystore.addSecret('password', importingPass, '', true)
     const payload = await buildPayload([EXTERNAL_ADDR])
 
-    await importingKeystore.importFromSync(payload, exportingPass)
+    await importFromSync(importingKeystore, payload, exportingPass)
 
     expect(importingKeystore.keys).toEqual([
       expect.objectContaining({ addr: EXTERNAL_ADDR, type: 'ledger', isExternallyStored: true })
@@ -1538,7 +1551,7 @@ describe('app data sync between two devices', () => {
       await importingKeystore.addSecret('password', importingPass, '', true)
 
       const payload = await buildPayload([passphraseKeyAddr])
-      await importingKeystore.importFromSync(payload, exportingPass)
+      await importFromSync(importingKeystore, payload, exportingPass)
 
       expect(payload.seeds[0]).not.toHaveProperty('privacyKeys')
       expect(importingKeystore.seeds).toEqual([
@@ -1568,7 +1581,11 @@ describe('app data sync between two devices', () => {
       await importingKeystore.persistTempSeed()
       const existingSeedId = importingKeystore.seeds[0]!.id
 
-      await importingKeystore.importFromSync(await buildPayload([passphraseKeyAddr]), exportingPass)
+      await importFromSync(
+        importingKeystore,
+        await buildPayload([passphraseKeyAddr]),
+        exportingPass
+      )
 
       expect(importingKeystore.seeds).toHaveLength(1)
       await expect(
@@ -1584,7 +1601,11 @@ describe('app data sync between two devices', () => {
       const seedId = await addPassphrasePhraseWithKey(true)
       await importingKeystore.addSecret('password', importingPass, '', true)
 
-      await importingKeystore.importFromSync(await buildPayload([passphraseKeyAddr]), exportingPass)
+      await importFromSync(
+        importingKeystore,
+        await buildPayload([passphraseKeyAddr]),
+        exportingPass
+      )
 
       expect(importingKeystore.seeds[0]).toMatchObject({ id: seedId, isPassphraseNeeded: false })
       expect((await importingKeystore.getSavedSeed(seedId)).seedPassphrase).toBe(PASSPHRASE)
@@ -1601,7 +1622,11 @@ describe('app data sync between two devices', () => {
       await importingKeystore.persistTempSeed()
       const existingSeedId = importingKeystore.seeds[0]!.id
 
-      await importingKeystore.importFromSync(await buildPayload([passphraseKeyAddr]), exportingPass)
+      await importFromSync(
+        importingKeystore,
+        await buildPayload([passphraseKeyAddr]),
+        exportingPass
+      )
 
       expect(importingKeystore.seeds).toEqual([
         expect.objectContaining({ id: existingSeedId, isPassphraseNeeded: true })
@@ -1612,7 +1637,11 @@ describe('app data sync between two devices', () => {
     test('is queued with its fingerprint when synced before the device password is set', async () => {
       const seedId = await addPassphrasePhraseWithKey(false)
 
-      await importingKeystore.importFromSync(await buildPayload([passphraseKeyAddr]), exportingPass)
+      await importFromSync(
+        importingKeystore,
+        await buildPayload([passphraseKeyAddr]),
+        exportingPass
+      )
       await importingKeystore.addSecret('password', importingPass, '', true)
 
       expect(importingKeystore.seeds[0]).toMatchObject({ id: seedId, withPassphrase: true })
@@ -1624,7 +1653,11 @@ describe('app data sync between two devices', () => {
       await exportingKeystore.updateSeed({ id: seedId, passphraseLabel: 'Savings' })
       await importingKeystore.addSecret('password', importingPass, '', true)
 
-      await importingKeystore.importFromSync(await buildPayload([passphraseKeyAddr]), exportingPass)
+      await importFromSync(
+        importingKeystore,
+        await buildPayload([passphraseKeyAddr]),
+        exportingPass
+      )
 
       expect(importingKeystore.seeds[0]).toMatchObject({ id: seedId, passphraseLabel: 'Savings' })
     })
@@ -1640,7 +1673,11 @@ describe('app data sync between two devices', () => {
       await importingKeystore.persistTempSeed()
       const otherPassphraseSeedId = importingKeystore.seeds[0]!.id
 
-      await importingKeystore.importFromSync(await buildPayload([passphraseKeyAddr]), exportingPass)
+      await importFromSync(
+        importingKeystore,
+        await buildPayload([passphraseKeyAddr]),
+        exportingPass
+      )
 
       // Both are "1" on the device they were added on
       expect(exportingKeystore.seeds.find(({ id }) => id === seedId)!.passphraseLabel).toBe('1')
@@ -1658,7 +1695,7 @@ describe('app data sync between two devices', () => {
       await importingKeystore.addSecret('password', importingPass, '', true)
       const payload = await buildPayload([EXTERNAL_ADDR])
 
-      await expect(importingKeystore.importFromSync(payload, 'wrongPass')).rejects.toThrow(
+      await expect(importFromSync(importingKeystore, payload, 'wrongPass')).rejects.toThrow(
         'Incorrect password. Please try again.'
       )
       expect(importingKeystore.keys).toHaveLength(0)
@@ -1696,7 +1733,7 @@ describe('app data sync between two devices', () => {
       await importingKeystore.addSecret('password', importingPass, '', true)
       const payload = await buildPayload([keyPublicAddress])
 
-      await expect(importingKeystore.importFromSync(payload, 'wrongPass')).rejects.toThrow(
+      await expect(importFromSync(importingKeystore, payload, 'wrongPass')).rejects.toThrow(
         'Incorrect password. Please try again.'
       )
       expect(importingKeystore.keys).toHaveLength(0)
@@ -1704,11 +1741,25 @@ describe('app data sync between two devices', () => {
     })
   })
 
+  test('decrypting a payload stores nothing until the synced accounts are added', async () => {
+    await importingKeystore.addSecret('password', importingPass, '', true)
+    const payload = await buildPayload([keyPublicAddress, EXTERNAL_ADDR])
+
+    const { keys, seeds } = await importingKeystore.decryptSyncPayload(payload, exportingPass)
+
+    expect(keys.internal.map((k) => k.addr)).toEqual([keyPublicAddress])
+    expect(keys.internal[0]!.meta.fromSeedId).toBe(exportedSeedId)
+    expect(keys.external.map((k) => k.addr)).toEqual([EXTERNAL_ADDR])
+    expect(seeds.map((seed) => seed.id)).toEqual([exportedSeedId])
+    expect(importingKeystore.keys).toHaveLength(0)
+    expect(importingKeystore.seeds).toHaveLength(0)
+  })
+
   test('imports keys and seeds into a device that already has a password', async () => {
     await importingKeystore.addSecret('password', importingPass, '', true)
     const payload = await buildPayload([keyPublicAddress, EXTERNAL_ADDR])
 
-    await importingKeystore.importFromSync(payload, exportingPass)
+    await importFromSync(importingKeystore, payload, exportingPass)
 
     expect(importingKeystore.keys).toHaveLength(2)
     expect(importingKeystore.keys).toContainEqual(
@@ -1729,7 +1780,7 @@ describe('app data sync between two devices', () => {
   test('imports before the device password is set (onboarding) and stores everything once it is', async () => {
     const payload = await buildPayload([keyPublicAddress, EXTERNAL_ADDR])
 
-    await importingKeystore.importFromSync(payload, exportingPass)
+    await importFromSync(importingKeystore, payload, exportingPass)
 
     // Nothing can be stored yet, as there is no main key to encrypt with
     expect(importingKeystore.keys).toHaveLength(0)
@@ -1755,7 +1806,7 @@ describe('app data sync between two devices', () => {
     const keyCountsSeenByTheUi: number[] = []
     importingKeystore.onUpdate(() => keyCountsSeenByTheUi.push(importingKeystore.keys.length))
 
-    await importingKeystore.importFromSync(payload, exportingPass)
+    await importFromSync(importingKeystore, payload, exportingPass)
 
     expect(importingKeystore.keys).toHaveLength(2)
     expect(keyCountsSeenByTheUi.at(-1)).toBe(2)
@@ -1772,7 +1823,7 @@ describe('app data sync between two devices', () => {
       keystoreSigners,
       uiCtrl
     )
-    await slowKeystore.importFromSync(payload, exportingPass)
+    await importFromSync(slowKeystore, payload, exportingPass)
 
     const keyCountsSeenByTheUi: number[] = []
     slowKeystore.onUpdate(() => keyCountsSeenByTheUi.push(slowKeystore.keys.length))
@@ -1794,7 +1845,7 @@ describe('app data sync between two devices', () => {
     await importingKeystore.persistTempSeed()
     const alreadyStoredSeedId = importingKeystore.seeds[0]!.id
 
-    await importingKeystore.importFromSync(await buildPayload([keyPublicAddress]), exportingPass)
+    await importFromSync(importingKeystore, await buildPayload([keyPublicAddress]), exportingPass)
 
     expect(importingKeystore.seeds).toHaveLength(1)
     expect(importingKeystore.seeds[0]!.id).toBe(alreadyStoredSeedId)
@@ -1807,8 +1858,8 @@ describe('app data sync between two devices', () => {
     await importingKeystore.addSecret('password', importingPass, '', true)
     const payload = await buildPayload([keyPublicAddress, EXTERNAL_ADDR])
 
-    await importingKeystore.importFromSync(payload, exportingPass)
-    await importingKeystore.importFromSync(payload, exportingPass)
+    await importFromSync(importingKeystore, payload, exportingPass)
+    await importFromSync(importingKeystore, payload, exportingPass)
 
     expect(importingKeystore.keys).toHaveLength(2)
     expect(importingKeystore.seeds).toHaveLength(1)
@@ -2006,6 +2057,257 @@ describe('KeystoreController updateUnknownKeyDeviceModel', () => {
 
     expect(keystoreCtrl.keys).toHaveLength(1)
     expect(getDeviceModel(ledgerAddr, 'ledger')).toBe('unknown')
+  })
+})
+
+describe('KeystoreController Lattice session', () => {
+  // Shaped like the gridplus-sdk client data: base64 of a JSON holding the pairing's key
+  const SESSION = Buffer.from(
+    JSON.stringify({
+      privKey: 'ab'.repeat(32),
+      deviceId: 'Ab12Cd',
+      name: 'Ambire Wallet (browser)'
+    })
+  ).toString('base64')
+  const NEWER_SESSION = Buffer.from(
+    JSON.stringify({
+      privKey: 'cd'.repeat(32),
+      deviceId: 'Ab12Cd',
+      name: 'Ambire Wallet (browser)'
+    })
+  ).toString('base64')
+
+  let storage: ReturnType<typeof produceMemoryStore>
+  let storageCtrl: StorageController
+  let keystoreCtrl: IKeystoreController
+
+  const createKeystore = () =>
+    new KeystoreController('default', storageCtrl, keystoreSigners, new UiController({ uiManager }))
+
+  const getStoredEntry = () => storage.get('keystoreLatticeSession', null)
+  /** The stored entry of a session the test has just saved */
+  const getSavedEntry = async () => {
+    const stored = await getStoredEntry()
+    if (!stored) throw new Error('No Lattice session is saved')
+    return stored
+  }
+
+  beforeEach(async () => {
+    storage = produceMemoryStore()
+    storageCtrl = new StorageController(storage)
+    keystoreCtrl = createKeystore()
+    await keystoreCtrl.addSecret('password', pass, '', false)
+    await keystoreCtrl.unlockWithSecret('password', pass)
+  })
+
+  test('returns null when no session is saved', async () => {
+    await expect(keystoreCtrl.getLatticeSession()).resolves.toBeNull()
+  })
+
+  test('returns the saved session', async () => {
+    await keystoreCtrl.saveLatticeSession(SESSION)
+
+    await expect(keystoreCtrl.getLatticeSession()).resolves.toBe(SESSION)
+  })
+
+  test('stores the session encrypted, never in plain text', async () => {
+    await keystoreCtrl.saveLatticeSession(SESSION)
+
+    const stored = await getStoredEntry()
+    expect(stored).toEqual({
+      version: 1,
+      encrypted: { cipherType: 'AES-GCM', ciphertext: expect.any(String), iv: expect.any(String) }
+    })
+    expect(JSON.stringify(stored)).not.toContain(SESSION)
+    expect(JSON.stringify(stored)).not.toContain('ab'.repeat(32))
+  })
+
+  test('reads the session back after a restart', async () => {
+    await keystoreCtrl.saveLatticeSession(SESSION)
+
+    const restartedKeystore = createKeystore()
+    await restartedKeystore.unlockWithSecret('password', pass)
+
+    await expect(restartedKeystore.getLatticeSession()).resolves.toBe(SESSION)
+  })
+
+  test('replaces the session saved before', async () => {
+    await keystoreCtrl.saveLatticeSession(SESSION)
+    await keystoreCtrl.saveLatticeSession(NEWER_SESSION)
+
+    await expect(keystoreCtrl.getLatticeSession()).resolves.toBe(NEWER_SESSION)
+  })
+
+  test('applies saves in the order they were called, even when not awaited', async () => {
+    const firstSave = keystoreCtrl.saveLatticeSession(SESSION)
+    const secondSave = keystoreCtrl.saveLatticeSession(NEWER_SESSION)
+    await Promise.all([firstSave, secondSave])
+
+    await expect(keystoreCtrl.getLatticeSession()).resolves.toBe(NEWER_SESSION)
+    const restartedKeystore = createKeystore()
+    await restartedKeystore.unlockWithSecret('password', pass)
+    await expect(restartedKeystore.getLatticeSession()).resolves.toBe(NEWER_SESSION)
+  })
+
+  test('a read waits for a removal called before it', async () => {
+    await keystoreCtrl.saveLatticeSession(SESSION)
+
+    const removal = keystoreCtrl.removeLatticeSession()
+    const read = keystoreCtrl.getLatticeSession()
+
+    await expect(read).resolves.toBeNull()
+    await removal
+  })
+
+  test('removes the session from memory and storage', async () => {
+    await keystoreCtrl.saveLatticeSession(SESSION)
+    await keystoreCtrl.removeLatticeSession()
+
+    await expect(keystoreCtrl.getLatticeSession()).resolves.toBeNull()
+    await expect(getStoredEntry()).resolves.toBeNull()
+  })
+
+  test('refuses to save an empty session', async () => {
+    await expect(keystoreCtrl.saveLatticeSession('')).rejects.toThrow(
+      'keystore: no Lattice session to save'
+    )
+    await expect(getStoredEntry()).resolves.toBeNull()
+  })
+
+  describe('when locked', () => {
+    test('refuses to save, and a later save still works', async () => {
+      keystoreCtrl.lock()
+
+      await expect(keystoreCtrl.saveLatticeSession(SESSION)).rejects.toThrow(
+        'keystore: not unlocked'
+      )
+      await expect(getStoredEntry()).resolves.toBeNull()
+
+      await keystoreCtrl.unlockWithSecret('password', pass)
+      await keystoreCtrl.saveLatticeSession(SESSION)
+      await expect(keystoreCtrl.getLatticeSession()).resolves.toBe(SESSION)
+    })
+
+    test('refuses to read', async () => {
+      await keystoreCtrl.saveLatticeSession(SESSION)
+      keystoreCtrl.lock()
+
+      await expect(keystoreCtrl.getLatticeSession()).rejects.toThrow('keystore: not unlocked')
+      // Still saved, a locked keystore is no reason to forget the Lattice
+      await expect(getStoredEntry()).resolves.not.toBeNull()
+    })
+
+    test('can still remove the session', async () => {
+      await keystoreCtrl.saveLatticeSession(SESSION)
+      keystoreCtrl.lock()
+
+      await keystoreCtrl.removeLatticeSession()
+
+      await expect(getStoredEntry()).resolves.toBeNull()
+    })
+  })
+
+  describe('a saved session this app cannot read', () => {
+    suppressConsoleBeforeEach()
+
+    const restartWithStoredEntry = async (entry: unknown) => {
+      await storage.set('keystoreLatticeSession', entry)
+      const restartedKeystore = createKeystore()
+      await restartedKeystore.unlockWithSecret('password', pass)
+      const emittedErrors: ErrorRef[] = []
+      restartedKeystore.onError((error) => emittedErrors.push(error))
+
+      return { restartedKeystore, emittedErrors }
+    }
+
+    test('is removed and reported without its contents when it was tampered with', async () => {
+      await keystoreCtrl.saveLatticeSession(SESSION)
+      const stored = await getSavedEntry()
+      const lastChar = stored.encrypted.ciphertext.at(-1)
+      const tamperedCiphertext = `${stored.encrypted.ciphertext.slice(0, -1)}${lastChar === '0' ? '1' : '0'}`
+
+      const { restartedKeystore, emittedErrors } = await restartWithStoredEntry({
+        ...stored,
+        encrypted: { ...stored.encrypted, ciphertext: tamperedCiphertext }
+      })
+
+      await expect(restartedKeystore.getLatticeSession()).resolves.toBeNull()
+      await expect(getStoredEntry()).resolves.toBeNull()
+      expect(emittedErrors).toEqual([expect.objectContaining({ level: 'silent' })])
+      expect(emittedErrors[0]!.error.message).toBe(
+        'keystore: could not decrypt the saved Lattice session'
+      )
+    })
+
+    test('a session saved while it is being read is kept', async () => {
+      await keystoreCtrl.saveLatticeSession(SESSION)
+      const stored = await getSavedEntry()
+      const { restartedKeystore } = await restartWithStoredEntry({
+        ...stored,
+        encrypted: { ...stored.encrypted, ciphertext: `${stored.encrypted.ciphertext}00` }
+      })
+
+      const read = restartedKeystore.getLatticeSession()
+      const save = restartedKeystore.saveLatticeSession(NEWER_SESSION)
+
+      await expect(read).resolves.toBeNull()
+      await save
+      await expect(restartedKeystore.getLatticeSession()).resolves.toBe(NEWER_SESSION)
+      await expect(getStoredEntry()).resolves.not.toBeNull()
+    })
+
+    test('is removed when it was saved in another format version', async () => {
+      await keystoreCtrl.saveLatticeSession(SESSION)
+      const stored = await getSavedEntry()
+
+      const { restartedKeystore, emittedErrors } = await restartWithStoredEntry({
+        ...stored,
+        version: 2
+      })
+
+      await expect(restartedKeystore.getLatticeSession()).resolves.toBeNull()
+      await expect(getStoredEntry()).resolves.toBeNull()
+      expect(emittedErrors[0]!.error.message).toBe(
+        'keystore: could not read the format of the saved Lattice session'
+      )
+    })
+
+    test('is removed when it is not encrypted', async () => {
+      const { restartedKeystore } = await restartWithStoredEntry({ version: 1, encrypted: SESSION })
+
+      await expect(restartedKeystore.getLatticeSession()).resolves.toBeNull()
+      await expect(getStoredEntry()).resolves.toBeNull()
+    })
+
+    test('is removed when it is malformed', async () => {
+      const { restartedKeystore } = await restartWithStoredEntry({
+        version: 1,
+        encrypted: { cipherType: 'AES-GCM', ciphertext: 42 }
+      })
+
+      await expect(restartedKeystore.getLatticeSession()).resolves.toBeNull()
+      await expect(getStoredEntry()).resolves.toBeNull()
+    })
+  })
+
+  test('stays readable after the password is changed', async () => {
+    await keystoreCtrl.saveLatticeSession(SESSION)
+    await keystoreCtrl.changeKeystorePassword(`${pass}1`, pass)
+    keystoreCtrl.lock()
+
+    await keystoreCtrl.unlockWithSecret('password', `${pass}1`)
+
+    await expect(keystoreCtrl.getLatticeSession()).resolves.toBe(SESSION)
+  })
+
+  test('is not part of the app data sync', async () => {
+    await keystoreCtrl.saveLatticeSession(SESSION)
+    const stored = await getSavedEntry()
+
+    const exported = await keystoreCtrl.exportForSync([])
+
+    expect(JSON.stringify(exported)).not.toContain(stored.encrypted.ciphertext)
+    expect(JSON.stringify(exported)).not.toContain(SESSION)
   })
 })
 
