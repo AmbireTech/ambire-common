@@ -1,7 +1,8 @@
 import { describe, expect, test } from '@jest/globals'
 import { makeMainController } from '@test/helpers/mainController'
 
-import { DEFAULT_MAIN_CONTROLLER_OPTIONS, MainController } from './main'
+import { DEFAULT_MAIN_CONTROLLER_OPTIONS } from '../../consts/mainControllerOptions'
+import { MainController } from './main'
 
 type MainControllerProps = ConstructorParameters<typeof MainController>[0]
 

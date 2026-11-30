@@ -5,7 +5,7 @@ import { EventEmitterRegistryController } from '@/controllers/eventEmitterRegist
 import { networks as predefinedNetworks } from '../../src/consts/networks'
 import { AccountsController } from '../../src/controllers/accounts/accounts'
 import { DappsController } from '../../src/controllers/dapps/dapps'
-import { MainController, MainControllerOptions } from '../../src/controllers/main/main'
+import { MainController } from '../../src/controllers/main/main'
 import { NetworksController } from '../../src/controllers/networks/networks'
 import { PhishingController } from '../../src/controllers/phishing/phishing'
 import { PortfolioController } from '../../src/controllers/portfolio/portfolio'
@@ -24,6 +24,7 @@ import type {
   Key,
   KeystoreSignerType
 } from '../../src/interfaces/keystore'
+import type { MainControllerOptions } from '../../src/interfaces/main'
 import type { Platform } from '../../src/interfaces/platform'
 import type { Storage } from '../../src/interfaces/storage'
 export interface MakeMainControllerOpts {

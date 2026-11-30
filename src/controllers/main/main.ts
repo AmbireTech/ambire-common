@@ -10,6 +10,7 @@ import {
 import { HARDWARE_WALLET_DEVICE_NAMES } from '@/consts/hardwareWallets'
 import humanizerInfo from '@/consts/humanizer/humanizerInfo.json'
 import { LOCKED_EXTENSION_PORTFOLIO_UPDATE_INTERVAL } from '@/consts/intervals'
+import { DEFAULT_MAIN_CONTROLLER_OPTIONS } from '@/consts/mainControllerOptions'
 import { PRIVACY_POOLS_RAGEQUIT_DEPOSITOR_STATE_TIMEOUT_MS } from '@/consts/privacyPools'
 import {
   AccountPickerController,
@@ -84,7 +85,7 @@ import {
   Key,
   KeystoreSignerType
 } from '@/interfaces/keystore'
-import { IMainController, STATUS_WRAPPED_METHODS } from '@/interfaces/main'
+import { IMainController, MainControllerOptions, STATUS_WRAPPED_METHODS } from '@/interfaces/main'
 import { AddNetworkRequestParams, INetworksController, Network } from '@/interfaces/network'
 import { IPhishingController } from '@/interfaces/phishing'
 import { Platform } from '@/interfaces/platform'
@@ -118,6 +119,7 @@ import { AccountOpStatus } from '@/libs/accountOp/types'
 import { HumanizerMeta } from '@/libs/humanizer/interfaces'
 import { KeyIterator, MAX_BULK_PRIVATE_KEYS } from '@/libs/keyIterator/keyIterator'
 import { getAccountKeysCount } from '@/libs/keys/keys'
+import { getEnabledResolvers } from '@/libs/main/main'
 import { PrivacyPoolsProverFactory } from '@/libs/privacyPools/prover'
 import type { MerkleTreeBuilder } from '@kohaku-eth/privacy-pools'
 import { BindedRelayerCall, relayerCall } from '@/libs/relayerCall/relayerCall'
@@ -125,7 +127,6 @@ import { SafeResults, toCallsUserRequest, toSigMessageUserRequests } from '@/lib
 import { isNetworkReady } from '@/libs/selectedAccount/selectedAccount'
 import { CowSwapAPI } from '@/services/cowswap/api'
 import { LiFiAPI } from '@/services/lifi/api'
-import { DEFAULT_RESOLVERS, NameResolver, NameServiceId } from '@/services/nameResolvers'
 import { paymasterFactory } from '@/services/paymaster'
 import { SocketV3API } from '@/services/socketv3/api'
 import { AmbireIdbDatabase } from '@/services/storage/idbDatabase'
@@ -142,50 +143,6 @@ import { withTimeout } from '@/utils/with-timeout'
 type AccountsUpdate = {
   accountsToAdd: Account[]
   accountAddressesToRemove: Account['addr'][]
-}
-
-/**
- * Options that a product sets for itself when it creates the `MainController`. Unlike the feature
- * flags, the user can't change them, they are not saved and they never change at runtime.
- */
-export interface MainControllerOptions {
-  /** Create the `TransactionManagerController` */
-  withTransactionManagerController: boolean
-  /** Create the `EmailVaultController` */
-  withEmailVaultController: boolean
-  /** Create the `ContinuousUpdatesController`, which keeps the data up to date in the background */
-  withContinuousUpdatesController: boolean
-  /** Start with the testnets instead of the mainnets */
-  testnetMode: boolean
-  /** Resolve Namoshi names (.btc, .citrea) on Citrea */
-  namoshiDomains: boolean
-  /** Resolve GNS names (.gwei) on Ethereum */
-  gnsDomains: boolean
-}
-
-/**
- * The options every product uses today. A product can pass other values in the `options` prop of
- * the `MainController`, for example to set them per platform.
- */
-export const DEFAULT_MAIN_CONTROLLER_OPTIONS: Readonly<MainControllerOptions> = {
-  withTransactionManagerController: false,
-  withEmailVaultController: true,
-  withContinuousUpdatesController: true,
-  testnetMode: false,
-  // @TODO: Introduce a setting and flip to false
-  namoshiDomains: true,
-  gnsDomains: true
-}
-
-/** The name services the options turn on, in the order of `DEFAULT_RESOLVERS` */
-const getEnabledResolvers = (options: MainControllerOptions): NameResolver[] => {
-  const isNameServiceEnabled: Record<NameServiceId, boolean> = {
-    ens: true,
-    namoshi: options.namoshiDomains,
-    gns: options.gnsDomains
-  }
-
-  return DEFAULT_RESOLVERS.filter((resolver) => isNameServiceEnabled[resolver.id])
 }
 
 export class MainController extends EventEmitter implements IMainController {
