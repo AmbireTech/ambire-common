@@ -184,4 +184,191 @@ describe('ProvidersController', () => {
       expect(setProviderSpy).not.toHaveBeenCalled()
     })
   })
+
+  describe('disabled networks', () => {
+    const rpcUrl = 'https://rpc.example.com'
+    const enabledNetwork = {
+      chainId: 10n,
+      name: 'OP Mainnet',
+      rpcUrls: [rpcUrl],
+      selectedRpcUrl: rpcUrl
+    } as Network
+    const disabledNetwork = {
+      chainId: 8453n,
+      name: 'Base',
+      rpcUrls: [rpcUrl],
+      selectedRpcUrl: rpcUrl,
+      disabled: true
+    } as Network
+
+    async function getController(networks: Network[]) {
+      const sendUiMessage = jest.fn()
+      const providersController = new ProvidersController({
+        storage,
+        getNetworks: () => networks,
+        sendUiMessage
+      })
+      await providersController.initialLoadPromise
+
+      return { providersController, sendUiMessage }
+    }
+
+    test('init creates providers only for the enabled networks', async () => {
+      const { providersController } = await getController([enabledNetwork, disabledNetwork])
+
+      await providersController.init({ networks: [enabledNetwork, disabledNetwork] })
+
+      expect(providersController.providers['10']).toBeDefined()
+      expect(providersController.providers['8453']).toBeUndefined()
+    })
+
+    test('reading the providers does not create one for a disabled network', async () => {
+      const { providersController } = await getController([disabledNetwork])
+      const setProviderSpy = jest.spyOn(providersController, 'setProvider')
+
+      expect(providersController.providers['8453']).toBeUndefined()
+      // The proxy would create it in the background, so let that run
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+
+      expect(setProviderSpy).not.toHaveBeenCalled()
+      expect(providersController.providers['8453']).toBeUndefined()
+    })
+
+    test('reading the providers still creates one for an enabled network', async () => {
+      const { providersController } = await getController([enabledNetwork])
+      const setProviderSpy = jest.spyOn(providersController, 'setProvider')
+
+      // eslint-disable-next-line @typescript-eslint/no-unused-expressions
+      providersController.providers['10']
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0)
+      })
+
+      expect(setProviderSpy).toHaveBeenCalledWith(enabledNetwork)
+      expect(providersController.providers['10']).toBeDefined()
+    })
+
+    test('setProvider removes and destroys the provider of a network that got disabled', async () => {
+      const { providersController } = await getController([enabledNetwork])
+      await providersController.setProvider(enabledNetwork)
+      const provider = providersController.providers['10']!
+      const destroySpy = jest.spyOn(provider, 'destroy')
+
+      await providersController.setProvider({ ...enabledNetwork, disabled: true })
+
+      expect(destroySpy).toHaveBeenCalled()
+      expect(providersController.providers['10']).toBeUndefined()
+    })
+
+    test('setProvider does not create a provider for a disabled network, even when forced', async () => {
+      const { providersController } = await getController([disabledNetwork])
+
+      await providersController.setProvider(disabledNetwork, { forceUpdate: true })
+
+      expect(providersController.providers['8453']).toBeUndefined()
+    })
+
+    test('setProvider creates the provider again once the network is enabled', async () => {
+      const { providersController } = await getController([enabledNetwork])
+      await providersController.setProvider({ ...enabledNetwork, disabled: true })
+
+      await providersController.setProvider(enabledNetwork)
+
+      expect(providersController.providers['10']).toBeDefined()
+    })
+
+    test('a network disabled while its provider is being created ends up without one', async () => {
+      const { providersController } = await getController([enabledNetwork])
+
+      await Promise.all([
+        providersController.setProvider(enabledNetwork),
+        providersController.setProvider({ ...enabledNetwork, disabled: true })
+      ])
+
+      expect(providersController.providers['10']).toBeUndefined()
+    })
+
+    test('callProviderAndSendResToUi answers that a disabled network is turned off, without reporting an error', async () => {
+      const { providersController, sendUiMessage } = await getController([disabledNetwork])
+
+      await providersController.callProviderAndSendResToUi(
+        { chainId: disabledNetwork.chainId, method: 'getCode', args: [address] },
+        requestId
+      )
+
+      expect(sendUiMessage).toHaveBeenCalledWith({
+        requestId,
+        ok: false,
+        error: 'Base is turned off'
+      })
+      expect(providersController.emittedErrors).toEqual([])
+      expect(providersController.providers['8453']).toBeUndefined()
+    })
+
+    test('callContractAndSendResToUi answers that a disabled network is turned off, without reporting an error', async () => {
+      const { providersController, sendUiMessage } = await getController([disabledNetwork])
+
+      await providersController.callContractAndSendResToUi(
+        {
+          chainId: disabledNetwork.chainId,
+          address,
+          abi: 'function name() view returns(string)',
+          method: 'name',
+          args: []
+        },
+        requestId
+      )
+
+      expect(sendUiMessage).toHaveBeenCalledWith({
+        requestId,
+        ok: false,
+        error: 'Base is turned off'
+      })
+      expect(providersController.emittedErrors).toEqual([])
+    })
+
+    test('callContractAndSendResToUi reports an enabled network that has no provider yet', async () => {
+      const sendUiMessage = jest.fn()
+      // Not awaiting the initial load, as until then the providers aren't created on read
+      const providersController = new ProvidersController({
+        storage,
+        getNetworks: () => [enabledNetwork],
+        sendUiMessage
+      })
+
+      await providersController.callContractAndSendResToUi(
+        {
+          chainId: enabledNetwork.chainId,
+          address,
+          abi: 'function name() view returns(string)',
+          method: 'name',
+          args: []
+        },
+        requestId
+      )
+
+      expect(sendUiMessage).toHaveBeenCalledWith({
+        requestId,
+        ok: false,
+        error: 'Provider not found'
+      })
+      expect(providersController.emittedErrors).toMatchObject([
+        { message: 'Provider not found', level: 'silent' }
+      ])
+    })
+
+    test('looking up a token on a disabled network fails without creating its provider', async () => {
+      const { providersController } = await getController([disabledNetwork])
+      const portfolioSpy = jest.spyOn(Portfolio.prototype, 'get')
+
+      await expect(
+        providersController.resolveAssetInfo(address, disabledNetwork, () => {})
+      ).rejects.toThrow('No provider for Base')
+
+      expect(portfolioSpy).not.toHaveBeenCalled()
+      expect(providersController.providers['8453']).toBeUndefined()
+    })
+  })
 })

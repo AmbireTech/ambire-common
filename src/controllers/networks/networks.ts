@@ -469,6 +469,9 @@ export class NetworksController extends EventEmitter implements INetworksControl
    */
   async #updateNetworkFeatures(finalNetworks: { [key: string]: Network }) {
     const updatePromises = Object.values(finalNetworks).map(async (network) => {
+      // The RPC of a network the user turned off must not be called. Once it's enabled
+      // again, its info is refreshed on the next run (on load or after the Relayer sync)
+      if (network.disabled) return
       if (network.isSAEnabled) return
 
       if (
