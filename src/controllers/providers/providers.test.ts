@@ -274,7 +274,7 @@ describe('ProvidersController', () => {
     })
 
     test('setProvider creates the provider again once the network is enabled', async () => {
-      const networks = [{ ...enabledNetwork, disabled: true }]
+      const networks: Network[] = [{ ...enabledNetwork, disabled: true }]
       const { providersController } = await getController(networks)
       await providersController.setProvider(networks[0]!)
 
