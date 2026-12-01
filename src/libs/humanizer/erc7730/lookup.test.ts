@@ -127,21 +127,118 @@ describe('ERC-7730 lookup', () => {
       expect(controller.emittedErrors).toEqual([])
     })
 
-    test('merges includes that loop, each once', async () => {
+    test.each([
+      ['the descriptor itself', { [REGISTRY_PATH]: { includes: REGISTRY_PATH } }],
+      [
+        'each other',
+        {
+          [REGISTRY_PATH]: { includes: INCLUDED_PATH },
+          [INCLUDED_PATH]: { includes: REGISTRY_PATH }
+        }
+      ],
+      [
+        'further down',
+        {
+          [REGISTRY_PATH]: { includes: INCLUDED_PATH },
+          [INCLUDED_PATH]: { includes: EIP712_PATH },
+          [EIP712_PATH]: { includes: INCLUDED_PATH }
+        }
+      ]
+    ])(
+      'does not use a descriptor whose includes loop: %s',
+      async (_, descriptors: Record<string, { includes: string }>) => {
+        const controller = makeController(
+          makeRegistry({
+            descriptors: {
+              ...descriptors,
+              [REGISTRY_PATH]: { ...CONTRACT_DESCRIPTOR, ...descriptors[REGISTRY_PATH] }
+            }
+          })
+        )
+
+        await expect(controller.getDescriptorsForAccountOp(accountOp)).resolves.toEqual({})
+        await expect(controller.getDescriptorsForAccountOp(accountOp)).resolves.toEqual({})
+        expect(controller.emittedErrors.map(({ error }) => error.message)).toEqual([
+          'The includes of an ERC-7730 descriptor loop'
+        ])
+      }
+    )
+
+    test('merges an include listed more than once where it is listed last', async () => {
       const controller = makeController(
         makeRegistry({
           descriptors: {
-            [REGISTRY_PATH]: { ...CONTRACT_DESCRIPTOR, includes: INCLUDED_PATH },
-            [INCLUDED_PATH]: { includes: REGISTRY_PATH, metadata: { owner: 'Included owner' } }
+            [REGISTRY_PATH]: {
+              ...CONTRACT_DESCRIPTOR,
+              includes: [INCLUDED_PATH, EIP712_PATH, INCLUDED_PATH]
+            },
+            [INCLUDED_PATH]: { metadata: { owner: 'Listed last' } },
+            [EIP712_PATH]: { metadata: { owner: 'Listed between', contractName: 'Only here' } }
           }
         })
       )
 
       const descriptors = await controller.getDescriptorsForAccountOp(accountOp)
 
-      expect(descriptors[0]?.descriptor.metadata?.owner).toBe('Included owner')
-      expect(controller.emittedErrors).toEqual([])
+      expect(descriptors[0]?.descriptor.metadata).toEqual({
+        owner: 'Listed last',
+        contractName: 'Only here'
+      })
     })
+
+    // 2 to the 40th paths lead to the last descriptor, so this only ends if each is merged once
+    const LEVELS = 40
+    const levelPath = (level: number, side: string) => `registry/test/level-${level}${side}.json`
+    const sharedIncludes = {
+      'each level lists the next twice': (level: number) => [
+        levelPath(level + 1, 'a'),
+        levelPath(level + 1, 'a')
+      ],
+      'two descriptors of each level include both of the next': (level: number) => [
+        levelPath(level + 1, 'a'),
+        levelPath(level + 1, 'b')
+      ]
+    }
+
+    test.each(Object.entries(sharedIncludes))(
+      'merges includes that many paths lead to: %s',
+      async (_, getIncludesOfLevel) => {
+        const format = 'Order(uint256 amount)'
+        const descriptors: Erc7730Registry['descriptors'] = {
+          [REGISTRY_PATH]: { ...CONTRACT_DESCRIPTOR, includes: getIncludesOfLevel(0) }
+        }
+        for (let level = 1; level <= LEVELS; level += 1) {
+          ;['a', 'b'].forEach((side) => {
+            descriptors[levelPath(level, side)] =
+              level < LEVELS
+                ? { includes: getIncludesOfLevel(level) }
+                : { display: { formats: { [format]: { intent: 'Place order', fields: [] } } } }
+          })
+        }
+        const controller = makeController(
+          makeRegistry({
+            eip712Index: { [`eip155:1:${VERIFYING_CONTRACT}`]: [REGISTRY_PATH] },
+            descriptors
+          })
+        )
+
+        const found = await controller.getDescriptorsForAccountOp(accountOp)
+        const forMessage = await controller.getDescriptorForMessage({
+          content: {
+            kind: 'typedMessage',
+            types: { Order: [{ name: 'amount', type: 'uint256' }] },
+            domain: { chainId: 1, verifyingContract: VERIFYING_CONTRACT },
+            message: { amount: '1' },
+            primaryType: 'Order'
+          },
+          chainId: 1n
+        } as unknown as Message)
+
+        expect(found[0]?.descriptor.display?.formats?.[format]?.intent).toBe('Place order')
+        expect(forMessage?.path).toBe(REGISTRY_PATH)
+        expect(controller.emittedErrors).toEqual([])
+      }
+    )
   })
 
   test('describes a typed message with a format of an included descriptor', async () => {
@@ -383,43 +480,47 @@ describe('ERC-7730 lookup', () => {
     expect(controller.emittedErrors).toEqual([])
   })
 
-  test('finds the format of a typed message in an include that loops, after another lookup', async () => {
+  test.each([
+    ['first', ['looping', 'sound']],
+    ['second', ['sound', 'looping']]
+  ])('does not use a typed message descriptor whose includes loop, read %s', async (_, order) => {
     const OTHER_CONTRACT = '0x4444444444444444444444444444444444444444'
     const LOOP_A = 'registry/test/eip712-LoopA.json'
     const LOOP_B = 'registry/test/eip712-LoopB.json'
+    const format = { 'Order(uint256 amount)': { intent: 'Place order', fields: [] } }
+    const contracts = { looping: VERIFYING_CONTRACT, sound: OTHER_CONTRACT }
     const controller = makeController(
       makeRegistry({
         eip712Index: {
           [`eip155:1:${VERIFYING_CONTRACT}`]: [LOOP_A],
-          [`eip155:1:${OTHER_CONTRACT}`]: [LOOP_B]
+          [`eip155:1:${OTHER_CONTRACT}`]: [EIP712_PATH]
         },
         descriptors: {
-          // A includes B, and B includes A: only A has the format
-          [LOOP_A]: {
-            includes: LOOP_B,
-            display: { formats: { 'Order(uint256 amount)': { intent: 'Place order', fields: [] } } }
-          },
-          [LOOP_B]: { includes: LOOP_A }
+          // A includes B, B includes A, and both include one that does not loop
+          [LOOP_A]: { includes: [INCLUDED_PATH, LOOP_B] },
+          [LOOP_B]: { includes: [LOOP_A, INCLUDED_PATH] },
+          [EIP712_PATH]: { includes: INCLUDED_PATH },
+          [INCLUDED_PATH]: { display: { formats: format } }
         }
       })
     )
-    const makeMessage = (verifyingContract: string) =>
-      ({
+
+    const found: Record<string, string | undefined> = {}
+    for (const name of order as (keyof typeof contracts)[]) {
+      const descriptor = await controller.getDescriptorForMessage({
         content: {
           kind: 'typedMessage',
           types: { Order: [{ name: 'amount', type: 'uint256' }] },
-          domain: { chainId: 1, verifyingContract },
+          domain: { chainId: 1, verifyingContract: contracts[name] },
           message: { amount: '1' },
           primaryType: 'Order'
         },
         chainId: 1n
-      }) as unknown as Message
+      } as unknown as Message)
+      found[name] = descriptor?.path
+    }
 
-    // Reads the formats of B while A is on the chain of includes, which leaves out those of A
-    await controller.getDescriptorForMessage(makeMessage(VERIFYING_CONTRACT))
-    const descriptor = await controller.getDescriptorForMessage(makeMessage(OTHER_CONTRACT))
-
-    expect(descriptor?.path).toBe(LOOP_B)
+    expect(found).toEqual({ looping: undefined, sound: EIP712_PATH })
   })
 
   test('returns no descriptor for a typed message the registry does not have', async () => {

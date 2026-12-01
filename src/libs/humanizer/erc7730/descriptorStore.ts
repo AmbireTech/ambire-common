@@ -1,5 +1,5 @@
 import { SUPPORTED_ERC7730_SCHEMA_FILES } from './consts'
-import { getIncludes, getSchemaFileName, validateDescriptor } from './descriptor'
+import { getIncludes, getSchemaFileName, mergeDescriptors, validateDescriptor } from './descriptor'
 import { Erc7730Descriptor, Erc7730ErrorHandler, Erc7730Registry } from './types'
 import { getOwn } from './utils'
 
@@ -12,8 +12,8 @@ export const logErc7730Error: Erc7730ErrorHandler = ({ message, error }) =>
 type RegistryCache = {
   /** By path: the descriptor once it passed validation, or null if it can't be used */
   descriptors: Map<string, Erc7730Descriptor | null>
-  /** The typed message formats of each descriptor read so far, with those of its includes */
-  eip712Formats: Map<string, string[]>
+  /** By path: the descriptor with its includes merged in, or null if it can't be used */
+  mergedDescriptors: Map<string, Erc7730Descriptor | null>
 }
 
 const cacheByRegistry = new WeakMap<Erc7730Registry, RegistryCache>()
@@ -21,7 +21,7 @@ const cacheByRegistry = new WeakMap<Erc7730Registry, RegistryCache>()
 const getCache = (registry: Erc7730Registry): RegistryCache => {
   let cache = cacheByRegistry.get(registry)
   if (!cache) {
-    cache = { descriptors: new Map(), eip712Formats: new Map() }
+    cache = { descriptors: new Map(), mergedDescriptors: new Map() }
     cacheByRegistry.set(registry, cache)
   }
 
@@ -82,33 +82,52 @@ export const getDescriptor = (
 }
 
 /**
- * The typed message formats of a descriptor, with those of everything it includes: the index
- * lists only the descriptors of a contract, and the format of a message is found among these.
- * An include already on the chain being read is skipped, so includes that loop still end
+ * A descriptor with everything its `includes` point at (by path, as the registry script writes
+ * them) merged in, at any depth. Null if it or any of them can't be used, or if its includes loop.
+ * Each result is saved, so a descriptor is merged only once, however many others include it
  */
-export const getEip712Formats = (
+export const getMergedDescriptor = (
   registry: Erc7730Registry,
   path: string,
-  onError?: Erc7730ErrorHandler,
-  chain: ReadonlySet<string> = new Set()
-): string[] => {
-  const cache = getCache(registry)
-  const cached = cache.eip712Formats.get(path)
-  if (cached) return cached
+  onError: Erc7730ErrorHandler = logErc7730Error,
+  /** The descriptors being merged, down to the one that includes this one */
+  chain: Set<string> = new Set()
+): Erc7730Descriptor | null => {
+  const { mergedDescriptors } = getCache(registry)
+  const mergedBefore = mergedDescriptors.get(path)
+  if (mergedBefore !== undefined) return mergedBefore
 
-  const descriptor = getDescriptor(registry, path, onError)
-  if (!descriptor) return []
+  // The includes loop. Nothing is saved here, as this descriptor is still being merged: it and
+  // everything between are saved as unusable on the way back up the chain
+  if (chain.has(path)) {
+    onError({
+      message:
+        'Some transaction details could not be loaded. The transaction will still be readable, just with less detail.',
+      error: new Error('The includes of an ERC-7730 descriptor loop')
+    })
 
-  const nextChain = new Set(chain).add(path)
-  const formats = [
-    ...getIncludes(descriptor)
-      .filter((includePath) => !nextChain.has(includePath))
-      .flatMap((includePath) => getEip712Formats(registry, includePath, onError, nextChain)),
-    ...Object.keys(descriptor.display?.formats ?? {})
-  ]
-  // Cached only when read from the start of a chain: an include read further down leaves out
-  // the descriptors already on the chain, which another lookup of it must not
-  if (!chain.size) cache.eip712Formats.set(path, formats)
+    return null
+  }
 
-  return formats
+  let merged = getDescriptor(registry, path, onError)
+  // An include listed more than once is merged only at its last place, which sets the same values
+  const includes = merged ? [...new Set(getIncludes(merged).reverse())].reverse() : []
+
+  if (merged && includes.length) {
+    chain.add(path)
+    const included = includes.map((includePath) =>
+      getMergedDescriptor(registry, includePath, onError, chain)
+    )
+    chain.delete(path)
+
+    const mergedIncludes = included.reduce<Erc7730Descriptor | null>(
+      (result, one) => result && one && mergeDescriptors(result, one),
+      {}
+    )
+    merged = mergedIncludes && mergeDescriptors(mergedIncludes, merged)
+  }
+
+  mergedDescriptors.set(path, merged)
+
+  return merged
 }

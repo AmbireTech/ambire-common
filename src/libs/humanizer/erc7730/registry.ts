@@ -19,8 +19,8 @@ import { CALLDATA_SELECTOR_HEX_LENGTH } from '../../decodeCall'
 import { decodeMultiSend, SuccessfullyDecoded } from '../../safe/helpers'
 import { getSafeSingletonKey } from '../../safe/singletonLookup'
 import { getAbiBytesCalldataWithPadding, multiSendInterface } from './calldata'
-import { getEip712FormatPrimaryType, getIncludes, mergeDescriptors } from './descriptor'
-import { getDescriptor, getEip712Formats, logErc7730Error } from './descriptorStore'
+import { getEip712FormatPrimaryType, mergeDescriptors } from './descriptor'
+import { getDescriptor, getMergedDescriptor, logErc7730Error } from './descriptorStore'
 import { getEip712EncodeTypeHash, getEip712EncodeTypeHashFromString } from './eip712'
 import { humanizeCallWithErc7730 } from './humanize'
 import { MULTICALL_DESCRIPTOR, MULTICALL_SELECTOR } from './multicall'
@@ -501,43 +501,12 @@ const getKnownSafeSingleton = (
   return singleton ?? null
 }
 
-/**
- * Merges a descriptor with everything its `includes` point at (by path, as the registry script
- * writes them), at any depth. Returns null if any of them can't be used.
- * An include already on the chain being merged is skipped, so includes that loop still end
- */
-const mergeIncludes = (
-  path: string,
-  context: Erc7730ResolveContext,
-  chain: ReadonlySet<string> = new Set()
-): Erc7730Descriptor | null => {
-  const descriptor = getDescriptor(getRegistry(context), path, context.onError)
-  if (!descriptor) return null
-
-  const includes = getIncludes(descriptor)
-
-  if (!includes.length) return descriptor
-
-  const nextChain = new Set(chain).add(path)
-  const included = includes
-    .filter((includePath) => !nextChain.has(includePath))
-    .map((includePath) => mergeIncludes(includePath, context, nextChain))
-  if (included.some((one) => !one)) return null
-
-  const mergedIncludes = included.reduce<Erc7730Descriptor>(
-    (merged, one) => mergeDescriptors(merged, one!),
-    {}
-  )
-
-  return mergeDescriptors(mergedIncludes, descriptor)
-}
-
 /** The descriptor at a path of the registry, with its includes merged in */
 const resolvePath = (
   path: string,
   context: Erc7730ResolveContext
 ): Erc7730ResolvedDescriptor | null => {
-  const descriptor = mergeIncludes(path, context)
+  const descriptor = getMergedDescriptor(getRegistry(context), path, context.onError)
 
   return descriptor ? { descriptor, path } : null
 }
@@ -815,7 +784,14 @@ export const resolveErc7730MessageDescriptor = (
   const resolveFor = (contract: string): Erc7730ResolvedDescriptor | null => {
     const registry = getRegistry(context)
     const candidates = (getOwn(registry.eip712Index, getRegistryKey(chainId, contract)) ?? []).map(
-      (path) => ({ path, formats: getEip712Formats(registry, path, context.onError) })
+      // The index lists only the descriptors of a contract, and the format of a message can be
+      // in one they include
+      (path) => ({
+        path,
+        formats: Object.keys(
+          getMergedDescriptor(registry, path, context.onError)?.display?.formats ?? {}
+        )
+      })
     )
     const path = selectEip712DescriptorPath(candidates, primaryType, encodeTypeHash)
 
