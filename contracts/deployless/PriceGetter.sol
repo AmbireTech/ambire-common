@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: agpl-3.0
 pragma solidity ^0.8.19;
 
+import './PoolFinder.sol';
+
 /// 1inch's spot price aggregator: a liquidity-weighted average of the token's DEX pools
 interface ISpotPriceOracle {
   /// One pool (or route through a connector token) and its liquidity weight
@@ -45,32 +47,6 @@ interface IPriceFeed {
 
 interface IERC20Like {
   function decimals() external view returns (uint8);
-
-  function balanceOf(address account) external view returns (uint256);
-}
-
-interface IUniswapV2Factory {
-  function getPair(address tokenA, address tokenB) external view returns (address);
-}
-
-interface IUniswapV3Factory {
-  function getPool(address tokenA, address tokenB, uint24 fee) external view returns (address);
-}
-
-/// Velodrome v2, Aerodrome and their forks
-interface ISolidlyFactory {
-  function getPool(address tokenA, address tokenB, bool stable) external view returns (address);
-}
-
-/// Velodrome's and Aerodrome's concentrated liquidity (Slipstream)
-interface ISlipstreamFactory {
-  function getPool(address tokenA, address tokenB, int24 tickSpacing) external view returns (address);
-}
-
-/// Curve's stableswap-ng, twocrypto-ng and tricrypto-ng factories
-interface ICurveFactory {
-  /// The `i`th pool of the two coins, or no address once there are no more. Some revert instead.
-  function find_pool_for_coins(address from, address to, uint256 i) external view returns (address);
 }
 
 /**
@@ -79,7 +55,7 @@ interface ICurveFactory {
  * how much of the wrapped native token and of the main stablecoins its pools on the network's
  * main DEXes hold. Meant to be called off-chain, without being deployed.
  */
-contract PriceGetter {
+contract PriceGetter is PoolFinder {
   // The aggregator walks every pool it knows of for a token, which can take over 10M gas (about
   // 12M for USDC on Ethereum, and 18.8M for USDT0 on Polygon, the most of the main stablecoins on
   // the networks we price), and the pool search after it about 0.4M more: 29M for the walk, which
@@ -90,44 +66,11 @@ contract PriceGetter {
   uint256 private constant MIN_TOKEN_GAS = 1_000_000;
   // Left for finishing the loop and returning the results once the tokens stop being checked
   uint256 private constant GAS_RESERVE = 500_000;
-  // The most Curve pools of two coins looked up in one factory, as each lookup costs gas. A
-  // factory lists them in the order they were created, empty ones included, so a deep pool can
-  // come after several empty ones (e.g. PYUSD and USDC on Ethereum: third, after two empty ones).
-  uint256 private constant MAX_CURVE_POOLS_PER_PAIR = 10;
 
   struct NativePrice {
     int256 answer;
     uint8 decimals;
     uint256 updatedAt;
-  }
-
-  /// How the factory looks up the pool of two tokens
-  enum FactoryKind {
-    /// `getPair(tokenA, tokenB)`
-    UniswapV2,
-    /// `getPool(tokenA, tokenB, fee)`, for each fee in `params`
-    UniswapV3,
-    /// `getPool(tokenA, tokenB, stable)`, for both a stable and a volatile pool
-    Solidly,
-    /// `getPool(tokenA, tokenB, tickSpacing)`, for each tick spacing in `params`
-    Slipstream,
-    /// `find_pool_for_coins(tokenA, tokenB, i)`, for up to MAX_CURVE_POOLS_PER_PAIR pools
-    Curve
-  }
-
-  struct PoolFactory {
-    address factory;
-    FactoryKind kind;
-    /// The fees (UniswapV3) or tick spacings (Slipstream) to look up pools for
-    uint256[] params;
-  }
-
-  /// Where to look for a token's pools, to tell how much liquidity it really has
-  struct PoolSearch {
-    address wrappedNative;
-    /// USD stablecoins, each counted as worth $1
-    address[] stablecoins;
-    PoolFactory[] factories;
   }
 
   struct TokenRate {
@@ -189,114 +132,17 @@ contract PriceGetter {
     // liquidity pool (e.g. Uniswap v3) a narrow position worth a few dollars weighs as much as a
     // deep pool, and a route through another token is weighed by both of its pools. So the
     // liquidity is read from what the token's pools actually hold of the tokens it's paired with.
-    rate.nativeReserve = getDeepestReserve(search.factories, token, search.wrappedNative);
+    rate.nativeReserve = findDeepestPool(search.factories, token, search.wrappedNative, true)
+      .reserve;
     for (uint256 i = 0; i < search.stablecoins.length; i++) {
       address stablecoin = search.stablecoins[i];
       if (stablecoin == token) continue;
 
       uint256 stableReserve = toEighteenDecimals(
-        getDeepestReserve(search.factories, token, stablecoin),
+        findDeepestPool(search.factories, token, stablecoin, true).reserve,
         IERC20Like(stablecoin).decimals()
       );
       if (stableReserve > rate.stableReserve) rate.stableReserve = stableReserve;
-    }
-  }
-
-  /// How much of `pairedToken` the deepest pool of `token` against it holds, across the factories
-  function getDeepestReserve(
-    PoolFactory[] calldata factories,
-    address token,
-    address pairedToken
-  ) internal view returns (uint256 deepest) {
-    for (uint256 i = 0; i < factories.length; i++) {
-      uint256 reserve = getFactoryDeepestReserve(factories[i], token, pairedToken);
-      if (reserve > deepest) deepest = reserve;
-    }
-  }
-
-  function getFactoryDeepestReserve(
-    PoolFactory calldata poolFactory,
-    address token,
-    address pairedToken
-  ) internal view returns (uint256 deepest) {
-    if (poolFactory.kind == FactoryKind.UniswapV2) {
-      try IUniswapV2Factory(poolFactory.factory).getPair(token, pairedToken) returns (address pool) {
-        return getReserve(pool, pairedToken);
-      } catch {
-        return 0;
-      }
-    }
-
-    if (poolFactory.kind == FactoryKind.Solidly) {
-      for (uint256 i = 0; i < 2; i++) {
-        try ISolidlyFactory(poolFactory.factory).getPool(token, pairedToken, i == 1) returns (
-          address pool
-        ) {
-          uint256 reserve = getReserve(pool, pairedToken);
-          if (reserve > deepest) deepest = reserve;
-        } catch {}
-      }
-      return deepest;
-    }
-
-    if (poolFactory.kind == FactoryKind.Curve) {
-      for (uint256 i = 0; i < MAX_CURVE_POOLS_PER_PAIR; i++) {
-        try ICurveFactory(poolFactory.factory).find_pool_for_coins(token, pairedToken, i) returns (
-          address pool
-        ) {
-          if (pool == address(0)) break;
-
-          uint256 reserve = getReserve(pool, pairedToken);
-          if (reserve > deepest) deepest = reserve;
-        } catch {
-          break;
-        }
-      }
-      return deepest;
-    }
-
-    for (uint256 i = 0; i < poolFactory.params.length; i++) {
-      address pool = getConcentratedPool(poolFactory, token, pairedToken, poolFactory.params[i]);
-      uint256 reserve = getReserve(pool, pairedToken);
-      if (reserve > deepest) deepest = reserve;
-    }
-  }
-
-  /// The UniswapV3 or Slipstream pool for the fee or tick spacing, or no address
-  function getConcentratedPool(
-    PoolFactory calldata poolFactory,
-    address token,
-    address pairedToken,
-    uint256 param
-  ) internal view returns (address) {
-    if (poolFactory.kind == FactoryKind.UniswapV3) {
-      try IUniswapV3Factory(poolFactory.factory).getPool(token, pairedToken, uint24(param)) returns (
-        address pool
-      ) {
-        return pool;
-      } catch {
-        return address(0);
-      }
-    }
-
-    try
-      ISlipstreamFactory(poolFactory.factory).getPool(token, pairedToken, int24(int256(param)))
-    returns (address pool) {
-      return pool;
-    } catch {
-      return address(0);
-    }
-  }
-
-  /// How much of `pairedToken` the pool holds: what it really has, not what its liquidity
-  /// suggests
-  function getReserve(address pool, address pairedToken) internal view returns (uint256) {
-    if (pool == address(0)) return 0;
-
-    try IERC20Like(pairedToken).balanceOf(pool) returns (uint256 balance) {
-      return balance;
-    } catch {
-      return 0;
     }
   }
 
