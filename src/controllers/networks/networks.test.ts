@@ -1,3 +1,5 @@
+import { toBeHex } from 'ethers'
+
 import { beforeEach, describe, expect, jest, test } from '@jest/globals'
 
 import { relayerUrl } from '../../../test/config'
@@ -268,7 +270,7 @@ describe('Networks Controller - background relayer refresh', () => {
   // Spy on the relayer merge so the background refresh is deterministic and never
   // hits the network. Its return value drives whether a network "changed".
   let mergeRelayerNetworks: jest.SpiedFunction<NetworksController['mergeRelayerNetworks']>
-  // Stands in for MainController's real callback (setProvider + reloadSelectedAccount).
+  // Stands in for MainController's real callback (syncProvider + reloadSelectedAccount).
   let onAddOrUpdateNetworks: jest.Mock<(networks: Network[]) => Promise<void>>
 
   const buildController = (
@@ -444,7 +446,7 @@ describe('Networks Controller - add or update network info', () => {
     }
 
     const useTempProvider = async (
-      { rpcUrl }: { rpcUrl: string; chainId: bigint },
+      { rpcUrl, chainId }: { rpcUrl: string; chainId: bigint },
       callback: (provider: RPCProvider) => Promise<void>
     ) => {
       const provider = {
@@ -462,9 +464,10 @@ describe('Networks Controller - add or update network info', () => {
           await gateFor(rpcUrl).promise
           return { baseFeePerGas: 1n }
         },
-        send: async () => {
+        send: async (method: string) => {
           await gateFor(rpcUrl).promise
-          return '0x'
+          // The RPC serves the chain it's checked for
+          return method === 'eth_chainId' ? toBeHex(chainId) : '0x'
         },
         call: async () => '0x',
         destroy: () => {}
@@ -631,6 +634,29 @@ describe('Networks Controller - add or update network info', () => {
     expect(controller.allNetworks.find((n) => n.chainId === 1n)?.nativeAssetId).toBe(
       NATIVE_ASSET_ID_B
     )
+  })
+
+  test('an RPC change does not take the network info fetched through another RPC of the same network', async () => {
+    const { controller, harness, useTempProvider } = await buildForNetworkInfo()
+    const infoRun = controller.setNetworkToAddOrUpdate({ chainId: 1n, rpcUrl: RPC_URL_A })
+    harness.release(RPC_URL_A)
+    await infoRun
+    const nativeAssetIdBefore = controller.allNetworks.find((n) => n.chainId === 1n)?.nativeAssetId
+    const tempProviderCallsBefore = useTempProvider.mock.calls.length
+
+    // RPC_URL_B is never released, so the fresh info for it stays pending
+    await controller.updateNetwork({ selectedRpcUrl: RPC_URL_B }, 1n)
+
+    // The selected RPC is checked on its own, instead of taking what RPC_URL_A returned
+    expect(useTempProvider).toHaveBeenCalledTimes(tempProviderCallsBefore + 1)
+    expect(useTempProvider.mock.calls[tempProviderCallsBefore]![0]).toMatchObject({
+      chainId: 1n,
+      rpcUrl: RPC_URL_B
+    })
+    // Taking it would have set the B ids the fetch stub returns for any chain other than A
+    const nativeAssetIdAfter = controller.allNetworks.find((n) => n.chainId === 1n)?.nativeAssetId
+    expect(nativeAssetIdAfter).not.toBe(NATIVE_ASSET_ID_B)
+    expect(nativeAssetIdAfter).toBe(nativeAssetIdBefore)
   })
 
   describe('addNetwork before the network info resolved', () => {
@@ -1007,11 +1033,11 @@ describe('Networks Controller - token prices opt-out', () => {
     const { controller } = buildNetworksController({
       fetch,
       featureFlags,
-      useTempProvider: async (_, callback) => {
+      useTempProvider: async ({ chainId }, callback) => {
         await callback({
           getCode: async () => '0x1234',
           getBlock: async () => ({ baseFeePerGas: 1n }),
-          send: async () => '0x',
+          send: async (method: string) => (method === 'eth_chainId' ? toBeHex(chainId) : '0x'),
           call: async () => '0x'
         } as unknown as RPCProvider)
       }
