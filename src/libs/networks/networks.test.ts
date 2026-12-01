@@ -1,3 +1,5 @@
+import { toBeHex } from 'ethers'
+
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals'
 
 import { AMBIRE_ACCOUNT_FACTORY, SINGLETON } from '../../consts/deploy'
@@ -469,8 +471,14 @@ describe('getNetworkInfo emissions', () => {
    */
   const createProviderStub = ({
     gateSmartAccountProbes = false,
-    failSingletonCode = false
-  }: { gateSmartAccountProbes?: boolean; failSingletonCode?: boolean } = {}) => {
+    failSingletonCode = false,
+    rpcChainId = TEST_CHAIN_ID
+  }: {
+    gateSmartAccountProbes?: boolean
+    failSingletonCode?: boolean
+    /** The chain the RPC serves, which differs from the checked one for an RPC of another chain */
+    rpcChainId?: bigint
+  } = {}) => {
     const smartAccountGate = createGate()
     const calls: string[] = []
 
@@ -489,9 +497,9 @@ describe('getNetworkInfo emissions', () => {
         calls.push('getBlock')
         return { baseFeePerGas: 1n }
       },
-      send: async () => {
+      send: async (method: string) => {
         calls.push('send')
-        return '0x'
+        return method === 'eth_chainId' ? toBeHex(rpcChainId) : '0x'
       },
       call: async () => {
         calls.push('call')
@@ -569,6 +577,52 @@ describe('getNetworkInfo emissions', () => {
       ...emissions.slice(0, -1).map(() => true),
       false
     ])
+  })
+
+  describe('the chain the RPC serves', () => {
+    const getFinalInfo = async (provider: RPCProvider) => {
+      const emissions: NetworkInfoLoading<NetworkInfo>[] = []
+      await getNetworkInfo(
+        okFetch,
+        TEST_CHAIN_ID,
+        provider,
+        (info) => emissions.push(info),
+        undefined
+      )
+
+      return emissions[emissions.length - 1]!
+    }
+
+    test('asks the RPC which chain it serves, as the provider never does it itself', async () => {
+      const { provider } = createProviderStub()
+      const sendSpy = jest.spyOn(provider, 'send')
+
+      const finalInfo = await getFinalInfo(provider)
+
+      expect(sendSpy).toHaveBeenCalledWith('eth_chainId', [])
+      expect(finalInfo.flagged).toBe(false)
+    })
+
+    test('flags an RPC of another chain', async () => {
+      // e.g. an Optimism RPC suggested by an app for Base
+      const { provider } = createProviderStub({ rpcChainId: TEST_CHAIN_ID + 1n })
+
+      const finalInfo = await getFinalInfo(provider)
+
+      expect(finalInfo.flagged).toBe(true)
+      expect(isNetworkInfoPending(finalInfo)).toBe(false)
+    })
+
+    test('flags an RPC that does not answer which chain it serves', async () => {
+      const { provider } = createProviderStub()
+      const originalSend = provider.send.bind(provider)
+      jest.spyOn(provider, 'send').mockImplementation(async (method, params) => {
+        if (method === 'eth_chainId') throw new Error('the RPC did not respond')
+        return originalSend(method, params)
+      })
+
+      expect((await getFinalInfo(provider)).flagged).toBe(true)
+    })
   })
 
   test('keeps flagged pending until the last emission, after the features already read as resolved', async () => {
