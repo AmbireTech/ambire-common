@@ -160,7 +160,7 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
   async init({ networks }: { networks: Network[] }) {
     await this.initialLoadPromise
 
-    await Promise.all(networks.filter((n) => !n.disabled).map((n) => this.setProvider(n)))
+    await Promise.all(networks.filter((n) => !n.disabled).map((n) => this.syncProvider(n)))
     this.emitUpdate()
   }
 
@@ -168,7 +168,7 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
     const network = this.#getNetworks().find((n) => n.chainId === chainId)
 
     if (network) {
-      await this.setProvider(network)
+      await this.syncProvider(network)
     } else if (rpcUrl) {
       this.#providers[chainId.toString()] = getRpcProvider([rpcUrl], chainId, rpcUrl)
     }
@@ -180,7 +180,7 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
    * Creates the provider of the network, or replaces it if its RPC url changed. A disabled
    * network gets its provider removed instead, as its RPC must not be called.
    */
-  async setProvider(network: Network, opts?: { forceUpdate: boolean }) {
+  async syncProvider(network: Network, opts?: { forceUpdate: boolean }) {
     const { forceUpdate = false } = opts || {}
     const stringChainId = network.chainId.toString()
 
@@ -287,7 +287,7 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
       this.isBatchingEnabled = !this.isBatchingEnabled
       await this.#storage.set('isBatchingEnabled', this.isBatchingEnabled)
 
-      await Promise.all(this.#getNetworks().map((n) => this.setProvider(n, { forceUpdate: true })))
+      await Promise.all(this.#getNetworks().map((n) => this.syncProvider(n, { forceUpdate: true })))
       this.emitUpdate()
     })
   }
@@ -607,7 +607,7 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
     // in the background, so it's created here and waited for. An existing provider is never
     // replaced, even if the passed network carries another RPC url.
     const chainKey = network.chainId.toString()
-    if (!this.#providers[chainKey]) await this.setProvider(network)
+    if (!this.#providers[chainKey]) await this.syncProvider(network)
     const provider = this.#providers[chainKey]
     if (!provider) throw new Error(`No provider for ${network.name} (${network.chainId})`)
 

@@ -1,3 +1,5 @@
+import { toBeHex } from 'ethers'
+
 import { beforeEach, describe, expect, jest, test } from '@jest/globals'
 
 import { relayerUrl } from '../../../test/config'
@@ -267,7 +269,7 @@ describe('Networks Controller - background relayer refresh', () => {
   // Spy on the relayer merge so the background refresh is deterministic and never
   // hits the network. Its return value drives whether a network "changed".
   let mergeRelayerNetworks: jest.SpiedFunction<NetworksController['mergeRelayerNetworks']>
-  // Stands in for MainController's real callback (setProvider + reloadSelectedAccount).
+  // Stands in for MainController's real callback (syncProvider + reloadSelectedAccount).
   let onAddOrUpdateNetworks: jest.Mock<(networks: Network[]) => Promise<void>>
 
   const buildController = (
@@ -443,7 +445,7 @@ describe('Networks Controller - add or update network info', () => {
     }
 
     const useTempProvider = async (
-      { rpcUrl }: { rpcUrl: string; chainId: bigint },
+      { rpcUrl, chainId }: { rpcUrl: string; chainId: bigint },
       callback: (provider: RPCProvider) => Promise<void>
     ) => {
       const provider = {
@@ -461,9 +463,10 @@ describe('Networks Controller - add or update network info', () => {
           await gateFor(rpcUrl).promise
           return { baseFeePerGas: 1n }
         },
-        send: async () => {
+        send: async (method: string) => {
           await gateFor(rpcUrl).promise
-          return '0x'
+          // The RPC serves the chain it's checked for
+          return method === 'eth_chainId' ? toBeHex(chainId) : '0x'
         },
         call: async () => '0x',
         destroy: () => {}
@@ -924,11 +927,11 @@ describe('Networks Controller - token prices opt-out', () => {
     const { controller } = buildNetworksController({
       fetch,
       featureFlags,
-      useTempProvider: async (_, callback) => {
+      useTempProvider: async ({ chainId }, callback) => {
         await callback({
           getCode: async () => '0x1234',
           getBlock: async () => ({ baseFeePerGas: 1n }),
-          send: async () => '0x',
+          send: async (method: string) => (method === 'eth_chainId' ? toBeHex(chainId) : '0x'),
           call: async () => '0x'
         } as unknown as RPCProvider)
       }

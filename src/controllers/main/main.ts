@@ -346,7 +346,7 @@ export class MainController extends EventEmitter implements IMainController {
         networks.forEach((n) => n.disabled && this.removeNetworkData(n.chainId))
         // Creates or updates the providers of the enabled networks and removes those of the
         // disabled ones, so that nothing calls the RPC of a network the user turned off
-        await Promise.all(networks.map((n) => this.providers.setProvider(n)))
+        await Promise.all(networks.map((n) => this.providers.syncProvider(n)))
         this.verification?.updateNetworks(networks)
         await this.reloadSelectedAccount({ chainIds: networks.map((n) => n.chainId) })
       },
@@ -366,7 +366,7 @@ export class MainController extends EventEmitter implements IMainController {
         const chainKey = chainId.toString()
         if (!this.providers.providers[chainKey]) {
           const network = this.networks.allNetworks.find((n) => n.chainId === chainId)
-          if (network) await this.providers.setProvider(network)
+          if (network) await this.providers.syncProvider(network)
         }
 
         return this.providers.providers[chainKey]

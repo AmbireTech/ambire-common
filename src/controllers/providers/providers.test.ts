@@ -150,8 +150,8 @@ describe('ProvidersController', () => {
       mockPortfolioLookup()
       const otherNetwork = { chainId: 1n, name: 'Ethereum' } as Network
       const { providersController, sendUiMessage } = await getProvidersController(jest.fn() as any)
-      const setProviderSpy = jest
-        .spyOn(providersController, 'setProvider')
+      const syncProviderSpy = jest
+        .spyOn(providersController, 'syncProvider')
         .mockImplementation(async (networkToSet) => {
           providersController.providers[networkToSet.chainId.toString()] = {} as RPCProvider
         })
@@ -164,14 +164,14 @@ describe('ProvidersController', () => {
         setTimeout(resolve, 600)
       })
 
-      expect(setProviderSpy).toHaveBeenCalledWith(otherNetwork)
+      expect(syncProviderSpy).toHaveBeenCalledWith(otherNetwork)
       expect(sendUiMessage).toHaveBeenCalledWith(expect.objectContaining({ requestId, ok: true }))
     })
 
     test('keeps the existing provider of the network', async () => {
       mockPortfolioLookup()
       const { providersController } = await getProvidersController(jest.fn() as any)
-      const setProviderSpy = jest.spyOn(providersController, 'setProvider')
+      const syncProviderSpy = jest.spyOn(providersController, 'syncProvider')
 
       await providersController.resolveAssetInfoAndSendResToUi(
         { address: WETH, network },
@@ -181,7 +181,7 @@ describe('ProvidersController', () => {
         setTimeout(resolve, 600)
       })
 
-      expect(setProviderSpy).not.toHaveBeenCalled()
+      expect(syncProviderSpy).not.toHaveBeenCalled()
     })
   })
 
@@ -224,7 +224,7 @@ describe('ProvidersController', () => {
 
     test('reading the providers does not create one for a disabled network', async () => {
       const { providersController } = await getController([disabledNetwork])
-      const setProviderSpy = jest.spyOn(providersController, 'setProvider')
+      const syncProviderSpy = jest.spyOn(providersController, 'syncProvider')
 
       expect(providersController.providers['8453']).toBeUndefined()
       // The proxy would create it in the background, so let that run
@@ -232,13 +232,13 @@ describe('ProvidersController', () => {
         setTimeout(resolve, 0)
       })
 
-      expect(setProviderSpy).not.toHaveBeenCalled()
+      expect(syncProviderSpy).not.toHaveBeenCalled()
       expect(providersController.providers['8453']).toBeUndefined()
     })
 
     test('reading the providers still creates one for an enabled network', async () => {
       const { providersController } = await getController([enabledNetwork])
-      const setProviderSpy = jest.spyOn(providersController, 'setProvider')
+      const syncProviderSpy = jest.spyOn(providersController, 'syncProvider')
 
       // eslint-disable-next-line @typescript-eslint/no-unused-expressions
       providersController.providers['10']
@@ -246,40 +246,40 @@ describe('ProvidersController', () => {
         setTimeout(resolve, 0)
       })
 
-      expect(setProviderSpy).toHaveBeenCalledWith(enabledNetwork)
+      expect(syncProviderSpy).toHaveBeenCalledWith(enabledNetwork)
       expect(providersController.providers['10']).toBeDefined()
     })
 
-    test('setProvider removes and destroys the provider of a network that got disabled', async () => {
+    test('syncProvider removes and destroys the provider of a disabled network', async () => {
       const networks = [enabledNetwork]
       const { providersController } = await getController(networks)
-      await providersController.setProvider(enabledNetwork)
+      await providersController.syncProvider(enabledNetwork)
       const provider = providersController.providers['10']!
       const destroySpy = jest.spyOn(provider, 'destroy')
 
       // As in the app, the network list is updated before the provider is
       networks[0] = { ...enabledNetwork, disabled: true }
-      await providersController.setProvider(networks[0])
+      await providersController.syncProvider(networks[0])
 
       expect(destroySpy).toHaveBeenCalled()
       expect(providersController.providers['10']).toBeUndefined()
     })
 
-    test('setProvider does not create a provider for a disabled network, even when forced', async () => {
+    test('syncProvider creates no provider for a disabled network, even when forced', async () => {
       const { providersController } = await getController([disabledNetwork])
 
-      await providersController.setProvider(disabledNetwork, { forceUpdate: true })
+      await providersController.syncProvider(disabledNetwork, { forceUpdate: true })
 
       expect(providersController.providers['8453']).toBeUndefined()
     })
 
-    test('setProvider creates the provider again once the network is enabled', async () => {
+    test('syncProvider creates the provider again once the network is enabled', async () => {
       const networks: Network[] = [{ ...enabledNetwork, disabled: true }]
       const { providersController } = await getController(networks)
-      await providersController.setProvider(networks[0]!)
+      await providersController.syncProvider(networks[0]!)
 
       networks[0] = enabledNetwork
-      await providersController.setProvider(enabledNetwork)
+      await providersController.syncProvider(enabledNetwork)
 
       expect(providersController.providers['10']).toBeDefined()
     })
@@ -290,9 +290,9 @@ describe('ProvidersController', () => {
       const nowDisabledNetwork = { ...enabledNetwork, disabled: true }
 
       // The provider is still being created for the enabled network when the list says it's disabled
-      const creation = providersController.setProvider(enabledNetwork)
+      const creation = providersController.syncProvider(enabledNetwork)
       networks[0] = nowDisabledNetwork
-      await Promise.all([creation, providersController.setProvider(nowDisabledNetwork)])
+      await Promise.all([creation, providersController.syncProvider(nowDisabledNetwork)])
 
       expect(providersController.providers['10']).toBeUndefined()
     })
