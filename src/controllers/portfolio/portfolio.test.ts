@@ -679,7 +679,7 @@ describe('Portfolio Controller ', () => {
 
     // 6) Gnosis is also Colibri-supported: changed balances warn.
     const colibriGnosis = { ...gnosis, isColibriEnabled: true }
-    await providersCtrl.setProvider(colibriGnosis)
+    await providersCtrl.syncProvider(colibriGnosis)
     verifiedProvider.getBlockNumber.mockResolvedValue(222)
     rpcResultBlockNumber = 222
     verifiedAmount = 99n
