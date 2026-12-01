@@ -2963,7 +2963,6 @@ export class MainController extends EventEmitter implements IMainController {
   }
 
   async #setMaxPrivacy(isEnabled: boolean) {
-    await this.networks.initialLoadPromise
     await this.swapAndBridge.initialLoadPromise
 
     const disabledSwapProviderIds = isEnabled

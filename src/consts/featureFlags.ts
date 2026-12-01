@@ -101,3 +101,7 @@ export const maxPrivacyFeatureFlags = FEATURE_FLAG_NAMES.reduce<FeatureFlags>(
   (flags, flag) => ({ ...flags, [flag]: false }),
   { ...defaultFeatureFlags }
 )
+
+/** Whether every feature flag has the same value in both */
+export const areFeatureFlagsEqual = (flags: FeatureFlags, otherFlags: FeatureFlags) =>
+  FEATURE_FLAG_NAMES.every((flag) => flags[flag] === otherFlags[flag])

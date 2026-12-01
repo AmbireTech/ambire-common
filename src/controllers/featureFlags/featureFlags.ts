@@ -1,4 +1,5 @@
 import {
+  areFeatureFlagsEqual,
   defaultFeatureFlags,
   FEATURE_FLAG_NAMES,
   FeatureFlags,
@@ -19,9 +20,6 @@ const pickKnownFlags = (flags: Partial<Record<string, unknown>>): Partial<Featur
       typeof flags[flag] === 'boolean' ? { ...knownFlags, [flag]: flags[flag] } : knownFlags,
     {}
   )
-
-const areFlagsEqual = (flags: FeatureFlags, otherFlags: FeatureFlags) =>
-  FEATURE_FLAG_NAMES.every((flag) => flags[flag] === otherFlags[flag])
 
 /**
  * Responsible for managing (enable/disable) feature flags within the app. The
@@ -74,8 +72,11 @@ export class FeatureFlagsController extends EventEmitter implements IFeatureFlag
     // loading-failed screen instead of running with the default flags, which are not the
     // privacy choices of the user. Missing saved flags are not a failure: the read returns the
     // fallback and the defaults apply.
-    const features = await this.#storage.get('flags', {})
-    const savedMaxPrivacy: unknown = await this.#storage.get('maxPrivacy', false)
+    // Reads can run in parallel, only the writes must not
+    const [features, savedMaxPrivacy] = await Promise.all([
+      this.#storage.get('flags', {}),
+      this.#storage.get('maxPrivacy', false) as Promise<unknown>
+    ])
     this.maxPrivacy = savedMaxPrivacy === true
     // Under max privacy, the flags added in a later version start off too
     const baseFlags = this.maxPrivacy ? maxPrivacyFeatureFlags : this.#flags
@@ -98,7 +99,7 @@ export class FeatureFlagsController extends EventEmitter implements IFeatureFlag
   /** Sets the flags the user changed. Max privacy stays as it is */
   async setFeatureFlags(flags: Partial<FeatureFlags>): Promise<void> {
     const nextFlags = { ...this.#flags, ...pickKnownFlags(flags) }
-    if (areFlagsEqual(nextFlags, this.#flags)) return
+    if (areFeatureFlagsEqual(nextFlags, this.#flags)) return
 
     await this.#saveFlagsAndMaxPrivacy(nextFlags, this.maxPrivacy)
   }
@@ -124,7 +125,9 @@ export class FeatureFlagsController extends EventEmitter implements IFeatureFlag
 
   async #saveFlagsAndMaxPrivacy(flags: FeatureFlags, maxPrivacy: boolean): Promise<void> {
     const hasMaxPrivacyChanged = maxPrivacy !== this.maxPrivacy
-    const haveFlagsChanged = !areFlagsEqual(flags, this.#flags)
+    const haveFlagsChanged = !areFeatureFlagsEqual(flags, this.#flags)
+    if (!hasMaxPrivacyChanged && !haveFlagsChanged) return
+
     this.#flags = flags
     this.maxPrivacy = maxPrivacy
     this.emitUpdate()

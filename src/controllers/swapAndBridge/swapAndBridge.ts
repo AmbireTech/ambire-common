@@ -372,6 +372,14 @@ type SignAccountOpControllerMethods = {
     : never]: SignAccountOpController[K]
 }
 
+type SwapProviderSettingsOptions = {
+  /**
+   * Whether to wait for the chains, tokens and quote to be refetched for the providers that are
+   * on now. Without it, the change is saved and the refetch runs in the background.
+   */
+  shouldWaitForRefresh?: boolean
+}
+
 /**
  * The Swap and Bridge controller is responsible for managing the state and
  * logic related to swapping and bridging tokens across different networks.
@@ -382,14 +390,6 @@ type SignAccountOpControllerMethods = {
  *  - Fetching and updating quotes for token swaps and bridges.
  *  - Manages token active routes
  */
-type SwapProviderSettingsOptions = {
-  /**
-   * Whether to wait for the chains, tokens and quote to be refetched for the providers that are
-   * on now. Without it, the change is saved and the refetch runs in the background.
-   */
-  shouldWaitForRefresh?: boolean
-}
-
 export class SwapAndBridgeController extends EventEmitter implements ISwapAndBridgeController {
   #callRelayer: BindedRelayerCall
 
