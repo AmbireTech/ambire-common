@@ -5,7 +5,7 @@ import { isDeepStrictEqual as isEqual } from 'util'
 
 import { describe, expect, test } from '@jest/globals'
 
-import { mergeDescriptors } from '../../libs/humanizer/erc7730/descriptor'
+import { getMergedDescriptor as getMergedDescriptorOfRegistry } from '../../libs/humanizer/erc7730/descriptorStore'
 import { Erc7730Descriptor, Erc7730Field } from '../../libs/humanizer/erc7730/types'
 import { getRegistryKey } from '../../libs/humanizer/erc7730/utils'
 import lifiAmendment from '../../../scripts/erc7730/amendments/lifi.json'
@@ -28,17 +28,8 @@ const getIncludes = (descriptor: unknown): string[] => {
 }
 
 /** A descriptor merged with everything it includes, as the wallet reads it */
-const getMergedDescriptor = (name: string): Erc7730Descriptor => {
-  const descriptor = descriptors[name] as Erc7730Descriptor
-
-  return mergeDescriptors(
-    getIncludes(descriptor).reduce<Erc7730Descriptor>(
-      (merged, include) => mergeDescriptors(merged, getMergedDescriptor(include)),
-      {}
-    ),
-    descriptor
-  )
-}
+const getMergedDescriptor = (name: string): Erc7730Descriptor =>
+  getMergedDescriptorOfRegistry(BUNDLED_ERC7730_REGISTRY, name)!
 
 const getFields = (descriptor: Erc7730Descriptor): Erc7730Field[] => {
   const collect = (fields: Erc7730Field[] = []): Erc7730Field[] =>

@@ -3,9 +3,10 @@ import { isHexString } from 'ethers'
 import { SUPPORTED_ERC7730_SCHEMA_FILES } from '../../src/libs/humanizer/erc7730/consts'
 import {
   getEip712FormatPrimaryType,
+  combineDescriptors,
+  getIncludedPaths,
   getIncludes,
   getSchemaFileName,
-  mergeDescriptors,
   validateDescriptor
 } from '../../src/libs/humanizer/erc7730/descriptor'
 import { getEip712EncodeTypeHashFromString } from '../../src/libs/humanizer/erc7730/eip712'
@@ -317,20 +318,11 @@ export const buildRegistry = (upstream: UpstreamFiles): BuiltRegistry => {
   if (problems.length) throw new RegistryBuildError(problems)
 
   /** A descriptor merged with everything it includes, the same way the wallet merges it */
-  const mergedDescriptors = new Map<string, Erc7730Descriptor>()
   const getMerged = (path: string): Erc7730Descriptor => {
-    const cached = mergedDescriptors.get(path)
-    if (cached) return cached
-
-    const descriptor = descriptorsWithResolvedIncludes[path] as Erc7730Descriptor
-    const mergedIncludes = getResolvedIncludes(path).reduce<Erc7730Descriptor>(
-      (merged, includePath) => mergeDescriptors(merged, getMerged(includePath)),
-      {}
-    )
-    const merged = mergeDescriptors(mergedIncludes, descriptor)
-    mergedDescriptors.set(path, merged)
-
-    return merged
+    const read = (includedPath: string) =>
+      descriptorsWithResolvedIncludes[includedPath] as Erc7730Descriptor
+    // Every include was loaded above, so none is missing
+    return combineDescriptors(getIncludedPaths(path, read)!.map(read))
   }
 
   // Maps, as the keys and primary types come from upstream: a primary type such as `__proto__`

@@ -155,3 +155,43 @@ export const mergeDescriptors = (
 
   return merge(base, override) as Erc7730Descriptor
 }
+
+/**
+ * The paths of the descriptor at `path` and of everything its `includes` lead to, at any depth.
+ * Each is listed once, after the ones it includes, so the list ends with `path`. A descriptor
+ * already visited is skipped, so repeated includes are cheap and includes that loop still end.
+ * Null if `read` returns null for any of them; the rest are still read, so that all get reported
+ */
+export const getIncludedPaths = (
+  path: string,
+  /** The descriptor at a path, or null if it can't be used */
+  read: (path: string) => { includes?: unknown } | null
+): string[] | null => {
+  const visited = new Set<string>()
+  const paths: string[] = []
+  let canAllBeUsed = true
+
+  const visit = (current: string) => {
+    if (visited.has(current)) return
+    visited.add(current)
+
+    const descriptor = read(current)
+    if (!descriptor) {
+      canAllBeUsed = false
+      return
+    }
+
+    getIncludes(descriptor).forEach(visit)
+    paths.push(current)
+  }
+  visit(path)
+
+  return canAllBeUsed ? paths : null
+}
+
+/**
+ * One descriptor out of several, each merged over the ones before it. Given in the order of
+ * `getIncludedPaths`, every descriptor overrides what it includes
+ */
+export const combineDescriptors = (descriptors: Erc7730Descriptor[]): Erc7730Descriptor =>
+  descriptors.reduce<Erc7730Descriptor>(mergeDescriptors, {})

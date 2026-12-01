@@ -1,5 +1,10 @@
 import { SUPPORTED_ERC7730_SCHEMA_FILES } from './consts'
-import { getIncludes, getSchemaFileName, mergeDescriptors, validateDescriptor } from './descriptor'
+import {
+  combineDescriptors,
+  getIncludedPaths,
+  getSchemaFileName,
+  validateDescriptor
+} from './descriptor'
 import { Erc7730Descriptor, Erc7730ErrorHandler, Erc7730Registry } from './types'
 import { getOwn } from './utils'
 
@@ -83,50 +88,21 @@ export const getDescriptor = (
 
 /**
  * A descriptor with everything its `includes` point at (by path, as the registry script writes
- * them) merged in, at any depth. Null if it or any of them can't be used, or if its includes loop.
- * Each result is saved, so a descriptor is merged only once, however many others include it
+ * them) merged in, at any depth, or null if it or any of them can't be used. The result is saved
  */
 export const getMergedDescriptor = (
   registry: Erc7730Registry,
   path: string,
-  onError: Erc7730ErrorHandler = logErc7730Error,
-  /** The descriptors being merged, down to the one that includes this one */
-  chain: Set<string> = new Set()
+  onError?: Erc7730ErrorHandler
 ): Erc7730Descriptor | null => {
   const { mergedDescriptors } = getCache(registry)
   const mergedBefore = mergedDescriptors.get(path)
   if (mergedBefore !== undefined) return mergedBefore
 
-  // The includes loop. Nothing is saved here, as this descriptor is still being merged: it and
-  // everything between are saved as unusable on the way back up the chain
-  if (chain.has(path)) {
-    onError({
-      message:
-        'Some transaction details could not be loaded. The transaction will still be readable, just with less detail.',
-      error: new Error('The includes of an ERC-7730 descriptor loop')
-    })
-
-    return null
-  }
-
-  let merged = getDescriptor(registry, path, onError)
-  // An include listed more than once is merged only at its last place, which sets the same values
-  const includes = merged ? [...new Set(getIncludes(merged).reverse())].reverse() : []
-
-  if (merged && includes.length) {
-    chain.add(path)
-    const included = includes.map((includePath) =>
-      getMergedDescriptor(registry, includePath, onError, chain)
-    )
-    chain.delete(path)
-
-    const mergedIncludes = included.reduce<Erc7730Descriptor | null>(
-      (result, one) => result && one && mergeDescriptors(result, one),
-      {}
-    )
-    merged = mergedIncludes && mergeDescriptors(mergedIncludes, merged)
-  }
-
+  const read = (includedPath: string) => getDescriptor(registry, includedPath, onError)
+  const paths = getIncludedPaths(path, read)
+  // `getIncludedPaths` returns paths only when every one of them can be read
+  const merged = paths && combineDescriptors(paths.map((includedPath) => read(includedPath)!))
   mergedDescriptors.set(path, merged)
 
   return merged

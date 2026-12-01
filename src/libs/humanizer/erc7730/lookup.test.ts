@@ -133,20 +133,20 @@ describe('ERC-7730 lookup', () => {
         'each other',
         {
           [REGISTRY_PATH]: { includes: INCLUDED_PATH },
-          [INCLUDED_PATH]: { includes: REGISTRY_PATH }
+          [INCLUDED_PATH]: { includes: REGISTRY_PATH, metadata: { owner: 'Included owner' } }
         }
       ],
       [
         'further down',
         {
           [REGISTRY_PATH]: { includes: INCLUDED_PATH },
-          [INCLUDED_PATH]: { includes: EIP712_PATH },
+          [INCLUDED_PATH]: { includes: EIP712_PATH, metadata: { owner: 'Included owner' } },
           [EIP712_PATH]: { includes: INCLUDED_PATH }
         }
       ]
     ])(
-      'does not use a descriptor whose includes loop: %s',
-      async (_, descriptors: Record<string, { includes: string }>) => {
+      'merges includes that loop, each once: %s',
+      async (_, descriptors: Record<string, object>) => {
         const controller = makeController(
           makeRegistry({
             descriptors: {
@@ -156,33 +156,76 @@ describe('ERC-7730 lookup', () => {
           })
         )
 
-        await expect(controller.getDescriptorsForAccountOp(accountOp)).resolves.toEqual({})
-        await expect(controller.getDescriptorsForAccountOp(accountOp)).resolves.toEqual({})
-        expect(controller.emittedErrors.map(({ error }) => error.message)).toEqual([
-          'The includes of an ERC-7730 descriptor loop'
-        ])
+        const found = await controller.getDescriptorsForAccountOp(accountOp)
+
+        expect(found[0]?.descriptor.display?.formats?.['test()']?.intent).toBe('Controller test')
+        if (INCLUDED_PATH in descriptors) {
+          expect(found[0]?.descriptor.metadata?.owner).toBe('Included owner')
+        }
+        expect(controller.emittedErrors).toEqual([])
       }
     )
 
-    test('merges an include listed more than once where it is listed last', async () => {
+    test('does not use a descriptor whose looping includes reach a missing file', async () => {
       const controller = makeController(
         makeRegistry({
           descriptors: {
-            [REGISTRY_PATH]: {
-              ...CONTRACT_DESCRIPTOR,
-              includes: [INCLUDED_PATH, EIP712_PATH, INCLUDED_PATH]
-            },
-            [INCLUDED_PATH]: { metadata: { owner: 'Listed last' } },
-            [EIP712_PATH]: { metadata: { owner: 'Listed between', contractName: 'Only here' } }
+            [REGISTRY_PATH]: { ...CONTRACT_DESCRIPTOR, includes: INCLUDED_PATH },
+            [INCLUDED_PATH]: { includes: [REGISTRY_PATH, EIP712_PATH] }
           }
         })
       )
 
-      const descriptors = await controller.getDescriptorsForAccountOp(accountOp)
+      await expect(controller.getDescriptorsForAccountOp(accountOp)).resolves.toEqual({})
+      expect(controller.emittedErrors.map(({ error }) => error.message)).toEqual([
+        'An ERC-7730 descriptor is not in the registry'
+      ])
+    })
 
-      expect(descriptors[0]?.descriptor.metadata).toEqual({
-        owner: 'Listed last',
-        contractName: 'Only here'
+    // Both of the descriptor's includes include the shared one, and only the first changes it
+    test.each([
+      ['first', [INCLUDED_PATH, EIP712_PATH]],
+      ['last', [EIP712_PATH, INCLUDED_PATH]]
+    ])('keeps what a descriptor changes of a shared include, listed %s', async (_, includes) => {
+      const SHARED_PATH = 'registry/test/shared.json'
+      const controller = makeController(
+        makeRegistry({
+          descriptors: {
+            [REGISTRY_PATH]: { ...CONTRACT_DESCRIPTOR, includes },
+            [INCLUDED_PATH]: { includes: SHARED_PATH, metadata: { owner: 'Changed' } },
+            [EIP712_PATH]: { includes: SHARED_PATH },
+            [SHARED_PATH]: { metadata: { owner: 'Shared', contractName: 'Shared name' } }
+          }
+        })
+      )
+
+      const found = await controller.getDescriptorsForAccountOp(accountOp)
+
+      expect(found[0]?.descriptor.metadata).toEqual({
+        owner: 'Changed',
+        contractName: 'Shared name'
+      })
+    })
+
+    test('keeps the rest of a format that the descriptor changes part of', async () => {
+      const fields = [{ path: 'amount', label: 'Amount', format: 'raw' }]
+      const controller = makeController(
+        makeRegistry({
+          descriptors: {
+            [REGISTRY_PATH]: {
+              includes: INCLUDED_PATH,
+              display: { formats: { 'test()': { intent: 'Own intent' } } }
+            },
+            [INCLUDED_PATH]: { display: { formats: { 'test()': { intent: 'Shared', fields } } } }
+          }
+        })
+      )
+
+      const found = await controller.getDescriptorsForAccountOp(accountOp)
+
+      expect(found[0]?.descriptor.display?.formats?.['test()']).toEqual({
+        intent: 'Own intent',
+        fields
       })
     })
 
@@ -481,47 +524,52 @@ describe('ERC-7730 lookup', () => {
   })
 
   test.each([
-    ['first', ['looping', 'sound']],
-    ['second', ['sound', 'looping']]
-  ])('does not use a typed message descriptor whose includes loop, read %s', async (_, order) => {
-    const OTHER_CONTRACT = '0x4444444444444444444444444444444444444444'
-    const LOOP_A = 'registry/test/eip712-LoopA.json'
-    const LOOP_B = 'registry/test/eip712-LoopB.json'
-    const format = { 'Order(uint256 amount)': { intent: 'Place order', fields: [] } }
-    const contracts = { looping: VERIFYING_CONTRACT, sound: OTHER_CONTRACT }
-    const controller = makeController(
-      makeRegistry({
-        eip712Index: {
-          [`eip155:1:${VERIFYING_CONTRACT}`]: [LOOP_A],
-          [`eip155:1:${OTHER_CONTRACT}`]: [EIP712_PATH]
-        },
-        descriptors: {
-          // A includes B, B includes A, and both include one that does not loop
-          [LOOP_A]: { includes: [INCLUDED_PATH, LOOP_B] },
-          [LOOP_B]: { includes: [LOOP_A, INCLUDED_PATH] },
-          [EIP712_PATH]: { includes: INCLUDED_PATH },
-          [INCLUDED_PATH]: { display: { formats: format } }
-        }
-      })
-    )
+    ['first', ['A', 'B']],
+    ['second', ['B', 'A']]
+  ])(
+    'finds the format of a typed message in an include that loops, with A read %s',
+    async (_, order) => {
+      const OTHER_CONTRACT = '0x4444444444444444444444444444444444444444'
+      const LOOP_A = 'registry/test/eip712-LoopA.json'
+      const LOOP_B = 'registry/test/eip712-LoopB.json'
+      const contracts = { A: VERIFYING_CONTRACT, B: OTHER_CONTRACT }
+      const controller = makeController(
+        makeRegistry({
+          eip712Index: {
+            [`eip155:1:${VERIFYING_CONTRACT}`]: [LOOP_A],
+            [`eip155:1:${OTHER_CONTRACT}`]: [LOOP_B]
+          },
+          descriptors: {
+            // A includes B, and B includes A: only A has the format
+            [LOOP_A]: {
+              includes: LOOP_B,
+              display: {
+                formats: { 'Order(uint256 amount)': { intent: 'Place order', fields: [] } }
+              }
+            },
+            [LOOP_B]: { includes: LOOP_A }
+          }
+        })
+      )
 
-    const found: Record<string, string | undefined> = {}
-    for (const name of order as (keyof typeof contracts)[]) {
-      const descriptor = await controller.getDescriptorForMessage({
-        content: {
-          kind: 'typedMessage',
-          types: { Order: [{ name: 'amount', type: 'uint256' }] },
-          domain: { chainId: 1, verifyingContract: contracts[name] },
-          message: { amount: '1' },
-          primaryType: 'Order'
-        },
-        chainId: 1n
-      } as unknown as Message)
-      found[name] = descriptor?.path
+      const found: Record<string, string | undefined> = {}
+      for (const name of order as (keyof typeof contracts)[]) {
+        const descriptor = await controller.getDescriptorForMessage({
+          content: {
+            kind: 'typedMessage',
+            types: { Order: [{ name: 'amount', type: 'uint256' }] },
+            domain: { chainId: 1, verifyingContract: contracts[name] },
+            message: { amount: '1' },
+            primaryType: 'Order'
+          },
+          chainId: 1n
+        } as unknown as Message)
+        found[name] = descriptor?.path
+      }
+
+      expect(found).toEqual({ A: LOOP_A, B: LOOP_B })
     }
-
-    expect(found).toEqual({ looping: undefined, sound: EIP712_PATH })
-  })
+  )
 
   test('returns no descriptor for a typed message the registry does not have', async () => {
     const controller = makeController(makeRegistry())

@@ -8,8 +8,9 @@ import {
 } from '../../src/libs/humanizer/erc7730/consts'
 import {
   getEip712FormatPrimaryType,
+  combineDescriptors,
+  getIncludedPaths,
   getIncludes,
-  mergeDescriptors,
   validateDescriptor
 } from '../../src/libs/humanizer/erc7730/descriptor'
 import { Erc7730Descriptor, Erc7730Field } from '../../src/libs/humanizer/erc7730/types'
@@ -285,34 +286,21 @@ export const applyAmendments = (
   const amendedPaths = new Map<string, string>()
 
   /** A descriptor merged with everything it includes, or null if anything is missing */
-  // No depth limit. An include already on the chain of includes being merged is skipped, so a loop
-  // ends. Only that chain: a descriptor included twice through different ones is merged both times,
-  // as in the wallet
-  const flatten = (
-    name: string,
-    chain: ReadonlySet<string> = new Set()
-  ): Erc7730Descriptor | null => {
-    if (!hasDescriptor(name)) return null
-    const descriptor = descriptors[name]
-    // Every bundled descriptor passed this check already. It gives the descriptor its type
-    if (!validateDescriptor(descriptor)) return null
-    const includes = getIncludes(descriptor)
-    if (!includes.length) return structuredClone(descriptor)
-
-    const nextChain = new Set(chain).add(name)
-    const included = includes
-      .filter((include) => !nextChain.has(include))
-      .map((include) => flatten(include, nextChain))
-    if (included.some((one) => !one)) return null
+  const flatten = (name: string): Erc7730Descriptor | null => {
+    const read = (includedName: string): Erc7730Descriptor | null => {
+      if (!hasDescriptor(includedName)) return null
+      const descriptor = descriptors[includedName]
+      // Every bundled descriptor passed this check already. It gives the descriptor its type
+      return validateDescriptor(descriptor) ? descriptor : null
+    }
+    const names = getIncludedPaths(name, read)
+    if (!names) return null
 
     // The same merge as the wallet's, so the result reads the same
-    const merged = mergeDescriptors(
-      included.reduce<Erc7730Descriptor>((acc, one) => mergeDescriptors(acc, one!), {}),
-      descriptor
-    )
+    const merged = structuredClone(combineDescriptors(names.map((one) => read(one)!)))
     delete merged.includes
 
-    return structuredClone(merged)
+    return merged
   }
 
   /** What only one of two descriptors describes, to tell which one to keep */
