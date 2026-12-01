@@ -17,6 +17,10 @@ const makeStorage = (saved: { flags?: object; maxPrivacy?: unknown }) => {
   return { storage, data }
 }
 
+/** The saved flags as a version before `tokenPrices` existed would have saved them */
+const withoutTokenPrices = (flags: object) =>
+  Object.fromEntries(Object.entries(flags).filter(([flag]) => flag !== 'tokenPrices'))
+
 const makeLoadedController = async (saved: { flags?: object; maxPrivacy?: unknown }) => {
   const { storage, data } = makeStorage(saved)
   const ctrl = new FeatureFlagsController(storage)
@@ -36,7 +40,7 @@ describe('FeatureFlagsController max privacy', () => {
 
   test('the flags that are not saved yet start off while it is on', async () => {
     // As if `tokenPrices` was added in a later version, after max privacy was turned on
-    const { tokenPrices, ...savedFlags } = maxPrivacyFeatureFlags
+    const savedFlags = withoutTokenPrices(maxPrivacyFeatureFlags)
     const { ctrl } = await makeLoadedController({ flags: savedFlags, maxPrivacy: true })
 
     expect(ctrl.maxPrivacy).toBe(true)
@@ -134,7 +138,7 @@ describe('FeatureFlagsController max privacy', () => {
       const { ctrl, data } = await makeLoadedController({})
       await ctrl.setNewFeaturesOff(true)
       // As if `tokenPrices` was added in a later version
-      const { tokenPrices, ...savedFlags } = data.flags as typeof defaultFeatureFlags
+      const savedFlags = withoutTokenPrices(data.flags as object)
       const { ctrl: updated } = await makeLoadedController({ flags: savedFlags, maxPrivacy: true })
 
       expect(updated.isFeatureEnabled('tokenPrices')).toBe(false)
