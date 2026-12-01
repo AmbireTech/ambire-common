@@ -4,7 +4,6 @@ import { Account, IAccountsController } from '../../interfaces/account'
 import { IActivityController } from '../../interfaces/activity'
 import { IContractInfoController } from '../../interfaces/contractInfo'
 import { IDappsController } from '../../interfaces/dapp'
-import { IErc7730Controller } from '../../interfaces/erc7730'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
 import { ExternalSignerControllers, IKeystoreController } from '../../interfaces/keystore'
 import { INetworksController, Network } from '../../interfaces/network'
@@ -37,7 +36,6 @@ export class SignAccountOpTesterController extends SignAccountOpController {
   constructor(props: {
     type?: SignAccountOpType
     callRelayer: BindedRelayerCall
-    erc7730: IErc7730Controller
     contractInfo: IContractInfoController
     accounts: IAccountsController
     networks: INetworksController

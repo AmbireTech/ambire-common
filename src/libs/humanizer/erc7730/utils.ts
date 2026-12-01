@@ -8,6 +8,10 @@ import { SAFE_TX_PRIMARY_TYPE } from './consts'
 export const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
+/** Reads a key of a lookup table, ignoring anything inherited from `Object.prototype` */
+export const getOwn = <T>(record: Record<string, T>, key: string): T | undefined =>
+  Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined
+
 export const parseIntegerLiteral = (value: string): number | null => {
   if (!value) return null
 
@@ -56,10 +60,3 @@ export const getSafeTxCallsFromMessage = (message: Message): Call[] | null => {
 /** The key a descriptor is registered under, both in the registry index and in the resolved maps */
 export const getRegistryKey = (chainId: bigint | number | string, address: string): string =>
   `eip155:${BigInt(chainId).toString()}:${address.toLowerCase()}`
-
-/**
- * The key a Safe proxy's implementation is recorded under. Shared with the controller that answers
- * the lookup, so the two can't drift into writing and reading different keys.
- */
-export const getSafeSingletonKey = (chainId: bigint, address: string): string =>
-  `${chainId.toString()}:${address.toLowerCase()}`

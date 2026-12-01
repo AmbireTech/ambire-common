@@ -11,7 +11,6 @@ import { IAddressBookController } from '../../interfaces/addressBook'
 import { IContractInfoController } from '../../interfaces/contractInfo'
 import { IDappsController } from '../../interfaces/dapp'
 import { AddressState, Domains } from '../../interfaces/domains'
-import { IErc7730Controller } from '../../interfaces/erc7730'
 import { IEventEmitterRegistryController } from '../../interfaces/eventEmitter'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
 import { ExternalSignerControllers, IKeystoreController } from '../../interfaces/keystore'
@@ -218,8 +217,6 @@ export class TransferController extends EventEmitter implements ITransferControl
 
   #dapps: IDappsController
 
-  #erc7730: IErc7730Controller
-
   #contractInfo: IContractInfoController
 
   #relayerUrl: string
@@ -291,7 +288,6 @@ export class TransferController extends EventEmitter implements ITransferControl
     relayerUrl: string,
     onBroadcastSuccess: OnBroadcastSuccess,
     ui: IUiController,
-    erc7730: IErc7730Controller,
     contractInfo: IContractInfoController,
     platform: Platform,
     getDomains: () => Domains,
@@ -317,7 +313,6 @@ export class TransferController extends EventEmitter implements ITransferControl
     this.#providers = providers
     this.#phishing = phishing
     this.#dapps = dapps
-    this.#erc7730 = erc7730
     this.#privacyPools = privacyPools
     this.#contractInfo = contractInfo
     this.#relayerUrl = relayerUrl
@@ -1749,7 +1744,6 @@ export class TransferController extends EventEmitter implements ITransferControl
       provider,
       phishing: this.#phishing,
       dapps: this.#dapps,
-      erc7730: this.#erc7730,
       contractInfo: this.#contractInfo,
       privacyPools: this.#privacyPools,
       fromRequestId: randomId(), // the account op and the request are fabricated,

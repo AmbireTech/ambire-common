@@ -38,7 +38,12 @@ import {
 } from '../../../test/helpers/dapps'
 import { mockUiManager } from '../../../test/helpers/ui'
 import { mockBundlerRequestsBeforeEach } from '../../../test/mocks/bundler'
-import { declareSupportedSchema, EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
+import {
+  declareSupportedSchema,
+  EMPTY_ERC7730_REGISTRY,
+  erc7730TestState,
+  holdSafeReads
+} from '../../../test/mocks/erc7730Registry'
 import { RecurringTimeout } from '../../classes/recurringTimeout/recurringTimeout'
 import { Session } from '../../classes/session'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
@@ -110,7 +115,6 @@ import {
   SELECTOR_LOADING_DEADLINE_MS
 } from '../contractInfo/contractInfo'
 import { DappsController } from '../dapps/dapps'
-import { Erc7730Controller } from '../erc7730/erc7730'
 import { EstimationController } from '../estimation/estimation'
 import { EstimationFailureKind, EstimationStatus } from '../estimation/types'
 import { FeatureFlagsController } from '../featureFlags/featureFlags'
@@ -137,6 +141,28 @@ import { TxnReplacement } from './txnReplacement'
 
 paymasterFactory.init(relayerUrl, fetch, () => {})
 
+// The bundled registry changes with every refresh, so each test says what is in it
+jest.mock('../../consts/erc7730', () => ({
+  get BUNDLED_ERC7730_REGISTRY() {
+    return jest.requireActual<typeof import('../../../test/mocks/erc7730Registry')>(
+      '../../../test/mocks/erc7730Registry'
+    ).erc7730TestState.registry
+  }
+}))
+// Finds no Safe, so that nothing is read from the chain. See `holdSafeReads`
+jest.mock('../../libs/safe/singletonLookup', () => ({
+  ...jest.requireActual<typeof import('../../libs/safe/singletonLookup')>(
+    '../../libs/safe/singletonLookup'
+  ),
+  loadSafeSingletons: jest.fn(async () => {
+    await jest.requireActual<typeof import('../../../test/mocks/erc7730Registry')>(
+      '../../../test/mocks/erc7730Registry'
+    ).erc7730TestState.safeReads
+
+    return {}
+  })
+}))
+
 const createDeferred = <T>() => {
   let resolve!: (value: T) => void
   const promise = new Promise<T>((promiseResolve) => {
@@ -144,21 +170,6 @@ const createDeferred = <T>() => {
   })
 
   return { promise, resolve }
-}
-
-/**
- * Providers for the `Erc7730Controller` that hold its descriptor lookups until `releaseLookups` is
- * called, as it waits for the providers to load before looking anything up. They have no network,
- * so nothing is read from the chain.
- */
-const makeHeldErc7730Providers = () => {
-  const initialLoad = createDeferred<void>()
-  const providers = { initialLoadPromise: initialLoad.promise, providers: {} }
-
-  return {
-    providers: providers as unknown as IProvidersController,
-    releaseLookups: () => initialLoad.resolve()
-  }
 }
 
 const createEOAAccountOp = (account: Account) => {
@@ -544,8 +555,6 @@ const init = async (
     featureFlags?: Partial<FeatureFlags>
     /** The registry ERC-7730 descriptors are looked up in. An empty one by default */
     erc7730Registry?: Erc7730Registry
-    /** For holding the ERC-7730 lookups, see `makeHeldErc7730Providers` */
-    erc7730Providers?: IProvidersController
     contractInfoFetch?: Fetch
     // Lets several controllers share one, like the requests of a real wallet do
     contractInfo?: ContractInfoController
@@ -848,14 +857,10 @@ const init = async (
     fetchAndUpdateSpy.mockRestore()
     dapps = realDappsController
   }
-  // A real controller, not a stub - the ERC-7730 tests assert on the descriptors it looks up in
-  // the registry they pass
-  const erc7730 = new Erc7730Controller({
-    // Not the bundled registry, whose descriptors change with every refresh
-    registry: declareSupportedSchema(options?.erc7730Registry || EMPTY_ERC7730_REGISTRY),
-    providers: options?.erc7730Providers,
-    ui: ui
-  })
+  // Not the bundled registry, whose descriptors change with every refresh
+  erc7730TestState.registry = declareSupportedSchema(
+    options?.erc7730Registry || EMPTY_ERC7730_REGISTRY
+  )
   const contractInfo =
     options?.contractInfo ||
     new ContractInfoController({
@@ -868,7 +873,6 @@ const init = async (
   const controller = new SignAccountOpTesterController({
     type: options?.type,
     callRelayer: options?.callRelayer as BindedRelayerCall,
-    erc7730,
     contractInfo,
     accounts: accountsCtrl,
     networks: networksCtrl,
@@ -922,7 +926,6 @@ const initDappVerificationBannerTest = async (
     isPermit2 = false,
     calls,
     erc7730Registry,
-    erc7730Providers,
     dappSessionId,
     sessions,
     contractInfoFetch,
@@ -933,7 +936,6 @@ const initDappVerificationBannerTest = async (
     isPermit2?: boolean
     calls?: AccountOp['calls']
     erc7730Registry?: Erc7730Registry
-    erc7730Providers?: IProvidersController
     dappSessionId?: string
     sessions?: Session[]
     contractInfoFetch?: Fetch
@@ -1021,7 +1023,6 @@ const initDappVerificationBannerTest = async (
     {
       dapps: getDappVerificationTestDapps(),
       erc7730Registry,
-      erc7730Providers,
       sessions,
       contractInfoFetch,
       contractInfo,
@@ -3791,18 +3792,17 @@ describe('ERC-7730 humanization', () => {
         }
       }
     }
-    const heldProviders = makeHeldErc7730Providers()
+    const releaseSafeReads = holdSafeReads()
     const { controller } = await initDappVerificationBannerTest(customDapp, {
       calls,
-      erc7730Registry,
-      erc7730Providers: heldProviders.providers
+      erc7730Registry
     })
 
     try {
       expect(controller.isHumanizing).toBe(true)
       expect(controller.humanization).toEqual([])
 
-      heldProviders.releaseLookups()
+      releaseSafeReads()
       await wait(0)
 
       expect(controller.isHumanizing).toBe(false)
@@ -5504,13 +5504,12 @@ describe('Call data decoding', () => {
       erc7730Descriptor?: Parameters<typeof makeErc7730Registry>[0]
     } = {}
   ) => {
-    // Holds the ERC-7730 lookup until the test lets it through, so the test decides when the
+    // Holds the Safe reads until the test lets them through, so the test decides when the
     // humanization lands
-    const heldProviders = makeHeldErc7730Providers()
+    const releaseSafeReads = holdSafeReads()
     const { controller, contractInfo } = await initDappVerificationBannerTest(customDapp, {
       calls,
       erc7730Registry: makeErc7730Registry(options.erc7730Descriptor),
-      erc7730Providers: heldProviders.providers,
       contractInfoFetch: options.contractInfoFetch,
       contractInfo: options.contractInfo,
       initialSetStorage: options.savedSignatures
@@ -5528,7 +5527,7 @@ describe('Call data decoding', () => {
         : undefined
     })
 
-    return { controller, contractInfo, releaseHumanization: heldProviders.releaseLookups }
+    return { controller, contractInfo, releaseHumanization: releaseSafeReads }
   }
 
   const waitForHumanization = (controller: SignAccountOpController) =>

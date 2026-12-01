@@ -12,20 +12,20 @@ import {
   getTestErc7730Errors,
   getTestErc7730MessageDescriptor,
   SAFE_PROXY_V1_4_1_RUNTIME_CODE
-} from '../../controllers/erc7730/testDescriptors'
+} from './erc7730/testDescriptors'
 import { Account } from '../../interfaces/account'
 import { Key } from '../../interfaces/keystore'
 import { CowSwapOrderStruct } from '../../interfaces/swapAndBridge'
 import { getCowSwapOrderUid } from '../../services/cowswap/helper'
 import { AccountOp } from '../accountOp/accountOp'
-import {
-  EMPTY_ERC7730_KNOWN,
-  Erc7730CallDescriptors,
-  Erc7730Registry,
-  resolveErc7730Descriptors
-} from './erc7730'
+import { Erc7730CallDescriptors, Erc7730Registry, Erc7730ResolvedDescriptor } from './erc7730/types'
+import { resolveErc7730Descriptors, resolveErc7730MessageDescriptor } from './erc7730/registry'
 import { getSafeTxCallsFromMessage } from './erc7730/utils'
-import { humanizeAccountOp, humanizeMessage } from './index'
+import {
+  HumanizeAccountOpOptions,
+  humanizeAccountOp as humanizeAccountOpWithLookup,
+  humanizeMessage as humanizeMessageWithLookup
+} from './index'
 import { HumanizerWarning } from './interfaces'
 import {
   erc20TransferAbi,
@@ -51,6 +51,41 @@ import {
   getWarning,
   hasErc7730Humanization
 } from './utils'
+
+// The tests below say which descriptors apply, so that they don't depend on the bundled registry,
+// which changes with every refresh. The lookup itself is tested in `erc7730/`
+jest.mock('./erc7730/registry', () => {
+  const actual = jest.requireActual<typeof import('./erc7730/registry')>('./erc7730/registry')
+
+  return {
+    ...actual,
+    resolveErc7730Descriptors: jest.fn(actual.resolveErc7730Descriptors),
+    resolveErc7730MessageDescriptor: jest.fn(actual.resolveErc7730MessageDescriptor)
+  }
+})
+
+/** `humanizeAccountOp` with these descriptors for its calls, none by default */
+const humanizeAccountOp = (
+  op: AccountOp,
+  {
+    erc7730Descriptors = {},
+    ...options
+  }: HumanizeAccountOpOptions & { erc7730Descriptors?: Erc7730CallDescriptors } = {}
+) => {
+  jest.mocked(resolveErc7730Descriptors).mockReturnValueOnce(erc7730Descriptors)
+
+  return humanizeAccountOpWithLookup(op, options)
+}
+
+/** `humanizeMessage` with this descriptor for the message, none by default */
+const humanizeMessage = (
+  message: Parameters<typeof humanizeMessageWithLookup>[0],
+  { erc7730Descriptor }: { erc7730Descriptor?: Erc7730ResolvedDescriptor } = {}
+) => {
+  jest.mocked(resolveErc7730MessageDescriptor).mockReturnValueOnce(erc7730Descriptor ?? null)
+
+  return humanizeMessageWithLookup(message)
+}
 
 // const address1 = '0x6942069420694206942069420694206942069420'
 const address2 = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
@@ -973,7 +1008,9 @@ describe('ERC-7730 descriptors', () => {
         }
       ]
     }
-    const descriptors = resolveErc7730Descriptors(approveAccountOp, EMPTY_ERC7730_KNOWN)
+    const descriptors = resolveErc7730Descriptors(approveAccountOp, {
+      registry: EMPTY_ERC7730_REGISTRY
+    })
     const irCalls = humanizeAccountOp(approveAccountOp, {
       erc7730Descriptors: descriptors,
       nativeAssetSymbol: 'ETH'
@@ -1863,7 +1900,9 @@ describe('ERC-7730 descriptors', () => {
       ]
     }
 
-    const descriptors = resolveErc7730Descriptors(maliciousMulticallAccountOp, EMPTY_ERC7730_KNOWN)
+    const descriptors = resolveErc7730Descriptors(maliciousMulticallAccountOp, {
+      registry: EMPTY_ERC7730_REGISTRY
+    })
     const irCalls = humanizeAccountOp(maliciousMulticallAccountOp, {
       erc7730Descriptors: descriptors
     })
@@ -2024,7 +2063,9 @@ describe('ERC-7730 descriptors', () => {
       ]
     }
 
-    const descriptors = resolveErc7730Descriptors(multicallAccountOp, EMPTY_ERC7730_KNOWN)
+    const descriptors = resolveErc7730Descriptors(multicallAccountOp, {
+      registry: EMPTY_ERC7730_REGISTRY
+    })
     const irCalls = humanizeAccountOp(multicallAccountOp, { erc7730Descriptors: descriptors })
     const multicallVisualization = irCalls[0]?.fullVisualization?.[0]
 
@@ -2089,7 +2130,9 @@ describe('ERC-7730 descriptors', () => {
       ]
     }
 
-    const descriptors = resolveErc7730Descriptors(multicallAccountOp, EMPTY_ERC7730_KNOWN)
+    const descriptors = resolveErc7730Descriptors(multicallAccountOp, {
+      registry: EMPTY_ERC7730_REGISTRY
+    })
     const irCalls = humanizeAccountOp(multicallAccountOp, {
       erc7730Descriptors: descriptors,
       nativeAssetSymbol: 'ETH'
@@ -2455,7 +2498,9 @@ describe('ERC-7730 descriptors', () => {
         }
       ]
     }
-    const descriptors = resolveErc7730Descriptors(batchAccountOp, EMPTY_ERC7730_KNOWN)
+    const descriptors = resolveErc7730Descriptors(batchAccountOp, {
+      registry: EMPTY_ERC7730_REGISTRY
+    })
     const irCalls = humanizeAccountOp(batchAccountOp, {
       erc7730Descriptors: descriptors,
       nativeAssetSymbol: 'ETH'
@@ -2519,7 +2564,9 @@ describe('ERC-7730 descriptors', () => {
         }
       ]
     }
-    const descriptors = resolveErc7730Descriptors(revokeApprovalAccountOp, EMPTY_ERC7730_KNOWN)
+    const descriptors = resolveErc7730Descriptors(revokeApprovalAccountOp, {
+      registry: EMPTY_ERC7730_REGISTRY
+    })
     const irCalls = humanizeAccountOp(revokeApprovalAccountOp, { erc7730Descriptors: descriptors })
 
     expect(descriptors[0]?.path).toBe('built-in/erc20-revoke-approval')
@@ -2632,7 +2679,9 @@ describe('ERC-7730 descriptors', () => {
         }
       ]
     }
-    const descriptors = resolveErc7730Descriptors(revokePermitAccountOp, EMPTY_ERC7730_KNOWN)
+    const descriptors = resolveErc7730Descriptors(revokePermitAccountOp, {
+      registry: EMPTY_ERC7730_REGISTRY
+    })
     const irCalls = humanizeAccountOp(revokePermitAccountOp, { erc7730Descriptors: descriptors })
 
     expect(descriptors[0]?.path).toBe('built-in/permit2-revoke-approval')
@@ -2670,7 +2719,9 @@ describe('ERC-7730 descriptors', () => {
         }
       ]
     }
-    const descriptors = resolveErc7730Descriptors(transferAccountOp, EMPTY_ERC7730_KNOWN)
+    const descriptors = resolveErc7730Descriptors(transferAccountOp, {
+      registry: EMPTY_ERC7730_REGISTRY
+    })
     const irCalls = humanizeAccountOp(transferAccountOp, { erc7730Descriptors: descriptors })
 
     expect(Object.keys(descriptors)).toEqual(['0'])

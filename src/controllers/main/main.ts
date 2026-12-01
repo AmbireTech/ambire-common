@@ -30,7 +30,6 @@ import { DappsController } from '@/controllers/dapps/dapps'
 import { DebugController } from '@/controllers/debug/debug'
 import { DomainsController } from '@/controllers/domains/domains'
 import { EmailVaultController } from '@/controllers/emailVault/emailVault'
-import { Erc7730Controller } from '@/controllers/erc7730/erc7730'
 import { EstimationStatus } from '@/controllers/estimation/types'
 import EventEmitter from '@/controllers/eventEmitter/eventEmitter'
 import { FeatureFlagsController } from '@/controllers/featureFlags/featureFlags'
@@ -73,7 +72,6 @@ import { IDappsController } from '@/interfaces/dapp'
 import { IDebugController } from '@/interfaces/debug'
 import { IDomainsController } from '@/interfaces/domains'
 import { IEmailVaultController } from '@/interfaces/emailVault'
-import { IErc7730Controller } from '@/interfaces/erc7730'
 import { ErrorRef, IEventEmitterRegistryController, Statuses } from '@/interfaces/eventEmitter'
 import { IFeatureFlagsController } from '@/interfaces/featureFlags'
 import { Fetch } from '@/interfaces/fetch'
@@ -213,8 +211,6 @@ export class MainController extends EventEmitter implements IMainController {
   addressBook: IAddressBookController
 
   domains: IDomainsController
-
-  erc7730: IErc7730Controller
 
   contractNames: IContractNamesController
 
@@ -620,11 +616,6 @@ export class MainController extends EventEmitter implements IMainController {
       featureFlags: this.featureFlags
     })
     this.callRelayer = relayerCall.bind({ url: relayerUrl, fetch: this.fetch })
-    this.erc7730 = new Erc7730Controller({
-      providers: this.providers,
-      ui: this.ui,
-      eventEmitterRegistry
-    })
     this.contractInfo = new ContractInfoController({
       eventEmitterRegistry,
       fetch: this.fetch,
@@ -641,7 +632,6 @@ export class MainController extends EventEmitter implements IMainController {
       this.invite,
       eventEmitterRegistry,
       this.dapps,
-      this.erc7730,
       platform,
       this.safe
     )
@@ -704,7 +694,6 @@ export class MainController extends EventEmitter implements IMainController {
       platform,
       phishing: this.phishing,
       dapps: this.dapps,
-      erc7730: this.erc7730,
       contractInfo: this.contractInfo,
       privacyPools: this.privacyPools,
       swapProvider: new SwapProviderParallelExecutor(
@@ -775,7 +764,6 @@ export class MainController extends EventEmitter implements IMainController {
       relayerUrl,
       this.commonHandlerForBroadcastSuccess.bind(this),
       this.ui,
-      this.erc7730,
       this.contractInfo,
       platform,
       // DomainsController is created after this one, so it is read only when needed
@@ -829,7 +817,6 @@ export class MainController extends EventEmitter implements IMainController {
       activity: this.activity,
       phishing: this.phishing,
       dapps: this.dapps,
-      erc7730: this.erc7730,
       contractInfo: this.contractInfo,
       accounts: this.accounts,
       networks: this.networks,

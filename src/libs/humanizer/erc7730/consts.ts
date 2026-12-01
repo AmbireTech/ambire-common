@@ -1,6 +1,3 @@
-// people don't change their singleton on a whim
-export const SAFE_SINGLETON_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000 // 14 days
-
 // the max time we wait to visualize erc-7730 before going to the fallback
 export const ERC7730_DESCRIPTOR_WAIT_MS = 4000
 
@@ -47,7 +44,6 @@ export const ERC20_TRANSFER_SELECTOR = '0xa9059cbb'
 export const PERMIT2_APPROVE_SELECTOR = '0x87517c45'
 export const PERMIT2_ADDRESS = '0x000000000022d473030f116ddee9f6b43ac78ba3'
 export const SAFE_TX_PRIMARY_TYPE = 'SafeTx'
-export const SAFE_PROXY_SINGLETON_SLOT = 0n
 
 // How many levels of calls embedded in other calls are shown in the UI. The humanizer
 // itself decodes all the levels, so that the warnings of the deeply embedded calls are

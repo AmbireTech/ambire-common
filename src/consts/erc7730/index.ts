@@ -7,8 +7,8 @@ import registry from './registry.json'
  * descriptors applied (see `scripts/erc7730/amendments.ts`), built into `./registry.json` by
  * `npm run humanizer:update:erc7730Registry`. Descriptors are read only from here, never fetched.
  *
- * Import it only where descriptors are looked up (`Erc7730Controller`), so the few MB of
- * descriptors don't end up in the UI bundle.
+ * The humanizer reads it, so the few MB of descriptors are part of every bundle that humanizes,
+ * the UI one too.
  */
 export const BUNDLED_ERC7730_REGISTRY: Erc7730Registry = {
   calldataIndex: registry.calldataIndex,

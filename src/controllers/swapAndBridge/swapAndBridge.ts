@@ -35,7 +35,6 @@ import { IAccountsController } from '../../interfaces/account'
 import { IActivityController } from '../../interfaces/activity'
 import { IContractInfoController } from '../../interfaces/contractInfo'
 import { IDappsController } from '../../interfaces/dapp'
-import { IErc7730Controller } from '../../interfaces/erc7730'
 import { IEventEmitterRegistryController, Statuses } from '../../interfaces/eventEmitter'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
 import { Fetch } from '../../interfaces/fetch'
@@ -504,8 +503,6 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
 
   #dapps: IDappsController
 
-  #erc7730: IErc7730Controller
-
   #contractInfo: IContractInfoController
 
   #privacyPools: IPrivacyPoolsController
@@ -595,7 +592,6 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     platform,
     phishing,
     dapps,
-    erc7730,
     contractInfo,
     privacyPools,
     portfolioUpdate,
@@ -624,7 +620,6 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     platform: Platform
     phishing: IPhishingController
     dapps: IDappsController
-    erc7730: IErc7730Controller
     contractInfo: IContractInfoController
     privacyPools: IPrivacyPoolsController
     relayerUrl: string
@@ -657,7 +652,6 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     this.#platform = platform
     this.#phishing = phishing
     this.#dapps = dapps
-    this.#erc7730 = erc7730
     this.#contractInfo = contractInfo
     this.#privacyPools = privacyPools
     this.#relayerUrl = relayerUrl
@@ -3876,7 +3870,6 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       provider,
       phishing: this.#phishing,
       dapps: this.#dapps,
-      erc7730: this.#erc7730,
       contractInfo: this.#contractInfo,
       privacyPools: this.#privacyPools,
       fromRequestId: randomId(), // the account op and the request are fabricated,

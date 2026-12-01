@@ -250,7 +250,6 @@ const prepareTest = async (
     const signAccountOp = new SignAccountOpController({
       type: 'default',
       callRelayer: mainCtrl.callRelayer,
-      erc7730: mainCtrl.erc7730,
       contractInfo: mainCtrl.contractInfo,
       accounts: mainCtrl.accounts,
       networks: mainCtrl.networks,

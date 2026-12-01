@@ -8,23 +8,22 @@ import {
   getTestErc7730Errors,
   getTestErc7730MessageDescriptor,
   SAFE_PROXY_V1_4_1_RUNTIME_CODE
-} from '../../../controllers/erc7730/testDescriptors'
+} from './testDescriptors'
 import { AccountOp } from '../../accountOp/accountOp'
 import { validateDescriptor } from './descriptor'
 import { getEip712EncodeTypeHashFromString } from './eip712'
 import { resolveErc7730Call, selectEip712DescriptorPath } from './registry'
-import { EMPTY_ERC7730_KNOWN, Erc7730Registry } from './types'
+import { Erc7730Registry } from './types'
 
 describe('ERC-7730 registry', () => {
   test('does not crash while resolving a call without calldata', () => {
-    const { descriptor } = resolveErc7730Call(
+    const descriptor = resolveErc7730Call(
       {
         to: '0x1111111111111111111111111111111111111111',
         value: 0n,
         data: undefined
       } as any,
-      1n as AccountOp['chainId'],
-      EMPTY_ERC7730_KNOWN
+      1n as AccountOp['chainId']
     )
 
     expect(descriptor).toBe(null)

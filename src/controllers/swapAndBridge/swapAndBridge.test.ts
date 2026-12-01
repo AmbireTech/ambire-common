@@ -9,7 +9,6 @@ import { relayerUrl, velcroUrl } from '../../../test/config'
 import { produceMemoryStore } from '../../../test/helpers'
 import { suppressConsole } from '../../../test/helpers/console'
 import { mockUiManager } from '../../../test/helpers/ui'
-import { EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
 import { waitForFnToBeCalledAndExecuted } from '../../../test/recurringTimeout'
 import EmittableError from '../../classes/EmittableError'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
@@ -29,7 +28,6 @@ import { AddressBookController } from '../addressBook/addressBook'
 import { AutoLoginController } from '../autoLogin/autoLogin'
 import { BannerController } from '../banner/banner'
 import { ContractInfoController } from '../contractInfo/contractInfo'
-import { Erc7730Controller } from '../erc7730/erc7730'
 import { FeatureFlagsController } from '../featureFlags/featureFlags'
 import { InviteController } from '../invite/invite'
 import { KeystoreController } from '../keystore/keystore'
@@ -48,6 +46,28 @@ import { TokenPricesController } from '../tokenPrices/tokenPrices'
 import { TransferController } from '../transfer/transfer'
 import { UiController } from '../ui/ui'
 import { SocketAPIMock } from './socketApiMock'
+
+// The bundled registry changes with every refresh, so each test says what is in it
+jest.mock('../../consts/erc7730', () => ({
+  get BUNDLED_ERC7730_REGISTRY() {
+    return jest.requireActual<typeof import('../../../test/mocks/erc7730Registry')>(
+      '../../../test/mocks/erc7730Registry'
+    ).erc7730TestState.registry
+  }
+}))
+// Finds no Safe, so that nothing is read from the chain. See `holdSafeReads`
+jest.mock('../../libs/safe/singletonLookup', () => ({
+  ...jest.requireActual<typeof import('../../libs/safe/singletonLookup')>(
+    '../../libs/safe/singletonLookup'
+  ),
+  loadSafeSingletons: jest.fn(async () => {
+    await jest.requireActual<typeof import('../../../test/mocks/erc7730Registry')>(
+      '../../../test/mocks/erc7730Registry'
+    ).erc7730TestState.safeReads
+
+    return {}
+  })
+}))
 
 const accounts = [
   {
@@ -237,11 +257,6 @@ const addressBookCtrl = new AddressBookController(storageCtrl, accountsCtrl, sel
 
 const callRelayer = relayerCall.bind({ url: '', fetch })
 const featureFlagsCtrl = new FeatureFlagsController(storageCtrl)
-const erc7730Ctrl = new Erc7730Controller({
-  registry: EMPTY_ERC7730_REGISTRY,
-  providers: providersCtrl,
-  ui: uiCtrl
-})
 const contractInfoCtrl = new ContractInfoController({
   fetch,
   storage: storageCtrl,
@@ -381,7 +396,6 @@ const buildSwapAndBridgeController = (
     featureFlags: featureFlagsCtrl,
     platform: 'browser-webkit',
     swapProvider: socketAPIMock as any,
-    erc7730: erc7730Ctrl,
     contractInfo: contractInfoCtrl,
     privacyPools: privacyPoolsCtrl,
     keystore,
@@ -428,7 +442,6 @@ const transferCtrl = new TransferController(
   relayerUrl,
   () => Promise.resolve(),
   uiCtrl,
-  erc7730Ctrl,
   contractInfoCtrl,
   'browser-webkit',
   () => ({}),
@@ -443,7 +456,6 @@ requestsCtrl = new RequestsController({
   activity: activityCtrl,
   phishing: phishingCtrl,
   dapps: dappsControllerMock,
-  erc7730: erc7730Ctrl,
   contractInfo: contractInfoCtrl,
   accounts: accountsCtrl,
   networks: networksCtrl,
@@ -2665,7 +2677,6 @@ describe('SwapAndBridge Controller: to token market data', () => {
       featureFlags: featureFlagsCtrl,
       platform: 'browser-webkit',
       swapProvider: socketAPIMock as any,
-      erc7730: erc7730Ctrl,
       contractInfo: contractInfoCtrl,
       privacyPools: privacyPoolsCtrl,
       keystore,

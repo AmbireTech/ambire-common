@@ -15,8 +15,12 @@ import {
 } from '../../../test/helpers/dapps'
 import { suppressConsole } from '../../../test/helpers/console'
 import { makeMainController } from '../../../test/helpers/mainController'
-import { mockUiManager } from '../../../test/helpers/ui'
-import { declareSupportedSchema } from '../../../test/mocks/erc7730Registry'
+import {
+  declareSupportedSchema,
+  EMPTY_ERC7730_REGISTRY,
+  erc7730TestState,
+  holdSafeReads
+} from '../../../test/mocks/erc7730Registry'
 import { InternalSigner } from '../../../test/keystore'
 import { Session } from '../../classes/session'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
@@ -30,10 +34,9 @@ import { IProvidersController } from '../../interfaces/provider'
 import { ISafeController } from '../../interfaces/safe'
 import { ISignMessageController } from '../../interfaces/signMessage'
 import { Message } from '../../interfaces/userRequest'
+import { loadSafeSingletons } from '../../libs/safe/singletonLookup'
 import { Erc7730Registry } from '../../libs/humanizer/erc7730/types'
 import * as safeLib from '../../libs/safe/safe'
-import { Erc7730Controller } from '../erc7730/erc7730'
-import { UiController } from '../ui/ui'
 import { SignMessageController } from './signMessage'
 
 const account: Account = {
@@ -91,21 +94,6 @@ const createDeferred = <T>() => {
   return { promise, resolve }
 }
 
-/**
- * Providers for the `Erc7730Controller` that hold its descriptor lookups until `releaseLookups` is
- * called, as it waits for the providers to load before looking anything up. They have no network,
- * so nothing is read from the chain.
- */
-const makeHeldErc7730Providers = () => {
-  const initialLoad = createDeferred<void>()
-  const providers = { initialLoadPromise: initialLoad.promise, providers: {} }
-
-  return {
-    providers: providers as unknown as IProvidersController,
-    releaseLookups: () => initialLoad.resolve()
-  }
-}
-
 const createPermitTypedMessage = (): Message => ({
   fromRequestId: 2,
   accountAddr: account.addr,
@@ -139,19 +127,32 @@ const createPermitTypedMessage = (): Message => ({
   }
 })
 
-/**
- * `SignMessageController` gets its ERC-7730 descriptors only through `Erc7730Controller`, which
- * looks them up in the registry - so the tests give it a real one over a registry of their own.
- */
-const { uiManager } = mockUiManager()
-const uiCtrl = new UiController({ uiManager })
+// The bundled registry changes with every refresh, so each test says what is in it
+jest.mock('../../consts/erc7730', () => ({
+  get BUNDLED_ERC7730_REGISTRY() {
+    return jest.requireActual<typeof import('../../../test/mocks/erc7730Registry')>(
+      '../../../test/mocks/erc7730Registry'
+    ).erc7730TestState.registry
+  }
+}))
+// Finds no Safe, so that nothing is read from the chain. See `holdSafeReads`
+jest.mock('../../libs/safe/singletonLookup', () => ({
+  ...jest.requireActual<typeof import('../../libs/safe/singletonLookup')>(
+    '../../libs/safe/singletonLookup'
+  ),
+  loadSafeSingletons: jest.fn(async () => {
+    await jest.requireActual<typeof import('../../../test/mocks/erc7730Registry')>(
+      '../../../test/mocks/erc7730Registry'
+    ).erc7730TestState.safeReads
 
-const makeErc7730Controller = (registry: Erc7730Registry, providers?: IProvidersController) =>
-  new Erc7730Controller({
-    registry: declareSupportedSchema(registry),
-    providers,
-    ui: uiCtrl
+    return {}
   })
+}))
+
+/** The bundled registry as `SignMessageController` sees it, see the mock above */
+const useRegistry = (registry: Erc7730Registry) => {
+  erc7730TestState.registry = declareSupportedSchema(registry)
+}
 
 describe('SignMessageController', () => {
   let signMessageController: ISignMessageController
@@ -182,6 +183,8 @@ describe('SignMessageController', () => {
   })
 
   beforeEach(async () => {
+    useRegistry(EMPTY_ERC7730_REGISTRY)
+    erc7730TestState.safeReads = Promise.resolve()
     signMessageController = new SignMessageController(
       keystoreCtrl,
       providersCtrl,
@@ -191,7 +194,6 @@ describe('SignMessageController', () => {
       inviteCtrl,
       undefined,
       dappsCtrl,
-      undefined,
       'mobile-ios'
     )
   })
@@ -290,7 +292,6 @@ describe('SignMessageController', () => {
         safeAccountsCtrl,
         {},
         inviteCtrl,
-        undefined,
         undefined,
         undefined,
         undefined,
@@ -463,7 +464,8 @@ describe('SignMessageController', () => {
         }
       }
     }
-    const heldProviders = makeHeldErc7730Providers()
+    useRegistry(registry)
+    const releaseSafeReads = holdSafeReads()
 
     signMessageController = new SignMessageController(
       keystoreCtrl,
@@ -473,8 +475,7 @@ describe('SignMessageController', () => {
       {},
       inviteCtrl,
       undefined,
-      dappsCtrl,
-      makeErc7730Controller(registry, heldProviders.providers)
+      dappsCtrl
     )
 
     await signMessageController.init({ messageToSign: typedMessageToSign })
@@ -482,7 +483,7 @@ describe('SignMessageController', () => {
     expect(signMessageController.isHumanizing).toBe(true)
     expect(signMessageController.humanizedMessage).toBeUndefined()
 
-    heldProviders.releaseLookups()
+    releaseSafeReads()
     await new Promise((resolve) => {
       setTimeout(resolve, 0)
     })
@@ -528,9 +529,9 @@ describe('SignMessageController', () => {
         }
       }
     }
-    const heldProviders = makeHeldErc7730Providers()
-    const erc7730Ctrl = makeErc7730Controller(registry, heldProviders.providers)
-    const getDescriptorForMessage = jest.spyOn(erc7730Ctrl, 'getDescriptorForMessage')
+    useRegistry(registry)
+    const releaseSafeReads = holdSafeReads()
+    jest.mocked(loadSafeSingletons).mockClear()
     signMessageController = new SignMessageController(
       keystoreCtrl,
       providersCtrl,
@@ -539,22 +540,19 @@ describe('SignMessageController', () => {
       {},
       inviteCtrl,
       undefined,
-      dappsCtrl,
-      erc7730Ctrl
+      dappsCtrl
     )
     await signMessageController.init({ messageToSign: createPermitTypedMessage() })
     expect(signMessageController.isHumanizing).toBe(true)
 
     signMessageController.reset()
-    heldProviders.releaseLookups()
+    releaseSafeReads()
     await new Promise((resolve) => {
       setTimeout(resolve, 0)
     })
 
-    // The descriptor did arrive, only after the reset
-    await expect(getDescriptorForMessage.mock.results[0]!.value).resolves.toMatchObject({
-      path: registryPath
-    })
+    // The Safe reads did finish, only after the reset
+    await expect(jest.mocked(loadSafeSingletons).mock.results[0]!.value).resolves.toEqual({})
     expect(signMessageController.humanizedMessage).toBeUndefined()
     expect(signMessageController.isHumanizing).toBe(false)
   })
@@ -652,6 +650,7 @@ describe('SignMessageController', () => {
       }
     }
 
+    useRegistry(registry)
     signMessageController = new SignMessageController(
       keystoreCtrl,
       providersCtrl,
@@ -660,8 +659,7 @@ describe('SignMessageController', () => {
       {},
       inviteCtrl,
       undefined,
-      dappsCtrl,
-      makeErc7730Controller(registry)
+      dappsCtrl
     )
 
     await signMessageController.init({ messageToSign: typedMessageToSign })
@@ -1224,7 +1222,6 @@ describe('SignMessageController', () => {
         inviteCtrl,
         undefined,
         dappsCtrl,
-        undefined,
         'browser-webkit'
       )
       await extensionSignMessageController.init({

@@ -1,13 +1,15 @@
 import { describe, expect, jest, test } from '@jest/globals'
 
-import { declareSupportedSchema } from '../../../test/mocks/erc7730Registry'
-import { IUiController } from '../../interfaces/ui'
-import { Message } from '../../interfaces/userRequest'
-import { AccountOp } from '../../libs/accountOp/accountOp'
-import { ERC7730_DESCRIPTOR_WAIT_MS } from '../../libs/humanizer/erc7730/consts'
-import { Erc7730Registry } from '../../libs/humanizer/erc7730/types'
-import { Erc7730Controller } from './erc7730'
+import { declareSupportedSchema } from '../../../../test/mocks/erc7730Registry'
+import { Message } from '../../../interfaces/userRequest'
+import { AccountOp } from '../../accountOp/accountOp'
+import { readSafeSingletons } from '../../safe/readSafeSingletons'
+import { loadSafeSingletons } from '../../safe/singletonLookup'
+import { ERC7730_DESCRIPTOR_WAIT_MS } from './consts'
+import { resolveErc7730Descriptors, resolveErc7730MessageDescriptor } from './registry'
 import { SAFE_PROXY_V1_4_1_RUNTIME_CODE } from './testDescriptors'
+import { Erc7730ErrorHandler, Erc7730Registry } from './types'
+import { getUnknownSafesForAccountOp, getUnknownSafesForMessage } from './unknownSafes'
 
 const CONTRACT_ADDRESS = '0x1111111111111111111111111111111111111111'
 const VERIFYING_CONTRACT = '0x3333333333333333333333333333333333333333'
@@ -31,17 +33,40 @@ const accountOp = {
   calls: [{ to: CONTRACT_ADDRESS, value: 0n, data: '0x12345678' }]
 } as AccountOp
 
-const makeUi = (sendUiMessage = jest.fn()): IUiController =>
-  ({ message: { sendUiMessage } }) as unknown as IUiController
+/** Describes accountOps and messages with a registry, collecting the errors reported */
+const makeLookup = (registry: Erc7730Registry, providers?: any) => {
+  const emittedErrors: Parameters<Erc7730ErrorHandler>[0][] = []
+  const options = {
+    registry,
+    onError: ((details) => emittedErrors.push(details)) as Erc7730ErrorHandler,
+    getProvider: (chainId: bigint) => providers?.providers[chainId.toString()]
+  }
+
+  return {
+    emittedErrors,
+    async getDescriptorsForAccountOp(op: AccountOp) {
+      const safeSingletons = await loadSafeSingletons(
+        (known) => getUnknownSafesForAccountOp(op, { ...options, safeSingletons: known }),
+        (safes) => readSafeSingletons(safes, options)
+      )
+
+      return resolveErc7730Descriptors(op, { ...options, safeSingletons })
+    },
+    async getDescriptorForMessage(message: Message) {
+      const safeSingletons = await loadSafeSingletons(
+        (known) => getUnknownSafesForMessage(message, { ...options, safeSingletons: known }),
+        (safes) => readSafeSingletons(safes, options)
+      )
+
+      return resolveErc7730MessageDescriptor(message, { ...options, safeSingletons })
+    }
+  }
+}
 
 const makeController = (registry: Erc7730Registry, providers?: any) =>
-  new Erc7730Controller({
-    registry: declareSupportedSchema(registry),
-    providers,
-    ui: makeUi()
-  })
+  makeLookup(declareSupportedSchema(registry), providers)
 
-describe('Erc7730Controller', () => {
+describe('ERC-7730 lookup', () => {
   test('describes a call with the descriptor the registry has for its contract', async () => {
     const controller = makeController(makeRegistry())
 
@@ -152,10 +177,7 @@ describe('Erc7730Controller', () => {
   describe('versions of ERC-7730', () => {
     // These build the controller directly, so that no schema is declared for them
     const describeCall = async (descriptors: Erc7730Registry['descriptors']) => {
-      const controller = new Erc7730Controller({
-        registry: makeRegistry({ descriptors }),
-        ui: makeUi()
-      })
+      const controller = makeLookup(makeRegistry({ descriptors }))
       const found = await controller.getDescriptorsForAccountOp(accountOp)
 
       return { found, errors: controller.emittedErrors.map(({ error }) => error.message) }
@@ -414,22 +436,6 @@ describe('Erc7730Controller', () => {
     } as unknown as Message
 
     await expect(controller.getDescriptorForMessage(message)).resolves.toBeNull()
-  })
-
-  test('replies to the UI request with the resolved descriptors', async () => {
-    const sendUiMessage = jest.fn()
-    const controller = new Erc7730Controller({
-      registry: declareSupportedSchema(makeRegistry()),
-      ui: makeUi(sendUiMessage)
-    })
-
-    await controller.resolveDescriptorsForAccountOp(accountOp, 'request-1')
-
-    expect(sendUiMessage).toHaveBeenCalledWith({
-      requestId: 'request-1',
-      ok: true,
-      res: expect.objectContaining({ 0: expect.objectContaining({ path: REGISTRY_PATH }) })
-    })
   })
 
   describe('Safe singleton lookup', () => {

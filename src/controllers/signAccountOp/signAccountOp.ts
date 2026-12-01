@@ -50,7 +50,6 @@ import { IActivityController } from '../../interfaces/activity'
 import { Price } from '../../interfaces/assets'
 import { IContractInfoController } from '../../interfaces/contractInfo'
 import { DAPP_VERIFICATION_BANNER_IDS, IDappsController } from '../../interfaces/dapp'
-import { IErc7730Controller } from '../../interfaces/erc7730'
 import { ErrorRef, IEventEmitterRegistryController } from '../../interfaces/eventEmitter'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
 import { Hex } from '../../interfaces/hex'
@@ -68,6 +67,7 @@ import { Platform } from '../../interfaces/platform'
 import { IPortfolioController } from '../../interfaces/portfolio'
 import { IPrivacyPoolsController } from '../../interfaces/privacyPools'
 import { RPCProvider } from '../../interfaces/provider'
+import { SafeSingletons } from '../../interfaces/safe'
 import { SafeTx } from '../../interfaces/safe'
 import {
   FeeSpeed,
@@ -130,11 +130,13 @@ import {
 } from '../../libs/estimate/interfaces'
 import { calculateFeeAmount } from '../../libs/fees/fees'
 import { humanizeAccountOp } from '../../libs/humanizer'
-import { Erc7730CallDescriptors } from '../../libs/humanizer/erc7730/types'
+import { getUnknownSafesForAccountOp } from '../../libs/humanizer/erc7730/unknownSafes'
+import { Erc7730ErrorHandler } from '../../libs/humanizer/erc7730/types'
+import { readSafeSingletons } from '../../libs/safe/readSafeSingletons'
+import { loadSafeSingletons } from '../../libs/safe/singletonLookup'
 import { HumanizerWarning, IrCall } from '../../libs/humanizer/interfaces'
 import {
   flattenHumanizerVisualizations,
-  hasErc7730Humanization,
   UNLIMITED_APPROVAL_WARNING_CODE
 } from '../../libs/humanizer/utils'
 import { hasRelayerSupport } from '../../libs/networks/networks'
@@ -307,8 +309,6 @@ export class SignAccountOpController
   #type: SignAccountOpType
 
   #callRelayer: BindedRelayerCall
-
-  #erc7730: IErc7730Controller
 
   #contractInfo: IContractInfoController
 
@@ -673,7 +673,6 @@ export class SignAccountOpController
     eventEmitterRegistry,
     type,
     callRelayer,
-    erc7730,
     contractInfo,
     accounts,
     networks,
@@ -702,7 +701,6 @@ export class SignAccountOpController
     eventEmitterRegistry?: IEventEmitterRegistryController
     type?: SignAccountOpType
     callRelayer: BindedRelayerCall
-    erc7730: IErc7730Controller
     contractInfo: IContractInfoController
     accounts: IAccountsController
     networks: INetworksController
@@ -736,7 +734,6 @@ export class SignAccountOpController
     this.#networks = networks
     this.#type = type || 'default'
     this.#callRelayer = callRelayer
-    this.#erc7730 = erc7730
     this.#contractInfo = contractInfo
     this.#accounts = accounts
     this.#keystore = keystore
@@ -1797,45 +1794,20 @@ export class SignAccountOpController
     })
   }
 
-  #setFallbackHumanization(humanizationId: number) {
+  #applyHumanization(humanizationId: number, safeSingletons?: SafeSingletons) {
     if (!this.isCurrentHumanization(humanizationId) || this.humanizationId !== humanizationId) {
       return false
     }
 
     this.#setHumanization(
       humanizeAccountOp(this.accountOp, {
+        safeSingletons,
+        onError: (details) => this.emitError({ level: 'silent', ...details }),
+        nativeAssetSymbol: this.#network.nativeAssetSymbol,
         privacyPoolsAccountNames: this.#getPrivacyPoolsAccountNames()
       }),
       humanizationId
     )
-    this.learnTokens()
-
-    return true
-  }
-
-  #setErc7730Humanization(humanizationId: number, erc7730Descriptors: Erc7730CallDescriptors) {
-    if (
-      !this.isCurrentHumanization(humanizationId) ||
-      this.humanizationId !== humanizationId ||
-      !Object.keys(erc7730Descriptors).length
-    ) {
-      return false
-    }
-
-    const erc7730Humanization = humanizeAccountOp(this.accountOp, {
-      erc7730Descriptors,
-      nativeAssetSymbol: this.#network.nativeAssetSymbol,
-      privacyPoolsAccountNames: this.#getPrivacyPoolsAccountNames()
-    })
-    if (
-      !hasErc7730Humanization(erc7730Humanization) ||
-      !this.isCurrentHumanization(humanizationId) ||
-      this.humanizationId !== humanizationId
-    ) {
-      return false
-    }
-
-    this.#setHumanization(erc7730Humanization, humanizationId)
     this.learnTokens()
 
     return true
@@ -1890,18 +1862,27 @@ export class SignAccountOpController
     })
   }
 
-  async #applyDescriptorFirstHumanization(humanizationId: number) {
-    // Started alongside the descriptors so the decoded fallback is ready for any call that turns
-    // out to have no descriptor, without the descriptors ever waiting on it
+  async #loadAndHumanize(humanizationId: number) {
+    // Started alongside the Safe reads so the decoded fallback is ready for any call that turns
+    // out to have no description, without the humanization ever waiting on it
     this.#fetchSelectorsForCalls(humanizationId)
 
-    await this.applyDescriptorFirstHumanization({
+    await this.humanizeAfterLoading({
       humanizationId,
-      lookUpDescriptor: () => this.#erc7730.getDescriptorsForAccountOp(this.accountOp),
-      applyDescriptorHumanization: (erc7730Descriptors, currentHumanizationId) =>
-        this.#setErc7730Humanization(currentHumanizationId, erc7730Descriptors),
+      load: () => {
+        const onError: Erc7730ErrorHandler = (details) =>
+          this.emitError({ level: 'silent', ...details })
+
+        return loadSafeSingletons(
+          (safeSingletons) =>
+            getUnknownSafesForAccountOp(this.accountOp, { safeSingletons, onError }),
+          (safes) => readSafeSingletons(safes, { getProvider: () => this.provider, onError })
+        )
+      },
+      applyLoadedHumanization: (safeSingletons, currentHumanizationId) =>
+        this.#applyHumanization(currentHumanizationId, safeSingletons),
       applyFallbackHumanization: (currentHumanizationId) =>
-        this.#setFallbackHumanization(currentHumanizationId)
+        this.#applyHumanization(currentHumanizationId)
     })
   }
 
@@ -1921,7 +1902,7 @@ export class SignAccountOpController
 
   humanize() {
     const currentHumanizationId = this.#startHumanization()
-    void this.#applyDescriptorFirstHumanization(currentHumanizationId)
+    void this.#loadAndHumanize(currentHumanizationId)
   }
 
   learnTokens() {
@@ -4105,7 +4086,6 @@ export class SignAccountOpController
       provider: this.provider,
       phishing: this.#phishing,
       dapps: this.#dapps,
-      erc7730: this.#erc7730,
       contractInfo: this.#contractInfo,
       privacyPools: this.#privacyPools,
       // not a request of its own, so broadcasting it doesn't resolve any request

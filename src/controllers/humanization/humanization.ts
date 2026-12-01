@@ -2,10 +2,11 @@ import { ERC7730_DESCRIPTOR_WAIT_MS } from '@/libs/humanizer/erc7730/consts'
 
 import EventEmitter from '../eventEmitter/eventEmitter'
 
-type DescriptorFirstHumanizationOptions<T> = {
+type HumanizeAfterLoadingOptions<T> = {
   humanizationId: number
-  lookUpDescriptor: () => Promise<T>
-  applyDescriptorHumanization: (descriptor: T, humanizationId: number) => boolean
+  /** Loads what the humanization needs and can't be had synchronously */
+  load: () => Promise<T>
+  applyLoadedHumanization: (loaded: T, humanizationId: number) => boolean
   applyFallbackHumanization: (humanizationId: number) => boolean
 }
 
@@ -48,12 +49,12 @@ export default abstract class HumanizationController extends EventEmitter {
     if (this.#fallbackTimeout === fallbackTimeout) this.#fallbackTimeout = undefined
   }
 
-  protected async applyDescriptorFirstHumanization<T>({
+  protected async humanizeAfterLoading<T>({
     humanizationId,
-    lookUpDescriptor,
-    applyDescriptorHumanization,
+    load,
+    applyLoadedHumanization,
     applyFallbackHumanization
-  }: DescriptorFirstHumanizationOptions<T>) {
+  }: HumanizeAfterLoadingOptions<T>) {
     let hasResolvedBeforeFallback = false
     let hasDisplayedFallback = false
 
@@ -68,13 +69,13 @@ export default abstract class HumanizationController extends EventEmitter {
     this.#fallbackTimeout = fallbackTimeout
 
     try {
-      const descriptor = await lookUpDescriptor()
+      const loaded = await load()
       hasResolvedBeforeFallback = true
       this.#clearFallbackTimeout(fallbackTimeout)
 
       if (
         this.isCurrentHumanization(humanizationId) &&
-        applyDescriptorHumanization(descriptor, humanizationId)
+        applyLoadedHumanization(loaded, humanizationId)
       ) {
         return
       }

@@ -1,4 +1,4 @@
-import { getAddress, Interface, isAddress, isHexString, ZeroAddress } from 'ethers'
+import { getAddress, Interface, isAddress, isHexString } from 'ethers'
 
 import {
   ERC20_APPROVE_SELECTOR,
@@ -8,29 +8,32 @@ import {
   SAFE_TX_PRIMARY_TYPE
 } from '@/libs/humanizer/erc7730/consts'
 
+import { BUNDLED_ERC7730_REGISTRY } from '../../../consts/erc7730'
 import { FEE_COLLECTOR } from '../../../consts/addresses'
 import { execTransactionAbi } from '../../../consts/safe'
+import { SafeSingletons } from '../../../interfaces/safe'
 import { Message } from '../../../interfaces/userRequest'
 import { AccountOp } from '../../accountOp/accountOp'
 import { Call } from '../../accountOp/types'
 import { CALLDATA_SELECTOR_HEX_LENGTH } from '../../decodeCall'
 import { decodeMultiSend, SuccessfullyDecoded } from '../../safe/helpers'
+import { getSafeSingletonKey } from '../../safe/singletonLookup'
 import { getAbiBytesCalldataWithPadding, multiSendInterface } from './calldata'
 import { getEip712FormatPrimaryType, getIncludes, mergeDescriptors } from './descriptor'
+import { getDescriptor, getEip712Formats, logErc7730Error } from './descriptorStore'
 import { getEip712EncodeTypeHash, getEip712EncodeTypeHashFromString } from './eip712'
 import { humanizeCallWithErc7730 } from './humanize'
 import { MULTICALL_DESCRIPTOR, MULTICALL_SELECTOR } from './multicall'
 import {
   Erc7730CallDescriptors,
   Erc7730Descriptor,
+  Erc7730ErrorHandler,
   Erc7730Field,
-  Erc7730Known,
-  Erc7730Resolution,
+  Erc7730Registry,
   Erc7730ResolvedDescriptor,
-  Erc7730TypedDataTypes,
-  Erc7730Want
+  Erc7730TypedDataTypes
 } from './types'
-import { getRegistryKey, getSafeSingletonKey, getSafeTxCallsFromMessage } from './utils'
+import { getOwn, getRegistryKey, getSafeTxCallsFromMessage } from './utils'
 
 /** How deep `includes` chains and nested calls are followed before giving up. */
 export const ERC7730_MAX_RESOLUTION_DEPTH = 5
@@ -449,13 +452,6 @@ const getSafeTxCallsFromExecTransactionCall = (call: Call): Call[] | null => {
   }
 }
 
-export const getAddressFromStorageSlot = (slotValue: string): string | null => {
-  if (!isHexString(slotValue) || slotValue.length !== 66) return null
-
-  const address = getAddress(`0x${slotValue.slice(-40)}`)
-  return address.toLowerCase() === ZeroAddress ? null : address
-}
-
 /**
  * Picks the descriptor of a typed message among the candidates the index lists for its contract:
  * the one with a format for the message's primary type and encoded type hash. A message whose hash
@@ -478,31 +474,44 @@ export const selectEip712DescriptorPath = (
   return selected?.path ?? null
 }
 
-const getEip712Key = (chainId: bigint, verifyingContract: string, primaryType: string): string =>
-  `${getRegistryKey(chainId, verifyingContract)}:${primaryType}`
+/** What descriptors are resolved with. All of it is optional */
+export type Erc7730ResolveContext = {
+  /** What is known so far about the addresses that may be Safe proxies */
+  safeSingletons?: SafeSingletons
+  /** Called for each Safe proxy whose singleton would be needed and isn't in `safeSingletons` */
+  onMissingSafeSingleton?: (chainId: bigint, address: string) => void
+  /** Where a descriptor that can't be used is reported */
+  onError?: Erc7730ErrorHandler
+  /** The registry descriptors are looked up in. Only tests pass one of their own */
+  registry?: Erc7730Registry
+}
+
+const getRegistry = (context: Erc7730ResolveContext): Erc7730Registry =>
+  context.registry ?? BUNDLED_ERC7730_REGISTRY
+
+/** The singleton behind a Safe proxy, or null if it has none or it hasn't been read */
+const getKnownSafeSingleton = (
+  chainId: bigint,
+  address: string,
+  context: Erc7730ResolveContext
+): string | null => {
+  const singleton = getOwn(context.safeSingletons ?? {}, getSafeSingletonKey(chainId, address))
+  if (singleton === undefined) context.onMissingSafeSingleton?.(chainId, address)
+
+  return singleton ?? null
+}
 
 /**
  * Merges a descriptor with everything its `includes` point at (by path, as the registry script
- * writes them), at any depth, collecting a want for any include not looked up yet. Returns null
- * while anything is still missing, so the caller reports its wants and is asked again next round.
+ * writes them), at any depth. Returns null if any of them can't be used.
  * An include already on the chain being merged is skipped, so includes that loop still end
  */
 const mergeIncludes = (
   path: string,
-  known: Erc7730Known,
-  wants: Erc7730Want[],
+  context: Erc7730ResolveContext,
   chain: ReadonlySet<string> = new Set()
 ): Erc7730Descriptor | null => {
-  // An own property only: a name such as `toString` must not read what every object inherits
-  const descriptor = Object.prototype.hasOwnProperty.call(known.descriptorsByPath, path)
-    ? known.descriptorsByPath[path]
-    : undefined
-  // undefined means not asked for yet; null means asked for and unavailable, so stop asking
-  if (descriptor === undefined) {
-    wants.push({ kind: 'includedDescriptor', path })
-
-    return null
-  }
+  const descriptor = getDescriptor(getRegistry(context), path, context.onError)
   if (!descriptor) return null
 
   const includes = getIncludes(descriptor)
@@ -512,7 +521,7 @@ const mergeIncludes = (
   const nextChain = new Set(chain).add(path)
   const included = includes
     .filter((includePath) => !nextChain.has(includePath))
-    .map((includePath) => mergeIncludes(includePath, known, wants, nextChain))
+    .map((includePath) => mergeIncludes(includePath, context, nextChain))
   if (included.some((one) => !one)) return null
 
   const mergedIncludes = included.reduce<Erc7730Descriptor>(
@@ -523,46 +532,40 @@ const mergeIncludes = (
   return mergeDescriptors(mergedIncludes, descriptor)
 }
 
+/** The descriptor at a path of the registry, with its includes merged in */
+const resolvePath = (
+  path: string,
+  context: Erc7730ResolveContext
+): Erc7730ResolvedDescriptor | null => {
+  const descriptor = mergeIncludes(path, context)
+
+  return descriptor ? { descriptor, path } : null
+}
+
 /**
  * The descriptor registered for a contract, following a Safe-style proxy to its singleton when the
- * address itself has none. Collects wants for whatever is still missing.
+ * address itself has none
  */
 const resolveRegisteredDescriptor = (
   chainId: bigint,
   address: string,
-  known: Erc7730Known,
-  wants: Erc7730Want[],
+  context: Erc7730ResolveContext,
   followProxy: boolean
 ): Erc7730ResolvedDescriptor | null => {
-  const registryKey = getRegistryKey(chainId, address)
-  const registered = known.contractDescriptors[registryKey]
+  const registry = getRegistry(context)
+  const path = getOwn(registry.calldataIndex, getRegistryKey(chainId, address))
 
-  if (registered === undefined) {
-    wants.push({ kind: 'contractDescriptor', chainId, address })
-
-    return null
-  }
-
-  if (registered) {
-    const descriptor = mergeIncludes(registered.path, known, wants)
-
-    return descriptor ? { descriptor, path: registered.path } : null
-  }
+  // A contract whose descriptor can't be used is treated as having none, the same as one
+  // that isn't registered, so a Safe proxy pointing at it is still followed to its singleton
+  if (path && getDescriptor(registry, path, context.onError)) return resolvePath(path, context)
 
   // Nothing registered for the address itself - it may be a proxy whose singleton has a descriptor
   if (!followProxy) return null
 
-  const singletonKey = getSafeSingletonKey(chainId, address)
-  const singleton = known.safeSingletons[singletonKey]
-
-  if (singleton === undefined) {
-    wants.push({ kind: 'safeSingleton', chainId, address })
-
-    return null
-  }
+  const singleton = getKnownSafeSingleton(chainId, address, context)
   if (!singleton || singleton.toLowerCase() === address.toLowerCase()) return null
 
-  return resolveRegisteredDescriptor(chainId, singleton, known, wants, false)
+  return resolveRegisteredDescriptor(chainId, singleton, context, false)
 }
 
 type Erc7730ResolveOptions = {
@@ -610,8 +613,7 @@ const resolveNestedCalldataDescriptors = (
   call: Call,
   chainId: AccountOp['chainId'],
   resolvedDescriptor: Erc7730ResolvedDescriptor,
-  known: Erc7730Known,
-  wants: Erc7730Want[],
+  context: Erc7730ResolveContext,
   accountAddr: string
 ): Record<string, Erc7730ResolvedDescriptor> | undefined => {
   if (!hasCalldataField(resolvedDescriptor.descriptor)) return undefined
@@ -639,13 +641,12 @@ const resolveNestedCalldataDescriptors = (
 
       // A proxy lookup costs an RPC read per embedded call, and an embedded call goes to an
       // arbitrary contract, so it is not worth one
-      const resolution = resolveErc7730CallWithoutNested(nestedCall, chainId, known, false, {
+      const descriptor = resolveErc7730CallWithoutNested(nestedCall, chainId, context, false, {
         accountAddr
       })
-      wants.push(...resolution.wants)
 
-      if (resolution.descriptor) {
-        nestedCallDescriptors[registryKey] = resolution.descriptor
+      if (descriptor) {
+        nestedCallDescriptors[registryKey] = descriptor
         didResolveNewDescriptor = true
       }
     })
@@ -656,87 +657,61 @@ const resolveNestedCalldataDescriptors = (
   return Object.keys(nestedCallDescriptors).length ? nestedCallDescriptors : undefined
 }
 
-/**
- * Everything one call needs, decided from `known` and recording what is still missing.
- *
- * This is the single traversal that both `planErc7730Wants` and `resolveErc7730Descriptors` read,
- * so the plan can never ask for something the resolve step does not use, or miss something it does.
- */
+/** The descriptor for one call, without those of the calls embedded in it */
 const resolveErc7730CallWithoutNested = (
   call: Call,
   chainId: AccountOp['chainId'],
-  known: Erc7730Known,
+  context: Erc7730ResolveContext,
   followProxy: boolean,
   options: Erc7730ResolveOptions
-): Erc7730Resolution => {
-  const wants: Erc7730Want[] = []
-  if (!call.to || !isAddress(call.to)) return { descriptor: null, wants }
-  if (isErc20TransferToFeeCollector(call)) return { descriptor: null, wants }
+): Erc7730ResolvedDescriptor | null => {
+  if (!call.to || !isAddress(call.to)) return null
+  if (isErc20TransferToFeeCollector(call)) return null
 
   const builtInDescriptor = getBuiltInDescriptorForCall(call)
 
   // A Safe `execTransaction` describes the transactions inside it, not the call itself
   const safeTxCalls = getSafeTxCallsFromExecTransactionCall(call)
   if (safeTxCalls?.length) {
-    const singletonKey = getSafeSingletonKey(chainId, call.to)
-    const singleton = known.safeSingletons[singletonKey]
-
-    if (singleton === undefined) {
-      wants.push({ kind: 'safeSingleton', chainId, address: call.to })
-
-      return { descriptor: builtInDescriptor, wants }
-    }
+    const singleton = getKnownSafeSingleton(chainId, call.to, context)
 
     if (singleton && singleton.toLowerCase() !== call.to.toLowerCase()) {
-      const safeDescriptor = resolveRegisteredDescriptor(chainId, singleton, known, wants, false)
-      const nested = resolveInnerCalls(safeTxCalls, chainId, known, wants, options, call.to)
+      const safeDescriptor = resolveRegisteredDescriptor(chainId, singleton, context, false)
+      const nested = resolveInnerCalls(safeTxCalls, chainId, context, options, call.to)
 
-      if (safeDescriptor && !wants.length) {
-        return {
-          descriptor: { ...safeDescriptor, innerCalls: safeTxCalls, innerCallDescriptors: nested },
-          wants
-        }
+      if (safeDescriptor) {
+        return { ...safeDescriptor, innerCalls: safeTxCalls, innerCallDescriptors: nested }
       }
 
-      return { descriptor: builtInDescriptor, wants }
+      return builtInDescriptor
     }
   }
 
   const registryDescriptor = resolveRegisteredDescriptor(
     chainId,
     call.to,
-    known,
-    wants,
+    context,
     // Following a proxy costs an RPC read, so only bother when nothing else describes the call
     followProxy && !builtInDescriptor
   )
-  if (wants.length) return { descriptor: builtInDescriptor, wants }
 
-  if (!registryDescriptor) return { descriptor: builtInDescriptor, wants }
-  if (!builtInDescriptor) return { descriptor: registryDescriptor, wants }
+  if (!registryDescriptor) return builtInDescriptor
+  if (!builtInDescriptor) return registryDescriptor
 
   return {
-    descriptor: {
-      descriptor: applyBuiltInFormatOverrides(
-        mergeDescriptors(builtInDescriptor.descriptor, registryDescriptor.descriptor),
-        builtInDescriptor
-      ),
-      path: registryDescriptor.path
-    },
-    wants
+    descriptor: applyBuiltInFormatOverrides(
+      mergeDescriptors(builtInDescriptor.descriptor, registryDescriptor.descriptor),
+      builtInDescriptor
+    ),
+    path: registryDescriptor.path
   }
 }
 
-/**
- * The descriptor for one call, plus the descriptors of every call embedded in it.
- *
- * This is the single traversal that both `planErc7730Wants` and `resolveErc7730Descriptors` read,
- * so the plan can never ask for something the resolve step does not use, or miss something it does.
- */
+/** The descriptor for one call, plus the descriptors of every call embedded in it */
 export const resolveErc7730Call = (
   call: Call,
   chainId: AccountOp['chainId'],
-  known: Erc7730Known,
+  context: Erc7730ResolveContext = {},
   /**
    * Whether an address with no descriptor of its own is worth a proxy-singleton lookup. Off for the
    * inner calls of a Safe transaction: they go to arbitrary contracts, and reading a singleton slot
@@ -744,26 +719,22 @@ export const resolveErc7730Call = (
    */
   followProxy = true,
   options: Erc7730ResolveOptions = {}
-): Erc7730Resolution => {
-  const resolution = resolveErc7730CallWithoutNested(call, chainId, known, followProxy, options)
+): Erc7730ResolvedDescriptor | null => {
+  const descriptor = resolveErc7730CallWithoutNested(call, chainId, context, followProxy, options)
   const { accountAddr } = options
 
-  if (!accountAddr || !resolution.descriptor) return resolution
+  if (!accountAddr || !descriptor) return descriptor
 
   const nestedCallDescriptors = resolveNestedCalldataDescriptors(
     call,
     chainId,
-    resolution.descriptor,
-    known,
-    resolution.wants,
+    descriptor,
+    context,
     accountAddr
   )
-  if (!nestedCallDescriptors) return resolution
+  if (!nestedCallDescriptors) return descriptor
 
-  return {
-    descriptor: { ...resolution.descriptor, nestedCallDescriptors },
-    wants: resolution.wants
-  }
+  return { ...descriptor, nestedCallDescriptors }
 }
 
 /**
@@ -775,8 +746,7 @@ export const resolveErc7730Call = (
 const resolveInnerCalls = (
   calls: Call[],
   chainId: AccountOp['chainId'],
-  known: Erc7730Known,
-  wants: Erc7730Want[],
+  context: Erc7730ResolveContext,
   options: Erc7730ResolveOptions,
   safeAddress?: string
 ): Record<number, Erc7730ResolvedDescriptor> => {
@@ -785,50 +755,50 @@ const resolveInnerCalls = (
   calls.forEach((call, index) => {
     const isSafeItself =
       !!safeAddress && !!call.to && call.to.toLowerCase() === safeAddress.toLowerCase()
-    const resolution = resolveErc7730Call(call, chainId, known, isSafeItself, options)
-    wants.push(...resolution.wants)
-    if (resolution.descriptor) resolved[index] = resolution.descriptor
+    const descriptor = resolveErc7730Call(call, chainId, context, isSafeItself, options)
+    if (descriptor) resolved[index] = descriptor
   })
 
   return resolved
 }
 
-/** What the controller still has to look up before an accountOp can be fully described. */
-export const planErc7730Wants = (accountOp: AccountOp, known: Erc7730Known): Erc7730Want[] =>
-  accountOp.calls.flatMap(
-    (call) =>
-      resolveErc7730Call(call, accountOp.chainId, known, true, {
-        accountAddr: accountOp.accountAddr
-      }).wants
-  )
-
-/** The descriptor for each call that has one, given everything looked up so far. */
+/** The descriptor for each call that has one, by the index of the call */
 export const resolveErc7730Descriptors = (
   accountOp: AccountOp,
-  known: Erc7730Known
+  context: Erc7730ResolveContext = {}
 ): Erc7730CallDescriptors => {
   const descriptors: Erc7730CallDescriptors = {}
 
   accountOp.calls.forEach((call, index) => {
-    const { descriptor } = resolveErc7730Call(call, accountOp.chainId, known, true, {
-      accountAddr: accountOp.accountAddr
-    })
-    if (descriptor) descriptors[index] = descriptor
+    // A call that can't be resolved must not take the descriptions of the other calls with it
+    try {
+      const descriptor = resolveErc7730Call(call, accountOp.chainId, context, true, {
+        accountAddr: accountOp.accountAddr
+      })
+      if (descriptor) descriptors[index] = descriptor
+    } catch (error: any) {
+      const onError = context.onError ?? logErc7730Error
+      onError({
+        message:
+          'Some transaction details could not be loaded. The transaction will still be readable, just with less detail.',
+        error
+      })
+    }
   })
 
   return descriptors
 }
 
-/** Everything one typed message needs, in the same plan/resolve shape as a call. */
-export const resolveErc7730Message = (message: Message, known: Erc7730Known): Erc7730Resolution => {
-  const wants: Erc7730Want[] = []
-  if (message.content.kind !== 'typedMessage') return { descriptor: null, wants }
+/** The descriptor of a typed message, or null if it has none */
+export const resolveErc7730MessageDescriptor = (
+  message: Message,
+  context: Erc7730ResolveContext = {}
+): Erc7730ResolvedDescriptor | null => {
+  if (message.content.kind !== 'typedMessage') return null
 
   const verifyingContract = message.content.domain.verifyingContract
   const chainId = getTypedMessageChainId(message)
-  if (!verifyingContract || !chainId || !isAddress(verifyingContract)) {
-    return { descriptor: null, wants }
-  }
+  if (!verifyingContract || !chainId || !isAddress(verifyingContract)) return null
 
   const primaryType = String(message.content.primaryType)
   const builtInDescriptor = getBuiltInDescriptorForMessage(message)
@@ -843,71 +813,39 @@ export const resolveErc7730Message = (message: Message, known: Erc7730Known): Er
   }
 
   const resolveFor = (contract: string): Erc7730ResolvedDescriptor | null => {
-    const key = getEip712Key(chainId, contract, primaryType)
-    const registered = known.eip712Descriptors[key]
+    const registry = getRegistry(context)
+    const candidates = (getOwn(registry.eip712Index, getRegistryKey(chainId, contract)) ?? []).map(
+      (path) => ({ path, formats: getEip712Formats(registry, path, context.onError) })
+    )
+    const path = selectEip712DescriptorPath(candidates, primaryType, encodeTypeHash)
 
-    if (registered === undefined) {
-      wants.push({
-        kind: 'eip712Descriptor',
-        chainId,
-        verifyingContract: contract,
-        primaryType,
-        encodeTypeHash
-      })
-
-      return null
-    }
-    if (!registered) return null
-
-    const descriptor = mergeIncludes(registered.path, known, wants)
-
-    return descriptor ? { descriptor, path: registered.path } : null
+    return path ? resolvePath(path, context) : null
   }
 
   let descriptor = resolveFor(verifyingContract)
 
   // A Safe message is signed against the proxy, but described by its singleton
-  if (!descriptor && !wants.length && primaryType === SAFE_TX_PRIMARY_TYPE) {
-    const singletonKey = getSafeSingletonKey(chainId, verifyingContract)
-    const singleton = known.safeSingletons[singletonKey]
-
-    if (singleton === undefined) {
-      wants.push({ kind: 'safeSingleton', chainId, address: verifyingContract })
-
-      return { descriptor: null, wants }
-    }
-    if (!singleton || singleton.toLowerCase() === verifyingContract.toLowerCase()) {
-      return { descriptor: null, wants }
-    }
+  if (!descriptor && primaryType === SAFE_TX_PRIMARY_TYPE) {
+    const singleton = getKnownSafeSingleton(chainId, verifyingContract, context)
+    if (!singleton || singleton.toLowerCase() === verifyingContract.toLowerCase()) return null
 
     descriptor = resolveFor(singleton)
   }
 
-  if (wants.length) return { descriptor: builtInDescriptor, wants }
-  if (!descriptor) return { descriptor: builtInDescriptor, wants }
+  if (!descriptor) return builtInDescriptor
 
   // The transactions a SafeTx authorises are described by their own descriptors
   const safeTxCalls = getSafeTxCallsFromMessage(message)
-  if (!safeTxCalls?.length) return { descriptor, wants }
+  if (!safeTxCalls?.length) return descriptor
 
   const nested = resolveInnerCalls(
     safeTxCalls,
     chainId,
-    known,
-    wants,
+    context,
     { accountAddr: message.accountAddr },
     verifyingContract
   )
-  if (wants.length) return { descriptor, wants }
-  if (!Object.keys(nested).length) return { descriptor, wants }
+  if (!Object.keys(nested).length) return descriptor
 
-  return { descriptor: { ...descriptor, innerCallDescriptors: nested }, wants }
+  return { ...descriptor, innerCallDescriptors: nested }
 }
-
-export const planErc7730MessageWants = (message: Message, known: Erc7730Known): Erc7730Want[] =>
-  resolveErc7730Message(message, known).wants
-
-export const resolveErc7730MessageDescriptor = (
-  message: Message,
-  known: Erc7730Known
-): Erc7730ResolvedDescriptor | null => resolveErc7730Message(message, known).descriptor

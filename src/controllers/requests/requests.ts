@@ -39,7 +39,6 @@ import {
   DappVerificationBanner,
   IDappsController
 } from '../../interfaces/dapp'
-import { IErc7730Controller } from '../../interfaces/erc7730'
 import { IEventEmitterRegistryController, Statuses } from '../../interfaces/eventEmitter'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
 import { Hex } from '../../interfaces/hex'
@@ -233,8 +232,6 @@ export class RequestsController extends EventEmitter implements IRequestsControl
 
   #dapps: IDappsController
 
-  #erc7730: IErc7730Controller
-
   #contractInfo: IContractInfoController
 
   #accounts: IAccountsController
@@ -399,7 +396,6 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     activity,
     phishing,
     dapps,
-    erc7730,
     contractInfo,
     accounts,
     networks,
@@ -438,7 +434,6 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     activity: IActivityController
     phishing: IPhishingController
     dapps: IDappsController
-    erc7730: IErc7730Controller
     contractInfo: IContractInfoController
     accounts: IAccountsController
     networks: INetworksController
@@ -474,7 +469,6 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     this.#activity = activity
     this.#phishing = phishing
     this.#dapps = dapps
-    this.#erc7730 = erc7730
     this.#contractInfo = contractInfo
     this.#accounts = accounts
     this.#networks = networks
@@ -4214,7 +4208,6 @@ export class RequestsController extends EventEmitter implements IRequestsControl
           provider: this.#providers.providers[network.chainId.toString()]!,
           phishing: this.#phishing,
           dapps: this.#dapps,
-          erc7730: this.#erc7730,
           contractInfo: this.#contractInfo,
           privacyPools: this.#privacyPools,
           fromRequestId: requestId,

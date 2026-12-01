@@ -8,7 +8,6 @@ import {
   DappVerificationBanner,
   IDappsController
 } from '../../interfaces/dapp'
-import { IErc7730Controller } from '../../interfaces/erc7730'
 import { IEventEmitterRegistryController, Statuses } from '../../interfaces/eventEmitter'
 import { Hex } from '../../interfaces/hex'
 import { IInviteController } from '../../interfaces/invite'
@@ -35,6 +34,10 @@ import {
   isSigningAuthPlatform
 } from '../../libs/dapps/helpers'
 import { humanizeMessage } from '../../libs/humanizer'
+import { Erc7730ErrorHandler } from '../../libs/humanizer/erc7730/types'
+import { getUnknownSafesForMessage } from '../../libs/humanizer/erc7730/unknownSafes'
+import { readSafeSingletons } from '../../libs/safe/readSafeSingletons'
+import { loadSafeSingletons } from '../../libs/safe/singletonLookup'
 import { buildSafeMessageOrigin } from '../../libs/safe/helpers'
 import {
   canHotOwnersMeetSafeThreshold,
@@ -88,8 +91,6 @@ export class SignMessageController
   #invite: IInviteController
 
   #dapps?: IDappsController
-
-  #erc7730?: IErc7730Controller
 
   #platform?: Platform
 
@@ -159,7 +160,6 @@ export class SignMessageController
     invite: IInviteController,
     eventEmitterRegistry?: IEventEmitterRegistryController,
     dapps?: IDappsController,
-    erc7730?: IErc7730Controller,
     platform?: Platform,
     safe?: ISafeController
   ) {
@@ -172,7 +172,6 @@ export class SignMessageController
     this.#accounts = accounts
     this.#invite = invite
     this.#dapps = dapps
-    this.#erc7730 = erc7730
     this.#platform = platform
     this.#safe = safe
     this.status = SignMessageStatus.Initial
@@ -426,29 +425,35 @@ export class SignMessageController
     return this.#setHumanizedMessage(humanizeMessage(this.messageToSign), humanizationId)
   }
 
-  async #applyDescriptorFirstHumanization(humanizationId: number) {
+  async #loadAndHumanize(humanizationId: number) {
     const messageToSign = this.messageToSign
-    const erc7730 = this.#erc7730
 
     if (!messageToSign) return
-    // `Erc7730Controller` is the only route to a descriptor (it owns the bundled registry and the
-    // Safe proxy reads), so its absence means clear signing is simply not available here - as in
-    // the auto-login flow, which builds this controller without one.
-    if (messageToSign.content.kind !== 'typedMessage' || !erc7730) {
-      this.#setFallbackHumanization(humanizationId)
-      return
-    }
 
-    await this.applyDescriptorFirstHumanization({
+    const onError: Erc7730ErrorHandler = (details) =>
+      this.emitError({ level: 'silent', ...details })
+
+    await this.humanizeAfterLoading({
       humanizationId,
-      lookUpDescriptor: async () => erc7730.getDescriptorForMessage(messageToSign),
-      applyDescriptorHumanization: (erc7730Descriptor, currentHumanizationId) => {
-        if (!erc7730Descriptor) return false
+      load: () =>
+        loadSafeSingletons(
+          (safeSingletons) => getUnknownSafesForMessage(messageToSign, { safeSingletons, onError }),
+          async (safes) => {
+            // Providers are constructed after their networks load, so a read before that settles
+            // would find nothing
+            await this.#providers.initialLoadPromise
 
-        const erc7730Humanization = humanizeMessage(messageToSign, { erc7730Descriptor })
-
-        return this.#setHumanizedMessage(erc7730Humanization, currentHumanizationId)
-      },
+            return readSafeSingletons(safes, {
+              getProvider: (chainId) => this.#providers.providers[chainId.toString()],
+              onError
+            })
+          }
+        ),
+      applyLoadedHumanization: (safeSingletons, currentHumanizationId) =>
+        this.#setHumanizedMessage(
+          humanizeMessage(messageToSign, { safeSingletons, onError }),
+          currentHumanizationId
+        ),
       applyFallbackHumanization: (currentHumanizationId) =>
         this.#setFallbackHumanization(currentHumanizationId)
     })
@@ -457,14 +462,14 @@ export class SignMessageController
   humanize() {
     if (!this.messageToSign) return
 
-    if (this.messageToSign.content.kind !== 'typedMessage' || !this.#erc7730) {
+    if (this.messageToSign.content.kind !== 'typedMessage') {
       const currentHumanizationId = this.#startHumanization()
       this.#setFallbackHumanization(currentHumanizationId)
       return
     }
 
     const currentHumanizationId = this.#startHumanization()
-    void this.#applyDescriptorFirstHumanization(currentHumanizationId)
+    void this.#loadAndHumanize(currentHumanizationId)
   }
 
   update({ isAutoLoginEnabledByUser, autoLoginDuration }: SignMessageUpdateParams) {

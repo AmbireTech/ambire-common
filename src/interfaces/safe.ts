@@ -6,6 +6,15 @@ export type ISafeController = ControllerInterface<
   InstanceType<typeof import('../controllers/safe/safe').SafeController>
 >
 
+/** An address that may be a Safe proxy */
+export type SafeAddress = { chainId: bigint; address: string }
+
+/**
+ * `{chainId}:{address}` (see `getSafeSingletonKey`) -> the singleton behind a Safe proxy, or null
+ * if the address isn't one
+ */
+export type SafeSingletons = Record<string, string | null>
+
 export interface SafeAccountByOwner extends Account {
   deployedOn: bigint[]
 }

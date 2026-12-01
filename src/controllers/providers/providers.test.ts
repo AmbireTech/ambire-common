@@ -10,6 +10,7 @@ import {
 } from '../../libs/walletStaking/shareValue'
 import { suppressConsoleBeforeEach } from '../../../test/helpers/console'
 import { Network } from '../../interfaces/network'
+import { SAFE_PROXY_V1_4_1_RUNTIME_CODE } from '../../libs/humanizer/erc7730/testDescriptors'
 import { Portfolio } from '../../libs/portfolio/portfolio'
 import { ProvidersController } from './providers'
 
@@ -182,6 +183,70 @@ describe('ProvidersController', () => {
       })
 
       expect(setProviderSpy).not.toHaveBeenCalled()
+    })
+  })
+})
+
+describe('ProvidersController resolveSafeSingletonsAndSendResToUi', () => {
+  const proxy = '0x2222222222222222222222222222222222222222'
+  const singleton = '0x41675c099f32341bf84bfc5382af534df5c7461a'
+  const key = `${chainId}:${proxy}`
+
+  const resolveWith = async (provider: Partial<RPCProvider>, safeChainId = chainId) => {
+    const { providersController, sendUiMessage } = await getProvidersController(
+      jest.fn(async () => '0x')
+    )
+    providersController.providers[chainId.toString()] = provider as RPCProvider
+
+    await providersController.resolveSafeSingletonsAndSendResToUi(
+      [{ chainId: safeChainId, address: proxy }],
+      requestId
+    )
+
+    return { providersController, sendUiMessage }
+  }
+
+  test('tells the UI the singleton of a Safe proxy', async () => {
+    const { sendUiMessage } = await resolveWith({
+      getCode: jest.fn(async () => SAFE_PROXY_V1_4_1_RUNTIME_CODE),
+      getStorage: jest.fn(async () => `0x000000000000000000000000${singleton.slice(2)}`)
+    })
+
+    expect(sendUiMessage).toHaveBeenCalledWith({
+      requestId,
+      ok: true,
+      res: { [key]: expect.stringMatching(new RegExp(singleton, 'i')) }
+    })
+  })
+
+  test('answers that a contract with other code is not a Safe', async () => {
+    const { sendUiMessage } = await resolveWith({
+      getCode: jest.fn(async () => '0x6080604052600080fdfe'),
+      getStorage: jest.fn(async () => `0x000000000000000000000000${singleton.slice(2)}`)
+    })
+
+    expect(sendUiMessage).toHaveBeenCalledWith({ requestId, ok: true, res: { [key]: null } })
+  })
+
+  test('reports a failed read silently and answers that it is not a Safe', async () => {
+    const { providersController, sendUiMessage } = await resolveWith({
+      getCode: jest.fn(async () => {
+        throw new Error('RPC unavailable')
+      }),
+      getStorage: jest.fn(async () => '0x')
+    })
+
+    expect(sendUiMessage).toHaveBeenCalledWith({ requestId, ok: true, res: { [key]: null } })
+    expect(providersController.emittedErrors.map(({ level }) => level)).toEqual(['silent'])
+  })
+
+  test('answers that it is not a Safe on a network without a provider', async () => {
+    const { sendUiMessage } = await resolveWith({}, 999999n)
+
+    expect(sendUiMessage).toHaveBeenCalledWith({
+      requestId,
+      ok: true,
+      res: { [`999999:${proxy}`]: null }
     })
   })
 })
