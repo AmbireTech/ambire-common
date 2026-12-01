@@ -23,7 +23,7 @@ import { Account, AccountOnchainState, IAccountsController } from '../../interfa
 import { DAPP_VERIFICATION_BANNER_IDS, IDappsController } from '../../interfaces/dapp'
 import { Hex } from '../../interfaces/hex'
 import { IInviteController } from '../../interfaces/invite'
-import { IKeystoreController, Key } from '../../interfaces/keystore'
+import { IKeystoreController, Key, KeystoreSignerInterface } from '../../interfaces/keystore'
 import { INetworksController } from '../../interfaces/network'
 import { IProvidersController } from '../../interfaces/provider'
 import { ISafeController } from '../../interfaces/safe'
@@ -255,6 +255,191 @@ describe('SignMessageController', () => {
     await expect(initPromise).resolves.toBeUndefined()
     expect(controller.isInitialized).toBeFalsy()
     expect(controller.messageToSign).toBeNull()
+  })
+
+  describe('cancelling the signing request', () => {
+    /** A signer with only what cancelling uses: the cleanup of a hardware wallet, if it has one */
+    const makeSigner = (signer: Pick<KeystoreSignerInterface, 'signingCleanup'>) =>
+      signer as KeystoreSignerInterface
+
+    test('stops the request waiting on the device, so the next signature can use it', async () => {
+      await signMessageController.init({ messageToSign })
+      const signingCleanup = jest.fn(async () => {})
+      signMessageController.signer = makeSigner({ signingCleanup })
+      signMessageController.statuses.sign = 'LOADING'
+      signMessageController.hardwareWalletSigningRequest = {
+        type: 'message',
+        data: messageToSign.content,
+        signerAddr: account.addr
+      }
+
+      signMessageController.cancelSignReq()
+
+      expect(signingCleanup).toHaveBeenCalledTimes(1)
+      expect(signMessageController.statuses.sign).toBe('INITIAL')
+      expect(signMessageController.hardwareWalletSigningRequest).toBeNull()
+    })
+
+    test('works for a signer without a device to clean up', async () => {
+      await signMessageController.init({ messageToSign })
+      signMessageController.signer = makeSigner({})
+      signMessageController.statuses.sign = 'LOADING'
+
+      expect(() => signMessageController.cancelSignReq()).not.toThrow()
+      expect(signMessageController.statuses.sign).toBe('INITIAL')
+    })
+
+    test('works before anything was signed', () => {
+      expect(signMessageController.signer).toBeUndefined()
+
+      expect(() => signMessageController.cancelSignReq()).not.toThrow()
+      expect(signMessageController.statuses.sign).toBe('INITIAL')
+    })
+
+    describe('while the device is signing', () => {
+      const signingKey = { addr: account.addr, type: 'internal' as const }
+      const deviceSignature = `0x${'11'.repeat(65)}`
+
+      /**
+       * A hardware wallet signer whose device answers when the test says so. Its cleanup does
+       * what the device does when the request is cancelled, if `rejectOnCleanup` is set.
+       */
+      const mockDeviceSigner = ({ rejectOnCleanup }: { rejectOnCleanup: boolean }) => {
+        const signingStarted = createDeferred<void>()
+        let resolveRequest: (signature: string) => void = () => {}
+        let rejectRequest: (error: Error) => void = () => {}
+        const mockSigner = {
+          signMessage: jest.fn<() => Promise<string>>().mockImplementationOnce(
+            () =>
+              new Promise<string>((resolve, reject) => {
+                resolveRequest = resolve
+                rejectRequest = reject
+                signingStarted.resolve()
+              })
+          ),
+          signingCleanup: jest.fn(async () => {
+            if (rejectOnCleanup) rejectRequest(new Error('Operation cancelled by user'))
+          }),
+          key: { ...signingKey, dedicatedToOneSA: true, meta: {} }
+        }
+        // @ts-expect-error mocked signer shape
+        jest.spyOn(keystoreCtrl, 'getSigner').mockResolvedValue(mockSigner)
+        // A plain EOA: the signature is used as it is, without verifying it on chain
+        jest.spyOn(accountsCtrl, 'getOrFetchAccountOnChainState').mockResolvedValue({
+          ...accountOnchainState,
+          isEOA: true,
+          importedAccountKeys: [mockSigner.key]
+        } as AccountOnchainState)
+
+        return {
+          mockSigner,
+          signingStarted: signingStarted.promise,
+          approveOnDevice: (signature: string) => resolveRequest(signature),
+          rejectOnDevice: (error: Error) => rejectRequest(error)
+        }
+      }
+
+      /** The errors the user sees as a toast, without the ones only reported */
+      const shownErrors = () =>
+        signMessageController.emittedErrors.filter((error) => error.level !== 'silent')
+
+      const startSigning = async (signingStarted: Promise<void>) => {
+        await signMessageController.init({ messageToSign })
+        signMessageController.setSigners([signingKey])
+        const signPromise = signMessageController.sign()
+        await signingStarted
+        return signPromise
+      }
+
+      // Not jest.restoreAllMocks(), which also removes the stubs that makeMainController
+      // put on the shared controllers
+      afterEach(() => {
+        jest.spyOn(keystoreCtrl, 'getSigner').mockRestore()
+        jest.spyOn(accountsCtrl, 'getOrFetchAccountOnChainState').mockRestore()
+      })
+
+      test('shows no error when the device rejects the cancelled request', async () => {
+        const { mockSigner, signingStarted } = mockDeviceSigner({ rejectOnCleanup: true })
+        const signPromise = startSigning(signingStarted)
+        await signingStarted
+
+        signMessageController.cancelSignReq()
+        await signPromise
+
+        expect(mockSigner.signingCleanup).toHaveBeenCalledTimes(1)
+        // Reported, not shown
+        expect(signMessageController.emittedErrors).toEqual([
+          {
+            level: 'silent',
+            message: 'The cancelled signing ended.',
+            error: new Error('Operation cancelled by user'),
+            sendCrashReport: false
+          }
+        ])
+        expect(signMessageController.signedMessage).toBeNull()
+        expect(signMessageController.statuses.sign).toBe('INITIAL')
+      })
+
+      test('shows no error when the device rejects a message that was closed', async () => {
+        const { mockSigner, signingStarted } = mockDeviceSigner({ rejectOnCleanup: true })
+        const signPromise = startSigning(signingStarted)
+        await signingStarted
+
+        // The user rejected the request, or the dapp replaced the message
+        signMessageController.reset()
+        await signPromise
+
+        expect(mockSigner.signingCleanup).toHaveBeenCalledTimes(1)
+        expect(shownErrors()).toEqual([])
+        expect(signMessageController.emittedErrors).toEqual([
+          expect.objectContaining({ level: 'silent', sendCrashReport: false })
+        ])
+      })
+
+      test('signs again after a cancel', async () => {
+        const { mockSigner, signingStarted } = mockDeviceSigner({ rejectOnCleanup: true })
+        const signPromise = startSigning(signingStarted)
+        await signingStarted
+        signMessageController.cancelSignReq()
+        await signPromise
+        mockSigner.signMessage.mockResolvedValueOnce(deviceSignature)
+
+        await signMessageController.sign()
+
+        expect(signMessageController.signedMessage?.signature).toBe(deviceSignature)
+        expect(signMessageController.signatures).toEqual([deviceSignature])
+        expect(shownErrors()).toEqual([])
+      })
+
+      test('shows the error of the next signing after a cancel', async () => {
+        const { mockSigner, signingStarted } = mockDeviceSigner({ rejectOnCleanup: true })
+        const signPromise = startSigning(signingStarted)
+        await signingStarted
+        signMessageController.cancelSignReq()
+        await signPromise
+        mockSigner.signMessage.mockRejectedValueOnce(new Error('The device rejected the request'))
+
+        await signMessageController.sign()
+
+        expect(shownErrors()).toEqual([
+          expect.objectContaining({ level: 'major', message: 'The device rejected the request' })
+        ])
+      })
+
+      test('still shows the error of a signature that was not cancelled', async () => {
+        const { signingStarted, rejectOnDevice } = mockDeviceSigner({ rejectOnCleanup: false })
+        const signPromise = startSigning(signingStarted)
+        await signingStarted
+
+        rejectOnDevice(new Error('The device rejected the request'))
+        await signPromise
+
+        expect(signMessageController.emittedErrors).toEqual([
+          expect.objectContaining({ message: 'The device rejected the request' })
+        ])
+        expect(signMessageController.signedMessage).toBeNull()
+      })
+    })
   })
 
   describe('the signatures of a Safe message that needs more owners', () => {

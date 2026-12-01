@@ -104,6 +104,13 @@ export class SignMessageController
   // controller state or be signed under a previous approval.
   #signingGeneration = 0
 
+  /**
+   * Set when the user cancels the signing, which rejects the request waiting on the device
+   * (e.g. "Operation cancelled by user"). That rejection is only logged, not shown as an error.
+   * Cleared when signing starts again
+   */
+  #isSigningCancelledByUser = false
+
   signer?: KeystoreSignerInterface
 
   isInitialized: boolean = false
@@ -554,6 +561,9 @@ export class SignMessageController
   async #sign(signingGeneration: number) {
     // The message was replaced or reset before signing started, so the approval was not for it
     if (this.#signingGeneration !== signingGeneration) return
+    // Here, not in sign(): `withStatus` refuses a second sign() while signing, which must not
+    // clear the cancel of the signing in progress
+    this.#isSigningCancelledByUser = false
 
     if (!this.isInitialized) {
       return SignMessageController.#throwNotInitialized()
@@ -792,6 +802,20 @@ export class SignMessageController
       return this.signedMessage
     } catch (e: any) {
       const error = e instanceof Error ? e : new Error(`Signing failed. Error details: ${e}`)
+
+      // E.g. the device rejected the request when the user cancelled it, or when the message
+      // was closed or replaced (`reset` and `init` clean the device up). Nothing waits for this
+      // signature anymore, so its error is neither shown nor reported as a crash
+      if (this.#isSigningCancelledByUser || this.#signingGeneration !== signingGeneration) {
+        this.emitError({
+          level: 'silent',
+          message: 'The cancelled signing ended.',
+          error,
+          sendCrashReport: false
+        })
+        return
+      }
+
       const message =
         e?.message || 'Something went wrong while signing the message. Please try again.'
 
@@ -822,9 +846,14 @@ export class SignMessageController
   /**
    * Unbrick mechanism.
    * Use this only when you are sure there's no way to continue, or
-   * a promise waiting to resolve that might change the state
+   * a promise waiting to resolve that might change the state.
+   * Also stops the signer's request waiting on the device (e.g. a Lattice1 waiting to be
+   * connected), so the next signature doesn't find it still waiting
    */
   cancelSignReq() {
+    // Before the cleanup, which rejects the request waiting on the device
+    this.#isSigningCancelledByUser = true
+    this.#onAbortOperation()
     this.statuses.sign = 'INITIAL'
     this.hardwareWalletSigningRequest = null
     this.emitUpdate()
