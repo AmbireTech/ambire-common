@@ -7,11 +7,11 @@ import { describe, expect, jest, test } from '@jest/globals'
 
 import { produceMemoryStore } from '../../../test/helpers'
 import { suppressConsole } from '../../../test/helpers/console'
+import { makeFeatureFlagsWithSavedFlags } from '../../../test/helpers/featureFlags'
 import {
   makeSelectorsApi as makeSelectorsApiWithSignatures,
   waitUntil
 } from '../../../test/helpers/contractInfo'
-import { FeatureFlagsController } from '../featureFlags/featureFlags'
 import { StorageController } from '../storage/storage'
 import {
   ContractInfoController,
@@ -78,11 +78,10 @@ const makeController = async ({
   const storage = new StorageController(produceMemoryStore())
   if (savedSelectors) await storage.set(FUNCTION_SELECTORS_STORAGE_KEY, savedSelectors as Selectors)
 
-  const featureFlags = new FeatureFlagsController(
+  const featureFlags = await makeFeatureFlagsWithSavedFlags(
     { apiForFunctionSelectors: isFetchingEnabled },
     storage
   )
-  await featureFlags.initialLoadPromise
 
   const ui = { message: { sendUiMessage } } as unknown as IUiController
   const contractInfo = new ContractInfoController({ fetch, storage, featureFlags, ui, cenaUrl })

@@ -1,3 +1,4 @@
+import { declareSupportedSchema } from '../../../test/mocks/erc7730Registry'
 import { IProvidersController } from '../../interfaces/provider'
 import { IUiController } from '../../interfaces/ui'
 import { Message } from '../../interfaces/userRequest'
@@ -55,7 +56,7 @@ const getTestController = (registry: Erc7730Registry, provider?: any): Erc7730Co
   const controller = new Erc7730Controller({
     providers: makeProvidersStub(provider),
     ui: makeUiStub(),
-    registry
+    registry: declareSupportedSchema(registry)
   })
   controllersByProvider.set(provider, controller)
 

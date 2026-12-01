@@ -12,7 +12,7 @@ import { AccountData, BannerController } from './banner'
 
 const prepareTest = async () => {
   const storage = new StorageController(produceMemoryStore())
-  const featureFlags = new FeatureFlagsController({}, storage)
+  const featureFlags = new FeatureFlagsController(storage)
   const { uiManager } = mockUiManager()
 
   await storage.set(ANSWERED_SURVEYS_STORAGE_KEY, ['test-banner4'])
@@ -157,7 +157,7 @@ describe('BannerController', () => {
     const storage = new StorageController(produceMemoryStore())
     await storage.set('flags', { ambireAnalytics: false })
     const { uiManager } = mockUiManager()
-    const featureFlags = new FeatureFlagsController({}, storage)
+    const featureFlags = new FeatureFlagsController(storage)
     const surveyCtrl = new SurveyController({
       fetch: fetch as any,
       relayerUrl: '',
@@ -299,7 +299,7 @@ describe('BannerController', () => {
       },
       surveyCtrl,
       '1.0.0',
-      new FeatureFlagsController({}, storage)
+      new FeatureFlagsController(storage)
     )
     await bannersCtrl.initialLoadPromise
 

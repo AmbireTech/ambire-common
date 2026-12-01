@@ -9,7 +9,7 @@ import { Network } from '../../interfaces/network'
 // can't intercept calls through a different module instance, and tslib 2's `export *`
 // getter-only bindings make the barrel un-spyable anyway.
 import * as ensDomainsModule from '../../services/ensDomains/ensDomains'
-import { NameResolver, NameServiceId } from '../../services/nameResolvers'
+import { DEFAULT_RESOLVERS, NameResolver, NameServiceId } from '../../services/nameResolvers'
 import { getRpcProvider } from '../../services/provider'
 import {
   DomainsController,
@@ -96,8 +96,7 @@ const makeStorage = (initial: Record<string, any> = {}) => {
     })
   } as any
 }
-// Only `keepEnsProfilesUpToDate` varies per test; the per-service flags (namoshiDomains,
-// gnsDomains) default to enabled
+// Only `keepEnsProfilesUpToDate` varies per test
 const makeFeatureFlags = (keepEnsProfilesUpToDate: boolean) =>
   ({
     isFeatureEnabled: (flag: string) =>
@@ -703,11 +702,11 @@ describe('Domains', () => {
     expect(domainsController.domains[NO_DOMAINS_ADDRESS]!.names.gns).toBe(null)
   })
 
-  it('does not resolve a service disabled by a feature flag', async () => {
+  it('does not resolve a service left out of the resolvers', async () => {
     const { restore } = suppressConsole(true)
     const controller = new DomainsController({
       providers: { ['1']: mainnetProvider() },
-      featureFlags: { isFeatureEnabled: (flag: string) => flag !== 'gnsDomains' } as any,
+      resolvers: DEFAULT_RESOLVERS.filter((resolver) => resolver.id !== 'gns'),
       getNetwork: allNetworksEnabled
     })
     const reverseLookupEnsSpy = jest
