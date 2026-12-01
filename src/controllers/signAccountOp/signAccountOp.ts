@@ -22,7 +22,7 @@ import { BindedRelayerCall } from '@/libs/relayerCall/relayerCall'
 
 import ERC20 from '../../../contracts/compiled/IERC20.json'
 import EmittableError from '../../classes/EmittableError'
-import ExternalSignerError from '../../classes/ExternalSignerError'
+import ExternalSignerError, { isRejectedOnDevice } from '../../classes/ExternalSignerError'
 import {
   IRecurringTimeout,
   RecurringTimeout
@@ -4532,18 +4532,30 @@ export class SignAccountOpController
     return Number(gasSavedInNative) * nativePrice
   }
 
+  /**
+   * A cancel in the app isn't shown. A rejection on the device is shown, but as the user's
+   * choice (`expected`), not as a failure
+   */
+  #getSigningErrorLevel(isDeviceRejection: boolean): ErrorRef['level'] {
+    if (this.#isSigningCancelledByUser) return 'silent'
+
+    return isDeviceRejection ? 'expected' : 'major'
+  }
+
   #emitSigningErrorAndResetToReadyToSign({
     message,
     sendCrashReport,
+    isDeviceRejection = false,
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     accountState
   }: {
     message: string
     sendCrashReport?: boolean
+    isDeviceRejection?: boolean
     accountState?: AccountOnchainState
   }) {
     this.emitError({
-      level: this.#isSigningCancelledByUser ? 'silent' : 'major',
+      level: this.#getSigningErrorLevel(isDeviceRejection),
       message,
       error: new Error(message),
       sendCrashReport
@@ -5320,6 +5332,7 @@ export class SignAccountOpController
       this.#emitSigningErrorAndResetToReadyToSign({
         message,
         sendCrashReport: error?.sendCrashReport,
+        isDeviceRejection: isRejectedOnDevice(error),
         accountState
       })
     }
@@ -6089,9 +6102,9 @@ export class SignAccountOpController
       // when the speed up is no longer needed, or when the user cancelled the signing
       // (the device's rejection that follows isn't an error to them).
       level:
-        softFeeUpdateConfirmation || isSpeedUpNotNeeded || this.#isSigningCancelledByUser
+        softFeeUpdateConfirmation || isSpeedUpNotNeeded
           ? 'silent'
-          : 'major',
+          : this.#getSigningErrorLevel(isRejectedOnDevice(_err)),
       message,
       error: _err || new Error(message),
       sendCrashReport: _err && 'sendCrashReport' in _err ? _err.sendCrashReport : undefined
