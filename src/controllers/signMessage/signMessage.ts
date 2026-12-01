@@ -2,6 +2,7 @@ import { toUtf8String } from 'ethers'
 
 import EmittableError from '../../classes/EmittableError'
 import ExternalSignerError from '../../classes/ExternalSignerError'
+import { BUNDLED_ERC7730_REGISTRY } from '../../consts/erc7730'
 import { Account, IAccountsController } from '../../interfaces/account'
 import {
   DAPP_VERIFICATION_BANNER_IDS,
@@ -422,7 +423,13 @@ export class SignMessageController
   #setFallbackHumanization(humanizationId: number) {
     if (!this.messageToSign) return false
 
-    return this.#setHumanizedMessage(humanizeMessage(this.messageToSign), humanizationId)
+    return this.#setHumanizedMessage(
+      humanizeMessage(this.messageToSign, {
+        erc7730Registry: BUNDLED_ERC7730_REGISTRY,
+        onError: (details) => this.emitError({ level: 'silent', ...details })
+      }),
+      humanizationId
+    )
   }
 
   async #loadAndHumanize(humanizationId: number) {
@@ -437,7 +444,12 @@ export class SignMessageController
       humanizationId,
       load: () =>
         loadSafeSingletons(
-          (safeSingletons) => getUnknownSafesForMessage(messageToSign, { safeSingletons, onError }),
+          (safeSingletons) =>
+            getUnknownSafesForMessage(messageToSign, {
+              registry: BUNDLED_ERC7730_REGISTRY,
+              safeSingletons,
+              onError
+            }),
           async (safes) => {
             // Providers are constructed after their networks load, so a read before that settles
             // would find nothing
@@ -451,7 +463,11 @@ export class SignMessageController
         ),
       applyLoadedHumanization: (safeSingletons, currentHumanizationId) =>
         this.#setHumanizedMessage(
-          humanizeMessage(messageToSign, { safeSingletons, onError }),
+          humanizeMessage(messageToSign, {
+            erc7730Registry: BUNDLED_ERC7730_REGISTRY,
+            safeSingletons,
+            onError
+          }),
           currentHumanizationId
         ),
       applyFallbackHumanization: (currentHumanizationId) =>

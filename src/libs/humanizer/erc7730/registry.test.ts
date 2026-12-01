@@ -23,7 +23,8 @@ describe('ERC-7730 registry', () => {
         value: 0n,
         data: undefined
       } as any,
-      1n as AccountOp['chainId']
+      1n as AccountOp['chainId'],
+      { registry: { calldataIndex: {}, eip712Index: {}, descriptors: {} } }
     )
 
     expect(descriptor).toBe(null)

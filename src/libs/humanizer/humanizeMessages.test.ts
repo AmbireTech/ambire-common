@@ -1,6 +1,6 @@
 import { hexlify, MaxUint256, parseEther, toUtf8Bytes } from 'ethers'
 
-import { beforeEach, describe, expect, jest } from '@jest/globals'
+import { beforeEach, describe, expect } from '@jest/globals'
 
 import { Message, TypedMessageUserRequest } from '../../interfaces/userRequest'
 import { ENTRY_POINT_AUTHORIZATION_REQUEST_ID } from '../userOperation/userOperation'
@@ -391,12 +391,6 @@ const humanize = (message: Message) => {
   const { fullVisualization = [], warnings } = humanizeMessage(message)
   return { fullVisualization, warnings }
 }
-// These tests are of the message modules, so no ERC-7730 descriptor applies to any message
-jest.mock('./erc7730/registry', () => ({
-  ...jest.requireActual<typeof import('./erc7730/registry')>('./erc7730/registry'),
-  resolveErc7730MessageDescriptor: () => null
-}))
-
 describe('typed message tests', () => {
   beforeEach(() => {
     messageTemplate = {

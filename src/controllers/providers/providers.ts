@@ -3,13 +3,11 @@ import { Contract } from 'ethers'
 import { IEventEmitterRegistryController, Statuses } from '../../interfaces/eventEmitter'
 import { Network } from '../../interfaces/network'
 import { IProvidersController, RPCProvider, RPCProviders } from '../../interfaces/provider'
-import { SafeAddress } from '../../interfaces/safe'
 import { IStorageController } from '../../interfaces/storage'
 import { ITokenPricesController } from '../../interfaces/tokenPrices'
 import { getAccountOpBalanceChanges } from '../../libs/accountOp/balanceChanges'
 import { getProviderBatchMaxCount } from '../../libs/networks/networks'
 import { GetOptions, Portfolio, TokenResult } from '../../libs/portfolio'
-import { readSafeSingletons } from '../../libs/safe/readSafeSingletons'
 import {
   WALLET_STAKING_CHAIN_ID,
   xWalletShareValueCache
@@ -475,31 +473,6 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
         requestId,
         ok: false,
         error: error.message
-      })
-    }
-  }
-
-  /**
-   * Tells the UI which of these addresses are Safe proxies, and which singleton each delegates to.
-   * A read that fails is reported silently, as it only leaves the UI with less detail
-   */
-  async resolveSafeSingletonsAndSendResToUi(safes: SafeAddress[], requestId: string) {
-    try {
-      // Providers are constructed after their networks load, so a read before that settles would
-      // find nothing and answer that a Safe is not one
-      await this.initialLoadPromise
-      const safeSingletons = await readSafeSingletons(safes, {
-        getProvider: (chainId) => this.providers[chainId.toString()],
-        onError: (details) => this.emitError({ level: 'silent', ...details })
-      })
-
-      this.#sendUiMessage({ requestId, ok: true, res: safeSingletons })
-    } catch (error: any) {
-      this.emitError({ level: 'silent', message: 'Could not read the Safe accounts.', error })
-      this.#sendUiMessage({
-        requestId,
-        ok: false,
-        error: error?.message || 'Could not read the Safe accounts.'
       })
     }
   }

@@ -8,7 +8,6 @@ import {
   SAFE_TX_PRIMARY_TYPE
 } from '@/libs/humanizer/erc7730/consts'
 
-import { BUNDLED_ERC7730_REGISTRY } from '../../../consts/erc7730'
 import { FEE_COLLECTOR } from '../../../consts/addresses'
 import { execTransactionAbi } from '../../../consts/safe'
 import { SafeSingletons } from '../../../interfaces/safe'
@@ -474,20 +473,20 @@ export const selectEip712DescriptorPath = (
   return selected?.path ?? null
 }
 
-/** What descriptors are resolved with. All of it is optional */
+/** What descriptors are resolved with. Only the registry is required */
 export type Erc7730ResolveContext = {
+  /**
+   * The registry descriptors are looked up in. The humanizer imports none itself, so the bundled
+   * one (`consts/erc7730`) is only part of the bundles whose code passes it
+   */
+  registry: Erc7730Registry
   /** What is known so far about the addresses that may be Safe proxies */
   safeSingletons?: SafeSingletons
   /** Called for each Safe proxy whose singleton would be needed and isn't in `safeSingletons` */
   onMissingSafeSingleton?: (chainId: bigint, address: string) => void
   /** Where a descriptor that can't be used is reported */
   onError?: Erc7730ErrorHandler
-  /** The registry descriptors are looked up in. Only tests pass one of their own */
-  registry?: Erc7730Registry
 }
-
-const getRegistry = (context: Erc7730ResolveContext): Erc7730Registry =>
-  context.registry ?? BUNDLED_ERC7730_REGISTRY
 
 /** The singleton behind a Safe proxy, or null if it has none or it hasn't been read */
 const getKnownSafeSingleton = (
@@ -511,7 +510,7 @@ const mergeIncludes = (
   context: Erc7730ResolveContext,
   chain: ReadonlySet<string> = new Set()
 ): Erc7730Descriptor | null => {
-  const descriptor = getDescriptor(getRegistry(context), path, context.onError)
+  const descriptor = getDescriptor(context.registry, path, context.onError)
   if (!descriptor) return null
 
   const includes = getIncludes(descriptor)
@@ -552,7 +551,7 @@ const resolveRegisteredDescriptor = (
   context: Erc7730ResolveContext,
   followProxy: boolean
 ): Erc7730ResolvedDescriptor | null => {
-  const registry = getRegistry(context)
+  const registry = context.registry
   const path = getOwn(registry.calldataIndex, getRegistryKey(chainId, address))
 
   // A contract whose descriptor can't be used is treated as having none, the same as one
@@ -711,7 +710,7 @@ const resolveErc7730CallWithoutNested = (
 export const resolveErc7730Call = (
   call: Call,
   chainId: AccountOp['chainId'],
-  context: Erc7730ResolveContext = {},
+  context: Erc7730ResolveContext,
   /**
    * Whether an address with no descriptor of its own is worth a proxy-singleton lookup. Off for the
    * inner calls of a Safe transaction: they go to arbitrary contracts, and reading a singleton slot
@@ -765,7 +764,7 @@ const resolveInnerCalls = (
 /** The descriptor for each call that has one, by the index of the call */
 export const resolveErc7730Descriptors = (
   accountOp: AccountOp,
-  context: Erc7730ResolveContext = {}
+  context: Erc7730ResolveContext
 ): Erc7730CallDescriptors => {
   const descriptors: Erc7730CallDescriptors = {}
 
@@ -792,7 +791,7 @@ export const resolveErc7730Descriptors = (
 /** The descriptor of a typed message, or null if it has none */
 export const resolveErc7730MessageDescriptor = (
   message: Message,
-  context: Erc7730ResolveContext = {}
+  context: Erc7730ResolveContext
 ): Erc7730ResolvedDescriptor | null => {
   if (message.content.kind !== 'typedMessage') return null
 
@@ -813,7 +812,7 @@ export const resolveErc7730MessageDescriptor = (
   }
 
   const resolveFor = (contract: string): Erc7730ResolvedDescriptor | null => {
-    const registry = getRegistry(context)
+    const registry = context.registry
     const candidates = (getOwn(registry.eip712Index, getRegistryKey(chainId, contract)) ?? []).map(
       (path) => ({ path, formats: getEip712Formats(registry, path, context.onError) })
     )

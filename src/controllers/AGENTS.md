@@ -169,7 +169,7 @@ ALWAYS update this list when creating a new controller, and provide a one-senten
 - **InviteController** – Verifies invite codes against the Relayer and stores the OG status; the gate itself (`verify`/`grantAccess`) is enforced only by the mobile router.
 - **KeystoreController** – Encrypts seeds and private keys under a multi-secret–wrapped main key, manages unlock state, and routes signing to internal or hardware-backed keys.
 - **NetworksController** – Manages blockchain networks and their configuration
-- **ProvidersController** – Initializes and manages JSON-RPC providers for each configured network, and makes the reads the UI needs from them.
+- **ProvidersController** – Initializes and manages JSON-RPC providers for each configured network.
 - **PhishingController** – Maintains and updates a list of phishing domains and addresses to protect users.
 - **PortfolioController** – Fetches and caches token balances, DeFi positions, and price data per account.
 - **PrivacyPoolsController** – Manages Privacy Pools (0xBow) accounts, at most one per recovery phrase, and their shielded notes: syncs pools (on opening the account, with each portfolio update while a view is open, and once after each deposit, withdrawal or ragequit), reports approved/pending balances and the account's history, and builds deposit, withdrawal (through 0xBow's relayers or Kohaku's paymaster, as the user chooses) and ragequit (public reclaim of a pending deposit) operations.
