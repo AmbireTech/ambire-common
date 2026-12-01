@@ -17,7 +17,8 @@ import {
   getPrivacyPoolsAsset,
   getPrivacyPoolsChainConfig,
   getPrivacyPoolsDepositAsset,
-  PRIVACY_POOLS_READ_TIMEOUT
+  PRIVACY_POOLS_READ_TIMEOUT,
+  toPrivacyPoolsAssetAddress
 } from '../../consts/privacyPools'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
 import { IKeystoreController } from '../../interfaces/keystore'
@@ -463,6 +464,8 @@ let preparedWithdrawal:
 let relayFailure: unknown = null
 /** What `prepareUnshield` throws instead, when set - the SDK's thunks throw plain objects, not `Error`s. */
 let prepareUnshieldFailure: unknown = null
+/** What `estimateUnshield` prices a withdrawal through Kohaku at, or throws when an `Error`. */
+let paymasterFeeEstimate: bigint | Error = 0n
 /** Whether `prepareUnshield` proves through the controller's prover first, as the SDK does. */
 let isProvingOnUnshield = false
 /** The latest block's base fee. A proved withdrawal signs 1 gwei as its most per gas. */
@@ -588,6 +591,15 @@ class FakeProtocol {
     if (preparedWithdrawal) return preparedWithdrawal
 
     throw new Error('prepareUnshield is not faked')
+  }
+
+  estimateUnshieldCalls: unknown[][] = []
+
+  async estimateUnshield(...args: unknown[]) {
+    this.estimateUnshieldCalls.push(args)
+    if (paymasterFeeEstimate instanceof Error) throw paymasterFeeEstimate
+
+    return { mode: 'paymaster', fee: paymasterFeeEstimate }
   }
 
   historyCount = 0
@@ -1101,6 +1113,7 @@ describe('PrivacyPoolsController', () => {
     preparedWithdrawal = null
     relayFailure = null
     prepareUnshieldFailure = null
+    paymasterFeeEstimate = 0n
     isProvingOnUnshield = false
     latestBaseFee = 10n ** 8n
     simulateWithdrawal = async () => successfulSimulation()
@@ -1984,9 +1997,9 @@ describe('PrivacyPoolsController', () => {
       expect(getHeldAmounts(controller)).toEqual([20n + ONE_ETH])
     })
 
-    it('reads once after a deposit lands, and stops counting it even when its note is not there yet', async () => {
+    it('keeps counting a deposit until a sync includes its note', async () => {
       const { controller, selectedAccount } = await prepareTest()
-      selectedAccount.select('seed-b')
+      selectedAccount.select('seed-a')
       const calls = await buildAndBroadcastDeposit(controller)
       const syncCount = getSyncCount()
 
@@ -1995,7 +2008,18 @@ describe('PrivacyPoolsController', () => {
 
       expect(getSyncCount()).toBe(syncCount + 1)
       expect(runningSyncs).toHaveLength(0)
-      expect(getBalance(controller)).toMatchObject({ totalAmount: 20n, simulationAmount: 0n })
+      selectedAccount.select('seed-b')
+      expect(getBalance(controller)).toMatchObject({ totalAmount: 20n, simulationAmount: ONE_ETH })
+
+      landDeposit()
+      const reading = controller.syncChain('1')
+      await releaseSync('seed-b')
+      await reading
+
+      expect(getBalance(controller)).toMatchObject({
+        totalAmount: 20n + ONE_ETH,
+        simulationAmount: 0n
+      })
     })
 
     it('holds back the next deposit until the sent one is in the notes', async () => {
@@ -2026,7 +2050,7 @@ describe('PrivacyPoolsController', () => {
       const finalizing = finalize(controller, calls, AccountOpStatus.PartiallyComplete)
       await releaseSync('seed-b')
       await finalizing
-      expect(getBalance(controller)).toMatchObject({ simulationAmount: 0n })
+      expect(getBalance(controller)).toMatchObject({ simulationAmount: ONE_ETH })
     })
 
     it('ignores a transaction it did not build, and one it already finalized', async () => {
@@ -2072,7 +2096,7 @@ describe('PrivacyPoolsController', () => {
       expect(test.controller.emittedErrors).toHaveLength(errorCount)
     })
 
-    it('stops counting a deposit when the read after it failed, as it is not read again', async () => {
+    it('keeps counting a deposit when the read after it failed', async () => {
       const { controller, selectedAccount } = await prepareTest()
       selectedAccount.select('seed-b')
       const calls = await buildAndBroadcastDeposit(controller)
@@ -2084,7 +2108,7 @@ describe('PrivacyPoolsController', () => {
       await finalizing
       restore()
 
-      expect(getBalance(controller)).toMatchObject({ simulationAmount: 0n })
+      expect(getBalance(controller)).toMatchObject({ simulationAmount: ONE_ETH })
       expect(runningSyncs).toHaveLength(0)
     })
 
@@ -2435,6 +2459,35 @@ describe('PrivacyPoolsController', () => {
       expect(secondCall?.value).toBe(getDepositAmountWithVettingFee(2n * ONE_ETH, VETTING_FEE_BPS))
       expect(protocols.reduce((total, protocol) => total + protocol.prepareShieldCount, 0)).toBe(1)
       expect(protocols.reduce((total, protocol) => total + protocol.syncCount, 0)).toBe(1)
+    })
+
+    it('names the account a deposit it built goes to, and no other call', async () => {
+      const { controller } = await prepareTest()
+      await controller.updateAccountLabel('seed-b', 'Savings')
+
+      const building = buildDeposit(controller)
+      await releaseSync('seed-b')
+      const [depositCall] = await building
+
+      expect(controller.getDepositAccountName(1n, depositCall!)).toBe('Savings')
+      expect(controller.getDepositAccountName(OTHER_CHAIN_ID, depositCall!)).toBeUndefined()
+      // The same deposit with another amount was not built here
+      expect(
+        controller.getDepositAccountName(1n, { ...depositCall!, value: depositCall!.value + 1n })
+      ).toBeUndefined()
+      expect(
+        controller.getDepositAccountName(1n, { to: DEPOSITOR, value: 0n, data: '0x' })
+      ).toBeUndefined()
+    })
+
+    it('names no account when a deposit goes to one without a name', async () => {
+      const { controller } = await prepareTest()
+
+      const building = buildDeposit(controller, { seedId: 'seed-a' })
+      await releaseSync('seed-a')
+      const [depositCall] = await building
+
+      expect(controller.getDepositAccountName(1n, depositCall!)).toBeUndefined()
     })
 
     it('refuses amounts Privacy Pools does not accept', async () => {
@@ -3036,19 +3089,61 @@ describe('PrivacyPoolsController', () => {
       return test
     }
 
-    it('explains a fee above the amount, although the SDK throws it from a thunk', async () => {
+    it('explains a fee above the amount with the least amount to send, although the SDK throws it from a thunk', async () => {
       const { restore } = suppressConsole()
       prepareUnshieldFailure = toThunkFailure(
         'Withdrawal amount too small to cover the sponsored gas fee'
       )
+      paymasterFeeEstimate = 151_234n * 10n ** 12n
+
+      const { controller } = await prepareFailingWithdrawal()
+
+      // With a 10% buffer, rounded up, so it still covers the fee
+      expect(controller.operation).toMatchObject({
+        status: 'failed',
+        error:
+          'The network fee is too high for this amount. Send at least 0.167 ETH, or try again when fees are lower.'
+      })
+      // Priced for the same withdrawal, the way the SDK priced it before refusing it
+      expect(protocols[0]?.estimateUnshieldCalls).toEqual([
+        [
+          {
+            asset: { __type: 'erc20', contract: toPrivacyPoolsAssetAddress(ZERO_ADDRESS) },
+            amount: WITHDRAWAL_AMOUNT
+          },
+          WITHDRAWAL_RECIPIENT,
+          { mode: 'paymaster' }
+        ]
+      ])
+      // A toast, but not reported
+      expect(controller.emittedErrors.at(-1)).toMatchObject({
+        message:
+          'The network fee is too high for this amount. Send at least 0.167 ETH, or try again when fees are lower.',
+        level: 'expected'
+      })
+      restore()
+    })
+
+    it('still explains a fee above the amount when it cannot be priced again', async () => {
+      const { restore } = suppressConsole()
+      prepareUnshieldFailure = toThunkFailure(
+        'Withdrawal amount too small to cover the sponsored gas fee'
+      )
+      paymasterFeeEstimate = new Error('bundler unreachable')
 
       const { controller } = await prepareFailingWithdrawal()
 
       expect(controller.operation).toMatchObject({
         status: 'failed',
         error:
-          'This amount is too small to cover the network fee for sending it. Please try a larger amount.'
+          'The network fee is too high for this amount. Try a larger amount, or try again when fees are lower.'
       })
+      expect(controller.emittedErrors).toContainEqual(
+        expect.objectContaining({
+          message: 'Could not work out the least amount to send.',
+          level: 'silent'
+        })
+      )
       restore()
     })
 
@@ -4167,12 +4262,22 @@ describe('PrivacyPoolsController', () => {
 
     const RELAYERS_UNAVAILABLE_ERROR =
       'The 0xBow relayers could not take this transfer right now. Please try again in a moment, or choose Kohaku in the send settings.'
+    // 0.1 ETH at 120 bps where the pool allows 100: 0.12 ETH, with a 10% buffer
     const RELAYER_FEE_TOO_HIGH_ERROR =
-      'The 0xBow relayers are asking a higher fee than this pool allows right now. Please try again later, or choose Kohaku in the send settings.'
+      'The network fee is too high for this amount. Send at least 0.132 ETH, or try again when fees are lower.'
+    const FEE_TOO_HIGH_WITHOUT_AMOUNT_ERROR =
+      'The network fee is too high for this amount. Try a larger amount, or try again when fees are lower.'
     const QUOTE_FAILED = {
       relayerId: 'fastrelay',
       relayerUrl: 'https://fastrelay.xyz/relayer',
       message: 'Quote request failed (HTTP 503)',
+      reason: 'quote-failed'
+    }
+    // As the SDK words a relayer's 400, keeping its `error` field over its code
+    const QUOTE_REFUSED = {
+      relayerId: 'fastrelay',
+      relayerUrl: 'https://fastrelay.xyz/relayer',
+      message: 'Quote request failed (HTTP 400): Bad Request',
       reason: 'quote-failed'
     }
     const FEE_TOO_HIGH = {
@@ -4192,7 +4297,18 @@ describe('PrivacyPoolsController', () => {
         [FEE_TOO_HIGH, QUOTE_FAILED],
         RELAYERS_UNAVAILABLE_ERROR
       ],
-      ['every relayer asked more than the pool allows', [FEE_TOO_HIGH], RELAYER_FEE_TOO_HIGH_ERROR]
+      ['every relayer asked more than the pool allows', [FEE_TOO_HIGH], RELAYER_FEE_TOO_HIGH_ERROR],
+      [
+        'one relayer asked too much and another turned the request down',
+        [FEE_TOO_HIGH, QUOTE_REFUSED],
+        RELAYER_FEE_TOO_HIGH_ERROR
+      ],
+      // Nothing tells it was the fee
+      [
+        'the only relayer that answered turned the request down',
+        [QUOTE_REFUSED],
+        RELAYERS_UNAVAILABLE_ERROR
+      ]
     ])('explains when %s', async (_case, failures, error) => {
       const { restore } = suppressConsole()
       prepareUnshieldFailure = new (PPv1RelayerQuoteError as any)(failures)
@@ -4203,6 +4319,21 @@ describe('PrivacyPoolsController', () => {
       restore()
     })
 
+    it('tells the least amount the cheapest relayer that asked too much would take', async () => {
+      const { restore } = suppressConsole()
+      prepareUnshieldFailure = new (PPv1RelayerQuoteError as any)([
+        { ...FEE_TOO_HIGH, requiredFeeBPS: 300n },
+        FEE_TOO_HIGH,
+        // Says no amount, so it is left out
+        QUOTE_REFUSED
+      ])
+
+      const { controller } = await prepareRelayedWithdrawal()
+
+      expect(controller.operation).toMatchObject({ error: RELAYER_FEE_TOO_HIGH_ERROR })
+      restore()
+    })
+
     it('explains a relayer fee above what the pool allows, as when no relayer offers less', async () => {
       const { restore } = suppressConsole()
       // The mocked pool allows 100 bps
@@ -4210,9 +4341,10 @@ describe('PrivacyPoolsController', () => {
         buildPreparedRelayedWithdrawal({ relayFeeBPS: 101n })
       )
 
+      // The payload does not tell how much the relayer would take for a larger amount
       expect(controller.operation).toMatchObject({
         status: 'failed',
-        error: RELAYER_FEE_TOO_HIGH_ERROR
+        error: FEE_TOO_HIGH_WITHOUT_AMOUNT_ERROR
       })
       restore()
     })

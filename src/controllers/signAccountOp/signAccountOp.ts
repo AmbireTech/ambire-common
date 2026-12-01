@@ -66,6 +66,7 @@ import { INetworksController, Network } from '../../interfaces/network'
 import { IPhishingController } from '../../interfaces/phishing'
 import { Platform } from '../../interfaces/platform'
 import { IPortfolioController } from '../../interfaces/portfolio'
+import { IPrivacyPoolsController } from '../../interfaces/privacyPools'
 import { RPCProvider } from '../../interfaces/provider'
 import { SafeTx } from '../../interfaces/safe'
 import {
@@ -153,6 +154,12 @@ import {
   propose,
   sortSigs
 } from '../../libs/safe/safe'
+import {
+  checkIncomingTokenSales,
+  getIncomingTokenSalesCheckKey,
+  getIncomingTokensToCheckSales,
+  IncomingTokenSaleRisk
+} from '../../libs/sellCheck/sellCheck'
 import {
   get7702AuthorizationSigningRequest,
   getEIP712SigningRequest,
@@ -382,6 +389,20 @@ export class SignAccountOpController
 
   #isRegistrable: boolean
 
+  #privacyPools: IPrivacyPoolsController
+
+  /**
+   * The names of the Privacy Pools accounts the calls deposit into, by call index (see
+   * `PrivacyPoolsController.getDepositAccountName`).
+   */
+  #getPrivacyPoolsAccountNames(): Record<number, string> {
+    return this.accountOp.calls.reduce<Record<number, string>>((names, call, index) => {
+      const name = this.#privacyPools.getDepositAccountName(this.#network.chainId, call)
+      if (name) names[index] = name
+      return names
+    }, {})
+  }
+
   #isDestroyed = false
 
   /** Safes only: the checks for sent approvals of smart account owners, stopped on destroy */
@@ -509,6 +530,18 @@ export class SignAccountOpController
   // the banner may be incorrectly triggered due to the perceived balance drop.
   // Once discovery completes and updates the portfolio, the banner will be hidden.
   traceCallDiscoveryStatus: TraceCallDiscoveryStatus = TraceCallDiscoveryStatus.NotStarted
+
+  /**
+   * The tokens the transaction adds to the account that a simulated sale, right after it, found
+   * can't be sold or keep a large part of the sale. Shown on the simulation's "Assets in" card.
+   */
+  incomingTokenSaleRisks: IncomingTokenSaleRisk[] = []
+
+  /**
+   * The calls and incoming tokens (not their amounts) the latest sale check ran for, so that it
+   * runs once for them
+   */
+  #incomingTokenSalesCheckKey: string | null = null
 
   // the calculated gas used for the transaction estimation
   // it now depends on a variety of options and hence the need to move it
@@ -663,7 +696,8 @@ export class SignAccountOpController
     onBroadcastSuccess,
     onBroadcastFailed,
     onPartialBroadcast,
-    replacement
+    replacement,
+    privacyPools
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
     type?: SignAccountOpType
@@ -693,9 +727,12 @@ export class SignAccountOpController
     onPartialBroadcast?: OnPartialBroadcast
     /** Pass only when speeding up or canceling a pending transaction */
     replacement?: TxnReplacement
+    /** Names the Privacy Pools account each deposit in the batch goes to */
+    privacyPools: IPrivacyPoolsController
   }) {
     super(eventEmitterRegistry, false)
     this.#isRegistrable = !!eventEmitterRegistry
+    this.#privacyPools = privacyPools
     this.#networks = networks
     this.#type = type || 'default'
     this.#callRelayer = callRelayer
@@ -1768,7 +1805,12 @@ export class SignAccountOpController
       return false
     }
 
-    this.#setHumanization(humanizeAccountOp(this.accountOp), humanizationId)
+    this.#setHumanization(
+      humanizeAccountOp(this.accountOp, {
+        privacyPoolsAccountNames: this.#getPrivacyPoolsAccountNames()
+      }),
+      humanizationId
+    )
     this.learnTokens()
 
     return true
@@ -1785,7 +1827,8 @@ export class SignAccountOpController
 
     const erc7730Humanization = humanizeAccountOp(this.accountOp, {
       erc7730Descriptors,
-      nativeAssetSymbol: this.#network.nativeAssetSymbol
+      nativeAssetSymbol: this.#network.nativeAssetSymbol,
+      privacyPoolsAccountNames: this.#getPrivacyPoolsAccountNames()
     })
     if (
       !hasErc7730Humanization(erc7730Humanization) ||
@@ -1857,7 +1900,7 @@ export class SignAccountOpController
 
     await this.applyDescriptorFirstHumanization({
       humanizationId,
-      fetchDescriptor: () => this.#erc7730.getDescriptorsForAccountOp(this.accountOp),
+      lookUpDescriptor: () => this.#erc7730.getDescriptorsForAccountOp(this.accountOp),
       applyDescriptorHumanization: (erc7730Descriptors, currentHumanizationId) =>
         this.#setErc7730Humanization(currentHumanizationId, erc7730Descriptors),
       applyFallbackHumanization: (currentHumanizationId) =>
@@ -2634,6 +2677,64 @@ export class SignAccountOpController
     if (this.estimation.status === EstimationStatus.Error) {
       await this.#portfolio.overrideSimulationResults(this.accountOp)
     }
+
+    // Not awaited, so nothing waiting for the simulation and estimation waits for the sale check
+    // too: most transactions bring in no risky token. The check emits an update when it finds one
+    this.#checkIncomingTokenSales().catch((error) => {
+      // Without a result there's nothing to warn about, e.g. on an RPC without `eth_simulateV1`
+      this.emitError({
+        level: 'silent',
+        message: 'Error in signAccountOp.checkIncomingTokenSales',
+        error: error instanceof Error ? error : new Error(String(error))
+      })
+    })
+  }
+
+  /**
+   * Checks whether the tokens the transaction adds to the account can be sold, from the latest
+   * portfolio simulation. It runs once for each set of calls and incoming tokens, as the result
+   * doesn't change between the re-estimations, and in the background, after the simulation and
+   * estimation are done. Throws when the check can't start (e.g. the latest block can't be read).
+   * See `checkIncomingTokenSales`
+   */
+  async #checkIncomingTokenSales() {
+    if (!this.canUpdate()) return
+
+    const portfolioNetworkState = this.#portfolio.getAccountPortfolioState(
+      this.accountOp.accountAddr
+    )?.[this.accountOp.chainId.toString()]
+    const tokens =
+      portfolioNetworkState?.result && !portfolioNetworkState.criticalError
+        ? getIncomingTokensToCheckSales(portfolioNetworkState.result.tokens, this.accountOp.chainId)
+        : []
+    const checkKey = getIncomingTokenSalesCheckKey(this.accountOp, tokens)
+    if (checkKey === this.#incomingTokenSalesCheckKey) return
+
+    this.#incomingTokenSalesCheckKey = checkKey
+    // The risks found for other calls or tokens don't apply anymore
+    if (this.incomingTokenSaleRisks.length) {
+      this.incomingTokenSaleRisks = []
+      this.emitUpdate()
+    }
+    if (!tokens.length) return
+
+    const { risks, error } = await checkIncomingTokenSales({
+      provider: this.provider,
+      accountOp: this.accountOp,
+      tokens
+    })
+    // Some tokens weren't checked, so they have nothing to warn about. The rest still count
+    if (error)
+      this.emitError({
+        level: 'silent',
+        message: 'Error in signAccountOp.checkIncomingTokenSales',
+        error
+      })
+    // The calls or the incoming tokens changed while the check ran
+    if (checkKey !== this.#incomingTokenSalesCheckKey) return
+
+    this.incomingTokenSaleRisks = risks
+    if (risks.length) this.emitUpdate()
   }
 
   /**
@@ -4009,6 +4110,7 @@ export class SignAccountOpController
       dapps: this.#dapps,
       erc7730: this.#erc7730,
       contractInfo: this.#contractInfo,
+      privacyPools: this.#privacyPools,
       // not a request of its own, so broadcasting it doesn't resolve any request
       fromRequestId: `${this.fromRequestId}-safe-owner-approval-${owner.addr}`,
       accountOp: getSafeOwnerApprovalAccountOp({
@@ -6162,6 +6264,24 @@ export class SignAccountOpController
         title: significantBalanceDecreaseWarning.title,
         text: significantBalanceDecreaseWarning.text || significantBalanceDecreaseWarning.title,
         secondaryText: significantBalanceDecreaseWarning.secondaryText
+      })
+    }
+
+    // Shown on the simulation's "Assets in" card, which marks the tokens they're about
+    if (this.incomingTokenSaleRisks.some((risk) => risk.kind === 'cannot-sell')) {
+      banners.push({
+        id: WARNINGS.incomingTokenCannotBeSold.id,
+        type: 'error',
+        title: WARNINGS.incomingTokenCannotBeSold.title,
+        text: WARNINGS.incomingTokenCannotBeSold.text || WARNINGS.incomingTokenCannotBeSold.title
+      })
+    }
+    if (this.incomingTokenSaleRisks.some((risk) => risk.kind === 'high-sell-fee')) {
+      banners.push({
+        id: WARNINGS.incomingTokenHighSellFee.id,
+        type: 'warning',
+        title: WARNINGS.incomingTokenHighSellFee.title,
+        text: WARNINGS.incomingTokenHighSellFee.text || WARNINGS.incomingTokenHighSellFee.title
       })
     }
 

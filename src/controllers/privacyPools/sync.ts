@@ -119,16 +119,21 @@ export class PrivacyPoolsSync implements PhraseScopedModule {
   /** Whether a sync of the account also reads its history - only while the UI shows it. */
   #isHistoryWanted: (seedId: string) => boolean
 
+  /** Reconciles changes when a successful sync has written the account's notes. */
+  #onNotesSynced: (seedId: string, chainId: string, notes: PrivacyPoolsNote[]) => void
+
   constructor(
     ctx: PrivacyPoolsContext,
     registry: PrivacyPoolsProtocolRegistry,
     onSharedStateSynced: (chainId: string) => Promise<unknown>,
-    isHistoryWanted: (seedId: string) => boolean
+    isHistoryWanted: (seedId: string) => boolean,
+    onNotesSynced: (seedId: string, chainId: string, notes: PrivacyPoolsNote[]) => void
   ) {
     this.#ctx = ctx
     this.#registry = registry
     this.#onSharedStateSynced = onSharedStateSynced
     this.#isHistoryWanted = isHistoryWanted
+    this.#onNotesSynced = onNotesSynced
   }
 
   getAccountChainStates(seedId: string): { [chainId: string]: PrivacyPoolsAccountChainState } {
@@ -351,6 +356,8 @@ export class PrivacyPoolsSync implements PhraseScopedModule {
         isHistoryCurrent: false
       })
       if (!isWritten) return
+
+      this.#onNotesSynced(seedId, chainId, syncedNotes)
 
       // A deposit may have landed, which moves the next one's precommitment on
       this.#syncEpochs[seedId] = {

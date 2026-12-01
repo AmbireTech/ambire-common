@@ -1,8 +1,11 @@
+import { toBeHex } from 'ethers'
+
 import { beforeEach, describe, expect, jest, test } from '@jest/globals'
 
 import { relayerUrl } from '../../../test/config'
 import { produceMemoryStore } from '../../../test/helpers'
 import { suppressConsole, suppressConsoleBeforeEach } from '../../../test/helpers/console'
+import { makeFeatureFlagsWithSavedFlags } from '../../../test/helpers/featureFlags'
 import { makeMainController } from '../../../test/helpers/mainController'
 import { mockBundlerRequests } from '../../../test/mocks/bundler'
 import { SINGLETON } from '../../consts/deploy'
@@ -178,7 +181,7 @@ describe('Networks Controller', () => {
     const { restore: restoreBundlerRequests } = mockBundlerRequests()
     try {
       const { mainCtrl } = await makeMainController(undefined, {
-        overrides: { featureFlags: { testnetMode: true } }
+        overrides: { options: { testnetMode: true } }
       })
 
       await mainCtrl.networks.initialLoadPromise
@@ -267,7 +270,7 @@ describe('Networks Controller - background relayer refresh', () => {
   // Spy on the relayer merge so the background refresh is deterministic and never
   // hits the network. Its return value drives whether a network "changed".
   let mergeRelayerNetworks: jest.SpiedFunction<NetworksController['mergeRelayerNetworks']>
-  // Stands in for MainController's real callback (setProvider + reloadSelectedAccount).
+  // Stands in for MainController's real callback (syncProvider + reloadSelectedAccount).
   let onAddOrUpdateNetworks: jest.Mock<(networks: Network[]) => Promise<void>>
 
   const buildController = (
@@ -443,7 +446,7 @@ describe('Networks Controller - add or update network info', () => {
     }
 
     const useTempProvider = async (
-      { rpcUrl }: { rpcUrl: string; chainId: bigint },
+      { rpcUrl, chainId }: { rpcUrl: string; chainId: bigint },
       callback: (provider: RPCProvider) => Promise<void>
     ) => {
       const provider = {
@@ -461,9 +464,10 @@ describe('Networks Controller - add or update network info', () => {
           await gateFor(rpcUrl).promise
           return { baseFeePerGas: 1n }
         },
-        send: async () => {
+        send: async (method: string) => {
           await gateFor(rpcUrl).promise
-          return '0x'
+          // The RPC serves the chain it's checked for
+          return method === 'eth_chainId' ? toBeHex(chainId) : '0x'
         },
         call: async () => '0x',
         destroy: () => {}
@@ -630,6 +634,29 @@ describe('Networks Controller - add or update network info', () => {
     expect(controller.allNetworks.find((n) => n.chainId === 1n)?.nativeAssetId).toBe(
       NATIVE_ASSET_ID_B
     )
+  })
+
+  test('an RPC change does not take the network info fetched through another RPC of the same network', async () => {
+    const { controller, harness, useTempProvider } = await buildForNetworkInfo()
+    const infoRun = controller.setNetworkToAddOrUpdate({ chainId: 1n, rpcUrl: RPC_URL_A })
+    harness.release(RPC_URL_A)
+    await infoRun
+    const nativeAssetIdBefore = controller.allNetworks.find((n) => n.chainId === 1n)?.nativeAssetId
+    const tempProviderCallsBefore = useTempProvider.mock.calls.length
+
+    // RPC_URL_B is never released, so the fresh info for it stays pending
+    await controller.updateNetwork({ selectedRpcUrl: RPC_URL_B }, 1n)
+
+    // The selected RPC is checked on its own, instead of taking what RPC_URL_A returned
+    expect(useTempProvider).toHaveBeenCalledTimes(tempProviderCallsBefore + 1)
+    expect(useTempProvider.mock.calls[tempProviderCallsBefore]![0]).toMatchObject({
+      chainId: 1n,
+      rpcUrl: RPC_URL_B
+    })
+    // Taking it would have set the B ids the fetch stub returns for any chain other than A
+    const nativeAssetIdAfter = controller.allNetworks.find((n) => n.chainId === 1n)?.nativeAssetId
+    expect(nativeAssetIdAfter).not.toBe(NATIVE_ASSET_ID_B)
+    expect(nativeAssetIdAfter).toBe(nativeAssetIdBefore)
   })
 
   describe('addNetwork before the network info resolved', () => {
@@ -847,7 +874,7 @@ describe('Networks Controller - token prices opt-out', () => {
   }
 
   const createFeatureFlags = (tokenPrices: boolean) =>
-    new FeatureFlagsController({ tokenPrices }, new StorageController(produceMemoryStore()))
+    makeFeatureFlagsWithSavedFlags({ tokenPrices }, new StorageController(produceMemoryStore()))
 
   const createPriceApiFetchStub = (gate?: Promise<void>) =>
     jest.fn(async () => {
@@ -872,7 +899,7 @@ describe('Networks Controller - token prices opt-out', () => {
 
   /** Builds an opted-out controller that already has custom networks without price ids. */
   const buildOptedOutWithCustomNetworks = async (fetch: Fetch) => {
-    const featureFlags = createFeatureFlags(false)
+    const featureFlags = await createFeatureFlags(false)
     await featureFlags.initialLoadPromise
     const built = buildNetworksController({ fetch, featureFlags })
     await built.controller.initialLoadPromise
@@ -895,17 +922,17 @@ describe('Networks Controller - token prices opt-out', () => {
   })
 
   test('adding a network while opted out does not call the price API', async () => {
-    const featureFlags = createFeatureFlags(false)
+    const featureFlags = await createFeatureFlags(false)
     await featureFlags.initialLoadPromise
     const fetch = createPriceApiFetchStub()
     const { controller } = buildNetworksController({
       fetch,
       featureFlags,
-      useTempProvider: async (_, callback) => {
+      useTempProvider: async ({ chainId }, callback) => {
         await callback({
           getCode: async () => '0x1234',
           getBlock: async () => ({ baseFeePerGas: 1n }),
-          send: async () => '0x',
+          send: async (method: string) => (method === 'eth_chainId' ? toBeHex(chainId) : '0x'),
           call: async () => '0x'
         } as unknown as RPCProvider)
       }

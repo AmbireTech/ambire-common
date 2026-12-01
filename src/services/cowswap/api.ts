@@ -137,8 +137,9 @@ export class CowSwapAPI implements SwapProvider {
   supportedChains: SwapProvider['supportedChains'] = null
 
   /**
-   * Whether the wallet offers limit orders (the `withLimitOrdersController` feature flag). Only
-   * then does a swap ask about the account's limit orders, see `#getSwapMinimumApprovalAmount`
+   * Whether the wallet offers limit orders (the `withLimitOrdersController` option of the
+   * `MainController`). Only then does a swap ask about the account's limit orders, see
+   * `#getSwapMinimumApprovalAmount`
    */
   #withLimitOrders: boolean
 
@@ -482,7 +483,9 @@ export class CowSwapAPI implements SwapProvider {
       validFor: COWSWAP_ORDER_VALIDITY_SECONDS,
       appData: quoteAppData.fullAppData,
       appDataHash: quoteAppData.appDataHash,
-      priceQuality: 'optimal',
+      // Only quotes confirmed by a simulation. An unconfirmed quote can promise more than any
+      // solver delivers, and an order placed from it is never filled
+      priceQuality: 'verified',
       signingScheme: isEthFlow ? 'eip1271' : 'presign',
       ...(isEthFlow
         ? {

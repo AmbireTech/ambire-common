@@ -7,10 +7,10 @@ import {
   BIP44_LEDGER_DERIVATION_TEMPLATE,
   BIP44_STANDARD_DERIVATION_TEMPLATE
 } from '@/consts/derivation'
-import { FeatureFlags } from '@/consts/featureFlags'
 import { HARDWARE_WALLET_DEVICE_NAMES } from '@/consts/hardwareWallets'
 import humanizerInfo from '@/consts/humanizer/humanizerInfo.json'
 import { LOCKED_EXTENSION_PORTFOLIO_UPDATE_INTERVAL } from '@/consts/intervals'
+import { DEFAULT_MAIN_CONTROLLER_OPTIONS } from '@/consts/mainControllerOptions'
 import { PRIVACY_POOLS_RAGEQUIT_DEPOSITOR_STATE_TIMEOUT_MS } from '@/consts/privacyPools'
 import {
   AccountPickerController,
@@ -86,7 +86,7 @@ import {
   Key,
   KeystoreSignerType
 } from '@/interfaces/keystore'
-import { IMainController, STATUS_WRAPPED_METHODS } from '@/interfaces/main'
+import { IMainController, MainControllerOptions, STATUS_WRAPPED_METHODS } from '@/interfaces/main'
 import { AddNetworkRequestParams, INetworksController, Network } from '@/interfaces/network'
 import { IPhishingController } from '@/interfaces/phishing'
 import { Platform } from '@/interfaces/platform'
@@ -121,6 +121,7 @@ import { AccountOpStatus } from '@/libs/accountOp/types'
 import { HumanizerMeta } from '@/libs/humanizer/interfaces'
 import { KeyIterator, MAX_BULK_PRIVATE_KEYS } from '@/libs/keyIterator/keyIterator'
 import { getAccountKeysCount } from '@/libs/keys/keys'
+import { getEnabledResolvers } from '@/libs/main/main'
 import { PrivacyPoolsProverFactory } from '@/libs/privacyPools/prover'
 import type { MerkleTreeBuilder } from '@kohaku-eth/privacy-pools'
 import { BindedRelayerCall, relayerCall } from '@/libs/relayerCall/relayerCall'
@@ -201,7 +202,7 @@ export class MainController extends EventEmitter implements IMainController {
 
   swapAndBridge: ISwapAndBridgeController
 
-  /** Only built when limit orders are on, see the `withLimitOrdersController` feature flag */
+  /** Only built when limit orders are on, see the `withLimitOrdersController` option */
   limitOrders?: ILimitOrdersController
 
   transactionManager?: ITransactionManagerController
@@ -277,14 +278,14 @@ export class MainController extends EventEmitter implements IMainController {
     cowSwapApiKey,
     bungeeApiKey,
     uniswapApiKey,
-    featureFlags,
     keystoreSigners,
     externalSignerControllers,
     uiManager,
     privacyPoolsCircuitsBaseUrl,
     privacyPoolsProverFactory,
     privacyPoolsMerkleTreeBuilder,
-    idb
+    idb,
+    options
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
     appVersion: string
@@ -297,7 +298,6 @@ export class MainController extends EventEmitter implements IMainController {
     cowSwapApiKey: string
     bungeeApiKey: string
     uniswapApiKey: string
-    featureFlags: Partial<FeatureFlags>
     keystoreSigners: Partial<{ [key in Key['type']]: KeystoreSignerType }>
     externalSignerControllers: ExternalSignerControllers
     uiManager: UiManager
@@ -308,8 +308,11 @@ export class MainController extends EventEmitter implements IMainController {
     /** Where to build Privacy Pools' large Merkle trees if not here - see `PrivacyPoolsController`. */
     privacyPoolsMerkleTreeBuilder?: MerkleTreeBuilder
     idb?: AmbireIdbDatabase
+    /** Overrides `DEFAULT_MAIN_CONTROLLER_OPTIONS` */
+    options?: Partial<MainControllerOptions>
   }) {
     super(eventEmitterRegistry)
+    const mainOptions: MainControllerOptions = { ...DEFAULT_MAIN_CONTROLLER_OPTIONS, ...options }
     this.#storageAPI = storageAPI
     this.#appVersion = appVersion
     this.fetch = fetch
@@ -320,7 +323,7 @@ export class MainController extends EventEmitter implements IMainController {
       eventEmitterRegistry,
       storage: this.storage
     })
-    this.featureFlags = new FeatureFlagsController(featureFlags, this.storage, eventEmitterRegistry)
+    this.featureFlags = new FeatureFlagsController(this.storage, eventEmitterRegistry)
     this.ui = new UiController({ eventEmitterRegistry, uiManager })
     this.invite = new InviteController({
       eventEmitterRegistry,
@@ -338,9 +341,7 @@ export class MainController extends EventEmitter implements IMainController {
     this.#externalSignerControllers = externalSignerControllers
     this.networks = new NetworksController({
       eventEmitterRegistry,
-      defaultNetworksMode: this.featureFlags.isFeatureEnabled('testnetMode')
-        ? 'testnet'
-        : 'mainnet',
+      defaultNetworksMode: mainOptions.testnetMode ? 'testnet' : 'mainnet',
       storage: this.storage,
       fetch,
       relayerUrl,
@@ -349,9 +350,9 @@ export class MainController extends EventEmitter implements IMainController {
       },
       onAddOrUpdateNetworks: async (networks: Network[]) => {
         networks.forEach((n) => n.disabled && this.removeNetworkData(n.chainId))
-        await Promise.all(
-          networks.filter((net) => !net.disabled).map((n) => this.providers.setProvider(n))
-        )
+        // Creates or updates the providers of the enabled networks and removes those of the
+        // disabled ones, so that nothing calls the RPC of a network the user turned off
+        await Promise.all(networks.map((n) => this.providers.syncProvider(n)))
         this.verification?.updateNetworks(networks)
         await this.reloadSelectedAccount({ chainIds: networks.map((n) => n.chainId) })
       },
@@ -371,7 +372,7 @@ export class MainController extends EventEmitter implements IMainController {
         const chainKey = chainId.toString()
         if (!this.providers.providers[chainKey]) {
           const network = this.networks.allNetworks.find((n) => n.chainId === chainId)
-          if (network) await this.providers.setProvider(network)
+          if (network) await this.providers.syncProvider(network)
         }
 
         return this.providers.providers[chainKey]
@@ -567,7 +568,7 @@ export class MainController extends EventEmitter implements IMainController {
       this.verification,
       platform
     )
-    if (this.featureFlags.isFeatureEnabled('withEmailVaultController')) {
+    if (mainOptions.withEmailVaultController) {
       this.emailVault = new EmailVaultController(
         this.storage,
         this.fetch,
@@ -692,7 +693,7 @@ export class MainController extends EventEmitter implements IMainController {
     const CowSwapProvider = new CowSwapAPI({
       fetch,
       apiKey: cowSwapApiKey,
-      withLimitOrders: this.featureFlags.isFeatureEnabled('withLimitOrdersController')
+      withLimitOrders: mainOptions.withLimitOrdersController
     })
     this.swapAndBridge = new SwapAndBridgeController({
       eventEmitterRegistry,
@@ -714,6 +715,7 @@ export class MainController extends EventEmitter implements IMainController {
       dapps: this.dapps,
       erc7730: this.erc7730,
       contractInfo: this.contractInfo,
+      privacyPools: this.privacyPools,
       swapProvider: new SwapProviderParallelExecutor(
         [LiFiProvider, SocketProvider, UniswapProvider, CowSwapProvider],
         () => this.networks.networks.map((network) => ({ chainId: Number(network.chainId) })),
@@ -751,7 +753,7 @@ export class MainController extends EventEmitter implements IMainController {
       onBroadcastFailed: this.#handleBroadcastFailed.bind(this),
       ui: this.ui
     })
-    if (this.featureFlags.isFeatureEnabled('withLimitOrdersController')) {
+    if (mainOptions.withLimitOrdersController) {
       this.limitOrders = new LimitOrdersController({
         eventEmitterRegistry,
         callRelayer: this.callRelayer,
@@ -770,6 +772,7 @@ export class MainController extends EventEmitter implements IMainController {
         dapps: this.dapps,
         erc7730: this.erc7730,
         contractInfo: this.contractInfo,
+        privacyPools: this.privacyPools,
         relayerUrl,
         // The same instance as the swaps', so both share its token list cache
         cowSwapApi: CowSwapProvider,
@@ -842,6 +845,7 @@ export class MainController extends EventEmitter implements IMainController {
       defaultNetworksMode: this.networks.defaultNetworksMode,
       storage: this.storage,
       featureFlags: this.featureFlags,
+      resolvers: getEnabledResolvers(mainOptions),
       getNetwork: (chainId: bigint) => this.networks.allNetworks.find((n) => n.chainId === chainId)
     })
 
@@ -851,7 +855,7 @@ export class MainController extends EventEmitter implements IMainController {
       featureFlags: this.featureFlags
     })
 
-    if (this.featureFlags.isFeatureEnabled('withTransactionManagerController')) {
+    if (mainOptions.withTransactionManagerController) {
       // TODO: [WIP] - The manager should be initialized with transfer and swap and bridge controller dependencies.
       this.transactionManager = new TransactionManagerController({
         eventEmitterRegistry,
@@ -920,14 +924,15 @@ export class MainController extends EventEmitter implements IMainController {
         await this.resolveAccountOpRequest(submittedAccountOp, fromRequestId)
         this.transactionManager?.formState.resetForm() // TODO: the form should be reset in a success state in FE
       },
-      onBroadcastFailed: this.#handleBroadcastFailed.bind(this)
+      onBroadcastFailed: this.#handleBroadcastFailed.bind(this),
+      privacyPools: this.privacyPools
     })
 
     this.initialLoadPromise = this.#load().finally(() => {
       this.initialLoadPromise = undefined
     })
 
-    if (this.featureFlags.isFeatureEnabled('withContinuousUpdatesController')) {
+    if (mainOptions.withContinuousUpdatesController) {
       this.#continuousUpdates = new ContinuousUpdatesController({
         eventEmitterRegistry,
         // Pass a read-only proxy of the main instance to ContinuousUpdatesController.

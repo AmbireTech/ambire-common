@@ -38,6 +38,7 @@ import { INetworksController, Network } from '../../interfaces/network'
 import { IPhishingController } from '../../interfaces/phishing'
 import { Platform } from '../../interfaces/platform'
 import { IPortfolioController } from '../../interfaces/portfolio'
+import { IPrivacyPoolsController } from '../../interfaces/privacyPools'
 import { IProvidersController, RPCProvider } from '../../interfaces/provider'
 import { ISelectedAccountController } from '../../interfaces/selectedAccount'
 import { SignAccountOpError } from '../../interfaces/signAccountOp'
@@ -337,6 +338,8 @@ export class LimitOrdersController extends EventEmitter {
 
   #contractInfo: IContractInfoController
 
+  #privacyPools: IPrivacyPoolsController
+
   #relayerUrl: string
 
   #cowSwapApi: CowSwapAPI
@@ -580,6 +583,7 @@ export class LimitOrdersController extends EventEmitter {
     dapps,
     erc7730,
     contractInfo,
+    privacyPools,
     relayerUrl,
     cowSwapApi,
     onBroadcastSuccess,
@@ -606,6 +610,7 @@ export class LimitOrdersController extends EventEmitter {
     dapps: IDappsController
     erc7730: IErc7730Controller
     contractInfo: IContractInfoController
+    privacyPools: IPrivacyPoolsController
     relayerUrl: string
     cowSwapApi: CowSwapAPI
     onBroadcastSuccess: OnBroadcastSuccess
@@ -646,6 +651,7 @@ export class LimitOrdersController extends EventEmitter {
     this.#dapps = dapps
     this.#erc7730 = erc7730
     this.#contractInfo = contractInfo
+    this.#privacyPools = privacyPools
     this.#relayerUrl = relayerUrl
     this.#cowSwapApi = cowSwapApi
     this.#onBroadcastSuccess = onBroadcastSuccess
@@ -2408,6 +2414,7 @@ export class LimitOrdersController extends EventEmitter {
       dapps: this.#dapps,
       erc7730: this.#erc7730,
       contractInfo: this.#contractInfo,
+      privacyPools: this.#privacyPools,
       fromRequestId: randomId(), // the account op and the request are fabricated
       accountOp,
       shouldSimulate: false,
