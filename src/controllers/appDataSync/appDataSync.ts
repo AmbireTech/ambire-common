@@ -155,6 +155,7 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
             featureFlags: Object.fromEntries(
               FEATURE_FLAG_NAMES.map((flag) => [flag, this.#featureFlags.isFeatureEnabled(flag)])
             ),
+            maxPrivacy: this.#featureFlags.maxPrivacy,
             disabledSwapProviderIds: this.#swapAndBridge.getDisabledSwapProviderIds(),
             app: appSettings
           }
@@ -250,6 +251,10 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
           {}
         )
         await this.#featureFlags.setFeatureFlags(featureFlags)
+        // After the flags, so the ones synced are the ones kept. A payload of an older version
+        // has none, and leaves it as it is
+        if (typeof settings.maxPrivacy === 'boolean')
+          await this.#featureFlags.setNewFeaturesOff(settings.maxPrivacy)
         await this.#swapAndBridge.setDisabledSwapProviderIds(settings.disabledSwapProviderIds)
       }
     })

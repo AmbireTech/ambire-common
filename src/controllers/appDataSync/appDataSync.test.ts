@@ -429,6 +429,24 @@ describe('AppDataSyncController', () => {
     expect(Object.keys(settings!.featureFlags).sort()).toEqual([...FEATURE_FLAG_NAMES].sort())
   })
 
+  test('syncs whether the features added later start off', async () => {
+    const exportingDevice = await makeExportingDevice()
+    await exportingDevice.featureFlags.setNewFeaturesOff(true)
+    const payload = await exportPayload(exportingDevice, [], {
+      includeSeeds: true,
+      appSettings: { themeType: 'dark' },
+      includeNetworks: false,
+      includeContacts: false
+    })
+
+    const importingDevice = await makeImportingDevice({ withPassword: false })
+    await importingDevice.appDataSync.importData({ payload, password: EXPORTING_PASS })
+
+    expect(importingDevice.featureFlags.maxPrivacy).toBe(true)
+    // The features that are on stay on, only the ones added later start off
+    expect(importingDevice.featureFlags.flags).toEqual(exportingDevice.featureFlags.flags)
+  })
+
   test('sends no settings, networks or contacts unless the user chose them', async () => {
     const exportingDevice = await makeExportingDevice()
     await exportingDevice.featureFlags.setFeatureFlags({ ledgerSigningReports: true })
