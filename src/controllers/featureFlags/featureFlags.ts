@@ -1,4 +1,9 @@
-import { defaultFeatureFlags, FEATURE_FLAG_NAMES, FeatureFlags } from '../../consts/featureFlags'
+import {
+  defaultFeatureFlags,
+  FEATURE_FLAG_NAMES,
+  FeatureFlags,
+  maxPrivacyFeatureFlags
+} from '../../consts/featureFlags'
 import { IEventEmitterRegistryController } from '../../interfaces/eventEmitter'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
 import { IStorageController } from '../../interfaces/storage'
@@ -15,6 +20,9 @@ const pickKnownFlags = (flags: Partial<Record<string, unknown>>): Partial<Featur
     {}
   )
 
+const areFlagsEqual = (flags: FeatureFlags, otherFlags: FeatureFlags) =>
+  FEATURE_FLAG_NAMES.every((flag) => flags[flag] === otherFlags[flag])
+
 /**
  * Responsible for managing (enable/disable) feature flags within the app. The
  * long-term vision for this is to support dynamic management, currently it
@@ -25,6 +33,16 @@ export class FeatureFlagsController extends EventEmitter implements IFeatureFlag
   #flags: FeatureFlags
 
   #storage: IStorageController
+
+  /**
+   * Whether the user turned on max privacy: from then on, the features added in later versions
+   * that send requests to another service start off for them. The flags do that on their own:
+   * the ones not saved yet start off. Any other such feature must check this and stay off.
+   *
+   * Stays on when the user turns some features back on, as only the user turns it off, by
+   * turning the default privacy back on.
+   */
+  maxPrivacy: boolean = false
 
   // Holds the initial load promise, so that one can wait until it completes
   initialLoadPromise?: Promise<void>
@@ -55,7 +73,11 @@ export class FeatureFlagsController extends EventEmitter implements IFeatureFlag
     // privacy choices of the user. Missing saved flags are not a failure: the read returns the
     // fallback and the defaults apply.
     const features = await this.#storage.get('flags', {})
-    this.#flags = { ...this.#flags, ...pickKnownFlags(features || {}) }
+    const savedMaxPrivacy: unknown = await this.#storage.get('maxPrivacy', false)
+    this.maxPrivacy = savedMaxPrivacy === true
+    // Under max privacy, the flags added in a later version start off too
+    const baseFlags = this.maxPrivacy ? maxPrivacyFeatureFlags : this.#flags
+    this.#flags = { ...baseFlags, ...pickKnownFlags(features || {}) }
     this.isReady = true
     this.emitUpdate()
   }
@@ -68,15 +90,36 @@ export class FeatureFlagsController extends EventEmitter implements IFeatureFlag
   async setFeatureFlag(flag: keyof FeatureFlags, value: boolean): Promise<void> {
     if (!FEATURE_FLAG_NAMES.includes(flag)) return
 
-    this.#flags[flag] = value
-    await this.#storage.set('flags', this.#flags)
-    this.emitUpdate()
+    await this.setFeatureFlags({ [flag]: value })
   }
 
+  /** Sets the flags the user changed. Max privacy stays as it is */
   async setFeatureFlags(flags: Partial<FeatureFlags>): Promise<void> {
-    this.#flags = { ...this.#flags, ...pickKnownFlags(flags) }
-    await this.#storage.set('flags', this.#flags)
+    const nextFlags = { ...this.#flags, ...pickKnownFlags(flags) }
+    if (areFlagsEqual(nextFlags, this.#flags)) return
+
+    await this.#saveFlagsAndMaxPrivacy(nextFlags, this.maxPrivacy)
+  }
+
+  /**
+   * Turns max privacy on, with every flag off, or off, with the default flags. The networks and
+   * the swap providers are `MainController.setMaxPrivacy`'s to change.
+   */
+  async setMaxPrivacy(isEnabled: boolean): Promise<void> {
+    const flags = isEnabled ? maxPrivacyFeatureFlags : defaultFeatureFlags
+    await this.#saveFlagsAndMaxPrivacy({ ...flags }, isEnabled)
+  }
+
+  async #saveFlagsAndMaxPrivacy(flags: FeatureFlags, maxPrivacy: boolean): Promise<void> {
+    const hasMaxPrivacyChanged = maxPrivacy !== this.maxPrivacy
+    const haveFlagsChanged = !areFlagsEqual(flags, this.#flags)
+    this.#flags = flags
+    this.maxPrivacy = maxPrivacy
     this.emitUpdate()
+
+    // Not in parallel: the storage must not be written to concurrently
+    if (hasMaxPrivacyChanged) await this.#storage.set('maxPrivacy', maxPrivacy)
+    if (haveFlagsChanged) await this.#storage.set('flags', this.#flags)
   }
 
   get flags() {

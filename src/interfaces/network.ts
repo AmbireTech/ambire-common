@@ -64,6 +64,12 @@ export interface Network {
   nativeAssetSymbol: string
   nativeAssetName: string
   rpcUrls: string[]
+  /**
+   * The ones of `rpcUrls` that the user added themselves. The rest came with the network's
+   * config, from Ambire or from the app that added the network. Missing for the networks saved
+   * before this was tracked, so the RPCs the user added before then count as not theirs.
+   */
+  userRpcUrls?: string[]
   explorerUrl?: string
   /**
    * The currently selected RPC URL for this network.
@@ -129,6 +135,7 @@ export interface SupportedNetworks extends Network {
 export interface AddNetworkRequestParams {
   name: Network['name']
   rpcUrls: Network['rpcUrls']
+  userRpcUrls?: Network['userRpcUrls']
   selectedRpcUrl: Network['selectedRpcUrl']
   chainId: Network['chainId']
   nativeAssetSymbol: Network['nativeAssetSymbol']

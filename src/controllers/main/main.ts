@@ -2950,6 +2950,35 @@ export class MainController extends EventEmitter implements IMainController {
     )
   }
 
+  /**
+   * Turns max privacy on or off as a whole: the feature flags, the networks and the swap
+   * providers. On leaves only Ethereum on and turns off every swap provider. Off turns on every
+   * swap provider, but no network: a network that is off stays off until the user turns it on,
+   * like any other. The RPCs the user picked stay as they are.
+   */
+  async setMaxPrivacy(isEnabled: boolean) {
+    // Concurrent, as it changes nothing the other actions work with, so another action in
+    // progress must not keep the user from changing their privacy
+    await this.withStatus('setMaxPrivacy', () => this.#setMaxPrivacy(isEnabled), true)
+  }
+
+  async #setMaxPrivacy(isEnabled: boolean) {
+    await this.networks.initialLoadPromise
+    await this.swapAndBridge.initialLoadPromise
+
+    const disabledSwapProviderIds = isEnabled
+      ? this.swapAndBridge.swapProviders.map(({ id }) => id)
+      : []
+    // Without waiting for Swap & Bridge to refetch its chains, tokens and quote for the providers,
+    // which is slow and is not part of changing the privacy
+    await this.swapAndBridge.setDisabledSwapProviderIds(disabledSwapProviderIds, {
+      shouldWaitForRefresh: false
+    })
+    if (isEnabled) await this.networks.disableAllNetworksExceptEthereum()
+    // Last, so the UI sees max privacy on only once everything else is off
+    await this.featureFlags.setMaxPrivacy(isEnabled)
+  }
+
   destroy() {
     super.destroy()
     // Emptied as they're called, so a second call can't remove other listeners of the flags

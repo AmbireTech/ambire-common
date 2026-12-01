@@ -382,6 +382,14 @@ type SignAccountOpControllerMethods = {
  *  - Fetching and updating quotes for token swaps and bridges.
  *  - Manages token active routes
  */
+type SwapProviderSettingsOptions = {
+  /**
+   * Whether to wait for the chains, tokens and quote to be refetched for the providers that are
+   * on now. Without it, the change is saved and the refetch runs in the background.
+   */
+  shouldWaitForRefresh?: boolean
+}
+
 export class SwapAndBridgeController extends EventEmitter implements ISwapAndBridgeController {
   #callRelayer: BindedRelayerCall
 
@@ -1225,6 +1233,11 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     return this.#serviceProviderAPI.isHealthy
   }
 
+  /** Resolves once the swap providers the user switched off are loaded */
+  get initialLoadPromise() {
+    return this.#initialLoadPromise
+  }
+
   /** Returns serializable metadata for all available swap providers. */
   get swapProviders(): SwapProviderInfo[] {
     return this.#serviceProviderAPI.getProvidersInfo()
@@ -1273,15 +1286,22 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
    * Replaces the providers the user has switched off (used by app data sync). Ids of
    * providers this product does not offer are dropped.
    */
-  async setDisabledSwapProviderIds(disabledSwapProviderIds: string[]) {
+  async setDisabledSwapProviderIds(
+    disabledSwapProviderIds: string[],
+    options: SwapProviderSettingsOptions = {}
+  ) {
     const availableProviderIds = new Set(this.swapProviders.map(({ id }) => id))
 
     await this.#setDisabledSwapProviderIds(
-      [...new Set(disabledSwapProviderIds)].filter((id) => availableProviderIds.has(id))
+      [...new Set(disabledSwapProviderIds)].filter((id) => availableProviderIds.has(id)),
+      options
     )
   }
 
-  async #setDisabledSwapProviderIds(disabledSwapProviderIds: string[]) {
+  async #setDisabledSwapProviderIds(
+    disabledSwapProviderIds: string[],
+    { shouldWaitForRefresh = true }: SwapProviderSettingsOptions = {}
+  ) {
     const hasSameDisabledProviders =
       disabledSwapProviderIds.length === this.disabledSwapProviderIds.length &&
       disabledSwapProviderIds.every((id) => this.disabledSwapProviderIds.includes(id))
@@ -1313,6 +1333,12 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
 
     if (providerSettingsUpdateId !== this.#swapProviderSettingsUpdateId) return
 
+    const refresh = this.#refreshAfterProviderSettingsUpdate(providerSettingsUpdateId)
+    if (shouldWaitForRefresh) await refresh
+  }
+
+  /** Refetches the chains, tokens and quote for the providers that are on now */
+  async #refreshAfterProviderSettingsUpdate(providerSettingsUpdateId: number) {
     try {
       await Promise.all([
         this.#fetchSupportedChainsIfNeeded(),

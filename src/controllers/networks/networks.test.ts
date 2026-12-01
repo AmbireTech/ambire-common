@@ -7,7 +7,7 @@ import { makeFeatureFlagsWithSavedFlags } from '../../../test/helpers/featureFla
 import { makeMainController } from '../../../test/helpers/mainController'
 import { mockBundlerRequests } from '../../../test/mocks/bundler'
 import { SINGLETON } from '../../consts/deploy'
-import { networks as predefinedNetworks } from '../../consts/networks'
+import { ETHEREUM_CHAIN_ID, networks as predefinedNetworks } from '../../consts/networks'
 import { Fetch } from '../../interfaces/fetch'
 import {
   AddNetworkRequestParams,
@@ -823,6 +823,111 @@ describe('Networks Controller - merge networks from another device', () => {
 
     expect(controller.allNetworks).toEqual(networksBefore)
     expect(onAddOrUpdateNetworks).not.toHaveBeenCalled()
+  })
+})
+
+describe('Networks Controller - disable all networks except Ethereum', () => {
+  beforeEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  const buildLoadedController = async (defaultNetworksMode: 'mainnet' | 'testnet' = 'mainnet') => {
+    const built = buildNetworksController({ defaultNetworksMode })
+    await built.controller.initialLoadPromise
+    await settleBackgroundSync(built.controller)
+
+    return built
+  }
+
+  test('turns off every other network and keeps Ethereum on', async () => {
+    const { controller } = await buildLoadedController()
+    const others = controller.networks.filter(({ chainId }) => chainId !== ETHEREUM_CHAIN_ID)
+    expect(others.length).toBeGreaterThan(0)
+
+    await controller.disableAllNetworksExceptEthereum()
+
+    expect(controller.networks.map(({ chainId }) => chainId)).toEqual([ETHEREUM_CHAIN_ID])
+    // Persisted, so a restart keeps them off
+    const stored = await controller.getNetworksInStorage()
+    others.forEach(({ chainId }) => expect(stored[chainId.toString()]?.disabled).toBe(true))
+  })
+
+  test('turns Ethereum back on when it is off', async () => {
+    const { controller } = await buildLoadedController()
+    await controller.updateNetwork({ disabled: true }, ETHEREUM_CHAIN_ID)
+
+    await controller.disableAllNetworksExceptEthereum()
+
+    expect(controller.networks.map(({ chainId }) => chainId)).toEqual([ETHEREUM_CHAIN_ID])
+  })
+
+  test('leaves the networks as they are when there is no Ethereum', async () => {
+    const { controller } = await buildLoadedController('testnet')
+    const enabledChainIdsBefore = controller.networks.map(({ chainId }) => chainId)
+    expect(enabledChainIdsBefore).not.toContain(ETHEREUM_CHAIN_ID)
+
+    // The wallet must never end up with no network on
+    await controller.disableAllNetworksExceptEthereum()
+
+    expect(controller.networks.map(({ chainId }) => chainId)).toEqual(enabledChainIdsBefore)
+  })
+
+  test('keeps the RPCs of the networks it turns off', async () => {
+    const { controller } = await buildLoadedController()
+    const other = controller.networks.find(({ chainId }) => chainId !== ETHEREUM_CHAIN_ID)!
+    const customRpcUrl = 'https://rpc.example.test'
+    await controller.updateNetwork(
+      { rpcUrls: [...other.rpcUrls, customRpcUrl], selectedRpcUrl: customRpcUrl },
+      other.chainId
+    )
+
+    await controller.disableAllNetworksExceptEthereum()
+
+    const otherAfter = controller.allNetworks.find(({ chainId }) => chainId === other.chainId)
+    expect(otherAfter).toMatchObject({ disabled: true, selectedRpcUrl: customRpcUrl })
+  })
+})
+
+describe('Networks Controller - RPCs the user added', () => {
+  beforeEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  test('keeps the RPCs the user added', async () => {
+    const { controller } = buildNetworksController()
+    await controller.initialLoadPromise
+    await settleBackgroundSync(controller)
+    const [network] = controller.networks
+    const userRpcUrl = 'https://rpc.example.test'
+
+    await controller.updateNetwork(
+      { rpcUrls: [userRpcUrl, ...network!.rpcUrls], userRpcUrls: [userRpcUrl] },
+      network!.chainId
+    )
+
+    const updated = controller.allNetworks.find(({ chainId }) => chainId === network!.chainId)
+    expect(updated?.userRpcUrls).toEqual([userRpcUrl])
+  })
+
+  test('forgets the RPCs the user added once they are removed', async () => {
+    const { controller } = buildNetworksController()
+    await controller.initialLoadPromise
+    await settleBackgroundSync(controller)
+    const [network] = controller.networks
+    const removedRpcUrl = 'https://removed.example.test'
+    const keptRpcUrl = 'https://kept.example.test'
+    await controller.updateNetwork(
+      {
+        rpcUrls: [removedRpcUrl, keptRpcUrl, ...network!.rpcUrls],
+        userRpcUrls: [removedRpcUrl, keptRpcUrl]
+      },
+      network!.chainId
+    )
+
+    await controller.updateNetwork({ rpcUrls: [keptRpcUrl, ...network!.rpcUrls] }, network!.chainId)
+
+    const updated = controller.allNetworks.find(({ chainId }) => chainId === network!.chainId)
+    expect(updated?.userRpcUrls).toEqual([keptRpcUrl])
   })
 })
 
