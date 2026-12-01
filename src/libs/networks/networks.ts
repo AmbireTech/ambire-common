@@ -17,6 +17,7 @@ import {
 } from '../../interfaces/network'
 import { RPCProvider, RPCProviders } from '../../interfaces/provider'
 import { Bundler } from '../../services/bundlers/bundler'
+import { fetchRpcChainId } from '../../services/provider/getRpcProvider'
 import { fetchWithTimeout } from '../../utils/fetch'
 import { mapRelayerNetworkConfigToAmbireNetwork } from '../../utils/networks'
 import { getSASupport } from '../deployless/simulateDeployCall'
@@ -197,6 +198,9 @@ export async function fetchNetworkPriceIds(
  * The price metadata is fetched only if `isTokenPricesEnabled` - otherwise the network's
  * current values are kept (empty for a network that is being added).
  *
+ * The info is `flagged` when the RPC doesn't answer, or when it serves another chain than
+ * `chainId`.
+ *
  * Streams progress through `callback`.
  */
 export async function getNetworkInfo(
@@ -231,6 +235,14 @@ export async function getNetworkInfo(
   try {
     info = await Promise.race([
       Promise.all([
+        (async () => {
+          // An RPC of another chain would answer the checks below for that chain, so it's
+          // flagged. Asked explicitly, as the provider has a fixed chain id and never asks itself
+          const rpcChainId = await retryRequest(() => fetchRpcChainId(provider)).catch((e: Error) =>
+            raiseFlagged(e, null)
+          )
+          if (rpcChainId !== null && rpcChainId !== chainId) flagged = true
+        })(),
         (async () => {
           const responses = await Promise.all([
             retryRequest(() => provider.getCode(SINGLETON)),
