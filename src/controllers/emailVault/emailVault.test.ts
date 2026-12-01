@@ -3,13 +3,13 @@ import { expect, jest } from '@jest/globals'
 import { relayerUrl } from '../../../test/config'
 import { fetchWithAppVersion as fetch, produceMemoryStore } from '../../../test/helpers'
 import { suppressConsoleBeforeEach } from '../../../test/helpers/console'
+import { makeFeatureFlagsWithSavedFlags } from '../../../test/helpers/featureFlags'
 import { mockUiManager } from '../../../test/helpers/ui'
 import { InternalSigner } from '../../../test/keystore'
 import { CustomResponse, Fetch } from '../../interfaces/fetch'
 import { IKeystoreController } from '../../interfaces/keystore'
 import { IStorageController, Storage } from '../../interfaces/storage'
 import { EmailVault } from '../../libs/emailVault/emailVault'
-import { FeatureFlagsController } from '../featureFlags/featureFlags'
 import { requestMagicLink } from '../../libs/magicLink/magicLink'
 import { KeystoreController } from '../keystore/keystore'
 import { StorageController } from '../storage/storage'
@@ -325,7 +325,10 @@ describe('with Email Vault turned off', () => {
       text: async () => JSON.stringify({ success: false, message: 'Internal error' })
     }) as unknown as CustomResponse
 
-  const createController = (isEmailVaultOn: boolean, respond: Fetch = relayerDownResponse) => {
+  const createController = async (
+    isEmailVaultOn: boolean,
+    respond: Fetch = relayerDownResponse
+  ) => {
     const memoryStorageCtrl = new StorageController(produceMemoryStore())
     const keystoreCtrl = new KeystoreController(
       'default',
@@ -333,7 +336,7 @@ describe('with Email Vault turned off', () => {
       keystoreSigners,
       uiCtrl
     )
-    const featureFlags = new FeatureFlagsController(
+    const featureFlags = await makeFeatureFlagsWithSavedFlags(
       { emailVault: isEmailVaultOn },
       memoryStorageCtrl
     )
@@ -352,7 +355,7 @@ describe('with Email Vault turned off', () => {
   }
 
   test('the status-wrapped actions end with ERROR and send nothing to the relayer', async () => {
-    const { ev, fetchFn } = createController(false)
+    const { ev, fetchFn } = await createController(false)
     const statuses: string[] = []
     ev.onUpdate(() => statuses.push(...Object.values(ev.statuses)))
 
@@ -371,7 +374,7 @@ describe('with Email Vault turned off', () => {
   })
 
   test('requesting a magic link or fulfilling sync requests sends nothing', async () => {
-    const { ev, fetchFn } = createController(false)
+    const { ev, fetchFn } = await createController(false)
 
     await ev.handleMagicLinkKey(vaultEmail)
     await ev.fulfillSyncRequests(vaultEmail, 'password')
@@ -382,7 +385,7 @@ describe('with Email Vault turned off', () => {
   })
 
   test('requests a magic link when Email Vault is on', async () => {
-    const { ev, fetchFn } = createController(true)
+    const { ev, fetchFn } = await createController(true)
 
     await ev.handleMagicLinkKey(vaultEmail)
 
@@ -401,7 +404,7 @@ describe('with Email Vault turned off', () => {
               : { success: false, message: 'Email not confirmed' }
           )
       }) as unknown as CustomResponse
-    const { ev, fetchFn, featureFlags } = createController(true, unconfirmedEmailFetch)
+    const { ev, fetchFn, featureFlags } = await createController(true, unconfirmedEmailFetch)
     const waitingForConfirmation = new Promise<void>((resolve) => {
       const unsub = ev.onUpdate(() => {
         if (ev.currentState !== EmailVaultState.WaitingEmailConfirmation) return

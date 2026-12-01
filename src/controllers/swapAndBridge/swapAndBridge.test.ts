@@ -37,6 +37,7 @@ import { KeystoreController } from '../keystore/keystore'
 import { NetworksController } from '../networks/networks'
 import { PhishingController } from '../phishing/phishing'
 import { PortfolioController } from '../portfolio/portfolio'
+import { PrivacyPoolsController } from '../privacyPools/privacyPools'
 import { ProvidersController } from '../providers/providers'
 import { RequestsController } from '../requests/requests'
 import { SafeController } from '../safe/safe'
@@ -223,7 +224,7 @@ const bannerCtrl = new BannerController(
   }),
   surveyCtrl,
   '1.0.0',
-  new FeatureFlagsController({}, storageCtrl)
+  new FeatureFlagsController(storageCtrl)
 )
 const selectedAccountCtrl = new SelectedAccountController({
   storage: storageCtrl,
@@ -236,7 +237,7 @@ const selectedAccountCtrl = new SelectedAccountController({
 const addressBookCtrl = new AddressBookController(storageCtrl, accountsCtrl, selectedAccountCtrl)
 
 const callRelayer = relayerCall.bind({ url: '', fetch })
-const featureFlagsCtrl = new FeatureFlagsController({}, storageCtrl)
+const featureFlagsCtrl = new FeatureFlagsController(storageCtrl)
 const erc7730Ctrl = new Erc7730Controller({
   registry: EMPTY_ERC7730_REGISTRY,
   providers: providersCtrl,
@@ -247,6 +248,11 @@ const contractInfoCtrl = new ContractInfoController({
   storage: storageCtrl,
   featureFlags: featureFlagsCtrl,
   ui: uiCtrl
+})
+
+const tokenPricesCtrl = new TokenPricesController({
+  fetch,
+  isTokenPricesEnabled: () => featureFlagsCtrl.isFeatureEnabled('tokenPrices')
 })
 
 const portfolioCtrl = new PortfolioController(
@@ -261,11 +267,23 @@ const portfolioCtrl = new PortfolioController(
   bannerCtrl,
   featureFlagsCtrl,
   uiCtrl,
-  new TokenPricesController({
-    fetch,
-    isTokenPricesEnabled: () => featureFlagsCtrl.isFeatureEnabled('tokenPrices')
-  })
+  tokenPricesCtrl
 )
+
+const privacyPoolsCtrl = new PrivacyPoolsController({
+  keystore,
+  featureFlags: featureFlagsCtrl,
+  networks: networksCtrl,
+  providers: providersCtrl,
+  selectedAccount: selectedAccountCtrl,
+  storage: storageCtrl,
+  ui: uiCtrl,
+  fetch,
+  circuitsBaseUrl: '',
+  onAccountsRemoved: () => Promise.resolve(),
+  getPendingAccountOps: () => [],
+  tokenPrices: tokenPricesCtrl
+})
 
 const safe = new SafeController({
   networks: networksCtrl,
@@ -366,6 +384,7 @@ const buildSwapAndBridgeController = (
     swapProvider: socketAPIMock as any,
     erc7730: erc7730Ctrl,
     contractInfo: contractInfoCtrl,
+    privacyPools: privacyPoolsCtrl,
     keystore,
     portfolio: portfolioCtrl,
     providers: providersCtrl,
@@ -413,7 +432,8 @@ const transferCtrl = new TransferController(
   erc7730Ctrl,
   contractInfoCtrl,
   'browser-webkit',
-  () => ({})
+  () => ({}),
+  privacyPoolsCtrl
 )
 
 requestsCtrl = new RequestsController({
@@ -445,7 +465,8 @@ requestsCtrl = new RequestsController({
   addTokensToBeLearned: () => {},
   onSetCurrentUserRequest: () => {},
   onBroadcastSuccess: async () => {},
-  onBroadcastFailed: () => {}
+  onBroadcastFailed: () => {},
+  privacyPools: privacyPoolsCtrl
 })
 
 describe('SwapAndBridge Controller', () => {
@@ -2667,6 +2688,7 @@ describe('SwapAndBridge Controller: to token market data', () => {
       swapProvider: socketAPIMock as any,
       erc7730: erc7730Ctrl,
       contractInfo: contractInfoCtrl,
+      privacyPools: privacyPoolsCtrl,
       keystore,
       portfolio: portfolioCtrl,
       providers: providersCtrl,

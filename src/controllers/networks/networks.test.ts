@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, jest, test } from '@jest/globals'
 import { relayerUrl } from '../../../test/config'
 import { produceMemoryStore } from '../../../test/helpers'
 import { suppressConsole, suppressConsoleBeforeEach } from '../../../test/helpers/console'
+import { makeFeatureFlagsWithSavedFlags } from '../../../test/helpers/featureFlags'
 import { makeMainController } from '../../../test/helpers/mainController'
 import { mockBundlerRequests } from '../../../test/mocks/bundler'
 import { SINGLETON } from '../../consts/deploy'
@@ -180,7 +181,7 @@ describe('Networks Controller', () => {
     const { restore: restoreBundlerRequests } = mockBundlerRequests()
     try {
       const { mainCtrl } = await makeMainController(undefined, {
-        overrides: { featureFlags: { testnetMode: true } }
+        overrides: { options: { testnetMode: true } }
       })
 
       await mainCtrl.networks.initialLoadPromise
@@ -873,7 +874,7 @@ describe('Networks Controller - token prices opt-out', () => {
   }
 
   const createFeatureFlags = (tokenPrices: boolean) =>
-    new FeatureFlagsController({ tokenPrices }, new StorageController(produceMemoryStore()))
+    makeFeatureFlagsWithSavedFlags({ tokenPrices }, new StorageController(produceMemoryStore()))
 
   const createPriceApiFetchStub = (gate?: Promise<void>) =>
     jest.fn(async () => {
@@ -898,7 +899,7 @@ describe('Networks Controller - token prices opt-out', () => {
 
   /** Builds an opted-out controller that already has custom networks without price ids. */
   const buildOptedOutWithCustomNetworks = async (fetch: Fetch) => {
-    const featureFlags = createFeatureFlags(false)
+    const featureFlags = await createFeatureFlags(false)
     await featureFlags.initialLoadPromise
     const built = buildNetworksController({ fetch, featureFlags })
     await built.controller.initialLoadPromise
@@ -921,7 +922,7 @@ describe('Networks Controller - token prices opt-out', () => {
   })
 
   test('adding a network while opted out does not call the price API', async () => {
-    const featureFlags = createFeatureFlags(false)
+    const featureFlags = await createFeatureFlags(false)
     await featureFlags.initialLoadPromise
     const fetch = createPriceApiFetchStub()
     const { controller } = buildNetworksController({

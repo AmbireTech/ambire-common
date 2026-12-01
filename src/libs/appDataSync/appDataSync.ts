@@ -9,7 +9,7 @@ import {
 } from 'ethers'
 import { gzip, Inflate } from 'pako'
 
-import { FeatureFlags, UserFeatureFlag } from '../../consts/featureFlags'
+import { FeatureFlags } from '../../consts/featureFlags'
 import { Account } from '../../interfaces/account'
 import { Contacts } from '../../interfaces/addressBook'
 import {
@@ -55,8 +55,7 @@ export class AppDataSyncNewerVersionError extends Error {
  * ones each app keeps on its own (like the theme), which the app applies itself.
  */
 export type AppDataSyncSettings = {
-  /** Only the flags the user controls, the rest are internal to each product */
-  featureFlags: Partial<Pick<FeatureFlags, UserFeatureFlag>>
+  featureFlags: Partial<FeatureFlags>
   disabledSwapProviderIds: string[]
   app: { [key: string]: string | boolean }
 }
