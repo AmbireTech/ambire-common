@@ -3,9 +3,14 @@ import { Message } from '../../interfaces/userRequest'
 import { AccountOp } from '../accountOp/accountOp'
 import { parse, stringify } from '../richJson/richJson'
 import { humanizeCallWithModules, humanizerCallModules } from './callModules'
-import { humanizeCallWithErc7730, humanizeMessageWithErc7730 } from './erc7730/humanize'
-import { resolveErc7730Descriptors, resolveErc7730MessageDescriptor } from './erc7730/registry'
-import { Erc7730ErrorHandler } from './erc7730/types'
+import {
+  Erc7730ErrorHandler,
+  Erc7730Registry,
+  humanizeCallWithErc7730,
+  humanizeMessageWithErc7730,
+  resolveErc7730Descriptors,
+  resolveErc7730MessageDescriptor
+} from './erc7730'
 import { HumanizerMessageResult, IrCall, IrMessage } from './interfaces'
 import {
   eip7702AuthorizationModule,
@@ -48,12 +53,17 @@ const humanizeMessageWithModules = (message: Message): HumanizerMessageResult | 
 
 type Erc7730Options = {
   /**
-   * The answers to `getUnknownSafesForAccountOp` or `getUnknownSafesForMessage` (see
-   * `loadSafeSingletons`). Without them, calls and messages of other Safes are not described by
-   * ERC-7730
+   * The registry ERC-7730 descriptors are looked up in, e.g. the bundled one (`consts/erc7730`).
+   * Without it, ERC-7730 is not applied and only the modules humanize
+   */
+  erc7730Registry?: Erc7730Registry
+  /**
+   * With `erc7730Registry`: the answers to `getUnknownSafesForAccountOp` or
+   * `getUnknownSafesForMessage` (see `loadSafeSingletons`). Without them, calls and messages of
+   * other Safes are not described by ERC-7730
    */
   safeSingletons?: SafeSingletons
-  /** Where an ERC-7730 descriptor that can't be used is reported */
+  /** With `erc7730Registry`: where a descriptor that can't be used is reported */
   onError?: Erc7730ErrorHandler
 }
 
@@ -71,44 +81,52 @@ type HumanizeMessageOptions = Erc7730Options
 const humanizeAccountOp = (_accountOp: AccountOp, options?: HumanizeAccountOpOptions): IrCall[] => {
   const accountOp = parse(stringify(_accountOp))
 
-  const moduleCalls: IrCall[] = accountOp.calls.map((originalCall: IrCall, index: number) =>
+  let currentCalls: IrCall[] = accountOp.calls.map((originalCall: IrCall, index: number) =>
     humanizeCallWithModules(accountOp, originalCall, {
       privacyPoolsAccountName: options?.privacyPoolsAccountNames?.[index]
     })
   )
-  const erc7730Descriptors = resolveErc7730Descriptors(accountOp, {
-    safeSingletons: options?.safeSingletons,
-    onError: options?.onError
-  })
 
-  return moduleCalls.map((call, index) => {
-    const resolvedDescriptor = erc7730Descriptors[index]
-    if (!resolvedDescriptor || call.preferredOverErc7730) return call
+  const erc7730Descriptors =
+    options?.erc7730Registry &&
+    resolveErc7730Descriptors(accountOp, {
+      registry: options.erc7730Registry,
+      safeSingletons: options.safeSingletons,
+      onError: options.onError
+    })
 
-    try {
-      const originalCall = accountOp.calls[index]
-      if (!originalCall) return call
+  if (erc7730Descriptors) {
+    currentCalls = currentCalls.map((call, index) => {
+      const resolvedDescriptor = erc7730Descriptors[index]
+      if (!resolvedDescriptor || call.preferredOverErc7730) return call
 
-      const erc7730Call = humanizeCallWithErc7730(
-        originalCall,
-        accountOp.chainId,
-        accountOp.accountAddr,
-        resolvedDescriptor,
-        options?.nativeAssetSymbol
-      )
-      if (!erc7730Call) return call
+      try {
+        const originalCall = accountOp.calls[index]
+        if (!originalCall) return call
 
-      // The descriptor builds its result from the raw call, so it starts with no warnings. The
-      // warnings the modules found are still about the same call, so keep them both.
-      return {
-        ...erc7730Call,
-        warnings: dedupeWarnings([...(call.warnings || []), ...(erc7730Call.warnings || [])])
+        const erc7730Call = humanizeCallWithErc7730(
+          originalCall,
+          accountOp.chainId,
+          accountOp.accountAddr,
+          resolvedDescriptor,
+          options?.nativeAssetSymbol
+        )
+        if (!erc7730Call) return call
+
+        // The descriptor builds its result from the raw call, so it starts with no warnings. The
+        // warnings the modules found are still about the same call, so keep them both.
+        return {
+          ...erc7730Call,
+          warnings: dedupeWarnings([...(call.warnings || []), ...(erc7730Call.warnings || [])])
+        }
+      } catch (error) {
+        console.error(error)
+        return call
       }
-    } catch (error) {
-      console.error(error)
-      return call
-    }
-  })
+    })
+  }
+
+  return currentCalls
 }
 
 const humanizeMessage = (_message: Message, options?: HumanizeMessageOptions): IrMessage => {
@@ -120,10 +138,14 @@ const humanizeMessage = (_message: Message, options?: HumanizeMessageOptions): I
     const { fullVisualization, warnings, canHideDropdownArrow } =
       humanizeMessageWithModules(message) ?? {}
 
-    const erc7730Descriptor = resolveErc7730MessageDescriptor(message, {
-      safeSingletons: options?.safeSingletons,
-      onError: options?.onError
-    })
+    const erc7730Descriptor =
+      options?.erc7730Registry &&
+      resolveErc7730MessageDescriptor(message, {
+        registry: options.erc7730Registry,
+        safeSingletons: options.safeSingletons,
+        onError: options.onError
+      })
+
     if (erc7730Descriptor) {
       const erc7730Message = humanizeMessageWithErc7730(message, erc7730Descriptor)
       if (erc7730Message) {

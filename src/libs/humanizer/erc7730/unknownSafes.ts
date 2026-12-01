@@ -48,7 +48,7 @@ const collectUnknownSafes = (
  */
 export const getUnknownSafesForAccountOp = (
   accountOp: AccountOp,
-  context: UnknownSafesContext = {}
+  context: UnknownSafesContext
 ): SafeAddress[] =>
   collectUnknownSafes(
     (resolveContext) => resolveErc7730Descriptors(accountOp, resolveContext),
@@ -58,7 +58,7 @@ export const getUnknownSafesForAccountOp = (
 /** The same as `getUnknownSafesForAccountOp`, for `humanizeMessage` */
 export const getUnknownSafesForMessage = (
   message: Message,
-  context: UnknownSafesContext = {}
+  context: UnknownSafesContext
 ): SafeAddress[] =>
   collectUnknownSafes(
     (resolveContext) => resolveErc7730MessageDescriptor(message, resolveContext),

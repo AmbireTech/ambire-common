@@ -27,6 +27,7 @@ import {
   IRecurringTimeout,
   RecurringTimeout
 } from '../../classes/recurringTimeout/recurringTimeout'
+import { BUNDLED_ERC7730_REGISTRY } from '../../consts/erc7730'
 import { EIP7702Auth } from '../../consts/7702'
 import { FEE_COLLECTOR } from '../../consts/addresses'
 import { PIMLICO } from '../../consts/bundlers'
@@ -1801,6 +1802,7 @@ export class SignAccountOpController
 
     this.#setHumanization(
       humanizeAccountOp(this.accountOp, {
+        erc7730Registry: BUNDLED_ERC7730_REGISTRY,
         safeSingletons,
         onError: (details) => this.emitError({ level: 'silent', ...details }),
         nativeAssetSymbol: this.#network.nativeAssetSymbol,
@@ -1875,7 +1877,11 @@ export class SignAccountOpController
 
         return loadSafeSingletons(
           (safeSingletons) =>
-            getUnknownSafesForAccountOp(this.accountOp, { safeSingletons, onError }),
+            getUnknownSafesForAccountOp(this.accountOp, {
+              registry: BUNDLED_ERC7730_REGISTRY,
+              safeSingletons,
+              onError
+            }),
           (safes) => readSafeSingletons(safes, { getProvider: () => this.provider, onError })
         )
       },

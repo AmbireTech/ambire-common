@@ -74,7 +74,7 @@ const humanizeAccountOp = (
 ) => {
   jest.mocked(resolveErc7730Descriptors).mockReturnValueOnce(erc7730Descriptors)
 
-  return humanizeAccountOpWithLookup(op, options)
+  return humanizeAccountOpWithLookup(op, { ...options, erc7730Registry: EMPTY_ERC7730_REGISTRY })
 }
 
 /** `humanizeMessage` with this descriptor for the message, none by default */
@@ -84,7 +84,7 @@ const humanizeMessage = (
 ) => {
   jest.mocked(resolveErc7730MessageDescriptor).mockReturnValueOnce(erc7730Descriptor ?? null)
 
-  return humanizeMessageWithLookup(message)
+  return humanizeMessageWithLookup(message, { erc7730Registry: EMPTY_ERC7730_REGISTRY })
 }
 
 // const address1 = '0x6942069420694206942069420694206942069420'
