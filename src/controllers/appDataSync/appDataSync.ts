@@ -1,7 +1,7 @@
 import { getBytes } from 'ethers'
 
 import EmittableError from '@/classes/EmittableError'
-import { USER_FEATURE_FLAGS } from '@/consts/featureFlags'
+import { FEATURE_FLAG_NAMES } from '@/consts/featureFlags'
 import EventEmitter from '@/controllers/eventEmitter/eventEmitter'
 import { Account, IAccountsController } from '@/interfaces/account'
 import { IAccountPickerController } from '@/interfaces/accountPicker'
@@ -153,7 +153,7 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
         ...(appSettings && {
           settings: {
             featureFlags: Object.fromEntries(
-              USER_FEATURE_FLAGS.map((flag) => [flag, this.#featureFlags.isFeatureEnabled(flag)])
+              FEATURE_FLAG_NAMES.map((flag) => [flag, this.#featureFlags.isFeatureEnabled(flag)])
             ),
             disabledSwapProviderIds: this.#swapAndBridge.getDisabledSwapProviderIds(),
             app: appSettings
@@ -242,7 +242,7 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
 
       // The app settings (like the theme) are kept by the app, so it applies them itself
       if (settings) {
-        const featureFlags = USER_FEATURE_FLAGS.reduce(
+        const featureFlags = FEATURE_FLAG_NAMES.reduce(
           (flags, flag) =>
             typeof settings.featureFlags[flag] === 'boolean'
               ? { ...flags, [flag]: settings.featureFlags[flag] }

@@ -48,6 +48,7 @@ import { INetworksController, Network } from '../../interfaces/network'
 import { IPhishingController } from '../../interfaces/phishing'
 import { Platform } from '../../interfaces/platform'
 import { IPortfolioController } from '../../interfaces/portfolio'
+import { IPrivacyPoolsController } from '../../interfaces/privacyPools'
 import { IProvidersController } from '../../interfaces/provider'
 import { BuildRequest, IRequestsController } from '../../interfaces/requests'
 import { ISafeController, SafeDeploymentRequestError } from '../../interfaces/safe'
@@ -274,6 +275,8 @@ export class RequestsController extends EventEmitter implements IRequestsControl
 
   #onBroadcastFailed: OnBroadcastFailed
 
+  #privacyPools: IPrivacyPoolsController
+
   userRequests: UserRequest[] = []
 
   userRequestsWaitingAccountSwitch: UserRequestWaitingAccountSwitch[] = []
@@ -417,6 +420,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     onSetCurrentUserRequest,
     onBroadcastSuccess,
     onBroadcastFailed,
+    privacyPools,
     shouldSimulateAccountOps = true
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
@@ -455,6 +459,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     onSetCurrentUserRequest: (currentUserRequest: UserRequest | null) => void
     onBroadcastSuccess: OnBroadcastSuccess
     onBroadcastFailed: OnBroadcastFailed
+    privacyPools: IPrivacyPoolsController
     shouldSimulateAccountOps?: boolean
   }) {
     super(eventEmitterRegistry)
@@ -490,6 +495,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     this.#onSetCurrentUserRequest = onSetCurrentUserRequest
     this.#onBroadcastSuccess = onBroadcastSuccess
     this.#onBroadcastFailed = onBroadcastFailed
+    this.#privacyPools = privacyPools
     this.shouldSimulateAccountOps = shouldSimulateAccountOps
 
     // `currentRequestDappVerificationBanners` is derived from DappsController state (the dapp
@@ -987,6 +993,30 @@ export class RequestsController extends EventEmitter implements IRequestsControl
 
     const broadcastOps = this.#activity.broadcastedButNotConfirmed[accountAddr] ?? []
     return broadcastOps.some(isSameSafeTxn)
+  }
+
+  /**
+   * Whether a Safe nonce is already used: the account state says so, or a transaction this
+   * device sent got onchain with that nonce (or a later one) before the account state was
+   * refreshed. The Safe API keeps listing a confirmed transaction as pending for a moment, so
+   * without the second check it would be queued again until the account state catches up
+   */
+  #isSafeNonceUsed(
+    accountAddr: string,
+    chainId: bigint,
+    safeNonce: bigint,
+    accountStateNonce: bigint
+  ): boolean {
+    if (safeNonce < accountStateNonce) return true
+
+    return this.#activity.getAccountOpsForAccount({ accountAddr, sortAccOps: false }).some((op) => {
+      // A Safe deploy only calls the factory, so it doesn't use the Safe nonce
+      if (op.chainId !== chainId || op.status !== AccountOpStatus.Success || op.meta?.isSafeDeploy)
+        return false
+
+      const opNonce = getAccountOpNonce(op)
+      return opNonce !== null && opNonce >= safeNonce
+    })
   }
 
   #getSafeDeployRequest(accountAddr: string, chainId: bigint): CallsUserRequest | undefined {
@@ -4127,7 +4157,16 @@ export class RequestsController extends EventEmitter implements IRequestsControl
       }
 
       // do not build requests for expired Safe txns
-      if (meta.safeTxnProps && meta.safeTxnProps.nonce < accountState.nonce) return
+      if (
+        meta.safeTxnProps &&
+        this.#isSafeNonceUsed(
+          meta.accountAddr,
+          meta.chainId,
+          meta.safeTxnProps.nonce,
+          accountState.nonce
+        )
+      )
+        return
 
       const network = this.#networks.networks.find((n) => n.chainId === meta.chainId)!
 
@@ -4177,6 +4216,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
           dapps: this.#dapps,
           erc7730: this.#erc7730,
           contractInfo: this.#contractInfo,
+          privacyPools: this.#privacyPools,
           fromRequestId: requestId,
           accountOp: providedAccountOp
             ? {
