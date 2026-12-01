@@ -112,6 +112,61 @@ describe('FeatureFlagsController max privacy', () => {
     expect(storage.set).not.toHaveBeenCalled()
   })
 
+  describe('new features off, on its own', () => {
+    test('keeps the features there are now, also after a restart', async () => {
+      // A first run: nothing saved, so every flag has its default
+      const { ctrl, storage } = await makeLoadedController({})
+
+      await ctrl.setNewFeaturesOff(true)
+
+      expect(ctrl.maxPrivacy).toBe(true)
+      expect(ctrl.flags).toEqual(defaultFeatureFlags)
+
+      const restarted = new FeatureFlagsController(storage)
+      await restarted.initialLoadPromise
+
+      expect(restarted.maxPrivacy).toBe(true)
+      // Must not turn off the features the user never touched
+      expect(restarted.flags).toEqual(defaultFeatureFlags)
+    })
+
+    test('a feature added after it was turned on starts off', async () => {
+      const { ctrl, data } = await makeLoadedController({})
+      await ctrl.setNewFeaturesOff(true)
+      // As if `tokenPrices` was added in a later version
+      const { tokenPrices, ...savedFlags } = data.flags as typeof defaultFeatureFlags
+      const { ctrl: updated } = await makeLoadedController({ flags: savedFlags, maxPrivacy: true })
+
+      expect(updated.isFeatureEnabled('tokenPrices')).toBe(false)
+      expect(updated.isFeatureEnabled('gasTank')).toBe(defaultFeatureFlags.gasTank)
+    })
+
+    test('turning it off keeps the features off that are off now', async () => {
+      const { ctrl, storage } = await makeLoadedController({
+        flags: { ...maxPrivacyFeatureFlags, gasTank: true },
+        maxPrivacy: true
+      })
+
+      await ctrl.setNewFeaturesOff(false)
+
+      expect(ctrl.maxPrivacy).toBe(false)
+      expect(ctrl.flags).toEqual({ ...maxPrivacyFeatureFlags, gasTank: true })
+
+      const restarted = new FeatureFlagsController(storage)
+      await restarted.initialLoadPromise
+
+      expect(restarted.flags).toEqual({ ...maxPrivacyFeatureFlags, gasTank: true })
+    })
+
+    test('setting the value it already has saves nothing', async () => {
+      const { ctrl, storage } = await makeLoadedController({})
+
+      await ctrl.setNewFeaturesOff(false)
+
+      expect(storage.set).not.toHaveBeenCalled()
+    })
+  })
+
   test('sends max privacy and the flags in one update', async () => {
     const { ctrl } = await makeLoadedController({})
     const updates: { maxPrivacy: boolean; tokenPrices: boolean }[] = []
