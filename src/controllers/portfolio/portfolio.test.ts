@@ -415,7 +415,8 @@ const prepareTest = async (opts?: {
     providersCtrl: mainCtrl.providers,
     verificationCtrl: mainCtrl.verification,
     featureFlagsCtrl: mainCtrl.featureFlags,
-    uiCtrl: mainCtrl.ui
+    uiCtrl: mainCtrl.ui,
+    bannerCtrl: mainCtrl.banner
   }
 }
 
@@ -1930,6 +1931,84 @@ describe('Portfolio Controller ', () => {
       expect(token).toBeTruthy()
       expect(token?.amount).toEqual(0n)
       expect(token?.availableAmount).toEqual(0n)
+    })
+  })
+
+  describe('Relayer banners', () => {
+    const bannerId = '674d8f0c1a2b3c4d5e6f7a8b'
+
+    const prepareRelayerBannersTest = async (getData: () => object) => {
+      const fetchOverride = jest.fn(() =>
+        Promise.resolve({
+          status: 200,
+          text: () =>
+            Promise.resolve(
+              JSON.stringify({
+                success: true,
+                data: {
+                  rewards: { stkWalletClaimableBalance: [], walletClaimableBalance: [] },
+                  gasTank: { balance: [] },
+                  ...getData()
+                }
+              })
+            )
+        })
+      ) as unknown as typeof fetch
+      const { controller, bannerCtrl } = await prepareTest({
+        fetchOverride,
+        featureFlags: { tokenAndDefiAutoDiscovery: false }
+      })
+      const addBannerSpy = jest.spyOn(bannerCtrl, 'addBanner')
+      const setHiddenSpy = jest.spyOn(bannerCtrl, 'setHidden')
+
+      return { controller, addBannerSpy, setHiddenSpy }
+    }
+
+    test('passes the hidden banner ids from the relayer to the banner controller', async () => {
+      const { controller, addBannerSpy, setHiddenSpy } = await prepareRelayerBannersTest(() => ({
+        banner: {
+          _id: 'another-banner',
+          title: 'Another banner',
+          type: 'updates',
+          startTime: Date.now() - 1000,
+          endTime: Date.now() + 60000
+        },
+        hiddenBanners: [bannerId]
+      }))
+
+      await controller.updateSelectedAccount(account.addr, [])
+
+      expect(addBannerSpy).toHaveBeenCalledWith(expect.objectContaining({ id: 'another-banner' }))
+      expect(setHiddenSpy).toHaveBeenCalledWith([bannerId])
+      // Hide after adding, so a banner from the same response can be hidden too
+      expect(setHiddenSpy.mock.invocationCallOrder[0]).toBeGreaterThan(
+        addBannerSpy.mock.invocationCallOrder[0]!
+      )
+    })
+
+    test('hides banners even when the relayer returns no banner', async () => {
+      const { controller, addBannerSpy, setHiddenSpy } = await prepareRelayerBannersTest(() => ({
+        banner: undefined,
+        hiddenBanners: [bannerId]
+      }))
+
+      await controller.updateSelectedAccount(account.addr, [])
+
+      expect(addBannerSpy).not.toHaveBeenCalled()
+      expect(setHiddenSpy).toHaveBeenCalledWith([bannerId])
+    })
+
+    test('ignores a missing or malformed hiddenBanners field (older relayer)', async () => {
+      let data: object = {}
+      const { controller, setHiddenSpy } = await prepareRelayerBannersTest(() => data)
+
+      await controller.updateSelectedAccount(account.addr, [])
+      data = { hiddenBanners: bannerId }
+      await controller.updateSelectedAccount(account.addr, [])
+      data = { hiddenBanners: null }
+      await controller.updateSelectedAccount(account.addr, [])
+
+      expect(setHiddenSpy).not.toHaveBeenCalled()
     })
   })
 
