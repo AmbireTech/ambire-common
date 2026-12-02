@@ -383,7 +383,8 @@ describe('ProvidersController', () => {
 
   describe('getMevProtectionClient', () => {
     const FLASHBOTS_URL = 'https://rpc.flashbots.net/fast'
-    const PERSONAL_URL = 'https://rpc.flashbots.net/fast?refund=0x000000000000000000000000000000000000dEaD:90'
+    const PERSONAL_URL =
+      'https://rpc.flashbots.net/fast?refund=0x000000000000000000000000000000000000dEaD:90'
 
     const setup = async (initial: Partial<Network>) => {
       let current = { chainId: 1n, name: 'Ethereum', ...initial } as Network
@@ -415,7 +416,9 @@ describe('ProvidersController', () => {
     })
 
     test('replaces the client when the URL changes', async () => {
-      const { providersController, setNetwork } = await setup({ mevProtectionRpcUrl: FLASHBOTS_URL })
+      const { providersController, setNetwork } = await setup({
+        mevProtectionRpcUrl: FLASHBOTS_URL
+      })
       const first = providersController.getMevProtectionClient(1n)
 
       setNetwork({ mevProtectionRpcUrl: PERSONAL_URL })
@@ -424,7 +427,9 @@ describe('ProvidersController', () => {
     })
 
     test('has no client once the service is turned off', async () => {
-      const { providersController, setNetwork } = await setup({ mevProtectionRpcUrl: FLASHBOTS_URL })
+      const { providersController, setNetwork } = await setup({
+        mevProtectionRpcUrl: FLASHBOTS_URL
+      })
       expect(providersController.getMevProtectionClient(1n)).toBeDefined()
 
       // The UI turns it off with an empty string
@@ -470,9 +475,11 @@ describe('ProvidersController', () => {
       const { providersController } = await setup({ mevProtectionRpcUrl: PERSONAL_URL })
       providersController.getMevProtectionClient(1n)
 
-      expect(JSON.stringify(providersController.toJSON(), (_key, value) =>
-        typeof value === 'bigint' ? value.toString() : value
-      )).not.toContain('refund')
+      expect(
+        JSON.stringify(providersController.toJSON(), (_key, value) =>
+          typeof value === 'bigint' ? value.toString() : value
+        )
+      ).not.toContain('refund')
     })
   })
 })
