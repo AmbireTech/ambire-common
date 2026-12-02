@@ -1,0 +1,260 @@
+{
+  "$schema": "../../specs/erc7730-v2.schema.json",
+  "context": {
+    "contract": {
+      "deployments": [
+        {
+          "chainId": 1,
+          "address": "0xbA3cB449bD2B4ADddBc894D8697F5170800EAdeC"
+        }
+      ]
+    }
+  },
+  "metadata": {
+    "owner": "CoW Protocol",
+    "contractName": "CoWSwapEthFlow",
+    "constants": {
+      "cowSwapSettlement": "0x9008D19f58AAbD9eD0D60971565AA8510560ab41",
+      "wrappedNativeToken": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+      "nativeToken": "0x0000000000000000000000000000000000000000"
+    },
+    "info": {
+      "url": "https://swap.cow.fi"
+    }
+  },
+  "display": {
+    "formats": {
+      "createOrder((address buyToken,address receiver,uint256 sellAmount,uint256 buyAmount,bytes32 appData,uint256 feeAmount,uint32 validTo,bool partiallyFillable,int64 quoteId) order)": {
+        "intent": "Create sell order",
+        "fields": [
+          {
+            "path": "order.sellAmount",
+            "label": "Amount to Sell",
+            "format": "amount"
+          },
+          {
+            "path": "order.buyAmount",
+            "label": "Minimum to Receive",
+            "format": "tokenAmount",
+            "params": {
+              "tokenPath": "order.buyToken",
+              "nativeCurrencyAddress": [
+                "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
+              ]
+            }
+          },
+          {
+            "path": "order.receiver",
+            "label": "Recipient",
+            "format": "addressName",
+            "params": {
+              "types": [
+                "eoa",
+                "wallet",
+                "contract"
+              ]
+            }
+          },
+          {
+            "path": "order.validTo",
+            "label": "Expires",
+            "format": "date",
+            "params": {
+              "encoding": "timestamp"
+            }
+          },
+          {
+            "path": "order.feeAmount",
+            "label": "Fee",
+            "format": "amount"
+          },
+          {
+            "path": "@.value",
+            "label": "Total Sent",
+            "format": "amount"
+          },
+          {
+            "path": "order.partiallyFillable",
+            "label": "Partial Fills",
+            "format": "raw",
+            "visible": {
+              "mustMatch": [
+                false
+              ]
+            }
+          },
+          {
+            "path": "order.buyToken",
+            "label": "Buy Token",
+            "visible": "never"
+          },
+          {
+            "path": "order.appData",
+            "label": "App Data",
+            "visible": "never"
+          },
+          {
+            "path": "order.quoteId",
+            "label": "Quote ID",
+            "visible": "never"
+          }
+        ],
+        "interpolatedIntent": "Sell {order.sellAmount} for at least {order.buyAmount}"
+      },
+      "invalidateOrder((address buyToken,address receiver,uint256 sellAmount,uint256 buyAmount,bytes32 appData,uint256 feeAmount,uint32 validTo,bool partiallyFillable,int64 quoteId) order)": {
+        "intent": "Cancel order, refund owner",
+        "fields": [
+          {
+            "path": "order.sellAmount",
+            "label": "Order Sell Amount",
+            "format": "amount"
+          },
+          {
+            "path": "order.buyAmount",
+            "label": "Order Min. Receive",
+            "format": "tokenAmount",
+            "params": {
+              "tokenPath": "order.buyToken",
+              "nativeCurrencyAddress": [
+                "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE"
+              ]
+            }
+          },
+          {
+            "path": "order.receiver",
+            "label": "Order Recipient",
+            "format": "addressName",
+            "params": {
+              "types": [
+                "eoa",
+                "wallet",
+                "contract"
+              ]
+            }
+          },
+          {
+            "path": "order.feeAmount",
+            "label": "Order Fee",
+            "format": "amount"
+          },
+          {
+            "path": "order.validTo",
+            "label": "Order Expires",
+            "visible": "never"
+          },
+          {
+            "path": "order.buyToken",
+            "label": "Buy Token",
+            "visible": "never"
+          },
+          {
+            "path": "order.partiallyFillable",
+            "label": "Partial Fills",
+            "visible": "never"
+          },
+          {
+            "path": "order.appData",
+            "label": "App Data",
+            "visible": "never"
+          },
+          {
+            "path": "order.quoteId",
+            "label": "Quote ID",
+            "visible": "never"
+          }
+        ],
+        "interpolatedIntent": "Cancel the order and refund {order.sellAmount}"
+      },
+      "unwrap(uint256 amount)": {
+        "intent": "Unwrap EthFlow's wrapped native token",
+        "fields": [
+          {
+            "path": "amount",
+            "label": "Amount to Unwrap",
+            "format": "amount"
+          }
+        ],
+        "interpolatedIntent": "Unwrap {amount} in EthFlow"
+      },
+      "wrap(uint256 amount)": {
+        "intent": "Wrap EthFlow's native token",
+        "fields": [
+          {
+            "path": "amount",
+            "label": "Amount to Wrap",
+            "format": "amount"
+          }
+        ],
+        "interpolatedIntent": "Wrap {amount} in EthFlow"
+      },
+      "wrapAll()": {
+        "intent": "Wrap all EthFlow's native token",
+        "fields": [
+          {
+            "path": "$.metadata.constants.nativeToken",
+            "label": "Token",
+            "format": "tokenTicker"
+          }
+        ],
+        "interpolatedIntent": "Wrap all {$.metadata.constants.nativeToken} held by EthFlow"
+      },
+      "invalidateOrdersIgnoringNotAllowed((address buyToken,address receiver,uint256 sellAmount,uint256 buyAmount,bytes32 appData,uint256 feeAmount,uint32 validTo,bool partiallyFillable,int64 quoteId)[] orderArray)": {
+        "intent": "Cancel CowSwap orders",
+        "interpolatedIntent": "Cancel CowSwap {$.metadata.constants.nativeToken} orders",
+        "fields": [
+          {
+            "path": "orderArray[]",
+            "label": "Order",
+            "fields": [
+              {
+                "path": "sellAmount",
+                "label": "Sell amount",
+                "format": "amount",
+                "visible": "always"
+              },
+              {
+                "path": "buyAmount",
+                "label": "Buy amount",
+                "format": "tokenAmount",
+                "params": {
+                  "tokenPath": "buyToken"
+                },
+                "visible": "always"
+              },
+              {
+                "path": "receiver",
+                "label": "To",
+                "format": "addressName",
+                "visible": "always"
+              },
+              {
+                "path": "validTo",
+                "label": "Valid until",
+                "format": "date",
+                "params": {
+                  "encoding": "timestamp"
+                },
+                "visible": "always"
+              },
+              {
+                "path": "appData",
+                "label": "App data",
+                "visible": "never"
+              },
+              {
+                "path": "quoteId",
+                "label": "Quote ID",
+                "visible": "never"
+              }
+            ]
+          },
+          {
+            "path": "$.metadata.constants.nativeToken",
+            "label": "Token",
+            "format": "tokenTicker"
+          }
+        ]
+      }
+    }
+  }
+}
