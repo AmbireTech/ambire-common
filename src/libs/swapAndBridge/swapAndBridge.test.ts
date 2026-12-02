@@ -21,6 +21,7 @@ import {
   getIsTokenEligibleForSwapAndBridge,
   getIsBridgeRoute,
   getIsIntentRoute,
+  getIsRestorableActiveRoute,
   getSentPartOfSwap,
   getSwapAndBridgeCalls,
   getSwapSponsorship,
@@ -946,6 +947,67 @@ describe('getIsActiveRouteAccountOp', () => {
     expect(getIsActiveRouteAccountOp({ identifiedBy: null, userTxHash: null }, accountOp)).toBe(
       false
     )
+  })
+})
+
+describe('getIsRestorableActiveRoute', () => {
+  const createStoredRoute = (overrides: Record<string, unknown> = {}) => ({
+    activeRouteId: 'route-1',
+    routeStatus: 'in-progress',
+    userTxHash: '0xhash',
+    sender: '0x0000000000000000000000000000000000000001',
+    steps: [],
+    identifiedBy: { type: 'Transaction', identifier: '0xhash' },
+    route: {
+      fromChainId: 8453,
+      toChainId: 42161,
+      providerId: 'lifi',
+      currentUserTxIndex: 0,
+      userTxs: [],
+      steps: []
+    },
+    ...overrides
+  })
+
+  test('restores a route in progress', () => {
+    expect(getIsRestorableActiveRoute(createStoredRoute())).toBe(true)
+  })
+
+  test('restores a route that does not know its identifier yet', () => {
+    expect(getIsRestorableActiveRoute(createStoredRoute({ identifiedBy: null }))).toBe(true)
+  })
+
+  test.each(['ready', 'waiting-approval-to-resolve', 'completed', 'failed', 'refunded'])(
+    'skips a %s route',
+    (routeStatus) => {
+      expect(getIsRestorableActiveRoute(createStoredRoute({ routeStatus }))).toBe(false)
+    }
+  )
+
+  test('skips a route saved by an older version, with a numeric id', () => {
+    expect(getIsRestorableActiveRoute(createStoredRoute({ activeRouteId: 123 }))).toBe(false)
+  })
+
+  test('skips a route without its transaction, steps or route data', () => {
+    expect(getIsRestorableActiveRoute(createStoredRoute({ userTxHash: null }))).toBe(false)
+    expect(getIsRestorableActiveRoute(createStoredRoute({ steps: undefined }))).toBe(false)
+    expect(getIsRestorableActiveRoute(createStoredRoute({ route: undefined }))).toBe(false)
+    expect(
+      getIsRestorableActiveRoute(createStoredRoute({ route: { fromChainId: 8453, toChainId: 1 } }))
+    ).toBe(false)
+    expect(getIsRestorableActiveRoute(createStoredRoute({ identifiedBy: {} }))).toBe(false)
+    expect(
+      getIsRestorableActiveRoute(
+        createStoredRoute({
+          route: { fromChainId: 8453, toChainId: 42161, providerId: 'lifi', currentUserTxIndex: 0 }
+        })
+      )
+    ).toBe(false)
+  })
+
+  test('skips anything that is not a route', () => {
+    expect(getIsRestorableActiveRoute(null)).toBe(false)
+    expect(getIsRestorableActiveRoute('route-1')).toBe(false)
   })
 })
 

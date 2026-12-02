@@ -645,6 +645,48 @@ describe('SwapAndBridge Controller', () => {
     )
     restoredController.unloadScreen('restore-disabled-providers-test', true)
   })
+  test('should restore only the swaps and bridges still in progress and clean up the rest', async () => {
+    const persistedStorage = new StorageController(produceMemoryStore())
+    const inProgressRoute = {
+      serviceProviderId: 'lifi',
+      fromAssetAddress: '0x0000000000000000000000000000000000000000',
+      toAssetAddress: '0x0000000000000000000000000000000000000000',
+      steps: [],
+      sender: '0x0000000000000000000000000000000000000001',
+      activeRouteId: 'restored-route',
+      userTxIndex: 0,
+      userTxHash: '0xhash',
+      identifiedBy: { type: 'Transaction', identifier: '0xhash' },
+      route: {
+        fromChainId: 8453,
+        toChainId: 42161,
+        providerId: 'lifi',
+        currentUserTxIndex: 0,
+        userTxs: [],
+        steps: []
+      },
+      routeStatus: 'in-progress'
+    }
+    const completedRoute = { ...inProgressRoute, activeRouteId: 'done', routeStatus: 'completed' }
+    const oldRoute = { ...inProgressRoute, activeRouteId: 123 }
+    await persistedStorage.set('swapAndBridgeActiveRoutes', [
+      inProgressRoute,
+      completedRoute,
+      oldRoute
+    ] as any)
+
+    const restoredController = buildSwapAndBridgeController(persistedStorage)
+    await restoredController.initForm('restore-active-routes-test')
+
+    expect(restoredController.activeRoutes.map(({ activeRouteId }) => activeRouteId)).toEqual([
+      'restored-route'
+    ])
+    await expect(persistedStorage.get('swapAndBridgeActiveRoutes', [])).resolves.toEqual([
+      inProgressRoute
+    ])
+    restoredController.unloadScreen('restore-active-routes-test', true)
+    restoredController.activeRoutes = []
+  })
   test('should initForm', async () => {
     await swapAndBridgeController.initForm('1')
     expect(swapAndBridgeController.sessionIds).toContain('1')

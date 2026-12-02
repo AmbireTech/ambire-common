@@ -90,6 +90,7 @@ import {
   getFeeTokenForSponsorship,
   getIsActiveRouteAccountOp,
   getIsIntentRoute,
+  getIsRestorableActiveRoute,
   getIsTokenEligibleForSwapAndBridge,
   getRouteOutputValuesForSorting,
   getSentPartOfSwap,
@@ -486,7 +487,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
   disabledSwapProviderIds: string[] = []
 
   // Holds the initial load promise, so that one can wait until it completes
-  #initialLoadPromise?: Promise<void>
+  initialLoadPromise?: Promise<void>
 
   #shouldDebounceFlags: { [key: string]: boolean } = {}
 
@@ -676,8 +677,8 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       }
     })
 
-    this.#initialLoadPromise = this.#load().finally(() => {
-      this.#initialLoadPromise = undefined
+    this.initialLoadPromise = this.#load().finally(() => {
+      this.initialLoadPromise = undefined
     })
 
     this.#updateQuoteInterval = new RecurringTimeout(
@@ -858,19 +859,21 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       })
     }
 
-    // FIXME: Temporarily omit getting prev activeRoutes from storage, because of
-    // old records with different (unexpected) structure causing crashes.
-    // this.activeRoutes = await this.#storage.get('swapAndBridgeActiveRoutes', [])
-
-    // FIXME: Figure out a mechanism to clean up these routes in storage,
-    // otherwise this is a potential storage leak (although we have unlimited storage permission).
-    // also, just in case protection: filter out ready routes as we don't have
-    // retry mechanism or follow up transaction handling anymore. Which means
-    // ready routes in the storage are just leftover routes.
-    // Same is true for completed, failed and refunded routes - they are just
-    // leftover routes in storage
-    // const filterOutStatuses = ['ready', 'completed', 'failed', 'refunded']
-    // this.activeRoutes = this.activeRoutes.filter((r) => !filterOutStatuses.includes(r.routeStatus))
+    // Brings back the routes still in progress, so a restart doesn't lose a running swap or bridge.
+    // Old records with a different (unexpected) structure crashed the controller, so only the
+    // routes in the shape it reads come back. Ready, completed, failed and refunded routes are
+    // leftovers, as there is no retry or follow-up transaction handling anymore. Setting the
+    // result also saves it, which cleans the leftovers out of storage.
+    try {
+      const storedActiveRoutes: unknown[] = await this.#storage.get('swapAndBridgeActiveRoutes', [])
+      this.activeRoutes = storedActiveRoutes.filter(getIsRestorableActiveRoute)
+    } catch (error) {
+      this.emitError({
+        error: error instanceof Error ? error : new Error('Unable to restore swaps and bridges'),
+        level: 'silent',
+        message: 'Unable to restore the swaps and bridges in progress.'
+      })
+    }
 
     this.#selectedAccount.onUpdate(() => {
       this.#checkActiveRoutesAfterPortfolioRefresh()
@@ -1135,7 +1138,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
   ) {
     const { preselectedFromToken, preselectedToToken, fromAmount, activeRouteIdToDelete } =
       params || {}
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     // if the provider is socket, convert the null addresses
     if (preselectedFromToken) {
@@ -2979,7 +2982,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     activeRoute: SwapAndBridgeActiveRoute,
     status: 'completed' | 'refunded'
   ) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     // when the status is completed, we expect the funds to land on the
     // destination chain => we use toChainId;
@@ -3028,7 +3031,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
   }
 
   async checkForActiveRoutesStatusUpdate() {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
     this.#lastActiveRoutesStatusCheckAt = Date.now()
     const fetchAndUpdateRoute = async (activeRoute: SwapAndBridgeActiveRoute) => {
       let status: SwapAndBridgeRouteStatus = null
