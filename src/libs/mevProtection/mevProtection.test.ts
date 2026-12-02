@@ -14,8 +14,13 @@ import {
   getRpcErrorReply,
   isMevProtectionSupported,
   MEV_PROTECTION_SERVICES,
-  UNSENDABLE_RAW_TXN
+  PREVIOUS_TXN_FAILED_MESSAGE,
+  PREVIOUS_TXN_NOT_CONFIRMED_MESSAGE,
+  UNSENDABLE_RAW_TXN,
+  WAIT_FOR_CONFIRMATION_CANCELLED_MESSAGE,
+  waitForMevProtectedTxnToBeConfirmed
 } from './mevProtection'
+import { getHumanReadableBroadcastError } from '../errorHumanizer/broadcastErrorHumanizer'
 
 const SERVICE_URL = 'https://rpc.flashbots.net/fast'
 const body = { method: 'eth_sendRawTransaction', params: [UNSENDABLE_RAW_TXN] }
@@ -213,5 +218,134 @@ describe('findMevProtectionService', () => {
   test('finds nothing for something that is not a URL', () => {
     expect(findMevProtectionService('not a url')).toBeUndefined()
     expect(findMevProtectionService('')).toBeUndefined()
+  })
+})
+
+describe('waitForMevProtectedTxnToBeConfirmed', () => {
+  const TXN_HASH = '0x1111111111111111111111111111111111111111111111111111111111111111'
+  const receipt = { hash: TXN_HASH, status: 1 }
+
+  /** A public RPC that answers each receipt check in turn: a receipt, null, or an error */
+  const mockProvider = (answers: unknown[]) => {
+    let call = 0
+    const getTransactionReceipt = jest.fn(async (hash: string) => {
+      expect(hash).toBe(TXN_HASH)
+      const answer = answers[Math.min(call, answers.length - 1)]
+      call += 1
+      if (answer instanceof Error) throw answer
+      return answer
+    })
+
+    return { getTransactionReceipt } as any
+  }
+
+  const waitFor = (
+    provider: any,
+    overrides: Partial<Parameters<typeof waitForMevProtectedTxnToBeConfirmed>[0]> = {}
+  ) => {
+    const onWaitingChange = jest.fn()
+    const promise = waitForMevProtectedTxnToBeConfirmed({
+      provider,
+      txnHash: TXN_HASH,
+      isCancelled: () => false,
+      onWaitingChange,
+      checkIntervalMs: 1,
+      maxWaitMs: 1_000,
+      ...overrides
+    })
+
+    return { promise, onWaitingChange }
+  }
+
+  test('returns once the transaction is confirmed, and says when the waiting starts and ends', async () => {
+    const provider = mockProvider([receipt])
+    const { promise, onWaitingChange } = waitFor(provider)
+
+    await expect(promise).resolves.toBeUndefined()
+    expect(provider.getTransactionReceipt).toHaveBeenCalledTimes(1)
+    expect(onWaitingChange.mock.calls).toEqual([[true], [false]])
+  })
+
+  test('stops the batch when the transaction failed on chain, as the next ones depend on it', async () => {
+    const provider = mockProvider([{ hash: TXN_HASH, status: 0 }])
+    const { promise, onWaitingChange } = waitFor(provider)
+
+    await expect(promise).rejects.toThrow(PREVIOUS_TXN_FAILED_MESSAGE)
+    expect(onWaitingChange).toHaveBeenLastCalledWith(false)
+  })
+
+  test('gives up with a message the broadcast error humanizer keeps as it is', async () => {
+    const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
+    const { promise } = waitFor(mockProvider([null]), { maxWaitMs: 20, checkIntervalMs: 5 })
+
+    const error = await promise.catch((e) => e)
+    expect(getHumanReadableBroadcastError(error).message).toBe(PREVIOUS_TXN_NOT_CONFIRMED_MESSAGE)
+    consoleErrorSpy.mockRestore()
+  })
+
+  test('keeps checking until the transaction is confirmed', async () => {
+    const provider = mockProvider([null, null, receipt])
+    const { promise } = waitFor(provider)
+
+    await expect(promise).resolves.toBeUndefined()
+    expect(provider.getTransactionReceipt).toHaveBeenCalledTimes(3)
+  })
+
+  test('keeps checking when the RPC stops answering a check, instead of hanging on it', async () => {
+    let call = 0
+    const provider = {
+      getTransactionReceipt: jest.fn(() => {
+        call += 1
+        // The first check never gets an answer, the next one does
+        return call === 1 ? new Promise(() => {}) : Promise.resolve(receipt)
+      })
+    } as any
+    const { promise } = waitFor(provider, { checkTimeoutMs: 10 })
+
+    await expect(promise).resolves.toBeUndefined()
+    expect(provider.getTransactionReceipt).toHaveBeenCalledTimes(2)
+  })
+
+  test('keeps checking when the RPC fails for a moment', async () => {
+    const provider = mockProvider([new Error('server response 503'), receipt])
+    const { promise } = waitFor(provider)
+
+    await expect(promise).resolves.toBeUndefined()
+    expect(provider.getTransactionReceipt).toHaveBeenCalledTimes(2)
+  })
+
+  test('gives up when the transaction is not confirmed in time, so the rest of the batch is not sent', async () => {
+    const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
+    const provider = mockProvider([null])
+    const { promise, onWaitingChange } = waitFor(provider, { maxWaitMs: 30, checkIntervalMs: 5 })
+
+    await expect(promise).rejects.toThrow(PREVIOUS_TXN_NOT_CONFIRMED_MESSAGE)
+    expect(onWaitingChange).toHaveBeenLastCalledWith(false)
+    consoleErrorSpy.mockRestore()
+  })
+
+  test('reports the last RPC failure when it gives up', async () => {
+    const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
+    const rpcError = new Error('server response 503')
+    const provider = mockProvider([rpcError])
+    const { promise } = waitFor(provider, { maxWaitMs: 20, checkIntervalMs: 5 })
+
+    await expect(promise).rejects.toThrow(PREVIOUS_TXN_NOT_CONFIRMED_MESSAGE)
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.any(String), rpcError)
+    consoleErrorSpy.mockRestore()
+  })
+
+  test('stops waiting once the user cancels the signing', async () => {
+    let isCancelled = false
+    const provider = mockProvider([null])
+    const { promise, onWaitingChange } = waitFor(provider, {
+      isCancelled: () => isCancelled,
+      checkIntervalMs: 5,
+      maxWaitMs: 60_000
+    })
+    isCancelled = true
+
+    await expect(promise).rejects.toThrow(WAIT_FOR_CONFIRMATION_CANCELLED_MESSAGE)
+    expect(onWaitingChange).toHaveBeenLastCalledWith(false)
   })
 })

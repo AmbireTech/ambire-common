@@ -1,5 +1,7 @@
 import { isError } from 'ethers'
 
+import EmittableError from '../../classes/EmittableError'
+
 import { WARNINGS } from '../../consts/signAccountOp/errorHandling'
 import { getRpcErrorReply } from '../../libs/mevProtection/mevProtection'
 import { Price } from '../../interfaces/assets'
@@ -241,7 +243,11 @@ const toMevProtectionError = (error: unknown): Error => {
     serviceMessage.includes('nonce too low') ||
     serviceMessage.includes('insufficient funds')
 
-  return new Error(isHandledReply ? serviceMessage : MEV_PROTECTION_FAILED_MESSAGE)
+  if (isHandledReply) return new Error(serviceMessage)
+
+  // An EmittableError, so the broadcast error humanizer shows it as it is instead of
+  // shortening it into a generic "unexpected issue" message
+  return new EmittableError({ message: MEV_PROTECTION_FAILED_MESSAGE, level: 'major' })
 }
 
 export {

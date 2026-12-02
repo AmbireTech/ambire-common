@@ -1,9 +1,13 @@
 import { BaseError, hexToBigInt, RpcRequestError } from 'viem'
 
+import wait from '../../utils/wait'
+import { withTimeout } from '../../utils/with-timeout'
+
 import type { Hex } from 'viem'
 
+import EmittableError from '../../classes/EmittableError'
+import type { RPCProvider } from '../../interfaces/provider'
 import type { MevProtectionClient } from '../../services/provider/mevProtectionClient'
-
 /** An MEV protection service the user can pick without typing its URL */
 export interface MevProtectionService {
   id: 'flashbots' | 'mevBlocker'
@@ -155,5 +159,108 @@ export async function checkMevProtectionRpc(
     if (!reply) return 'unreachable'
 
     return isMethodUnavailable(reply) ? 'cannotSend' : 'ready'
+  }
+}
+
+/** How often to check whether the previous transaction of a batch is confirmed */
+const CONFIRMATION_CHECK_INTERVAL_MS = 3_000
+
+/**
+ * How long one check may take. The RPC's own timeout is minutes long, so an RPC that stops
+ * answering would otherwise hold the wait past its limit and keep a cancel from being noticed
+ */
+const CONFIRMATION_CHECK_TIMEOUT_MS = 10_000
+
+/**
+ * How long to wait for the previous transaction of a batch to be confirmed. Flashbots Protect
+ * drops a transaction it couldn't get into a block within 25 blocks (~5 minutes on Ethereum),
+ * so it is waited for a bit longer than that.
+ */
+export const MAX_WAIT_FOR_CONFIRMATION_MS = 6 * 60_000
+
+/** Why the rest of a batch wasn't sent, when the transaction before it was never confirmed */
+export const PREVIOUS_TXN_NOT_CONFIRMED_MESSAGE =
+  "The previous transaction in this batch wasn't confirmed in time"
+
+/** Why the rest of a batch wasn't sent, when the transaction before it failed on chain */
+export const PREVIOUS_TXN_FAILED_MESSAGE = 'The previous transaction in this batch failed'
+
+/** Why the rest of a batch wasn't sent, when the user cancelled while waiting */
+export const WAIT_FOR_CONFIRMATION_CANCELLED_MESSAGE = 'The signing was cancelled'
+
+/**
+ * Thrown as an EmittableError, so the broadcast error humanizer shows the message as it is
+ * instead of turning it into a generic one
+ */
+const stopBatch = (message: string) => new EmittableError({ message, level: 'major' })
+
+/**
+ * Waits until a transaction sent through an MEV protection service is confirmed (mined).
+ *
+ * The service keeps a transaction private until it's in a block, so the public RPC can't see
+ * it before then. When a regular account (one that can't batch calls into one transaction)
+ * sends a batch, each next transaction is estimated by the public RPC on top of the previous
+ * one, so it has to wait for that one to be confirmed first. Otherwise the estimate could
+ * fail, or come out too low and run out of gas.
+ *
+ * Checks through the public RPC, as the MEV protection service may not answer reads. A
+ * transaction that failed on chain stops the batch too, as the next ones depend on it.
+ */
+export async function waitForMevProtectedTxnToBeConfirmed({
+  provider,
+  txnHash,
+  isCancelled,
+  onWaitingChange,
+  checkIntervalMs = CONFIRMATION_CHECK_INTERVAL_MS,
+  checkTimeoutMs = CONFIRMATION_CHECK_TIMEOUT_MS,
+  maxWaitMs = MAX_WAIT_FOR_CONFIRMATION_MS
+}: {
+  /** The public RPC of the network */
+  provider: Pick<RPCProvider, 'getTransactionReceipt'>
+  txnHash: string
+  /** Stops waiting, e.g. once the user cancels the signing */
+  isCancelled: () => boolean
+  /** Called with true when the waiting starts and with false when it ends, so the UI can show it */
+  onWaitingChange: (isWaiting: boolean) => void
+  checkIntervalMs?: number
+  checkTimeoutMs?: number
+  maxWaitMs?: number
+}): Promise<void> {
+  onWaitingChange(true)
+  try {
+    const deadline = Date.now() + maxWaitMs
+    let lastCheckError: unknown
+
+    while (Date.now() < deadline) {
+      if (isCancelled()) throw stopBatch(WAIT_FOR_CONFIRMATION_CANCELLED_MESSAGE)
+
+      let receipt: Awaited<ReturnType<typeof provider.getTransactionReceipt>> = null
+      try {
+        receipt = await withTimeout(() => provider.getTransactionReceipt(txnHash), {
+          timeoutMs: checkTimeoutMs,
+          message: 'Checking whether the previous transaction was confirmed timed out'
+        })
+      } catch (error) {
+        // Checked again on the next round, as the RPC may be down or slow for a moment
+        lastCheckError = error
+      }
+
+      if (receipt) {
+        if (receipt.status === 0) throw stopBatch(PREVIOUS_TXN_FAILED_MESSAGE)
+        return
+      }
+
+      await wait(checkIntervalMs)
+    }
+
+    if (lastCheckError) {
+      console.error(
+        'Checking whether the previous transaction was confirmed failed',
+        lastCheckError
+      )
+    }
+    throw stopBatch(PREVIOUS_TXN_NOT_CONFIRMED_MESSAGE)
+  } finally {
+    onWaitingChange(false)
   }
 }

@@ -23,6 +23,7 @@ import {
   MEV_PROTECTION_FAILED_MESSAGE,
   toMevProtectionError
 } from './helper'
+import { getHumanReadableBroadcastError } from '../../libs/errorHumanizer/broadcastErrorHumanizer'
 
 const buildSafeTxFixture = (
   overrides: Partial<SafeMultisigTransactionResponse>
@@ -375,6 +376,13 @@ describe('toMevProtectionError', () => {
     )
 
     expect(error.message).toBe(MEV_PROTECTION_FAILED_MESSAGE)
+  })
+
+  test('says the MEV protection service failed in full, not as a generic error', () => {
+    const error = toMevProtectionError(serviceReply('something else went wrong'))
+
+    // Shown to the user through the broadcast error humanizer, which must keep it as it is
+    expect(getHumanReadableBroadcastError(error).message).toBe(MEV_PROTECTION_FAILED_MESSAGE)
   })
 
   test('says the MEV protection service failed when it could not be reached', () => {

@@ -137,6 +137,7 @@ import {
   hasErc7730Humanization,
   UNLIMITED_APPROVAL_WARNING_CODE
 } from '../../libs/humanizer/utils'
+import { waitForMevProtectedTxnToBeConfirmed } from '../../libs/mevProtection/mevProtection'
 import { hasRelayerSupport } from '../../libs/networks/networks'
 import { AbstractPaymaster } from '../../libs/paymaster/abstractPaymaster'
 import { GetOptions, TokenResult } from '../../libs/portfolio'
@@ -514,6 +515,12 @@ export class SignAccountOpController
   bundlerSwitcher: BundlerSwitcher
 
   signedTransactionsCount: number | null = null
+
+  /**
+   * True while a batch sent through an MEV protection service waits for its previous
+   * transaction to be confirmed, before the next one can be prepared and signed
+   */
+  isWaitingForPreviousTxn = false
 
   hardwareWalletSigningRequest: HardwareWalletSigningRequest | null = null
 
@@ -3252,6 +3259,7 @@ export class SignAccountOpController
     this.pendingFeeTokenPreference = null
     this.status = null
     this.signedTransactionsCount = null
+    this.isWaitingForPreviousTxn = false
     this.hardwareWalletSigningRequest = null
   }
 
@@ -5594,8 +5602,23 @@ export class SignAccountOpController
         // With an MEV protection service set up, the signed txns go only through it. Never
         // through the public RPC as a fallback, as that would expose what the user wants hidden
         const mevProtectionClient = this.#getMevProtectionClient?.()
+        // This run's own promise, set by signAndBroadcast before the awaits above. A cancel
+        // clears it and a new Sign replaces it, which is how a run knows it was cancelled
+        const broadcastRun = this.broadcastPromise
         for (let i = 0; i < txnLength; i++) {
           const currentNonce = senderNonce + i
+          // The next txn of the batch is estimated on top of the previous one, which the public
+          // RPC only sees once it's confirmed, as the MEV protection service keeps it private
+          if (mevProtectionClient && i > 0) {
+            await waitForMevProtectedTxnToBeConfirmed({
+              provider: this.provider,
+              txnHash: multipleTxnsBroadcastRes[i - 1]!.hash,
+              // Also when a new Sign started after the cancel, or the screen was closed, so
+              // the rest of this batch is never signed and sent after all
+              isCancelled: () => this.#isDestroyed || this.broadcastPromise !== broadcastRun,
+              onWaitingChange: (isWaiting) => this.#setIsWaitingForPreviousTxn(isWaiting)
+            })
+          }
           const isDelegationBroadcast =
             gasFeePayment.broadcastOption === BROADCAST_OPTIONS.delegation
           const rawTxn = await buildRawTransaction(
@@ -6168,6 +6191,11 @@ export class SignAccountOpController
     this.signAndBroadcastPromise = undefined
     this.status = { type: SigningStatus.ReadyToSign }
     this.#hwCleanup()
+  }
+
+  #setIsWaitingForPreviousTxn(isWaiting: boolean) {
+    this.isWaitingForPreviousTxn = isWaiting
+    this.emitUpdate()
   }
 
   cancelSignReq() {
