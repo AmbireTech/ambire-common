@@ -380,4 +380,99 @@ describe('ProvidersController', () => {
       expect(providersController.providers['8453']).toBeUndefined()
     })
   })
+
+  describe('getMevProtectionClient', () => {
+    const FLASHBOTS_URL = 'https://rpc.flashbots.net/fast'
+    const PERSONAL_URL = 'https://rpc.flashbots.net/fast?refund=0x000000000000000000000000000000000000dEaD:90'
+
+    const setup = async (initial: Partial<Network>) => {
+      let current = { chainId: 1n, name: 'Ethereum', ...initial } as Network
+      const providersController = new ProvidersController({
+        storage,
+        getNetworks: () => [current],
+        sendUiMessage: jest.fn()
+      })
+      await providersController.initialLoadPromise
+      const setNetwork = (update: Partial<Network>) => {
+        current = { ...current, ...update }
+      }
+
+      return { providersController, setNetwork }
+    }
+
+    test('has no client when no MEV protection service is set up', async () => {
+      const { providersController } = await setup({})
+
+      expect(providersController.getMevProtectionClient(1n)).toBeUndefined()
+    })
+
+    test('creates one client for the URL and reuses it', async () => {
+      const { providersController } = await setup({ mevProtectionRpcUrl: FLASHBOTS_URL })
+
+      const client = providersController.getMevProtectionClient(1n)
+      expect(client).toBeDefined()
+      expect(providersController.getMevProtectionClient(1n)).toBe(client)
+    })
+
+    test('replaces the client when the URL changes', async () => {
+      const { providersController, setNetwork } = await setup({ mevProtectionRpcUrl: FLASHBOTS_URL })
+      const first = providersController.getMevProtectionClient(1n)
+
+      setNetwork({ mevProtectionRpcUrl: PERSONAL_URL })
+
+      expect(providersController.getMevProtectionClient(1n)).not.toBe(first)
+    })
+
+    test('has no client once the service is turned off', async () => {
+      const { providersController, setNetwork } = await setup({ mevProtectionRpcUrl: FLASHBOTS_URL })
+      expect(providersController.getMevProtectionClient(1n)).toBeDefined()
+
+      // The UI turns it off with an empty string
+      setNetwork({ mevProtectionRpcUrl: '' })
+
+      expect(providersController.getMevProtectionClient(1n)).toBeUndefined()
+    })
+
+    test('has no client for a disabled network, as its RPCs must not be called', async () => {
+      const { providersController } = await setup({
+        mevProtectionRpcUrl: FLASHBOTS_URL,
+        disabled: true
+      })
+
+      expect(providersController.getMevProtectionClient(1n)).toBeUndefined()
+    })
+
+    test('has a client on BNB Chain, which has no preset but is offered', async () => {
+      const { providersController } = await setup({
+        chainId: 56n,
+        mevProtectionRpcUrl: 'https://bnb.example.com/protect'
+      })
+
+      expect(providersController.getMevProtectionClient(56n)).toBeDefined()
+    })
+
+    test('has no client on a network it is not offered on, even with a URL saved', async () => {
+      const { providersController } = await setup({
+        chainId: 8453n,
+        mevProtectionRpcUrl: FLASHBOTS_URL
+      })
+
+      expect(providersController.getMevProtectionClient(8453n)).toBeUndefined()
+    })
+
+    test('has no client for an unknown network', async () => {
+      const { providersController } = await setup({ mevProtectionRpcUrl: FLASHBOTS_URL })
+
+      expect(providersController.getMevProtectionClient(8453n)).toBeUndefined()
+    })
+
+    test('never puts the URL into the public state', async () => {
+      const { providersController } = await setup({ mevProtectionRpcUrl: PERSONAL_URL })
+      providersController.getMevProtectionClient(1n)
+
+      expect(JSON.stringify(providersController.toJSON(), (_key, value) =>
+        typeof value === 'bigint' ? value.toString() : value
+      )).not.toContain('refund')
+    })
+  })
 })

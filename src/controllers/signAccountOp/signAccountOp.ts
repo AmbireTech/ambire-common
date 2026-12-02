@@ -191,6 +191,7 @@ import {
 import { BundlerSwitcher } from '../../services/bundlers/bundlerSwitcher'
 import { GasSpeeds } from '../../services/bundlers/types'
 import { failedPaymasters } from '../../services/paymaster/FailedPaymasters'
+import { MevProtectionClient, sendRawTransactionWithMevProtection } from '../../services/provider'
 import { ZERO_ADDRESS } from '../../services/socket/constants'
 import { getPendingBlockTagIfSupported } from '../../utils/getBlockTag'
 import isSameAddr from '../../utils/isSameAddr'
@@ -218,7 +219,8 @@ import {
   isReplacementRefused,
   isTxnAlreadyKnown,
   isUnderpriced,
-  SignAccountOpType
+  SignAccountOpType,
+  toMevProtectionError
 } from './helper'
 import {
   getSafeOwnerApprovalAccountOp,
@@ -386,6 +388,8 @@ export class SignAccountOpController
   #safeOwnerApprovalInitId = 0
 
   #networks: INetworksController
+
+  #getMevProtectionClient?: () => MevProtectionClient | undefined
 
   #isRegistrable: boolean
 
@@ -697,7 +701,8 @@ export class SignAccountOpController
     onBroadcastFailed,
     onPartialBroadcast,
     replacement,
-    privacyPools
+    privacyPools,
+    getMevProtectionClient
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
     type?: SignAccountOpType
@@ -729,10 +734,16 @@ export class SignAccountOpController
     replacement?: TxnReplacement
     /** Names the Privacy Pools account each deposit in the batch goes to */
     privacyPools: IPrivacyPoolsController
+    /**
+     * The client of the MEV protection service set up for the network, if any. Read when
+     * sending, so a service set up or turned off while signing is respected
+     */
+    getMevProtectionClient?: () => MevProtectionClient | undefined
   }) {
     super(eventEmitterRegistry, false)
     this.#isRegistrable = !!eventEmitterRegistry
     this.#privacyPools = privacyPools
+    this.#getMevProtectionClient = getMevProtectionClient
     this.#networks = networks
     this.#type = type || 'default'
     this.#callRelayer = callRelayer
@@ -4108,6 +4119,7 @@ export class SignAccountOpController
       erc7730: this.#erc7730,
       contractInfo: this.#contractInfo,
       privacyPools: this.#privacyPools,
+      getMevProtectionClient: this.#getMevProtectionClient,
       // not a request of its own, so broadcasting it doesn't resolve any request
       fromRequestId: `${this.fromRequestId}-safe-owner-approval-${owner.addr}`,
       accountOp: getSafeOwnerApprovalAccountOp({
@@ -5579,6 +5591,9 @@ export class SignAccountOpController
           : 1
         this.#updateAccountOp({ eoaNonce: firstSentNonce })
         if (txnLength > 1) this.update({ signedTransactionsCount: 0 })
+        // With an MEV protection service set up, the signed txns go only through it. Never
+        // through the public RPC as a fallback, as that would expose what the user wants hidden
+        const mevProtectionClient = this.#getMevProtectionClient?.()
         for (let i = 0; i < txnLength; i++) {
           const currentNonce = senderNonce + i
           const isDelegationBroadcast =
@@ -5606,7 +5621,14 @@ export class SignAccountOpController
           )
 
           try {
-            if (isDelegationBroadcast) {
+            if (mevProtectionClient) {
+              multipleTxnsBroadcastRes.push({
+                hash: await sendRawTransactionWithMevProtection(
+                  mevProtectionClient,
+                  signedTxn as Hex
+                )
+              })
+            } else if (isDelegationBroadcast) {
               multipleTxnsBroadcastRes.push({
                 hash: await this.provider.send('eth_sendRawTransaction', [signedTxn])
               })
@@ -5617,7 +5639,9 @@ export class SignAccountOpController
             }
           } catch (sendError: unknown) {
             // The node already has this exact txn, so it went out
-            if (!isTxnAlreadyKnown(sendError)) throw sendError
+            if (!isTxnAlreadyKnown(sendError)) {
+              throw mevProtectionClient ? toMevProtectionError(sendError) : sendError
+            }
             multipleTxnsBroadcastRes.push({ hash: keccak256(signedTxn) })
           }
           if (txnLength > 1) this.update({ signedTransactionsCount: i + 1 })

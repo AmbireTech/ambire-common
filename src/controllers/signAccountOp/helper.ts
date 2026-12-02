@@ -1,6 +1,7 @@
 import { isError } from 'ethers'
 
 import { WARNINGS } from '../../consts/signAccountOp/errorHandling'
+import { getRpcErrorReply } from '../../libs/mevProtection/mevProtection'
 import { Price } from '../../interfaces/assets'
 import { TraceCallDiscoveryStatus, Warning } from '../../interfaces/signAccountOp'
 import { AccountOp } from '../../libs/accountOp/accountOp'
@@ -219,6 +220,30 @@ const getBroadcastServiceErrorMessage = (error?: Error): string => {
   return typeof rpcErrorMessage === 'string' ? rpcErrorMessage : error.shortMessage
 }
 
+/** Shown when the MEV protection service of the network fails to take a transaction */
+const MEV_PROTECTION_FAILED_MESSAGE =
+  "The MEV protection service set up for this network didn't take the transaction, so it wasn't sent. Try again, or turn off MEV protection for this network in Settings to send it the usual way."
+
+/**
+ * The error to report when sending through an MEV protection service failed.
+ *
+ * The service's errors carry its URL, and that URL may hold the user's own settings (e.g. their
+ * refund address). So the error is never passed on as it is: only the service's own reply is
+ * kept, and only when the usual handling of a failed send (a pending transaction, a fee too
+ * low, not enough funds) needs it. Every other failure gets a message that says the private
+ * service is what failed, as falling back to the public RPC would expose the transaction the
+ * user wanted to hide.
+ */
+const toMevProtectionError = (error: unknown): Error => {
+  const serviceMessage = getRpcErrorReply(error)?.message ?? ''
+  const isHandledReply =
+    isUnderpriced(serviceMessage) ||
+    serviceMessage.includes('nonce too low') ||
+    serviceMessage.includes('insufficient funds')
+
+  return new Error(isHandledReply ? serviceMessage : MEV_PROTECTION_FAILED_MESSAGE)
+}
+
 export {
   getBroadcastServiceErrorMessage,
   getFeeSpeedIdentifier,
@@ -232,5 +257,7 @@ export {
   isNonceTooLow,
   isReplacementRefused,
   isTxnAlreadyKnown,
-  isUnderpriced
+  isUnderpriced,
+  MEV_PROTECTION_FAILED_MESSAGE,
+  toMevProtectionError
 }
