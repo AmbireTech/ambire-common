@@ -1203,7 +1203,7 @@ const formatToVisualizations = (
 
 /**
  * Whether a descriptor is one of 1inch's, by its path in the registry (`registry/1inch/...`), also
- * when Ambire amended it (`ambire-change/registry/1inch/...`) or wrote it (`ambire-new/...`)
+ * when Ambire amended it (same path) or wrote it (`ambire/registry/1inch/...`)
  */
 const isOneInchDescriptor = (descriptorPath?: string) => {
   if (!descriptorPath) return false

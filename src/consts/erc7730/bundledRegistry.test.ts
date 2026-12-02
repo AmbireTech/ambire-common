@@ -3,40 +3,52 @@ import { readdirSync, readFileSync } from 'fs'
 import path from 'path'
 import { isDeepStrictEqual as isEqual } from 'util'
 
-import { describe, expect, test } from '@jest/globals'
+import { beforeAll, describe, expect, test } from '@jest/globals'
 
-import { mergeDescriptors } from '../../libs/humanizer/erc7730/descriptor'
+import {
+  combineDescriptors,
+  getIncludedPaths,
+  validateDescriptor
+} from '../../libs/humanizer/erc7730/descriptor'
 import { Erc7730Descriptor, Erc7730Field } from '../../libs/humanizer/erc7730/types'
 import { getRegistryKey } from '../../libs/humanizer/erc7730/utils'
 import lifiAmendment from '../../../scripts/erc7730/amendments/lifi.json'
 import { BUNDLED_ERC7730_REGISTRY } from '.'
-import upstreamRegistry from './registry.json'
+import { ERC7730_DESCRIPTOR_LOADERS } from './descriptorLoaders'
+import registryIndex from './registryIndex.json'
 
-// Run these after refreshing `registry.json` with `npm run humanizer:update:erc7730Registry`.
+// Run these after refreshing the registry with `npm run humanizer:update:erc7730Registry`.
 
-const { calldataIndex, eip712Index, descriptors } = BUNDLED_ERC7730_REGISTRY
+const { calldataIndex, eip712Index, includes } = registryIndex as {
+  calldataIndex: Record<string, string>
+  eip712Index: Record<string, string[]>
+  includes: Record<string, string[]>
+}
+
+/** Every bundled descriptor, loaded the way the wallet loads it */
+const descriptors: Record<string, unknown> = {}
+beforeAll(async () => {
+  await Promise.all(
+    Object.keys(ERC7730_DESCRIPTOR_LOADERS).map(async (descriptorPath) => {
+      descriptors[descriptorPath] = await BUNDLED_ERC7730_REGISTRY.loadDescriptor(descriptorPath)
+    })
+  )
+})
 
 const isOwnKey = (record: object, key: string) => Object.prototype.hasOwnProperty.call(record, key)
 
-const getIncludes = (descriptor: unknown): string[] => {
-  if (!descriptor || typeof descriptor !== 'object' || !('includes' in descriptor)) return []
-
-  const { includes } = descriptor
-  if (typeof includes === 'string') return [includes]
-
-  return Array.isArray(includes) ? includes : []
-}
-
-/** A descriptor merged with everything it includes, as the wallet reads it */
+/** A descriptor merged with everything it includes, as the wallet merges it */
 const getMergedDescriptor = (name: string): Erc7730Descriptor => {
-  const descriptor = descriptors[name] as Erc7730Descriptor
+  const paths = getIncludedPaths(name, (includedPath) =>
+    isOwnKey(descriptors, includedPath) ? (includes[includedPath] ?? []) : null
+  )
 
-  return mergeDescriptors(
-    getIncludes(descriptor).reduce<Erc7730Descriptor>(
-      (merged, include) => mergeDescriptors(merged, getMergedDescriptor(include)),
-      {}
-    ),
-    descriptor
+  return combineDescriptors(
+    (paths ?? []).map((includedPath) => {
+      const descriptor = descriptors[includedPath]
+      if (!validateDescriptor(descriptor)) throw new Error(`${includedPath} is invalid`)
+      return descriptor
+    })
   )
 }
 
@@ -51,7 +63,7 @@ const getEip712Paths = () => Object.values(eip712Index).flat()
 
 describe('bundled ERC-7730 registry', () => {
   test('has the registry and its descriptors', () => {
-    expect(upstreamRegistry.source.commit).toMatch(/^[0-9a-f]{40}$/)
+    expect(registryIndex.source.commit).toMatch(/^[0-9a-f]{40}$/)
     expect(Object.keys(calldataIndex).length).toBeGreaterThan(0)
     expect(Object.keys(eip712Index).length).toBeGreaterThan(0)
     expect(Object.keys(descriptors).length).toBeGreaterThan(0)
@@ -64,11 +76,23 @@ describe('bundled ERC-7730 registry', () => {
     expect([...new Set(missingPaths)]).toEqual([])
   })
 
+  test('loads every descriptor of the loaders, and nothing else', async () => {
+    expect(Object.values(descriptors).filter((descriptor) => descriptor === undefined)).toEqual([])
+    await expect(BUNDLED_ERC7730_REGISTRY.loadDescriptor('toString')).resolves.toBeUndefined()
+    await expect(
+      BUNDLED_ERC7730_REGISTRY.loadDescriptor('registry/not-bundled/calldata-X.json')
+    ).resolves.toBeUndefined()
+  })
+
+  test('has the includes of the index only for bundled descriptors', () => {
+    expect(Object.keys(includes).filter((includer) => !isOwnKey(descriptors, includer))).toEqual([])
+  })
+
   test('has every descriptor a descriptor includes, by its path', () => {
-    const missingIncludes = Object.entries(descriptors).flatMap(([path, descriptor]) =>
-      getIncludes(descriptor)
+    const missingIncludes = Object.entries(includes).flatMap(([descriptorPath, includedPaths]) =>
+      includedPaths
         .filter((includedPath) => !isOwnKey(descriptors, includedPath))
-        .map((includedPath) => `${path} -> ${includedPath}`)
+        .map((includedPath) => `${descriptorPath} -> ${includedPath}`)
     )
 
     expect(missingIncludes).toEqual([])
@@ -88,9 +112,7 @@ describe("Ambire's changes to the bundled ERC-7730 registry", () => {
 
   test('shows the ETH sent to the Uniswap V3 position manager instead of refusing it', () => {
     const valueFields = getFields(
-      getMergedDescriptor(
-        'ambire-change/registry/uniswap/calldata-UniswapV3NonfungiblePositionManager.json'
-      )
+      getMergedDescriptor('registry/uniswap/calldata-UniswapV3NonfungiblePositionManager.json')
     ).filter((field) => field.path === '@.value')
 
     expect(valueFields.filter((field) => isEqual(field.visible, { ifNotIn: [0] }))).toHaveLength(14)
@@ -100,7 +122,7 @@ describe("Ambire's changes to the bundled ERC-7730 registry", () => {
   })
 
   test('shows the destination network of LiFi by its name', () => {
-    const lifi = getMergedDescriptor('ambire-change/registry/lifi/calldata-LIFIDiamond.json')
+    const lifi = getMergedDescriptor('registry/lifi/calldata-LIFIDiamond.json')
     const chainIdFields = getFields(lifi).filter((field) =>
       field.path?.endsWith('destinationChainId')
     )
@@ -119,19 +141,17 @@ describe("Ambire's changes to the bundled ERC-7730 registry", () => {
     COW_SWAP_CHAIN_IDS.forEach((chainId) => {
       const settlementKey = getRegistryKey(chainId, '0x9008d19f58aabd9ed0d60971565aa8510560ab41')
       expect(calldataIndex[settlementKey]).toBe(
-        'ambire-new/registry/cow-protocol/calldata-GPv2Settlement.json'
+        'ambire/registry/cow-protocol/calldata-GPv2Settlement.json'
       )
       expect(eip712Index[settlementKey]).toEqual([
-        'ambire-new/registry/cow-protocol/eip712-GPv2Settlement.json'
+        'ambire/registry/cow-protocol/eip712-GPv2Settlement.json'
       ])
       expect(
         calldataIndex[getRegistryKey(chainId, '0xba3cb449bd2b4adddbc894d8697f5170800eadec')]
-      ).toBe('ambire-change/registry/cow-protocol/calldata-CoWSwapEthFlow.json')
+      ).toBe('registry/cow-protocol/calldata-CoWSwapEthFlow.json')
     })
 
-    const ethFlow = getMergedDescriptor(
-      'ambire-change/registry/cow-protocol/calldata-CoWSwapEthFlow.json'
-    )
+    const ethFlow = getMergedDescriptor('registry/cow-protocol/calldata-CoWSwapEthFlow.json')
     const unwrapFields = ethFlow.display?.formats?.['unwrap(uint256 amount)']?.fields
 
     expect(unwrapFields?.map(({ format }) => format)).toEqual(['amount'])

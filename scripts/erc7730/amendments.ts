@@ -9,7 +9,7 @@ import lifi from './amendments/lifi.json'
 // Ambire's changes to the ERC-7730 registry, applied by `npm run humanizer:update:erc7730Registry`
 // (see `./amend.ts` for what each kind of change checks). Ambire's own descriptors are the JSON
 // files in `./descriptors`, laid out like the upstream registry (`registry/<project>/...`) so they
-// can be proposed upstream as they are. They are bundled as `ambire-new/<path>` and indexed by
+// can be proposed upstream as they are. They are bundled as `ambire/<path>` and indexed by
 // their `deployments`.
 
 // Formats read from the JSON files of `./amendments`. TypeScript reads their `visible` rules as

@@ -14,7 +14,8 @@ import {
   SUPPORTED_ERC7730_SCHEMA_FILES
 } from '../../libs/humanizer/erc7730/consts'
 import {
-  getIncludes,
+  combineDescriptors,
+  getIncludedPaths,
   getSchemaFileName,
   validateDescriptor
 } from '../../libs/humanizer/erc7730/descriptor'
@@ -33,6 +34,7 @@ import {
   Erc7730Descriptor,
   Erc7730Known,
   Erc7730Registry,
+  Erc7730RegistryIndexes,
   Erc7730ResolvedDescriptor,
   Erc7730Want
 } from '../../libs/humanizer/erc7730/types'
@@ -50,7 +52,9 @@ const getOwn = <T>(record: Record<string, T>, key: string): T | undefined =>
  *
  * Descriptors are never fetched - the registry is bundled with the app and refreshed with every
  * release - so describing a transaction or a message sends nothing about it anywhere. The only
- * reads are the RPC reads for Safe proxies, from the network the transaction is on.
+ * reads are the RPC reads for Safe proxies, from the network the transaction is on. The index and
+ * each descriptor are loaded from the bundle the first time they are used, and each descriptor is
+ * merged with what it includes once.
  *
  * The library in `libs/humanizer/erc7730` is entirely synchronous and performs no I/O. It reports
  * what it is *missing* as `Erc7730Want`s; this controller answers them and asks again, until
@@ -64,14 +68,21 @@ export class Erc7730Controller extends EventEmitter {
   /** Reads a Safe proxy's singleton slot; undefined where no RPC access is available. */
   #providers: IProvidersController | undefined
 
-  /**
-   * The descriptors looked up so far, by their path in the registry: the descriptor once it passed
-   * validation, or null if it is missing, unsupported or invalid
-   */
-  #descriptors = new Map<string, Erc7730Descriptor | null>()
+  /** The indexes of the registry, loaded on the first lookup */
+  #indexes: Promise<Erc7730RegistryIndexes> | null = null
 
-  /** The typed message formats of each descriptor looked up so far, with those of its includes */
-  #eip712Formats = new Map<string, string[]>()
+  /**
+   * The descriptors loaded so far, by their path in the registry, as their files have them: the
+   * descriptor once it passed validation, or null if it is missing, unsupported or invalid
+   */
+  #descriptors = new Map<string, Promise<Erc7730Descriptor | null>>()
+
+  /**
+   * The descriptors used so far, by their path in the registry, with everything they include merged
+   * into them, or null if any of them can't be used. Each is merged once, as the registry never
+   * changes while the wallet runs
+   */
+  #mergedDescriptors = new Map<string, Promise<Erc7730Descriptor | null>>()
 
   #safeSingletons = new Map<string, { singleton: string | null; readAt: number }>()
 
@@ -102,12 +113,45 @@ export class Erc7730Controller extends EventEmitter {
   //
 
   /**
-   * A descriptor by its path in the registry. Throws if it isn't there, is of a version of
-   * ERC-7730 the wallet doesn't support or isn't valid. The errors are reported, so they name no
+   * Caches a load by its key until it fails, so that a load that failed (e.g. a part of the bundle
+   * that could not be read) is tried again next time, instead of being cached as a failure
+   */
+  static #cacheUntilRejected<T>(
+    cache: Map<string, Promise<T>>,
+    key: string,
+    load: () => Promise<T>
+  ): Promise<T> {
+    const cached = cache.get(key)
+    if (cached) return cached
+
+    const loading = load()
+    cache.set(key, loading)
+    loading.catch(() => {
+      if (cache.get(key) === loading) cache.delete(key)
+    })
+
+    return loading
+  }
+
+  /** The indexes of the registry. Rejects if they could not be loaded */
+  #getIndexes(): Promise<Erc7730RegistryIndexes> {
+    if (!this.#indexes) {
+      const loading = this.#registry.loadIndexes()
+      this.#indexes = loading
+      loading.catch(() => {
+        if (this.#indexes === loading) this.#indexes = null
+      })
+    }
+
+    return this.#indexes
+  }
+
+  /**
+   * A descriptor as its file has it, checked. Throws if it isn't there (undefined), is of a version
+   * of ERC-7730 the wallet doesn't support or isn't valid. The errors are reported, so they name no
    * descriptor path
    */
-  #readDescriptor(registryPath: string): Erc7730Descriptor {
-    const descriptor = getOwn(this.#registry.descriptors, registryPath)
+  static #checkDescriptor(descriptor: unknown): Erc7730Descriptor {
     if (descriptor === undefined) {
       throw new Error('An ERC-7730 descriptor is not in the registry')
     }
@@ -125,29 +169,68 @@ export class Erc7730Controller extends EventEmitter {
   }
 
   /**
-   * A descriptor by its path in the registry, validated the first time it is used, or null if it
-   * isn't in the registry, isn't of a supported version or isn't valid. That is reported only the
-   * first time, as the calls of an accountOp are humanized again on every update of it.
+   * A descriptor by its path in the registry, loaded and validated the first time it is used, or
+   * null if it isn't in the registry, isn't of a supported version or isn't valid. That is reported
+   * only the first time, as the calls of an accountOp are humanized again on every update of it.
+   * Rejects if the descriptor could not be loaded, which is not cached
    */
-  #getDescriptor(registryPath: string): Erc7730Descriptor | null {
-    const lookedUpDescriptor = this.#descriptors.get(registryPath)
-    if (lookedUpDescriptor !== undefined) return lookedUpDescriptor
+  #getDescriptor(registryPath: string): Promise<Erc7730Descriptor | null> {
+    return Erc7730Controller.#cacheUntilRejected(this.#descriptors, registryPath, async () => {
+      // Outside of the `try`: a descriptor that could not be loaded rejects, and is not cached
+      const descriptor = await this.#registry.loadDescriptor(registryPath)
+      try {
+        return Erc7730Controller.#checkDescriptor(descriptor)
+      } catch (error: any) {
+        this.emitError({
+          message:
+            'Some transaction details could not be loaded. The transaction will still be readable, just with less detail.',
+          level: 'silent',
+          error
+        })
 
-    let descriptor: Erc7730Descriptor | null = null
-    try {
-      descriptor = this.#readDescriptor(registryPath)
-    } catch (error: any) {
-      this.emitError({
-        message:
-          'Some transaction details could not be loaded. The transaction will still be readable, just with less detail.',
-        level: 'silent',
-        error
-      })
-    }
+        return null
+      }
+    })
+  }
 
-    this.#descriptors.set(registryPath, descriptor)
+  /**
+   * A descriptor with everything it includes, at any depth, merged into it, or null if any of them
+   * can't be used. Loads a level of includes at a time, then merges each descriptor once (see
+   * `getIncludedPaths`), also when several of them include it. Includes that loop are followed once
+   */
+  #getMergedDescriptor(registryPath: string): Promise<Erc7730Descriptor | null> {
+    return Erc7730Controller.#cacheUntilRejected(
+      this.#mergedDescriptors,
+      registryPath,
+      async () => {
+        const { includes } = await this.#getIndexes()
+        const getIncludesOf = (path: string) => getOwn(includes, path) ?? []
+        const loaded = new Map<string, Erc7730Descriptor | null>()
 
-    return descriptor
+        let level = [registryPath]
+        while (level.length) {
+          const descriptors = await Promise.all(level.map((path) => this.#getDescriptor(path)))
+          level.forEach((path, index) => loaded.set(path, descriptors[index] ?? null))
+          const nextLevel = level
+            .filter((path) => loaded.get(path))
+            .flatMap(getIncludesOf)
+            .filter((path) => !loaded.has(path))
+          level = [...new Set(nextLevel)]
+        }
+
+        const paths = getIncludedPaths(registryPath, (path) =>
+          loaded.get(path) ? getIncludesOf(path) : null
+        )
+        if (!paths) return null
+
+        return combineDescriptors(
+          paths.flatMap((path) => {
+            const descriptor = loaded.get(path)
+            return descriptor ? [descriptor] : []
+          })
+        )
+      }
+    )
   }
 
   async #readSafeSingleton(provider: RPCProvider, safeAddress: string): Promise<string | null> {
@@ -241,9 +324,6 @@ export class Erc7730Controller extends EventEmitter {
       case 'safeSingleton':
         known.safeSingletons[getSafeSingletonKey(want.chainId, want.address)] = null
         break
-      case 'includedDescriptor':
-        known.descriptorsByPath[want.path] = null
-        break
       case 'contractDescriptor':
         known.contractDescriptors[getRegistryKey(want.chainId, want.address)] = null
         break
@@ -269,18 +349,14 @@ export class Erc7730Controller extends EventEmitter {
       return
     }
 
-    if (want.kind === 'includedDescriptor') {
-      this.#recordWithIncludes(want.path, this.#getDescriptor(want.path), known)
-
-      return
-    }
+    const { calldataIndex, eip712Index } = await this.#getIndexes()
 
     if (want.kind === 'contractDescriptor') {
       const key = getRegistryKey(want.chainId, want.address)
-      const path = getOwn(this.#registry.calldataIndex, key)
+      const path = getOwn(calldataIndex, key)
       // A contract whose descriptor can't be used is recorded as having none, the same as one
       // that isn't registered, so a Safe proxy pointing at it is still followed to its singleton
-      const descriptor = path ? this.#getDescriptor(path) : null
+      const descriptor = path ? await this.#getMergedDescriptor(path) : null
 
       if (!path || !descriptor) {
         known.contractDescriptors[key] = null
@@ -289,19 +365,24 @@ export class Erc7730Controller extends EventEmitter {
       }
 
       known.contractDescriptors[key] = { path }
-      this.#recordWithIncludes(path, descriptor, known)
+      known.descriptorsByPath[path] = descriptor
 
       return
     }
 
     const registryKey = getRegistryKey(want.chainId, want.verifyingContract)
     const key = `${registryKey}:${want.primaryType}`
-    const candidates = (getOwn(this.#registry.eip712Index, registryKey) ?? []).map((path) => ({
-      path,
-      formats: this.#getEip712Formats(path)
-    }))
+    // The index lists only the descriptors of a contract, and the format of a message is found
+    // among these, with the formats of everything they include
+    const candidates = await Promise.all(
+      (getOwn(eip712Index, registryKey) ?? []).map(async (path) => {
+        const descriptor = await this.#getMergedDescriptor(path)
+
+        return { path, descriptor, formats: Object.keys(descriptor?.display?.formats ?? {}) }
+      })
+    )
     const path = selectEip712DescriptorPath(candidates, want.primaryType, want.encodeTypeHash)
-    const descriptor = path ? this.#getDescriptor(path) : null
+    const descriptor = candidates.find((candidate) => candidate.path === path)?.descriptor
 
     if (!path || !descriptor) {
       known.eip712Descriptors[key] = null
@@ -310,46 +391,7 @@ export class Erc7730Controller extends EventEmitter {
     }
 
     known.eip712Descriptors[key] = { path }
-    this.#recordWithIncludes(path, descriptor, known)
-  }
-
-  /**
-   * The typed message formats of a descriptor, with those of everything it includes: the index
-   * lists only the descriptors of a contract, and the format of a message is found among these.
-   * An include already on the chain being read is skipped, so includes that loop still end
-   */
-  #getEip712Formats(path: string, chain: ReadonlySet<string> = new Set()): string[] {
-    const cached = this.#eip712Formats.get(path)
-    if (cached) return cached
-
-    const descriptor = this.#getDescriptor(path)
-    if (!descriptor) return []
-
-    const nextChain = new Set(chain).add(path)
-    const formats = [
-      ...getIncludes(descriptor)
-        .filter((includePath) => !nextChain.has(includePath))
-        .flatMap((includePath) => this.#getEip712Formats(includePath, nextChain)),
-      ...Object.keys(descriptor.display?.formats ?? {})
-    ]
-    // Cached only when read from the start of a chain: an include read further down leaves out
-    // the descriptors already on the chain, which another lookup of it must not
-    if (!chain.size) this.#eip712Formats.set(path, formats)
-
-    return formats
-  }
-
-  /**
-   * Records a descriptor and everything it includes, at any depth, in the same round: they are all
-   * in the bundled registry, so includes never cost a round. Each path is read once, so includes
-   * that loop still end
-   */
-  #recordWithIncludes(path: string, descriptor: Erc7730Descriptor | null, known: Erc7730Known) {
     known.descriptorsByPath[path] = descriptor
-    getIncludes(descriptor ?? {}).forEach((includePath) => {
-      if (Object.prototype.hasOwnProperty.call(known.descriptorsByPath, includePath)) return
-      this.#recordWithIncludes(includePath, this.#getDescriptor(includePath), known)
-    })
   }
 
   /**

@@ -38,7 +38,11 @@ import {
 } from '../../../test/helpers/dapps'
 import { mockUiManager } from '../../../test/helpers/ui'
 import { mockBundlerRequestsBeforeEach } from '../../../test/mocks/bundler'
-import { declareSupportedSchema, EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
+import {
+  declareSupportedSchema,
+  EMPTY_ERC7730_REGISTRY,
+  Erc7730RegistryData
+} from '../../../test/mocks/erc7730Registry'
 import { RecurringTimeout } from '../../classes/recurringTimeout/recurringTimeout'
 import { Session } from '../../classes/session'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
@@ -74,7 +78,6 @@ import * as estimationLib from '../../libs/estimate/estimate'
 import { FullEstimationSummary } from '../../libs/estimate/interfaces'
 import { getMinReplacementFees } from '../../libs/gasPrice/speedUp'
 import { ERC7730_DESCRIPTOR_WAIT_MS } from '../../libs/humanizer/erc7730/consts'
-import { Erc7730Registry } from '../../libs/humanizer/erc7730/types'
 import { HumanizerWarning } from '../../libs/humanizer/interfaces'
 import { hasErc7730Humanization, UNLIMITED_APPROVAL_WARNING_CODE } from '../../libs/humanizer/utils'
 import { KeystoreSigner } from '../../libs/keystoreSigner/keystoreSigner'
@@ -543,7 +546,7 @@ const init = async (
     onPartialBroadcast?: (sentAccountOp: any) => Promise<void>
     featureFlags?: Partial<FeatureFlags>
     /** The registry ERC-7730 descriptors are looked up in. An empty one by default */
-    erc7730Registry?: Erc7730Registry
+    erc7730Registry?: Erc7730RegistryData
     /** For holding the ERC-7730 lookups, see `makeHeldErc7730Providers` */
     erc7730Providers?: IProvidersController
     contractInfoFetch?: Fetch
@@ -932,7 +935,7 @@ const initDappVerificationBannerTest = async (
   }: {
     isPermit2?: boolean
     calls?: AccountOp['calls']
-    erc7730Registry?: Erc7730Registry
+    erc7730Registry?: Erc7730RegistryData
     erc7730Providers?: IProvidersController
     dappSessionId?: string
     sessions?: Session[]
@@ -3761,7 +3764,7 @@ describe('ERC-7730 humanization', () => {
       value: 0n,
       data: approveInterface.encodeFunctionData('approve', [spender, BigInt(index + 1)])
     }))
-    const erc7730Registry: Erc7730Registry = {
+    const erc7730Registry: Erc7730RegistryData = {
       calldataIndex: { [`eip155:1:${tokenAddress}`]: registryPath },
       eip712Index: {},
       descriptors: {
@@ -5485,7 +5488,7 @@ describe('Call data decoding', () => {
   const makeErc7730Registry = (erc7730Descriptor?: {
     contract: string
     display: unknown
-  }): Erc7730Registry => {
+  }): Erc7730RegistryData => {
     if (!erc7730Descriptor) return EMPTY_ERC7730_REGISTRY
 
     return {

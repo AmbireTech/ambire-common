@@ -2,10 +2,11 @@ import { isHexString } from 'ethers'
 
 import { SUPPORTED_ERC7730_SCHEMA_FILES } from '../../src/libs/humanizer/erc7730/consts'
 import {
+  combineDescriptors,
   getEip712FormatPrimaryType,
+  getIncludedPaths,
   getIncludes,
   getSchemaFileName,
-  mergeDescriptors,
   validateDescriptor
 } from '../../src/libs/humanizer/erc7730/descriptor'
 import { getEip712EncodeTypeHashFromString } from '../../src/libs/humanizer/erc7730/eip712'
@@ -26,8 +27,9 @@ import { getRegistryKey, isPlainObject } from '../../src/libs/humanizer/erc7730/
 //
 // The wallet knows each descriptor by its path in the upstream registry (e.g.
 // `registry/uniswap/calldata-X.json` or `ercs/calldata-erc20-tokens.json`). Each `includes` is
-// rewritten to the path of the descriptor it includes, so the wallet never resolves a relative
-// path.
+// rewritten here to the path of the descriptor it includes. The bundled files keep the `includes`
+// of upstream, and the rewritten ones are bundled in the index (see `toBundledIndex` in
+// `scripts/updateErc7730Registry.ts`), so the wallet never resolves a relative path.
 
 /** The files of one commit of the upstream registry */
 export type UpstreamFiles = {
@@ -317,21 +319,13 @@ export const buildRegistry = (upstream: UpstreamFiles): BuiltRegistry => {
   if (problems.length) throw new RegistryBuildError(problems)
 
   /** A descriptor merged with everything it includes, the same way the wallet merges it */
-  const mergedDescriptors = new Map<string, Erc7730Descriptor>()
-  const getMerged = (path: string): Erc7730Descriptor => {
-    const cached = mergedDescriptors.get(path)
-    if (cached) return cached
-
-    const descriptor = descriptorsWithResolvedIncludes[path] as Erc7730Descriptor
-    const mergedIncludes = getResolvedIncludes(path).reduce<Erc7730Descriptor>(
-      (merged, includePath) => mergeDescriptors(merged, getMerged(includePath)),
-      {}
+  const getMerged = (path: string): Erc7730Descriptor =>
+    combineDescriptors(
+      // Never null: every include was loaded above, and includes that loop were refused
+      getIncludedPaths(path, getResolvedIncludes)!.map(
+        (includedPath) => descriptorsWithResolvedIncludes[includedPath] as Erc7730Descriptor
+      )
     )
-    const merged = mergeDescriptors(mergedIncludes, descriptor)
-    mergedDescriptors.set(path, merged)
-
-    return merged
-  }
 
   // Maps, as the keys and primary types come from upstream: a primary type such as `__proto__`
   // must not reach the prototype of an object

@@ -1,15 +1,15 @@
 import { isDeepStrictEqual } from 'util'
 
 import {
-  ERC7730_AMBIRE_CHANGE_PATH_PREFIX,
-  ERC7730_AMBIRE_NEW_PATH_PREFIX,
+  ERC7730_AMBIRE_PATH_PREFIX,
   getErc7730RegistryPath,
   isAmbireErc7730Path
 } from '../../src/libs/humanizer/erc7730/consts'
 import {
+  combineDescriptors,
   getEip712FormatPrimaryType,
+  getIncludedPaths,
   getIncludes,
-  mergeDescriptors,
   validateDescriptor
 } from '../../src/libs/humanizer/erc7730/descriptor'
 import { Erc7730Descriptor, Erc7730Field } from '../../src/libs/humanizer/erc7730/types'
@@ -29,11 +29,11 @@ import {
 // upstream change makes it wrong or useless, instead of shipping it silently:
 //
 // - an amend changes an upstream descriptor. It checks what it changes with `expectMatches` and
-//   `expectEqual`, and lists contracts that must still use the descriptor. The result is bundled as
-//   `ambire-change/<descriptor path>`, and every key that used the descriptor uses it
+//   `expectEqual`, and lists contracts that must still use the descriptor. The result replaces the
+//   descriptor at its upstream path, so every key that used the descriptor uses it
 // - an add points an index key at an upstream descriptor, e.g. on a network the registry doesn't
 //   list, and fails once the registry has its own entry there
-// - Ambire's own descriptors are in the upstream format, bundled as `ambire-new/<path>`; their
+// - Ambire's own descriptors are in the upstream format, bundled as `ambire/<path>`; their
 //   `deployments` are added to the indexes, and fail the same way as an add. Change them by editing
 //   their files, not with an amend
 
@@ -57,7 +57,7 @@ export type Amendment = {
   /**
    * Registry keys (`eip155:{chainId}:{address}`) in the upstream `deployments` of the descriptor,
    * which must keep listing them. Only a check: every key that uses the descriptor gets the amended
-   * copy. Use an add, with the upstream path, for a key the upstream `deployments` don't list
+   * descriptor. Use an add, with the upstream path, for a key the upstream `deployments` don't list
    */
   addresses: string[]
   amend: (context: AmendContext) => void
@@ -68,14 +68,14 @@ export type Amendments = {
   amendCalldataDescriptors: Record<string, Amendment>
   /**
    * Registry key -> the upstream path of the calldata descriptor to use for it. If that descriptor
-   * is amended, the key gets its `ambire-change/` copy
+   * is amended, the key gets the amended descriptor
    */
   addCalldataDescriptors: Record<string, string>
   /** EIP-712 descriptors to change, by their name. Their formats must stay the same */
   amendEip712Descriptors: Record<string, Amendment>
   /**
    * Registry key -> the upstream path of the EIP-712 descriptor to use for its typed messages. If
-   * that descriptor is amended, the key gets its `ambire-change/` copy
+   * that descriptor is amended, the key gets the amended descriptor
    */
   addEip712Descriptors: Record<string, string>
 }
@@ -195,10 +195,10 @@ export const findOverlappingKeys = (
 /**
  * What breaks the rules of the bundled names, checked on the result of every build so that a
  * change of the build code can't break them unnoticed:
- * - a descriptor without Ambire's prefix is the registry's, unchanged
- * - `ambire-change/<path>` is the amend of the registry's `<path>`, and every amend has one
- * - `ambire-new/<path>` is Ambire's own descriptor `<path>`, unchanged
- * - the indexes point only at bundled descriptors, and never at one that is amended
+ * - a descriptor without Ambire's prefix is the registry's: unchanged, or changed by its amend
+ * - every amend is bundled, at the registry path of the descriptor it changes
+ * - `ambire/<path>` is Ambire's own descriptor `<path>`, unchanged
+ * - the indexes point only at bundled descriptors
  */
 export const getNamingProblems = (
   registry: BundledRegistry,
@@ -217,27 +217,27 @@ export const getNamingProblems = (
   const isSame = (one: unknown, other: unknown) => JSON.stringify(one) === JSON.stringify(other)
 
   Object.entries(registry.descriptors).forEach(([name, descriptor]) => {
-    if (name.startsWith(ERC7730_AMBIRE_CHANGE_PATH_PREFIX)) {
-      const path = name.slice(ERC7730_AMBIRE_CHANGE_PATH_PREFIX.length)
-      if (!sources.amended.has(path))
-        problems.push(`${name} is bundled, but no amend changes ${path}`)
-      return
-    }
-    if (name.startsWith(ERC7730_AMBIRE_NEW_PATH_PREFIX)) {
-      const path = name.slice(ERC7730_AMBIRE_NEW_PATH_PREFIX.length)
+    if (name.startsWith(ERC7730_AMBIRE_PATH_PREFIX)) {
+      const path = name.slice(ERC7730_AMBIRE_PATH_PREFIX.length)
       if (!has(sources.own, path) || !isSame(descriptor, sources.own[path])) {
         problems.push(`${name} is not Ambire's own descriptor ${path} as it is`)
       }
       return
     }
-    if (!has(sources.upstream, name) || !isSame(descriptor, sources.upstream[name])) {
-      problems.push(`${name} is not the registry's descriptor as it is`)
+    if (!has(sources.upstream, name)) {
+      problems.push(`${name} is not a descriptor of the registry`)
+      return
+    }
+    const isUnchanged = isSame(descriptor, sources.upstream[name])
+    if (sources.amended.has(name) && isUnchanged) {
+      problems.push(`${name} is amended, but bundled as the registry has it`)
+    }
+    if (!sources.amended.has(name) && !isUnchanged) {
+      problems.push(`${name} is not the registry's descriptor as it is, and no amend changes it`)
     }
   })
   sources.amended.forEach((path) => {
-    if (!has(registry.descriptors, `${ERC7730_AMBIRE_CHANGE_PATH_PREFIX}${path}`)) {
-      problems.push(`The amend of ${path} has no \`${ERC7730_AMBIRE_CHANGE_PATH_PREFIX}\` copy`)
-    }
+    if (!has(registry.descriptors, path)) problems.push(`The amend of ${path} is not bundled`)
   })
 
   const indexed = [
@@ -248,9 +248,6 @@ export const getNamingProblems = (
   ]
   indexed.forEach(({ key, path }) => {
     if (!has(registry.descriptors, path)) problems.push(`${key} uses ${path}, which is not bundled`)
-    else if (sources.amended.has(path)) {
-      problems.push(`${key} uses ${path}, which is amended, instead of its copy`)
-    }
   })
 
   return problems
@@ -258,14 +255,15 @@ export const getNamingProblems = (
 
 /**
  * The registry with Ambire's own descriptors, amends and adds applied. Throws a
- * `RegistryBuildError` with every problem found. Also returns notes for the summary: what was
- * changed, and upstream entries that use an amended descriptor without being listed
+ * `RegistryBuildError` with every problem found. Also returns notes for the summary (what was
+ * changed, and upstream entries that use an amended descriptor without being listed) and the
+ * registry paths of the amended descriptors, whose bundled files are no longer upstream's
  */
 export const applyAmendments = (
   built: BuiltRegistry,
   amendments: Amendments,
   ownDescriptors: Record<string, unknown>
-): { registry: BundledRegistry; notes: string[] } => {
+): { registry: BundledRegistry; notes: string[]; amended: string[] } => {
   // Checked first: otherwise an overlap fails later with a message that doesn't tell its cause
   const overlaps = findOverlappingKeys(amendments, ownDescriptors)
   if (overlaps.length) throw new RegistryBuildError(overlaps)
@@ -281,38 +279,25 @@ export const applyAmendments = (
   // Shallow copies: an entry is never changed in place, only replaced
   const eip712Index = { ...built.eip712Index }
   const hasDescriptor = (name: string) => has(descriptors, name)
-  /** Registry path -> the path of its amended copy (`ambire-change/<path>`) */
-  const amendedPaths = new Map<string, string>()
+  /** The registry paths of the amended descriptors, with what each included before its amend */
+  const amendedPaths = new Map<string, string[]>()
 
-  /** A descriptor merged with everything it includes, or null if anything is missing */
-  // No depth limit. An include already on the chain of includes being merged is skipped, so a loop
-  // ends. Only that chain: a descriptor included twice through different ones is merged both times,
-  // as in the wallet
-  const flatten = (
-    name: string,
-    chain: ReadonlySet<string> = new Set()
-  ): Erc7730Descriptor | null => {
-    if (!hasDescriptor(name)) return null
-    const descriptor = descriptors[name]
-    // Every bundled descriptor passed this check already. It gives the descriptor its type
-    if (!validateDescriptor(descriptor)) return null
-    const includes = getIncludes(descriptor)
-    if (!includes.length) return structuredClone(descriptor)
+  /**
+   * A descriptor merged with everything it includes, or null if anything is missing. The same
+   * merge as the wallet's (each include once), so the result reads the same
+   */
+  const flatten = (name: string): Erc7730Descriptor | null => {
+    const paths = getIncludedPaths(name, (path) => {
+      if (!hasDescriptor(path)) return null
+      const descriptor = descriptors[path]
+      // Every bundled descriptor passed this check already. It gives the descriptor its type
+      return validateDescriptor(descriptor) ? getIncludes(descriptor) : null
+    })
+    if (!paths) return null
 
-    const nextChain = new Set(chain).add(name)
-    const included = includes
-      .filter((include) => !nextChain.has(include))
-      .map((include) => flatten(include, nextChain))
-    if (included.some((one) => !one)) return null
-
-    // The same merge as the wallet's, so the result reads the same
-    const merged = mergeDescriptors(
-      included.reduce<Erc7730Descriptor>((acc, one) => mergeDescriptors(acc, one!), {}),
-      descriptor
+    return structuredClone(
+      combineDescriptors(paths.map((path) => descriptors[path] as Erc7730Descriptor))
     )
-    delete merged.includes
-
-    return structuredClone(merged)
   }
 
   /** What only one of two descriptors describes, to tell which one to keep */
@@ -327,7 +312,7 @@ export const applyAmendments = (
     }`
   }
 
-  /** Whether two bundled names are the same descriptor, e.g. one and its `ambire-change/` copy */
+  /** Whether two bundled names are the same descriptor, e.g. one of Ambire's and the registry's */
   const isSameDescriptor = (one: string, other: string) =>
     getErc7730RegistryPath(one) === getErc7730RegistryPath(other)
   const getUpstreamHasItMessage = (what: string, path: string) =>
@@ -403,13 +388,13 @@ export const applyAmendments = (
   const registryPathsWithAmbirePrefix = Object.keys(built.descriptors).filter(isAmbireErc7730Path)
   if (registryPathsWithAmbirePrefix.length) {
     problems.push(
-      `The registry has descriptors at paths that start like Ambire's (\`${ERC7730_AMBIRE_CHANGE_PATH_PREFIX}\`, \`${ERC7730_AMBIRE_NEW_PATH_PREFIX}\`): ${registryPathsWithAmbirePrefix.join(
+      `The registry has descriptors at paths that start like Ambire's (\`${ERC7730_AMBIRE_PATH_PREFIX}\`): ${registryPathsWithAmbirePrefix.join(
         ', '
       )}`
     )
   }
 
-  // Ambire's own descriptors, bundled as `ambire-new/<path>` and indexed by their deployments.
+  // Ambire's own descriptors, bundled as `ambire/<path>` and indexed by their deployments.
   // The prefix keeps them apart from the registry's descriptors, also ones at the same path
   Object.entries(ownDescriptors).forEach(([path, descriptor]) => {
     const reference = `Ambire's descriptor ${path}`
@@ -420,7 +405,7 @@ export const applyAmendments = (
     }
 
     // Only the registry's descriptors can be included, as an include is never rewritten to the
-    // `ambire-new/` name of another of Ambire's own. An unprefixed name is the registry's when it
+    // `ambire/` name of another of Ambire's own. An unprefixed name is the registry's when it
     // has one
     const includes = getIncludes(descriptor)
     const ownIncludes = includes.filter(
@@ -453,7 +438,7 @@ export const applyAmendments = (
       return
     }
 
-    const name = `${ERC7730_AMBIRE_NEW_PATH_PREFIX}${path}`
+    const name = `${ERC7730_AMBIRE_PATH_PREFIX}${path}`
     descriptors[name] = descriptor
     deployments.calldata.forEach(({ chainId, address }) =>
       addCalldataKey(getRegistryKey(chainId, address), name, reference)
@@ -584,30 +569,15 @@ export const applyAmendments = (
       return
     }
 
-    // Saved as a copy under `ambire-change/`, so that it is clear which descriptors are not the
-    // registry's as they are, and every key that used the registry's descriptor uses the copy.
-    // One copy per descriptor, as amends are keyed by the descriptor path. To amend the same
-    // descriptor differently for different contracts in the future, give each copy a unique path,
-    // e.g. with a short hash of its `addresses`, and point only those keys at it
-    const copyName = `${ERC7730_AMBIRE_CHANGE_PATH_PREFIX}${name}`
-    if (hasDescriptor(copyName)) {
-      problems.push(`${reference}: ${copyName} is already in the registry`)
-      return
-    }
-    descriptors[copyName] = first.descriptor
-    amendedPaths.set(name, copyName)
-    keys.forEach((key) => {
-      if (kind === 'calldata') {
-        calldataIndex[key] = copyName
-        return
-      }
-      eip712Index[key] = Object.fromEntries(
-        Object.entries(eip712Index[key]!).map(([primaryType, paths]) => [
-          primaryType,
-          paths.map((path) => (path === name ? copyName : path))
-        ])
-      )
-    })
+    // Saved at the registry path of the descriptor, so every key that used it uses the amended
+    // descriptor, and the list of amends tells which bundled descriptors are not the registry's as
+    // it has them. A descriptor that another bundled one includes is not amended: the other one
+    // would change too (checked below). One amend per descriptor, as amends are keyed by the
+    // descriptor path. To amend the same descriptor differently for different contracts in the
+    // future, save each one at a new path under `ambire/` and point only those keys at it
+    amendedPaths.set(name, getIncludes(descriptors[name]!))
+    // Merged with everything it includes, so it includes nothing any more
+    descriptors[name] = first.descriptor as Record<string, unknown>
     notes.push(`${name} is amended: ${amendment.reason}`)
   }
 
@@ -619,8 +589,8 @@ export const applyAmendments = (
   )
 
   // An add names a descriptor of the registry by its registry path. An add of an amended descriptor
-  // uses its amended copy, and the registry's descriptor again once the amend is removed. Ambire's
-  // own descriptors get their keys from their `deployments` only
+  // uses the amended descriptor, and the registry's descriptor again once the amend is removed.
+  // Ambire's own descriptors get their keys from their `deployments` only
   const getAddProblem = (name: string): string | null => {
     if (isAmbireErc7730Path(name)) {
       return "add only descriptors of the registry, by their registry path. Add the keys of an amended descriptor with its registry path, and those of Ambire's own descriptors to their `deployments`"
@@ -633,17 +603,17 @@ export const applyAmendments = (
     const reference = `The add of ${name} for ${key}`
     const problem = getAddProblem(name)
     if (problem) problems.push(`${reference}: ${problem}`)
-    else addCalldataKey(key, amendedPaths.get(name) ?? name, reference)
+    else addCalldataKey(key, name, reference)
   })
   Object.entries(amendments.addEip712Descriptors).forEach(([key, name]) => {
     const reference = `The add of ${name} for ${key}`
     const problem = getAddProblem(name)
     if (problem) problems.push(`${reference}: ${problem}`)
-    else addEip712Key(key, amendedPaths.get(name) ?? name, reference)
+    else addEip712Key(key, name, reference)
   })
 
-  // The registry's version of an amended descriptor is not bundled when nothing uses it any more
-  // (another descriptor may still include it), and neither are the descriptors only it includes
+  // What an amended descriptor included is not bundled when nothing uses it any more (another
+  // descriptor may still include it), and neither are the descriptors only it includes
   const removeIfUnused = (name: string) => {
     if (!hasDescriptor(name)) return
     const isIncluded = Object.values(descriptors).some((descriptor) =>
@@ -656,7 +626,18 @@ export const applyAmendments = (
     delete descriptors[name]
     includes.forEach(removeIfUnused)
   }
-  amendedPaths.forEach((_, name) => removeIfUnused(name))
+  amendedPaths.forEach((includes) => includes.forEach(removeIfUnused))
+
+  amendedPaths.forEach((_, name) => {
+    const includedBy = Object.keys(descriptors).filter((other) =>
+      getIncludes(descriptors[other]!).includes(name)
+    )
+    if (includedBy.length) {
+      problems.push(
+        `The amend of ${name}: ${includedBy.join(', ')} include it, and would change too. Amend those instead`
+      )
+    }
+  })
 
   if (problems.length) throw new RegistryBuildError(problems)
 
@@ -672,5 +653,5 @@ export const applyAmendments = (
   })
   if (namingProblems.length) throw new RegistryBuildError(namingProblems)
 
-  return { registry, notes }
+  return { registry, notes, amended: [...amendedPaths.keys()].sort() }
 }

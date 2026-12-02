@@ -7,12 +7,19 @@ change here as a security change.
 
 ## How it works
 
-- `npm run humanizer:update:erc7730Registry` builds `src/consts/erc7730/registry.json` from the
-  newest commit of the upstream registry (https://github.com/ethereum/clear-signing-erc7730-registry)
-  that is at least 14 days old and comes after the commit of the bundled registry (see
-  `commit.ts`), then applies Ambire's changes (see `amend.ts`). The indexes are built from the `deployments` of
-  the descriptors in `registry/<project>/` (`calldata-*.json`, `eip712-*.json`), not read from
-  upstream's `index.*.json`, which a bot writes. The build fails if two descriptors claim the same
+- `npm run humanizer:update:erc7730Registry` builds the bundled registry in `src/consts/erc7730/`
+  from the newest commit of the upstream registry
+  (https://github.com/ethereum/clear-signing-erc7730-registry) that is at least 14 days old and
+  comes after the commit of the bundled registry (see `commit.ts`), then applies Ambire's changes
+  (see `amend.ts`). With no such commit, it builds again from the commit of the bundled registry,
+  so a change of the amends applies without a newer upstream commit.
+- The output (see `output.ts`): `descriptors/` has each bundled descriptor in a file of its own,
+  at its upstream path and as upstream has it (tests are not bundled); `registryIndex.json` has the
+  indexes and the includes resolved to paths; `descriptorLoaders.ts` has a dynamic import of each
+  descriptor, so the wallet loads only the descriptors it uses. Paths that differ only in case get
+  a short hash in their file name, as macOS would check them out as one file.
+- The indexes are built from the `deployments` of the descriptors in `registry/<project>/`
+  (`calldata-*.json`, `eip712-*.json`), not read from upstream's `index.*.json`, which a bot writes. The build fails if two descriptors claim the same
   contract (for typed messages: the same format of the same contract), or if a file of `registry/`
   is anywhere but `registry/<project>/` or its `tests/`, `testsv2/` and `sigs/` folders.
 - An update that passes is not reviewed: the checks of the build are what stops an unexpected
@@ -20,21 +27,23 @@ change here as a security change.
   fixed by hand (see section 5). Never loosen a check only to make an update pass.
 - There are three kinds of change:
   - **amend** (`amendCalldataDescriptors`, `amendEip712Descriptors`): changes an upstream
-    descriptor. The result is bundled as `ambire-change/<descriptor path>`, so it is clear which
-    descriptors Ambire changed. It applies to **every** key that uses the descriptor (adds of it
-    too), also keys upstream adds later (the summary lists those as "is also amended for"). Code
-    that checks a descriptor's path must remove Ambire's prefixes first, with
-    `getErc7730RegistryPath` (see `isOneInchDescriptor` in `humanize.ts`).
+    descriptor. The result replaces it at its upstream path, merged with what it included, and
+    `amendments.ts` is the list of what Ambire changed. It applies to **every** key that uses the
+    descriptor (adds of it too), also keys upstream adds later (the summary lists those as "is also
+    amended for"). A descriptor that another bundled descriptor includes can't be amended (the
+    other one would change too): amend the one that includes it.
   - **add** (`addCalldataDescriptors`, `addEip712Descriptors`): points a key
     (`eip155:{chainId}:{address}`) at a descriptor, e.g. on a network upstream does not list.
   - **own descriptor** (`descriptors/registry/<project>/`): only when upstream has no descriptor for
-    the contract. It is bundled as `ambire-new/<path>`, so it never takes the path of an upstream
-    descriptor. Its `deployments` become its keys. It can include upstream descriptors, not other
-    own ones. Change it by editing its file, never with an amend.
+    the contract. It is bundled as `ambire/<path>`, so it never takes the path of an upstream
+    descriptor. Its `deployments` become its keys. It can include upstream descriptors (by their
+    registry path, not a relative one), not other own ones. Change it by editing its file, never
+    with an amend. Code that checks a descriptor's path must remove the prefix first, with
+    `getErc7730RegistryPath` (see `isOneInchDescriptor` in `humanize.ts`).
 - Every build checks the names of the result (`getNamingProblems` in `amend.ts`): a descriptor
-  without a prefix is upstream's unchanged, `ambire-change/` is an amend, `ambire-new/` is an own
-  descriptor unchanged, and no index key uses an amended upstream descriptor.
-- NEVER edit `registry.json` by hand. Always run the script.
+  without a prefix is upstream's, unchanged unless an amend changes it, and `ambire/` is an own
+  descriptor unchanged. Every file is checked against the descriptor the build checked.
+- NEVER edit the files in `src/consts/erc7730/` by hand. Always run the script.
 
 ## 1. Before you write a change: search upstream
 
@@ -89,11 +98,10 @@ the descriptor, not only the ones in `addresses`.
   keys, then add them.
 - To use an amended descriptor for more contracts, add their keys to `addCalldataDescriptors` (or
   `addEip712Descriptors`) with the **upstream** path, e.g. `'registry/lifi/calldata-LIFIDiamond.json'`.
-  The script points them at the `ambire-change/` copy, and back at the upstream descriptor once the
-  amend is removed. An add with an `ambire-change/` or `ambire-new/` path fails the build. Never put
-  such a key in the amend's `addresses`: those are only keys upstream already points at the
-  descriptor.
-- Keys upstream points at an amended descriptor get the copy on their own, also ones it adds later.
+  They get the amended descriptor, and the upstream one once the amend is removed. An add with an
+  `ambire/` path fails the build. Never put such a key in the amend's `addresses`: those are only
+  keys upstream already points at the descriptor.
+- Keys upstream points at an amended descriptor get the amended descriptor on their own, also ones it adds later.
   Add them to `addresses` once you audited them, so the update fails if they ever stop using it.
 - Adds have no `reason` field. Put a comment above each group of adds that says why the keys are
   added and when they can be removed (usually: once the registry lists them, which fails the update).
@@ -151,8 +159,8 @@ are fine.
 ## Check and test
 
 1. `npm run humanizer:update:erc7730Registry`, and read its summary (Ambire's changes, "also
-   amended for", the size warning; the build fails above 4 MB).
-2. Read the `registry.json` diff: only the descriptors and keys you expect may change.
+   amended for", the size warning; the build fails for a file above 4 MB).
+2. Read the diff of `src/consts/erc7730/`: only the descriptors and keys you expect may change.
 3. Add a test for the result in `src/consts/erc7730/bundledRegistry.test.ts`. If you change
    `amend.ts`, add tests in `amend.test.ts`.
 4. `npm run jest -- scripts/erc7730` and `npm run jest -- src/consts/erc7730`.

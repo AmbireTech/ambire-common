@@ -71,26 +71,33 @@ const getProblems = (
 
 describe('applyAmendments: amends', () => {
   test('amends the descriptor with what it includes merged into it', () => {
-    const { registry, notes } = applyAmendments(
+    const {
+      registry,
+      notes,
+      amended: amendedPaths
+    } = applyAmendments(
       upstreamRegistry(),
       withAmendments({ amendCalldataDescriptors: { 'pool/calldata-Pool.json': fixValue } }),
       {}
     )
-    const amended = registry.descriptors['ambire-change/pool/calldata-Pool.json'] as any
+    const amended = registry.descriptors['pool/calldata-Pool.json'] as any
 
+    expect(amendedPaths).toEqual(['pool/calldata-Pool.json'])
     expect(amended.includes).toBeUndefined()
     expect(amended.display.formats['mint()'].fields[0].visible).toEqual({ ifNotIn: [0] })
     expect(amended.display.formats['burn()'].fields[0].fields[0].visible).toEqual({ ifNotIn: [0] })
-    // Every key of the descriptor uses the copy, so neither the registry's descriptor nor the one
-    // only it includes is bundled
-    expect(registry.calldataIndex[KEY]).toBe('ambire-change/pool/calldata-Pool.json')
-    expect(registry.calldataIndex[OTHER_KEY]).toBe('ambire-change/pool/calldata-Pool.json')
-    expect(registry.descriptors['pool/calldata-Pool.json']).toBeUndefined()
+    // The amended descriptor keeps its path, so every key of the descriptor uses it, and the one
+    // only it included is no longer bundled
+    expect(registry.calldataIndex[KEY]).toBe('pool/calldata-Pool.json')
+    expect(registry.calldataIndex[OTHER_KEY]).toBe('pool/calldata-Pool.json')
+    expect(Object.keys(registry.descriptors).filter((name) => name.startsWith('ambire'))).toEqual(
+      []
+    )
     expect(registry.descriptors['pool/common-Pool.json']).toBeUndefined()
     expect(notes).toContain(`pool/calldata-Pool.json is also amended for ${OTHER_KEY}`)
   })
 
-  test('gives an add of an amended descriptor its ambire-change/ copy', () => {
+  test('gives an add of an amended descriptor the amended descriptor', () => {
     const { registry } = applyAmendments(
       upstreamRegistry(),
       withAmendments({
@@ -100,14 +107,34 @@ describe('applyAmendments: amends', () => {
       {}
     )
 
-    expect(registry.calldataIndex[NEW_KEY]).toBe('ambire-change/pool/calldata-Pool.json')
+    expect(registry.calldataIndex[NEW_KEY]).toBe('pool/calldata-Pool.json')
+    expect((registry.descriptors['pool/calldata-Pool.json'] as any).includes).toBeUndefined()
   })
 
-  test('keeps the registry descriptor while another descriptor includes it', () => {
+  test('fails for a descriptor that another bundled descriptor includes, which would change too', () => {
     const registry = upstreamRegistry()
     registry.descriptors['pool/calldata-PoolV2.json'] = {
       $schema: SCHEMA,
       includes: 'pool/calldata-Pool.json'
+    }
+    registry.calldataIndex[NEW_KEY] = 'pool/calldata-PoolV2.json'
+
+    expect(
+      getProblems(
+        { amendCalldataDescriptors: { 'pool/calldata-Pool.json': fixValue } },
+        {},
+        registry
+      )
+    ).toEqual([
+      'The amend of pool/calldata-Pool.json: pool/calldata-PoolV2.json include it, and would change too. Amend those instead'
+    ])
+  })
+
+  test('keeps what an amended descriptor included while another descriptor includes it', () => {
+    const registry = upstreamRegistry()
+    registry.descriptors['pool/calldata-PoolV2.json'] = {
+      $schema: SCHEMA,
+      includes: 'pool/common-Pool.json'
     }
     registry.calldataIndex[NEW_KEY] = 'pool/calldata-PoolV2.json'
 
@@ -117,10 +144,9 @@ describe('applyAmendments: amends', () => {
       {}
     )
 
-    expect(amended.descriptors['pool/calldata-Pool.json']).toEqual(
-      upstreamRegistry().descriptors['pool/calldata-Pool.json']
+    expect(amended.descriptors['pool/common-Pool.json']).toEqual(
+      upstreamRegistry().descriptors['pool/common-Pool.json']
     )
-    expect(amended.calldataIndex[NEW_KEY]).toBe('pool/calldata-PoolV2.json')
   })
 
   test('amends a descriptor whose includes are deeper than the wallet once read', () => {
@@ -139,7 +165,7 @@ describe('applyAmendments: amends', () => {
       {}
     )
 
-    expect(amended.descriptors['ambire-change/pool/calldata-Pool.json']).toBeDefined()
+    expect((amended.descriptors['pool/calldata-Pool.json'] as any).includes).toBeUndefined()
   })
 
   test('amends a descriptor whose includes loop, merging each of them once', () => {
@@ -153,9 +179,7 @@ describe('applyAmendments: amends', () => {
     )
 
     expect(
-      Object.keys(
-        (amended.descriptors['ambire-change/pool/calldata-Pool.json'] as any).display.formats
-      )
+      Object.keys((amended.descriptors['pool/calldata-Pool.json'] as any).display.formats)
     ).toEqual(['burn()', 'mint()'])
   })
 
@@ -368,7 +392,7 @@ describe('applyAmendments: adds', () => {
     ])
   })
 
-  test.each(['ambire-change/pool/calldata-Pool.json', 'ambire-new/dex/calldata-Dex.json'])(
+  test.each(['ambire/dex/calldata-Dex.json'])(
     'fails for an add of %s, which is not a registry path',
     (name) => {
       expect(
@@ -438,7 +462,7 @@ describe('applyAmendments: adds', () => {
     })
 
     expect(registry.eip712Index[KEY]).toEqual([
-      'ambire-new/cow/eip712-Settlement.json',
+      'ambire/cow/eip712-Settlement.json',
       'permit/eip712-Permit.json'
     ])
     expect(registry.eip712Index[NEW_KEY]).toEqual(['permit/eip712-Permit.json'])
@@ -490,8 +514,8 @@ describe("applyAmendments: Ambire's own descriptors", () => {
       'dex/calldata-Dex.json': own()
     })
 
-    expect(registry.calldataIndex[NEW_KEY]).toBe('ambire-new/dex/calldata-Dex.json')
-    expect(registry.descriptors['ambire-new/dex/calldata-Dex.json']).toEqual(own())
+    expect(registry.calldataIndex[NEW_KEY]).toBe('ambire/dex/calldata-Dex.json')
+    expect(registry.descriptors['ambire/dex/calldata-Dex.json']).toEqual(own())
     expect(registry.descriptors['dex/calldata-Dex.json']).toBeUndefined()
   })
 
@@ -502,7 +526,7 @@ describe("applyAmendments: Ambire's own descriptors", () => {
       })
     })
 
-    expect(registry.calldataIndex[NEW_KEY]).toBe('ambire-new/dex/calldata-Dex.json')
+    expect(registry.calldataIndex[NEW_KEY]).toBe('ambire/dex/calldata-Dex.json')
   })
 
   test.each(['base', '0x38', '056', 0, 1.5])(
@@ -537,7 +561,7 @@ describe("applyAmendments: Ambire's own descriptors", () => {
     })
 
     expect(getProblems({}, { 'dex/calldata-Dex.json': deployedOnKey })).toEqual([
-      `Ambire's descriptor dex/calldata-Dex.json: the registry already has pool/calldata-Pool.json for ${KEY}. Remove ${KEY} from Ambire's changes, or amend pool/calldata-Pool.json instead (only in ambire-new/dex/calldata-Dex.json: swap(); only in pool/calldata-Pool.json: burn(), mint())`
+      `Ambire's descriptor dex/calldata-Dex.json: the registry already has pool/calldata-Pool.json for ${KEY}. Remove ${KEY} from Ambire's changes, or amend pool/calldata-Pool.json instead (only in ambire/dex/calldata-Dex.json: swap(); only in pool/calldata-Pool.json: burn(), mint())`
     ])
   })
 
@@ -546,7 +570,7 @@ describe("applyAmendments: Ambire's own descriptors", () => {
       'pool/calldata-Pool.json': own()
     })
 
-    expect(registry.calldataIndex[NEW_KEY]).toBe('ambire-new/pool/calldata-Pool.json')
+    expect(registry.calldataIndex[NEW_KEY]).toBe('ambire/pool/calldata-Pool.json')
     expect(registry.calldataIndex[KEY]).toBe('pool/calldata-Pool.json')
     expect(registry.descriptors['pool/calldata-Pool.json']).toEqual(
       upstreamRegistry().descriptors['pool/calldata-Pool.json']
@@ -584,7 +608,7 @@ describe("applyAmendments: Ambire's own descriptors", () => {
       'dex/calldata-Dex.json': own({ includes: 'pool/common-Pool.json' })
     })
 
-    expect(registry.descriptors['ambire-new/dex/calldata-Dex.json']?.includes).toBe(
+    expect(registry.descriptors['ambire/dex/calldata-Dex.json']?.includes).toBe(
       'pool/common-Pool.json'
     )
   })
@@ -599,14 +623,14 @@ describe("applyAmendments: Ambire's own descriptors", () => {
           'dex/calldata-Dex.json': own({ includes: ['dex/common.json'] }),
           'dex/calldata-Other.json': own({
             context: { contract: { deployments: [{ chainId: 100, address: KEY.split(':')[2] }] } },
-            includes: 'ambire-new/dex/common.json'
+            includes: 'ambire/dex/common.json'
           }),
           'dex/common.json': common
         }
       )
     ).toEqual([
       "Ambire's descriptor dex/calldata-Dex.json includes dex/common.json, which are Ambire's. Include only descriptors of the registry",
-      "Ambire's descriptor dex/calldata-Other.json includes ambire-new/dex/common.json, which are Ambire's. Include only descriptors of the registry",
+      "Ambire's descriptor dex/calldata-Other.json includes ambire/dex/common.json, which are Ambire's. Include only descriptors of the registry",
       "Ambire's descriptor dex/common.json has no `context.contract.deployments` or `context.eip712.deployments`"
     ])
   })
@@ -614,20 +638,20 @@ describe("applyAmendments: Ambire's own descriptors", () => {
   test('fails for an amend of one', () => {
     expect(
       getProblems(
-        { amendCalldataDescriptors: { 'ambire-new/dex/calldata-Dex.json': fixValue } },
+        { amendCalldataDescriptors: { 'ambire/dex/calldata-Dex.json': fixValue } },
         { 'dex/calldata-Dex.json': own() }
       )
     ).toEqual([
-      "The amend of ambire-new/dex/calldata-Dex.json (test): amend only descriptors of the registry, by their registry path. Edit Ambire's own descriptors in their files"
+      "The amend of ambire/dex/calldata-Dex.json (test): amend only descriptors of the registry, by their registry path. Edit Ambire's own descriptors in their files"
     ])
   })
 
   test("fails when the registry has a path that starts like Ambire's", () => {
     const registry = upstreamRegistry()
-    registry.descriptors['ambire-new/x.json'] = { $schema: SCHEMA }
+    registry.descriptors['ambire/x.json'] = { $schema: SCHEMA }
 
     expect(getProblems({}, {}, registry)).toEqual([
-      "The registry has descriptors at paths that start like Ambire's (`ambire-change/`, `ambire-new/`): ambire-new/x.json"
+      "The registry has descriptors at paths that start like Ambire's (`ambire/`): ambire/x.json"
     ])
   })
 })
@@ -693,11 +717,11 @@ describe('getNamingProblems', () => {
   const bundled = (): BundledRegistry => {
     const { descriptors } = upstreamRegistry()
     return {
-      calldataIndex: { [KEY]: 'ambire-change/pool/calldata-Pool.json' },
+      calldataIndex: { [KEY]: 'pool/calldata-Pool.json' },
       eip712Index: { [KEY]: ['permit/eip712-Permit.json'] },
       descriptors: {
-        'ambire-change/pool/calldata-Pool.json': { $schema: SCHEMA },
-        'ambire-new/dex/calldata-Dex.json': OWN,
+        'pool/calldata-Pool.json': { $schema: SCHEMA },
+        'ambire/dex/calldata-Dex.json': OWN,
         'pool/common-Pool.json': descriptors['pool/common-Pool.json']!,
         'permit/eip712-Permit.json': descriptors['permit/eip712-Permit.json']!
       }
@@ -708,31 +732,32 @@ describe('getNamingProblems', () => {
     expect(getNamingProblems(bundled(), sources())).toEqual([])
   })
 
-  test("fails for a registry descriptor that changed, or that isn't the registry's", () => {
+  test("fails for a registry descriptor that changed with no amend, or that isn't the registry's", () => {
     const registry = bundled()
     ;(registry.descriptors['pool/common-Pool.json'] as any).metadata = { owner: 'Changed' }
     registry.descriptors['pool/calldata-Unknown.json'] = { $schema: SCHEMA }
 
     expect(getNamingProblems(registry, sources())).toEqual([
-      "pool/common-Pool.json is not the registry's descriptor as it is",
-      "pool/calldata-Unknown.json is not the registry's descriptor as it is"
+      "pool/common-Pool.json is not the registry's descriptor as it is, and no amend changes it",
+      'pool/calldata-Unknown.json is not a descriptor of the registry'
     ])
   })
 
   test("fails for an own descriptor that changed, or that isn't Ambire's", () => {
     const registry = bundled()
-    registry.descriptors['ambire-new/dex/calldata-Dex.json'] = { ...OWN, metadata: {} }
-    registry.descriptors['ambire-new/dex/calldata-Other.json'] = OWN
+    registry.descriptors['ambire/dex/calldata-Dex.json'] = { ...OWN, metadata: {} }
+    registry.descriptors['ambire/dex/calldata-Other.json'] = OWN
 
     expect(getNamingProblems(registry, sources())).toEqual([
-      "ambire-new/dex/calldata-Dex.json is not Ambire's own descriptor dex/calldata-Dex.json as it is",
-      "ambire-new/dex/calldata-Other.json is not Ambire's own descriptor dex/calldata-Other.json as it is"
+      "ambire/dex/calldata-Dex.json is not Ambire's own descriptor dex/calldata-Dex.json as it is",
+      "ambire/dex/calldata-Other.json is not Ambire's own descriptor dex/calldata-Other.json as it is"
     ])
   })
 
-  test('fails for a copy with no amend, and for an amend with no copy', () => {
+  test('fails for an amended descriptor bundled as the registry has it, and for an amend not bundled', () => {
     const registry = bundled()
-    registry.descriptors['ambire-change/permit/eip712-Permit.json'] = { $schema: SCHEMA }
+    registry.descriptors['pool/calldata-Pool.json'] =
+      upstreamRegistry().descriptors['pool/calldata-Pool.json']!
 
     expect(
       getNamingProblems(registry, {
@@ -740,25 +765,18 @@ describe('getNamingProblems', () => {
         amended: new Set(['pool/calldata-Pool.json', 'pool/calldata-Other.json'])
       })
     ).toEqual([
-      'ambire-change/permit/eip712-Permit.json is bundled, but no amend changes permit/eip712-Permit.json',
-      'The amend of pool/calldata-Other.json has no `ambire-change/` copy'
+      'pool/calldata-Pool.json is amended, but bundled as the registry has it',
+      'The amend of pool/calldata-Other.json is not bundled'
     ])
   })
 
-  test('fails for an index entry that uses an amended or a missing descriptor', () => {
+  test('fails for an index entry that uses a missing descriptor', () => {
     const registry = bundled()
-    registry.calldataIndex[OTHER_KEY] = 'pool/calldata-Pool.json'
+    registry.calldataIndex[OTHER_KEY] = 'pool/calldata-Gone.json'
     registry.eip712Index[NEW_KEY] = ['permit/eip712-Gone.json']
 
     expect(getNamingProblems(registry, sources())).toEqual([
-      `${OTHER_KEY} uses pool/calldata-Pool.json, which is not bundled`,
-      `${NEW_KEY} uses permit/eip712-Gone.json, which is not bundled`
-    ])
-
-    registry.descriptors['pool/calldata-Pool.json'] =
-      upstreamRegistry().descriptors['pool/calldata-Pool.json']!
-    expect(getNamingProblems(registry, sources())).toEqual([
-      `${OTHER_KEY} uses pool/calldata-Pool.json, which is amended, instead of its copy`,
+      `${OTHER_KEY} uses pool/calldata-Gone.json, which is not bundled`,
       `${NEW_KEY} uses permit/eip712-Gone.json, which is not bundled`
     ])
   })

@@ -1,11 +1,14 @@
 import { describe, expect, jest, test } from '@jest/globals'
 
-import { declareSupportedSchema } from '../../../test/mocks/erc7730Registry'
+import {
+  createErc7730Registry,
+  declareSupportedSchema,
+  Erc7730RegistryData
+} from '../../../test/mocks/erc7730Registry'
 import { IUiController } from '../../interfaces/ui'
 import { Message } from '../../interfaces/userRequest'
 import { AccountOp } from '../../libs/accountOp/accountOp'
 import { ERC7730_DESCRIPTOR_WAIT_MS } from '../../libs/humanizer/erc7730/consts'
-import { Erc7730Registry } from '../../libs/humanizer/erc7730/types'
 import { Erc7730Controller } from './erc7730'
 import { SAFE_PROXY_V1_4_1_RUNTIME_CODE } from './testDescriptors'
 
@@ -19,7 +22,7 @@ const CONTRACT_DESCRIPTOR = {
   display: { formats: { 'test()': { intent: 'Controller test', fields: [] } } }
 }
 
-const makeRegistry = (overrides: Partial<Erc7730Registry> = {}): Erc7730Registry => ({
+const makeRegistry = (overrides: Partial<Erc7730RegistryData> = {}): Erc7730RegistryData => ({
   calldataIndex: { [`eip155:1:${CONTRACT_ADDRESS}`]: REGISTRY_PATH },
   eip712Index: {},
   descriptors: { [REGISTRY_PATH]: CONTRACT_DESCRIPTOR },
@@ -34,7 +37,7 @@ const accountOp = {
 const makeUi = (sendUiMessage = jest.fn()): IUiController =>
   ({ message: { sendUiMessage } }) as unknown as IUiController
 
-const makeController = (registry: Erc7730Registry, providers?: any) =>
+const makeController = (registry: Erc7730RegistryData, providers?: any) =>
   new Erc7730Controller({
     registry: declareSupportedSchema(registry),
     providers,
@@ -78,7 +81,7 @@ describe('Erc7730Controller', () => {
   describe('includes', () => {
     /** A registry whose descriptor includes a chain of `levels` descriptors */
     const withIncludeChain = (levels: number) => {
-      const descriptors: Erc7730Registry['descriptors'] = {
+      const descriptors: Erc7730RegistryData['descriptors'] = {
         [REGISTRY_PATH]: { ...CONTRACT_DESCRIPTOR, includes: 'registry/test/level-1.json' }
       }
       for (let level = 1; level <= levels; level += 1) {
@@ -117,6 +120,130 @@ describe('Erc7730Controller', () => {
       expect(descriptors[0]?.descriptor.metadata?.owner).toBe('Included owner')
       expect(controller.emittedErrors).toEqual([])
     })
+
+    test('merges a descriptor that many includes lead to once, in little time', async () => {
+      // Each level includes the next one twice, through two descriptors: 2^40 chains of includes,
+      // which a merge that follows each chain would never finish
+      const levels = 40
+      const descriptors: Erc7730RegistryData['descriptors'] = {
+        [REGISTRY_PATH]: {
+          ...CONTRACT_DESCRIPTOR,
+          includes: ['registry/test/a-1.json', 'registry/test/b-1.json']
+        }
+      }
+      for (let level = 1; level <= levels; level += 1) {
+        const next =
+          level < levels
+            ? [`registry/test/a-${level + 1}.json`, `registry/test/b-${level + 1}.json`]
+            : []
+        descriptors[`registry/test/a-${level}.json`] = { includes: next }
+        descriptors[`registry/test/b-${level}.json`] = { includes: next }
+      }
+      descriptors[`registry/test/a-${levels}.json`] = { metadata: { owner: 'Deepest include' } }
+      const controller = makeController(makeRegistry({ descriptors }))
+
+      const startedAt = Date.now()
+      const found = await controller.getDescriptorsForAccountOp(accountOp)
+
+      expect(found[0]?.descriptor.metadata?.owner).toBe('Deepest include')
+      expect(Date.now() - startedAt).toBeLessThan(2000)
+    })
+
+    test('keeps what each of two descriptors changes in a descriptor they both include', async () => {
+      const controller = makeController(
+        makeRegistry({
+          descriptors: {
+            [REGISTRY_PATH]: {
+              ...CONTRACT_DESCRIPTOR,
+              includes: ['registry/test/left.json', 'registry/test/right.json']
+            },
+            'registry/test/left.json': { includes: INCLUDED_PATH, metadata: { owner: 'Left' } },
+            'registry/test/right.json': { includes: INCLUDED_PATH, metadata: { info: 'Right' } },
+            [INCLUDED_PATH]: { metadata: { owner: 'Shared', info: 'Shared' } }
+          }
+        })
+      )
+
+      const found = await controller.getDescriptorsForAccountOp(accountOp)
+
+      expect(found[0]?.descriptor.metadata).toEqual({ owner: 'Left', info: 'Right' })
+      expect(found[0]?.descriptor.includes).toBeUndefined()
+    })
+  })
+
+  describe('loading', () => {
+    /** The registry of `makeRegistry`, with spies on what it loads */
+    const makeSpiedRegistry = (data: Erc7730RegistryData) => {
+      const registry = declareSupportedSchema(data)
+      const loadIndexes = jest.fn(registry.loadIndexes)
+      const loadDescriptor = jest.fn(registry.loadDescriptor)
+
+      return { registry: { loadIndexes, loadDescriptor }, loadIndexes, loadDescriptor }
+    }
+
+    test('loads nothing until a lookup, and then only the descriptors it uses, each once', async () => {
+      const { registry, loadIndexes, loadDescriptor } = makeSpiedRegistry(
+        makeRegistry({
+          descriptors: {
+            [REGISTRY_PATH]: { ...CONTRACT_DESCRIPTOR, includes: INCLUDED_PATH },
+            [INCLUDED_PATH]: { metadata: { owner: 'Included owner' } },
+            'registry/test/unused.json': CONTRACT_DESCRIPTOR
+          }
+        })
+      )
+      const controller = new Erc7730Controller({ registry, ui: makeUi() })
+
+      expect(loadIndexes).not.toHaveBeenCalled()
+      expect(loadDescriptor).not.toHaveBeenCalled()
+
+      await controller.getDescriptorsForAccountOp(accountOp)
+      await controller.getDescriptorsForAccountOp(accountOp)
+
+      expect(loadIndexes).toHaveBeenCalledTimes(1)
+      expect(loadDescriptor.mock.calls.map(([path]) => path).sort()).toEqual([
+        INCLUDED_PATH,
+        REGISTRY_PATH
+      ])
+    })
+
+    test('loads a descriptor again after it failed to load, instead of keeping the failure', async () => {
+      const { registry, loadDescriptor } = makeSpiedRegistry(makeRegistry())
+      const controller = new Erc7730Controller({ registry, ui: makeUi() })
+      loadDescriptor.mockRejectedValueOnce(new Error('Failed to load a part of the app'))
+
+      await expect(controller.getDescriptorsForAccountOp(accountOp)).resolves.toEqual({})
+      expect(controller.emittedErrors.map(({ error }) => error.message)).toEqual([
+        'Failed to load a part of the app'
+      ])
+
+      const found = await controller.getDescriptorsForAccountOp(accountOp)
+
+      expect(found[0]?.path).toBe(REGISTRY_PATH)
+    })
+
+    test('loads the indexes again after they failed to load', async () => {
+      const { registry, loadIndexes } = makeSpiedRegistry(makeRegistry())
+      const controller = new Erc7730Controller({ registry, ui: makeUi() })
+      loadIndexes.mockRejectedValueOnce(new Error('Failed to load a part of the app'))
+
+      await expect(controller.getDescriptorsForAccountOp(accountOp)).resolves.toEqual({})
+      const found = await controller.getDescriptorsForAccountOp(accountOp)
+
+      expect(found[0]?.path).toBe(REGISTRY_PATH)
+      expect(loadIndexes).toHaveBeenCalledTimes(2)
+    })
+
+    test('loads a descriptor once for lookups made at the same time', async () => {
+      const { registry, loadDescriptor } = makeSpiedRegistry(makeRegistry())
+      const controller = new Erc7730Controller({ registry, ui: makeUi() })
+
+      await Promise.all([
+        controller.getDescriptorsForAccountOp(accountOp),
+        controller.getDescriptorsForAccountOp(accountOp)
+      ])
+
+      expect(loadDescriptor).toHaveBeenCalledTimes(1)
+    })
   })
 
   test('describes a typed message with a format of an included descriptor', async () => {
@@ -151,9 +278,9 @@ describe('Erc7730Controller', () => {
 
   describe('versions of ERC-7730', () => {
     // These build the controller directly, so that no schema is declared for them
-    const describeCall = async (descriptors: Erc7730Registry['descriptors']) => {
+    const describeCall = async (descriptors: Erc7730RegistryData['descriptors']) => {
       const controller = new Erc7730Controller({
-        registry: makeRegistry({ descriptors }),
+        registry: createErc7730Registry(makeRegistry({ descriptors })),
         ui: makeUi()
       })
       const found = await controller.getDescriptorsForAccountOp(accountOp)
@@ -441,7 +568,7 @@ describe('Erc7730Controller', () => {
     // Any contract that is not a SafeProxy, e.g. one deployed to impersonate a registered protocol
     const SPOOF_CODE = '0x6080604052600080fdfea164736f6c6343000818000a'
 
-    const proxyRegistry: Erc7730Registry = {
+    const proxyRegistry: Erc7730RegistryData = {
       calldataIndex: {
         [`eip155:1:${LIFI_DIAMOND}`]: LIFI_PATH,
         [`eip155:1:${SAFE_SINGLETON}`]: SAFE_PATH
@@ -500,7 +627,7 @@ describe('Erc7730Controller', () => {
     })
 
     test('merges every include of the Safe singleton descriptor', async () => {
-      const descriptors: Erc7730Registry['descriptors'] = {
+      const descriptors: Erc7730RegistryData['descriptors'] = {
         ...proxyRegistry.descriptors,
         [SAFE_PATH]: {
           display: { formats: { 'test()': { intent: 'Proxy test', fields: [] } } },

@@ -14,31 +14,22 @@ export const SUPPORTED_ERC7730_SCHEMA_FILES: ReadonlySet<string> = new Set([
 ])
 
 /**
- * The prefix of a descriptor Ambire amended: the amended copy of `registry/x.json` is
- * `ambire-change/registry/x.json` (see `scripts/erc7730/amend.ts`), so it is clear which descriptors
- * are not upstream's as they are. The upstream registry has no such paths
- */
-export const ERC7730_AMBIRE_CHANGE_PATH_PREFIX = 'ambire-change/'
-
-/**
  * The prefix of a descriptor Ambire wrote itself: `scripts/erc7730/descriptors/registry/x.json` is
- * bundled as `ambire-new/registry/x.json`, so it never takes the path of an upstream descriptor
+ * bundled as `ambire/registry/x.json`, so it never takes the path of an upstream descriptor. A
+ * descriptor Ambire amended keeps its upstream path (see `scripts/erc7730/amend.ts`)
  */
-export const ERC7730_AMBIRE_NEW_PATH_PREFIX = 'ambire-new/'
+export const ERC7730_AMBIRE_PATH_PREFIX = 'ambire/'
 
 /**
  * The path a bundled descriptor has, or would have, in the upstream registry: its path without
- * Ambire's prefix (`ambire-change/` or `ambire-new/`)
+ * Ambire's prefix (`ambire/`)
  */
-export const getErc7730RegistryPath = (bundledPath: string): string => {
-  const prefix = [ERC7730_AMBIRE_CHANGE_PATH_PREFIX, ERC7730_AMBIRE_NEW_PATH_PREFIX].find((one) =>
-    bundledPath.startsWith(one)
-  )
+export const getErc7730RegistryPath = (bundledPath: string): string =>
+  bundledPath.startsWith(ERC7730_AMBIRE_PATH_PREFIX)
+    ? bundledPath.slice(ERC7730_AMBIRE_PATH_PREFIX.length)
+    : bundledPath
 
-  return prefix ? bundledPath.slice(prefix.length) : bundledPath
-}
-
-/** Whether a bundled descriptor is Ambire's: an amended copy or one Ambire wrote itself */
+/** Whether a bundled descriptor is one Ambire wrote itself */
 export const isAmbireErc7730Path = (bundledPath: string): boolean =>
   getErc7730RegistryPath(bundledPath) !== bundledPath
 

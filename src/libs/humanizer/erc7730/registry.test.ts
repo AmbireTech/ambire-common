@@ -13,7 +13,8 @@ import { AccountOp } from '../../accountOp/accountOp'
 import { validateDescriptor } from './descriptor'
 import { getEip712EncodeTypeHashFromString } from './eip712'
 import { resolveErc7730Call, selectEip712DescriptorPath } from './registry'
-import { EMPTY_ERC7730_KNOWN, Erc7730Registry } from './types'
+import { Erc7730RegistryData } from '../../../../test/mocks/erc7730Registry'
+import { EMPTY_ERC7730_KNOWN } from './types'
 
 describe('ERC-7730 registry', () => {
   test('does not crash while resolving a call without calldata', () => {
@@ -34,7 +35,7 @@ describe('ERC-7730 registry', () => {
     const safeProxy = '0x714fd3db837e72bd49b8eda02b8f4d53dfdde5ce'
     const safeSingleton = '0x41675c099f32341bf84bfc5382af534df5c7461a'
     const registryPath = 'registry/safe/dynamic-safe-version.json'
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: {},
       eip712Index: {
         [`eip155:8453:${safeSingleton}`]: [registryPath]
@@ -144,7 +145,7 @@ describe('ERC-7730 registry', () => {
     const multiSendData = new ethers.Interface([
       'function multiSend(bytes transactions)'
     ]).encodeFunctionData('multiSend', [transactionsData])
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: {},
       eip712Index: {
         [`eip155:8453:${safeSingleton}`]: [registryPath]
@@ -232,7 +233,7 @@ describe('ERC-7730 registry', () => {
   test('does not keep a hanging Safe singleton promise cached', async () => {
     const { restore } = suppressConsole()
     const safeProxy = '0x714fd3db837e72bd49b8eda02b8f4d53dfdde5ce'
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: {},
       eip712Index: {},
       descriptors: {}
@@ -318,7 +319,7 @@ describe('ERC-7730 registry', () => {
     const { restore } = suppressConsole()
     const verifyingContract = '0x6666666666666666666666666666666666666666'
     const registryPath = 'registry/test/malformed-descriptor.json'
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: {},
       eip712Index: {
         [`eip155:1:${verifyingContract}`]: [registryPath]
@@ -377,7 +378,7 @@ describe('ERC-7730 test helpers', () => {
     const safeProxy = '0x2222222222222222222222222222222222222222'
     const safeSingleton = '0x41675c099f32341bf84bfc5382af534df5c7461a'
     const safePath = 'registry/safe/calldata-Safe-1.4.1.json'
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: { [`eip155:1:${safeSingleton}`]: safePath },
       eip712Index: {},
       descriptors: {

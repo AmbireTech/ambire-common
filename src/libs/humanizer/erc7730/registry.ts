@@ -16,7 +16,7 @@ import { Call } from '../../accountOp/types'
 import { CALLDATA_SELECTOR_HEX_LENGTH } from '../../decodeCall'
 import { decodeMultiSend, SuccessfullyDecoded } from '../../safe/helpers'
 import { getAbiBytesCalldataWithPadding, multiSendInterface } from './calldata'
-import { getEip712FormatPrimaryType, getIncludes, mergeDescriptors } from './descriptor'
+import { getEip712FormatPrimaryType, mergeDescriptors } from './descriptor'
 import { getEip712EncodeTypeHash, getEip712EncodeTypeHashFromString } from './eip712'
 import { humanizeCallWithErc7730 } from './humanize'
 import { MULTICALL_DESCRIPTOR, MULTICALL_SELECTOR } from './multicall'
@@ -482,46 +482,14 @@ const getEip712Key = (chainId: bigint, verifyingContract: string, primaryType: s
   `${getRegistryKey(chainId, verifyingContract)}:${primaryType}`
 
 /**
- * Merges a descriptor with everything its `includes` point at (by path, as the registry script
- * writes them), at any depth, collecting a want for any include not looked up yet. Returns null
- * while anything is still missing, so the caller reports its wants and is asked again next round.
- * An include already on the chain being merged is skipped, so includes that loop still end
+ * A registered descriptor, with everything it includes merged into it: the controller merges each
+ * descriptor once and records it with the path that points at it. Null if it can't be used
  */
-const mergeIncludes = (
-  path: string,
-  known: Erc7730Known,
-  wants: Erc7730Want[],
-  chain: ReadonlySet<string> = new Set()
-): Erc7730Descriptor | null => {
+const getRegisteredDescriptor = (path: string, known: Erc7730Known): Erc7730Descriptor | null =>
   // An own property only: a name such as `toString` must not read what every object inherits
-  const descriptor = Object.prototype.hasOwnProperty.call(known.descriptorsByPath, path)
-    ? known.descriptorsByPath[path]
-    : undefined
-  // undefined means not asked for yet; null means asked for and unavailable, so stop asking
-  if (descriptor === undefined) {
-    wants.push({ kind: 'includedDescriptor', path })
-
-    return null
-  }
-  if (!descriptor) return null
-
-  const includes = getIncludes(descriptor)
-
-  if (!includes.length) return descriptor
-
-  const nextChain = new Set(chain).add(path)
-  const included = includes
-    .filter((includePath) => !nextChain.has(includePath))
-    .map((includePath) => mergeIncludes(includePath, known, wants, nextChain))
-  if (included.some((one) => !one)) return null
-
-  const mergedIncludes = included.reduce<Erc7730Descriptor>(
-    (merged, one) => mergeDescriptors(merged, one!),
-    {}
-  )
-
-  return mergeDescriptors(mergedIncludes, descriptor)
-}
+  Object.prototype.hasOwnProperty.call(known.descriptorsByPath, path)
+    ? (known.descriptorsByPath[path] ?? null)
+    : null
 
 /**
  * The descriptor registered for a contract, following a Safe-style proxy to its singleton when the
@@ -544,7 +512,7 @@ const resolveRegisteredDescriptor = (
   }
 
   if (registered) {
-    const descriptor = mergeIncludes(registered.path, known, wants)
+    const descriptor = getRegisteredDescriptor(registered.path, known)
 
     return descriptor ? { descriptor, path: registered.path } : null
   }
@@ -859,7 +827,7 @@ export const resolveErc7730Message = (message: Message, known: Erc7730Known): Er
     }
     if (!registered) return null
 
-    const descriptor = mergeIncludes(registered.path, known, wants)
+    const descriptor = getRegisteredDescriptor(registered.path, known)
 
     return descriptor ? { descriptor, path: registered.path } : null
   }

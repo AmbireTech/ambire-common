@@ -5,10 +5,11 @@ import { Call } from '../../accountOp/types'
  * it reports wants, the controller answers them, and the library is asked again with more `known`.
  */
 export type Erc7730Want =
-  /** The descriptor registered for a contract - the controller does the index lookup. */
+  /**
+   * The descriptor registered for a contract - the controller does the index lookup, and merges
+   * what the descriptor includes into it.
+   */
   | { kind: 'contractDescriptor'; chainId: bigint; address: string }
-  /** A descriptor referenced by another descriptor's `includes`. */
-  | { kind: 'includedDescriptor'; path: string }
   /** The descriptor for a typed message, chosen by primary type and encode-type hash. */
   | {
       kind: 'eip712Descriptor'
@@ -32,7 +33,10 @@ export type Erc7730Known = {
   contractDescriptors: Record<string, { path: string } | null>
   /** `eip155:{chainId}:{verifyingContract}:{primaryType}` -> path, or null if unregistered. */
   eip712Descriptors: Record<string, { path: string } | null>
-  /** Raw descriptors by path, before their `includes` are merged in; null if it can't be had. */
+  /**
+   * Descriptors by path, with everything they include merged in (the controller merges each once);
+   * null if it can't be had.
+   */
   descriptorsByPath: Record<string, Erc7730Descriptor | null>
   /** `{chainId}:{address}` -> the singleton behind a proxy, or null if it isn't one. */
   safeSingletons: Record<string, string | null>
@@ -144,16 +148,31 @@ export type Erc7730Eip712Index = Record<string, string[]>
 
 export type Erc7730TypedDataTypes = Record<string, Array<{ name: string; type: string }>>
 
-/**
- * The ERC-7730 data descriptors are looked up in - the bundled one is `BUNDLED_ERC7730_REGISTRY`
- * (`consts/erc7730`). Descriptors are known by their path in the upstream registry (e.g.
- * `registry/safe/calldata-Safe-1.4.1.json`), and `includes` are written as such paths too.
- */
-export type Erc7730Registry = {
+/** The indexes of an ERC-7730 registry: what tells which descriptor to load */
+export type Erc7730RegistryIndexes = {
   /** `eip155:{chainId}:{address}` -> the path of the contract's descriptor */
   calldataIndex: Erc7730CalldataIndex
   /** `eip155:{chainId}:{verifyingContract}` -> the paths of the candidate descriptors */
   eip712Index: Erc7730Eip712Index
-  /** The descriptors by their path, validated only when they are used */
-  descriptors: Record<string, unknown>
+  /**
+   * Path -> the paths of the descriptors it includes, for each descriptor that includes any. The
+   * wallet reads includes only from here: a descriptor's own `includes` are relative paths, which
+   * the registry script resolves to these
+   */
+  includes: Record<string, string[]>
+}
+
+/**
+ * The ERC-7730 data descriptors are looked up in - the bundled one is `BUNDLED_ERC7730_REGISTRY`
+ * (`consts/erc7730`). Descriptors are known by their path in the upstream registry (e.g.
+ * `registry/safe/calldata-Safe-1.4.1.json`). Everything is loaded only when it is needed, as the
+ * bundled descriptors are a few MB and most of them are never used
+ */
+export type Erc7730Registry = {
+  loadIndexes: () => Promise<Erc7730RegistryIndexes>
+  /**
+   * The descriptor at a path, as its file has it (validated only when it is used), or undefined if
+   * the registry has no descriptor at that path. Rejects if it could not be loaded
+   */
+  loadDescriptor: (path: string) => Promise<unknown>
 }

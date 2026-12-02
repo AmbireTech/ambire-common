@@ -1,11 +1,10 @@
-import { declareSupportedSchema } from '../../../test/mocks/erc7730Registry'
+import { declareSupportedSchema, Erc7730RegistryData } from '../../../test/mocks/erc7730Registry'
 import { IProvidersController } from '../../interfaces/provider'
 import { IUiController } from '../../interfaces/ui'
 import { Message } from '../../interfaces/userRequest'
 import { AccountOp } from '../../libs/accountOp/accountOp'
 import {
   Erc7730CallDescriptors,
-  Erc7730Registry,
   Erc7730ResolvedDescriptor
 } from '../../libs/humanizer/erc7730/types'
 import { Erc7730Controller } from './erc7730'
@@ -21,7 +20,7 @@ export const SAFE_PROXY_V1_4_1_RUNTIME_CODE =
  * both, so a call made without a provider never hands its provider-less controller to a later call
  * that passes one - which would silently skip every Safe proxy lookup of that call.
  */
-const controllersByRegistry = new WeakMap<Erc7730Registry, Map<unknown, Erc7730Controller>>()
+const controllersByRegistry = new WeakMap<Erc7730RegistryData, Map<unknown, Erc7730Controller>>()
 
 /** A no-op sink, since these tests only assert on the returned descriptors. */
 const makeUiStub = (): IUiController =>
@@ -43,7 +42,7 @@ const makeProvidersStub = (provider?: any): IProvidersController | undefined =>
  * each build their own registry, stay isolated. Tests of the library itself should pass a plain
  * `known` object instead; this is for tests that go through the controller.
  */
-const getTestController = (registry: Erc7730Registry, provider?: any): Erc7730Controller => {
+const getTestController = (registry: Erc7730RegistryData, provider?: any): Erc7730Controller => {
   let controllersByProvider = controllersByRegistry.get(registry)
   if (!controllersByProvider) {
     controllersByProvider = new Map()
@@ -70,12 +69,12 @@ const getTestController = (registry: Erc7730Registry, provider?: any): Erc7730Co
  * or invalid descriptor was actually reported rather than silently swallowed. It creates no
  * controller, so asking before any lookup returns no errors and changes nothing for later lookups.
  */
-export const getTestErc7730Errors = (registry: Erc7730Registry, provider?: any) =>
+export const getTestErc7730Errors = (registry: Erc7730RegistryData, provider?: any) =>
   controllersByRegistry.get(registry)?.get(provider)?.emittedErrors ?? []
 
 export const getTestErc7730Descriptors = (
   accountOp: AccountOp,
-  registry: Erc7730Registry,
+  registry: Erc7730RegistryData,
   provider?: any
 ): Promise<Erc7730CallDescriptors> =>
   getTestController(registry, provider).getDescriptorsForAccountOp(accountOp)
@@ -84,7 +83,7 @@ export const getTestErc7730Descriptors = (
 export const getTestErc7730DescriptorForCall = async (
   call: AccountOp['calls'][number],
   chainId: bigint,
-  registry: Erc7730Registry,
+  registry: Erc7730RegistryData,
   provider?: any
 ): Promise<Erc7730ResolvedDescriptor | null> => {
   const descriptors = await getTestErc7730Descriptors(
@@ -98,7 +97,7 @@ export const getTestErc7730DescriptorForCall = async (
 
 export const getTestErc7730MessageDescriptor = (
   message: Message,
-  registry: Erc7730Registry,
+  registry: Erc7730RegistryData,
   provider?: any
 ): Promise<Erc7730ResolvedDescriptor | null> =>
   getTestController(registry, provider).getDescriptorForMessage(message)

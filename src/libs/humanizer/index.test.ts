@@ -4,7 +4,7 @@ import { encodeFunctionData } from 'viem'
 import { beforeEach, describe, jest, test } from '@jest/globals'
 
 import { suppressConsole } from '../../../test/helpers/console'
-import { EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
+import { EMPTY_ERC7730_REGISTRY, Erc7730RegistryData } from '../../../test/mocks/erc7730Registry'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
 import { execTransactionAbi, multiSendAddr } from '../../consts/safe'
 import {
@@ -18,12 +18,7 @@ import { Key } from '../../interfaces/keystore'
 import { CowSwapOrderStruct } from '../../interfaces/swapAndBridge'
 import { getCowSwapOrderUid } from '../../services/cowswap/helper'
 import { AccountOp } from '../accountOp/accountOp'
-import {
-  EMPTY_ERC7730_KNOWN,
-  Erc7730CallDescriptors,
-  Erc7730Registry,
-  resolveErc7730Descriptors
-} from './erc7730'
+import { EMPTY_ERC7730_KNOWN, Erc7730CallDescriptors, resolveErc7730Descriptors } from './erc7730'
 import { getSafeTxCallsFromMessage } from './erc7730/utils'
 import { humanizeAccountOp, humanizeMessage } from './index'
 import { HumanizerWarning } from './interfaces'
@@ -1175,10 +1170,10 @@ describe('ERC-7730 descriptors', () => {
       ]
     ])
   })
-  // Also for a descriptor Ambire amended, which keeps the 1inch handling
+  // Also for a descriptor Ambire wrote, which keeps the 1inch handling (an amended one keeps its path)
   test.each([
     'registry/1inch/calldata-AggregationRouterV6.json',
-    'ambire-change/registry/1inch/calldata-AggregationRouterV6.json'
+    'ambire/registry/1inch/calldata-AggregationRouterV6.json'
   ])('resolves uint byte slices and uint-encoded token addresses (%s)', async (oneInchPath) => {
     const maker = '0x4446adc0b8136ffc55ddb7a488ba5509ace2a5ef'
     const oneInchAccountOp = {
@@ -1928,7 +1923,7 @@ describe('ERC-7730 descriptors', () => {
         }
       ]
     }
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: {
         [`eip155:1:${router.toLowerCase()}`]: routerPath,
         [`eip155:1:${vault.toLowerCase()}`]: vaultPath
@@ -2252,7 +2247,7 @@ describe('ERC-7730 descriptors', () => {
         }
       ]
     }
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: {
         [`eip155:8453:${morphoBundler.toLowerCase()}`]: registryPath
       },
@@ -2555,7 +2550,7 @@ describe('ERC-7730 descriptors', () => {
         }
       ]
     }
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: {
         [`eip155:1:${usdt}`]: registryPath
       },
@@ -2704,7 +2699,7 @@ describe('ERC-7730 descriptors', () => {
         }
       ]
     }
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: {
         [`eip155:1:${WETH_ADDRESS}`]: wethRegistryPath
       },
@@ -2761,7 +2756,7 @@ describe('ERC-7730 descriptors', () => {
       chainId: 1n,
       calls: [call]
     }
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: {
         [`eip155:1:${call.to.toLowerCase()}`]: registryPath
       },
@@ -2827,7 +2822,7 @@ describe('ERC-7730 descriptors', () => {
       chainId: 1n,
       calls: [call]
     }
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: {
         [`eip155:1:${call.to.toLowerCase()}`]: 'registry/test/missing.json'
       },
@@ -2877,7 +2872,7 @@ describe('ERC-7730 descriptors', () => {
       })
     }
     const descriptorPath = 'registry/safe/calldata-SafeL2-1.4.1.json'
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: {
         [`eip155:8453:${safeSingleton}`]: descriptorPath
       },
@@ -2973,7 +2968,7 @@ describe('ERC-7730 descriptors', () => {
       getStorage: jest.fn(async () => ethers.zeroPadValue(safeSingleton, 32))
     }
     const descriptorPath = 'registry/safe/calldata-SafeL2-1.4.1.json'
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: { [`eip155:8453:${safeSingleton}`]: descriptorPath },
       eip712Index: {},
       descriptors: { [descriptorPath]: { display: { formats: {} } } }
@@ -3059,7 +3054,7 @@ describe('ERC-7730 descriptors', () => {
       })
     }
     const descriptorPath = 'registry/safe/calldata-SafeL2-1.4.1.json'
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: {
         [`eip155:8453:${safeSingleton}`]: descriptorPath
       },
@@ -3513,7 +3508,7 @@ describe('ERC-7730 descriptors', () => {
       signature: null,
       chainId: 1n
     }
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: {},
       eip712Index: {
         [`eip155:1:${WETH_ADDRESS}`]: [registryPath]
@@ -4396,7 +4391,7 @@ describe('ERC-7730 descriptors', () => {
       signature: null,
       chainId: 8453n
     }
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: {
         [`eip155:8453:${safeSingleton}`]: calldataDescriptorPath
       },

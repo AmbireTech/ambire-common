@@ -9,7 +9,7 @@ import { relayerUrl, velcroUrl } from '../../../test/config'
 import { produceMemoryStore } from '../../../test/helpers'
 import { suppressConsole } from '../../../test/helpers/console'
 import { mockUiManager } from '../../../test/helpers/ui'
-import { EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
+import { createErc7730Registry, EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
 import { waitForFnToBeCalledAndExecuted } from '../../../test/recurringTimeout'
 import EmittableError from '../../classes/EmittableError'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
@@ -239,7 +239,7 @@ const addressBookCtrl = new AddressBookController(storageCtrl, accountsCtrl, sel
 const callRelayer = relayerCall.bind({ url: '', fetch })
 const featureFlagsCtrl = new FeatureFlagsController(storageCtrl)
 const erc7730Ctrl = new Erc7730Controller({
-  registry: EMPTY_ERC7730_REGISTRY,
+  registry: createErc7730Registry(EMPTY_ERC7730_REGISTRY),
   providers: providersCtrl,
   ui: uiCtrl
 })

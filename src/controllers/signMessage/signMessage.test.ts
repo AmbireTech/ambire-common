@@ -16,7 +16,7 @@ import {
 import { suppressConsole } from '../../../test/helpers/console'
 import { makeMainController } from '../../../test/helpers/mainController'
 import { mockUiManager } from '../../../test/helpers/ui'
-import { declareSupportedSchema } from '../../../test/mocks/erc7730Registry'
+import { declareSupportedSchema, Erc7730RegistryData } from '../../../test/mocks/erc7730Registry'
 import { InternalSigner } from '../../../test/keystore'
 import { Session } from '../../classes/session'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
@@ -30,7 +30,6 @@ import { IProvidersController } from '../../interfaces/provider'
 import { ISafeController } from '../../interfaces/safe'
 import { ISignMessageController } from '../../interfaces/signMessage'
 import { Message } from '../../interfaces/userRequest'
-import { Erc7730Registry } from '../../libs/humanizer/erc7730/types'
 import * as safeLib from '../../libs/safe/safe'
 import { Erc7730Controller } from '../erc7730/erc7730'
 import { UiController } from '../ui/ui'
@@ -146,7 +145,7 @@ const createPermitTypedMessage = (): Message => ({
 const { uiManager } = mockUiManager()
 const uiCtrl = new UiController({ uiManager })
 
-const makeErc7730Controller = (registry: Erc7730Registry, providers?: IProvidersController) =>
+const makeErc7730Controller = (registry: Erc7730RegistryData, providers?: IProvidersController) =>
   new Erc7730Controller({
     registry: declareSupportedSchema(registry),
     providers,
@@ -432,7 +431,7 @@ describe('SignMessageController', () => {
     const usdc = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
     const registryPath = 'registry/permit/eip712-permit-ethereum-usdc.json'
     const typedMessageToSign = createPermitTypedMessage()
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: {},
       eip712Index: { [`eip155:1:${usdc}`]: [registryPath] },
       descriptors: {
@@ -509,7 +508,7 @@ describe('SignMessageController', () => {
   test('applies nothing from a humanization that was still in progress when it was reset', async () => {
     const usdc = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
     const registryPath = 'registry/permit/eip712-permit-ethereum-usdc.json'
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: {},
       eip712Index: { [`eip155:1:${usdc}`]: [registryPath] },
       descriptors: {
@@ -607,7 +606,7 @@ describe('SignMessageController', () => {
         primaryType: 'Order'
       }
     }
-    const registry: Erc7730Registry = {
+    const registry: Erc7730RegistryData = {
       calldataIndex: {},
       eip712Index: {
         [`eip155:10:${aggregationRouter}`]: [registryPath]
