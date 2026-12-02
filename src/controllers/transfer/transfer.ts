@@ -977,7 +977,7 @@ export class TransferController extends EventEmitter implements ITransferControl
     humanizerInfo,
     selectedToken,
     amount,
-    isAmountUpdateFromOutsideField,
+    isAmountUpdateFromField,
     shouldSetMaxAmount,
     addressState,
     isRecipientAddressUnknownAgreed,
@@ -1011,7 +1011,7 @@ export class TransferController extends EventEmitter implements ITransferControl
       this.#isMaxAmountSelected = false
       this.#wasAmountAdjustedForFee = false
       this.#resetMaxFeeReservation()
-      this.#setAmount(amount, isAmountUpdateFromOutsideField)
+      this.#setAmount(amount, !isAmountUpdateFromField)
     }
 
     if (shouldSetMaxAmount && !this.selectedNft) {
