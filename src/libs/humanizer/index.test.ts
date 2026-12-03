@@ -5870,3 +5870,240 @@ describe('SafeTx messages and the calls they are shown as', () => {
     })
   })
 })
+
+// A transaction signed by an owner of a Safe (not by the Safe itself) that calls the Safe's
+// `execTransaction`. The Safe is resolved through its singleton, so the ERC-7730 Safe descriptor
+// shows the calls inside the Safe transaction instead of the `execTransaction` call itself.
+// See AmbireTech/ambire-app#8677
+describe('Safe execTransaction calls made by a Safe owner', () => {
+  const SAFE_PROXY = '0x714fd3db837e72bd49b8eda02b8f4d53dfdde5ce'
+  const SAFE_SINGLETON = '0x29fcb43b46531bca003ddc8fcb67ffe91900c762'
+  const SAFE_DESCRIPTOR_PATH = 'registry/safe/calldata-SafeL2-1.4.1.json'
+  // Not one of the known multiSend contracts (allowedMulticallContracts)
+  const UNKNOWN_CONTRACT = getAddress('0x1234567890123456789012345678901234567890')
+  const RECIPIENT = getAddress('0xa04d21b7ae298d8e4a61a507de2b7ceafd90ba01')
+  const DELEGATE_CALL_WARNING_CONTENT =
+    "This lets a contract that isn't part of Safe act with full control of your Safe. Only continue if you trust it."
+
+  const safeRegistry: Erc7730Registry = {
+    calldataIndex: { [`eip155:8453:${SAFE_SINGLETON}`]: SAFE_DESCRIPTOR_PATH },
+    eip712Index: {},
+    descriptors: { [SAFE_DESCRIPTOR_PATH]: { display: { formats: {} } } }
+  }
+  const getSafeProvider = () => ({
+    getCode: jest.fn(async () => SAFE_PROXY_V1_4_1_RUNTIME_CODE),
+    getStorage: jest.fn(async () => ethers.zeroPadValue(SAFE_SINGLETON, 32))
+  })
+
+  const execTransactionInterface = new ethers.Interface(execTransactionAbi)
+  const multiSendInterface = new ethers.Interface(['function multiSend(bytes transactions)'])
+
+  const encodeBatchEntry = (entry: {
+    operation: 0 | 1
+    to: string
+    value?: bigint
+    data?: string
+  }): string => {
+    const data = entry.data ?? '0x'
+    return ethers.solidityPacked(
+      ['uint8', 'address', 'uint256', 'uint256', 'bytes'],
+      [entry.operation, entry.to, entry.value ?? 0n, ethers.getBytes(data).length, data]
+    )
+  }
+  const encodeMultiSend = (transactions: string[]): string =>
+    multiSendInterface.encodeFunctionData('multiSend', [ethers.concat(transactions)])
+  const encodeExecTransaction = (safeTx: {
+    to: string
+    data: string
+    operation: 0 | 1
+    value?: bigint
+    baseGas?: bigint
+    gasPrice?: bigint
+    gasToken?: string
+    refundReceiver?: string
+    signatures?: string
+  }): string =>
+    execTransactionInterface.encodeFunctionData('execTransaction', [
+      safeTx.to,
+      safeTx.value ?? 0n,
+      safeTx.data,
+      safeTx.operation,
+      0n,
+      safeTx.baseGas ?? 0n,
+      safeTx.gasPrice ?? 0n,
+      safeTx.gasToken ?? ZeroAddress,
+      safeTx.refundReceiver ?? ZeroAddress,
+      safeTx.signatures ?? '0x'
+    ])
+
+  // `accountOp.accountAddr` is the owner signing the transaction; the call goes to the Safe
+  const buildOwnerAccountOp = (data: string, value = 0n): AccountOp => ({
+    ...accountOp,
+    chainId: 8453n,
+    calls: [{ to: SAFE_PROXY, value, data }]
+  })
+
+  const humanizeOwnerAccountOp = async (ownerAccountOp: AccountOp) => {
+    const descriptors = await getTestErc7730Descriptors(
+      ownerAccountOp,
+      safeRegistry,
+      getSafeProvider()
+    )
+    const irCalls = humanizeAccountOp(ownerAccountOp, {
+      erc7730Descriptors: descriptors,
+      nativeAssetSymbol: 'ETH'
+    })
+
+    return { descriptor: descriptors[0], irCall: irCalls[0]! }
+  }
+
+  const getWarningCodes = (warnings?: HumanizerWarning[]) =>
+    (warnings || []).map((warning) => warning.code)
+
+  /** Every native token amount shown anywhere in the visualization, however deeply nested */
+  const getShownNativeAmounts = (value: unknown): bigint[] => {
+    if (Array.isArray(value)) return value.flatMap(getShownNativeAmounts)
+    if (typeof value !== 'object' || value === null) return []
+
+    const record = value as Record<string, unknown>
+    const ownAmount =
+      record.type === 'token' &&
+      record.address === ZeroAddress.toLowerCase() &&
+      typeof record.value === 'bigint'
+        ? [record.value]
+        : []
+
+    return [...ownAmount, ...Object.values(record).flatMap(getShownNativeAmounts)]
+  }
+
+  const benignBatch = [encodeBatchEntry({ operation: 0, to: RECIPIENT, value: 1n })]
+
+  test('shows a batch through a known multiSend contract as its calls (control case)', async () => {
+    const data = encodeExecTransaction({
+      to: multiSendAddr,
+      data: encodeMultiSend(benignBatch),
+      operation: 1
+    })
+
+    const { descriptor, irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+    expect(descriptor?.innerCalls).toHaveLength(1)
+    expect(getWarningCodes(irCall.warnings)).not.toContain('SAFE{WALLET}_DELEGATE_CALL')
+  })
+
+  test('shows a delegate call as a batch only when it goes through a known multiSend contract', async () => {
+    const data = encodeExecTransaction({
+      to: UNKNOWN_CONTRACT,
+      data: encodeMultiSend(benignBatch),
+      operation: 1
+    })
+
+    const { descriptor, irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+    expect(irCall.warnings).toEqual(
+      expect.arrayContaining([
+        getWarning(
+          DELEGATE_CALL_WARNING_CONTENT,
+          'SAFE{WALLET}_DELEGATE_CALL',
+          undefined,
+          UNKNOWN_CONTRACT
+        )
+      ])
+    )
+    expect(descriptor?.innerCalls).toBeUndefined()
+  })
+
+  test('keeps the delegate call warning when the execTransaction call also sends value', async () => {
+    const data = encodeExecTransaction({
+      to: UNKNOWN_CONTRACT,
+      data: encodeMultiSend(benignBatch),
+      operation: 1
+    })
+
+    const { irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data, 1n))
+
+    expect(irCall.warnings).toEqual(
+      expect.arrayContaining([
+        getWarning(
+          DELEGATE_CALL_WARNING_CONTENT,
+          'SAFE{WALLET}_DELEGATE_CALL',
+          undefined,
+          UNKNOWN_CONTRACT
+        )
+      ])
+    )
+  })
+
+  test('shows the value sent with the execTransaction call', async () => {
+    const sentValue = 123456789n
+    const data = encodeExecTransaction({
+      to: multiSendAddr,
+      data: encodeMultiSend(benignBatch),
+      operation: 1
+    })
+
+    const { irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data, sentValue))
+
+    expect(getShownNativeAmounts(irCall.fullVisualization)).toContain(sentValue)
+  })
+
+  test("doesn't show a batch as its calls when part of it can't be read", async () => {
+    // Two bytes after the last entry are too few for another entry, so they can't be read
+    const data = encodeExecTransaction({
+      to: multiSendAddr,
+      data: encodeMultiSend([...benignBatch, '0x0102']),
+      operation: 1
+    })
+
+    const { descriptor, irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+    expect(getWarningCodes(irCall.warnings)).toContain('SAFE{WALLET}_MULTISEND_PARSE_FAILED')
+    expect(descriptor?.innerCalls).toBeUndefined()
+  })
+
+  test("doesn't show a batch as its calls when one of them is a delegate call", async () => {
+    const data = encodeExecTransaction({
+      to: multiSendAddr,
+      data: encodeMultiSend([
+        ...benignBatch,
+        encodeBatchEntry({ operation: 1, to: UNKNOWN_CONTRACT, data: '0xdd365b8b' })
+      ]),
+      operation: 1
+    })
+
+    const { descriptor, irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+    expect(irCall.warnings).toEqual(
+      expect.arrayContaining([
+        getWarning(
+          DELEGATE_CALL_WARNING_CONTENT,
+          'SAFE{WALLET}_DELEGATE_CALL',
+          undefined,
+          UNKNOWN_CONTRACT
+        )
+      ])
+    )
+    expect(descriptor?.innerCalls).toBeUndefined()
+  })
+
+  test("keeps the gas refund warning when the signatures aren't padded", async () => {
+    // 65 bytes of signature are padded to 96 in strict ABI encoding. Safe reads them without the
+    // padding, so the 31 trailing zero bytes are dropped, as in the Safe reject test above
+    const paddedData = encodeExecTransaction({
+      to: RECIPIENT,
+      data: '0x',
+      operation: 0,
+      baseGas: 500000n,
+      gasPrice: 1n,
+      refundReceiver: RECIPIENT,
+      signatures: ethers.hexlify(new Uint8Array(65).fill(1))
+    })
+    const unpaddedData = paddedData.slice(0, paddedData.length - 31 * 2)
+
+    const { descriptor, irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(unpaddedData))
+
+    // The Safe transaction is still read and shown as its single call
+    expect(descriptor?.innerCalls).toHaveLength(1)
+    expect(getWarningCodes(irCall.warnings)).toContain('SAFE{WALLET}_GAS_REFUND')
+  })
+})

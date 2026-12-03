@@ -1,4 +1,6 @@
 import {
+  AbiCoder,
+  dataSlice,
   formatUnits,
   FunctionFragment,
   Interface,
@@ -103,7 +105,7 @@ type VisibilityResult = {
 
 const MAX_INTERPOLATED_VALUE_LENGTH = 80
 const ABI_WORD_HEX_LENGTH = 64
-const safeExecTransactionInterface = new Interface(execTransactionAbi)
+const safeExecTransactionFragment = new Interface(execTransactionAbi).getFunction('execTransaction')
 
 const isMapReference = (value: unknown): value is Erc7730MapReference =>
   isPlainObject(value) && typeof value.map === 'string' && typeof value.keyPath === 'string'
@@ -1494,13 +1496,21 @@ const getSafeTxGasRefund = (message: Message): SafeTxGasRefund | null => {
 // Same fields as getSafeTxGasRefund, decoded straight from a broadcast execTransaction call's
 // calldata instead of a signed SafeTx message.
 const getExecTransactionGasRefund = (data: string): SafeTxGasRefund | null => {
-  if (!isHexString(data)) return null
+  if (!isHexString(data) || !safeExecTransactionFragment) return null
+  if (data.slice(0, 10).toLowerCase() !== safeExecTransactionFragment.selector) return null
 
   try {
+    // Loose decoding also reads `signatures` without their trailing padding, which Safe accepts
+    // too. Strict decoding would reject such a call and its gas refund would go unmentioned
     const [, , , , , baseGas, gasPrice, gasToken, refundReceiver] =
-      safeExecTransactionInterface.decodeFunctionData('execTransaction', data)
+      AbiCoder.defaultAbiCoder().decode(
+        safeExecTransactionFragment.inputs,
+        dataSlice(data, 4),
+        true
+      )
     return buildSafeTxGasRefund(baseGas, gasPrice, gasToken, refundReceiver)
-  } catch {
+  } catch (error) {
+    console.error('Humanizer: failed to read the gas refund of a Safe execTransaction call', error)
     return null
   }
 }
@@ -1689,6 +1699,10 @@ export const humanizeCallWithErc7730 = (
 ): IrCall | null => {
   if (resolvedDescriptor.innerCalls?.length) {
     if (!call.to) return null
+    // The value of the call goes to the Safe itself and the inner call rows don't show it. The
+    // registry doesn't break such a call down into inner calls (see
+    // getSafeTxCallsFromExecTransactionCall), so this only guards against one that slips through
+    if (call.value !== 0n) return null
 
     // These inner calls are executed by the Safe itself (`call.to`), not by whoever asked it to -
     // see `getInnerCallRows` for why that distinction matters for its "reject" detection.

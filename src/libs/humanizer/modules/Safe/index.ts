@@ -523,7 +523,6 @@ const SafeModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall): IrCall
   const matcher = {
     [execTransactionSelector]: (matchedCall: HexIrCall): IrCall | undefined => {
       if (!matchedCall.to) return
-      if (matchedCall.value) return
       let args: unknown[]
 
       try {
@@ -568,6 +567,17 @@ const SafeModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall): IrCall
       if (bigintValue)
         fullVisualization.push(
           ...[getLabel('and'), getAction('Send'), getToken(zeroAddress, bigintValue)]
+        )
+
+      // Value sent with the `execTransaction` call itself goes to the Safe, on top of what the
+      // Safe transaction does
+      if (matchedCall.value)
+        fullVisualization.push(
+          getBreak(),
+          getAction('Send'),
+          getToken(zeroAddress, matchedCall.value),
+          getLabel('to'),
+          getAddressVisualization(matchedCall.to)
         )
 
       const warnings: HumanizerWarning[] = []

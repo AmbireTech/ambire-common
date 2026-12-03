@@ -14,8 +14,7 @@ import { Message } from '../../../interfaces/userRequest'
 import { AccountOp } from '../../accountOp/accountOp'
 import { Call } from '../../accountOp/types'
 import { CALLDATA_SELECTOR_HEX_LENGTH } from '../../decodeCall'
-import { decodeMultiSend, SuccessfullyDecoded } from '../../safe/helpers'
-import { getAbiBytesCalldataWithPadding, multiSendInterface } from './calldata'
+import { getExactSafeTxCalls } from '../../safe/helpers'
 import { getEip712FormatPrimaryType, getIncludes, mergeDescriptors } from './descriptor'
 import { getEip712EncodeTypeHash, getEip712EncodeTypeHashFromString } from './eip712'
 import { humanizeCallWithErc7730 } from './humanize'
@@ -365,88 +364,69 @@ const getAbiBytesAtOffset = (data: string, offset: bigint): string | null => {
   return `0x${data.slice(valueStart, valueEnd)}`
 }
 
-const getSafeTxCallsFromExecTransactionHead = (call: Call): Call[] | null => {
-  if (!call.data || !isHexString(call.data)) return null
+/** What an `execTransaction` call asks the Safe to do: its target, value, data and operation */
+type ExecTransactionSafeTx = { to: string; value: bigint; data: string; operation: bigint }
 
-  const selector = call.data.slice(0, CALLDATA_SELECTOR_HEX_LENGTH).toLowerCase()
-  if (selector !== safeExecTransactionSelector) {
-    return null
-  }
-
-  const to = getAbiWordAsAddress(call.data, 0)
-  const value = getAbiWordAsBigInt(call.data, 1)
-  const dataOffset = getAbiWordAsBigInt(call.data, 2)
-  const operation = getAbiWordAsBigInt(call.data, 3)
+/**
+ * Reads the Safe transaction from `execTransaction` calldata using only its first words and its
+ * `data` bytes. Safe accepts calldata that strict ABI decoding rejects (e.g. `signatures` without
+ * their trailing padding), so this keeps such transactions readable
+ */
+const readExecTransactionSafeTxFromHead = (callData: string): ExecTransactionSafeTx | null => {
+  const to = getAbiWordAsAddress(callData, 0)
+  const value = getAbiWordAsBigInt(callData, 1)
+  const dataOffset = getAbiWordAsBigInt(callData, 2)
+  const operation = getAbiWordAsBigInt(callData, 3)
   if (!to || value === null || dataOffset === null || operation === null) return null
 
-  const data = getAbiBytesAtOffset(call.data, dataOffset)
+  const data = getAbiBytesAtOffset(callData, dataOffset)
   if (data === null) return null
 
-  if (operation === 0n) return [{ to, data, value }]
-  if (operation !== 1n) return null
-
-  try {
-    const multiSendDecoded = multiSendInterface.decodeFunctionData(
-      'multiSend',
-      getAbiBytesCalldataWithPadding(data)
-    )
-    const transactionsHex = multiSendDecoded[0]
-    if (typeof transactionsHex !== 'string') return null
-
-    return decodeMultiSend(transactionsHex)
-      .filter((transaction): transaction is SuccessfullyDecoded => transaction.success)
-      .map((transaction) => ({
-        to: transaction.to,
-        data: transaction.data,
-        value: transaction.value
-      }))
-  } catch {
-    return null
-  }
+  return { to, value, data, operation }
 }
 
-const getSafeTxCallsFromExecTransactionCall = (call: Call): Call[] | null => {
-  if (!call.data || !isHexString(call.data)) return null
-
+const readExecTransactionSafeTx = (callData: string): ExecTransactionSafeTx | null => {
   try {
-    const decoded = safeExecTransactionInterface.decodeFunctionData('execTransaction', call.data)
-    const [to, value, data, operation] = decoded
-
+    const [to, value, data, operation] = safeExecTransactionInterface.decodeFunctionData(
+      'execTransaction',
+      callData
+    )
     if (typeof to !== 'string' || !isAddress(to)) return null
     if (typeof data !== 'string' || !isHexString(data)) return null
 
-    const bigintValue = BigInt(value)
-    const bigintOperation = BigInt(operation)
-
-    if (bigintOperation === 0n) {
-      return [
-        {
-          to,
-          data,
-          value: bigintValue
-        }
-      ]
-    }
-
-    if (bigintOperation !== 1n) return null
-
-    const multiSendDecoded = multiSendInterface.decodeFunctionData(
-      'multiSend',
-      getAbiBytesCalldataWithPadding(data)
-    )
-    const transactionsHex = multiSendDecoded[0]
-    if (typeof transactionsHex !== 'string') return null
-
-    return decodeMultiSend(transactionsHex)
-      .filter((transaction): transaction is SuccessfullyDecoded => transaction.success)
-      .map((transaction) => ({
-        to: transaction.to,
-        data: transaction.data,
-        value: transaction.value
-      }))
+    return { to, value: BigInt(value), data, operation: BigInt(operation) }
   } catch {
-    return getSafeTxCallsFromExecTransactionHead(call)
+    // Not strictly ABI encoded, but it may still be calldata Safe accepts
+    return readExecTransactionSafeTxFromHead(callData)
   }
+}
+
+/**
+ * The calls inside a Safe `execTransaction` call, if they do exactly what the Safe transaction
+ * does: the transaction itself if it's a plain call, or the calls of a batch it runs through a
+ * known multiSend contract (see getExactSafeTxCalls). Null otherwise, e.g. a delegate call to any
+ * other contract, a batch that can't be fully read or that has a delegate call in it, or a call
+ * that also sends value to the Safe. Such calls are shown as the `execTransaction` call itself
+ */
+const getSafeTxCallsFromExecTransactionCall = (call: Call): Call[] | null => {
+  if (!call.data || !isHexString(call.data)) return null
+
+  const selector = call.data.slice(0, CALLDATA_SELECTOR_HEX_LENGTH).toLowerCase()
+  if (selector !== safeExecTransactionSelector) return null
+
+  // The value goes to the Safe itself, which none of the calls inside would show
+  if (call.value !== 0n) return null
+
+  const safeTx = readExecTransactionSafeTx(call.data)
+  if (!safeTx) return null
+  if (safeTx.operation !== 0n && safeTx.operation !== 1n) return null
+
+  return getExactSafeTxCalls({
+    to: safeTx.to,
+    value: safeTx.value.toString(),
+    data: safeTx.data,
+    operation: Number(safeTx.operation)
+  })
 }
 
 export const getAddressFromStorageSlot = (slotValue: string): string | null => {
