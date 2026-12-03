@@ -8,10 +8,15 @@ import {
   zeroAddress
 } from 'viem'
 
-import { allowedFallbackHandlers, allowedMulticallContracts } from '../../../../consts/safe'
+import { allowedFallbackHandlers } from '../../../../consts/safe'
 import { AccountOp, isSafeRejectionCall } from '../../../accountOp/accountOp'
 import { getCancelledNonce, isCancelAccountOp } from '../../../accountOp/cancel'
-import { decodeMultiSend } from '../../../safe/helpers'
+import { decodeMultiSend, isMultiSendContract } from '../../../safe/helpers'
+import {
+  getExecTransactionGasRefund,
+  getGasRefundVisualization,
+  getGasRefundWarning
+} from '../../erc7730/safeTxGasRefund'
 import {
   HumanizerCallModule,
   HumanizerVisualization,
@@ -74,12 +79,16 @@ const MAX_SAFE_SETUP_HOOK_DEPTH = 4
  */
 export const SAFE_APPROVE_HASH_ACTION = 'Approve Safe transaction'
 
+/**
+ * Whether a Safe transaction with this operation and target needs the delegate call warning.
+ * Anything but a plain call (0) counts as a delegate call: `operation` is read from a whole ABI
+ * word, which can hold more than the 0 or 1 Safe accepts, and decoders differ on such a value
+ * (e.g. ethers keeps only its last byte, viem keeps all of it)
+ */
 export const shouldDisplaySafeDelegateCallWarning = (
   operation: bigint | number,
   to?: string
-): boolean =>
-  BigInt(operation) === 1n &&
-  (!to || !isAddress(to) || !allowedMulticallContracts.includes(getAddress(to)))
+): boolean => BigInt(operation) !== 0n && (!to || !isAddress(to) || !isMultiSendContract(to))
 
 export const getDelegateCallWarning = (
   operation: bigint | number,
@@ -467,7 +476,9 @@ export const getSafeHumanization = (
     }
   }
 
-  if (selector === multiSendSelector) {
+  // Only Safe's own batch contracts are known to run the calls they're given. Any other contract
+  // can take the same calldata and do something else, so its calls aren't listed as a batch
+  if (selector === multiSendSelector && !!to && isMultiSendContract(to)) {
     fullVisualization.push(getAction('Batch of transactions'))
 
     let decodedTransactions: ReturnType<typeof decodeMultiSend> = []
@@ -547,15 +558,10 @@ const SafeModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall): IrCall
 
       // this decoded call is a nested `execTransaction` invocation (e.g. a relayer executing on
       // behalf of the Safe), so `accOp.nonce` does not necessarily reflect this inner Safe
-      // transaction's nonce and is intentionally not passed here
-      const safeSpecificHumanization = getSafeHumanization(
-        accOp.accountAddr,
-        to,
-        bigintValue,
-        data,
-        0,
-        accOp.nonce
-      )
+      // transaction's nonce and is intentionally not passed here. The Safe running the
+      // transaction is the one being called (`matchedCall.to`), which isn't the signing account
+      // when an owner executes it
+      const safeSpecificHumanization = getSafeHumanization(matchedCall.to, to, bigintValue, data)
       const fullVisualization = [
         getAction('Execute a Safe{WALLET} transaction'),
         getLabel('from'),
@@ -590,6 +596,12 @@ const SafeModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall): IrCall
 
       const delegateCallWarnings = getDelegateCallWarning(bigintOperation, to)
       if (delegateCallWarnings.length) warnings.push(...delegateCallWarnings)
+
+      // Paid by the Safe on top of what the Safe transaction does, so it's shown even when the
+      // transaction is shown some other way (e.g. with an ERC-7730 descriptor)
+      const gasRefund = getExecTransactionGasRefund(matchedCall.data)
+      if (gasRefund) fullVisualization.push(getBreak(), ...getGasRefundVisualization(gasRefund))
+      warnings.push(...getGasRefundWarning(gasRefund))
 
       return { ...matchedCall, fullVisualization, warnings }
     }

@@ -1,6 +1,4 @@
 import {
-  AbiCoder,
-  dataSlice,
   formatUnits,
   FunctionFragment,
   Interface,
@@ -12,7 +10,6 @@ import {
 } from 'ethers'
 
 import { decodeGeneralAdapterCall } from '../modules/Bundler3/generalAdapter'
-import { execTransactionAbi } from '../../../consts/safe'
 import { Message } from '../../../interfaces/userRequest'
 import { AccountOp } from '../../accountOp/accountOp'
 import { Call } from '../../accountOp/types'
@@ -37,7 +34,6 @@ import {
   getErc7730RowLabel,
   getErc7730RowValues,
   getErc7730Visualization,
-  getLabel,
   getText,
   getToken,
   getWarning,
@@ -64,7 +60,12 @@ import {
   isPlainObject,
   parseIntegerLiteral
 } from './utils'
-import { buildSafeTxGasRefund } from './safeTxGasRefund'
+import {
+  buildSafeTxGasRefund,
+  getExecTransactionGasRefund,
+  getGasRefundVisualization,
+  getGasRefundWarning
+} from './safeTxGasRefund'
 import type { SafeTxGasRefund } from './safeTxGasRefund'
 
 type DescriptorFormatMatch = {
@@ -105,7 +106,6 @@ type VisibilityResult = {
 
 const MAX_INTERPOLATED_VALUE_LENGTH = 80
 const ABI_WORD_HEX_LENGTH = 64
-const safeExecTransactionFragment = new Interface(execTransactionAbi).getFunction('execTransaction')
 
 const isMapReference = (value: unknown): value is Erc7730MapReference =>
   isPlainObject(value) && typeof value.map === 'string' && typeof value.keyPath === 'string'
@@ -1481,7 +1481,8 @@ const getNestedCalldataDepthWarnings = (
   ]
 }
 
-const getSafeCallWarnings = (call: Call, safeAddr = call.to): HumanizerWarning[] => {
+/** The warnings for a call a Safe (`safeAddr`) makes, e.g. a change to its owners */
+const getSafeCallWarnings = (call: Call, safeAddr: string | undefined): HumanizerWarning[] => {
   return getSafeHumanization(safeAddr, call.to, call.value, call.data)?.warnings || []
 }
 
@@ -1492,42 +1493,6 @@ const getSafeTxGasRefund = (message: Message): SafeTxGasRefund | null => {
   const { baseGas, gasPrice, gasToken, refundReceiver } = message.content.message
   return buildSafeTxGasRefund(baseGas, gasPrice, gasToken, refundReceiver)
 }
-
-// Same fields as getSafeTxGasRefund, decoded straight from a broadcast execTransaction call's
-// calldata instead of a signed SafeTx message.
-const getExecTransactionGasRefund = (data: string): SafeTxGasRefund | null => {
-  if (!isHexString(data) || !safeExecTransactionFragment) return null
-  if (data.slice(0, 10).toLowerCase() !== safeExecTransactionFragment.selector) return null
-
-  try {
-    // Loose decoding also reads `signatures` without their trailing padding, which Safe accepts
-    // too. Strict decoding would reject such a call and its gas refund would go unmentioned
-    const [, , , , , baseGas, gasPrice, gasToken, refundReceiver] =
-      AbiCoder.defaultAbiCoder().decode(
-        safeExecTransactionFragment.inputs,
-        dataSlice(data, 4),
-        true
-      )
-    return buildSafeTxGasRefund(baseGas, gasPrice, gasToken, refundReceiver)
-  } catch (error) {
-    console.error('Humanizer: failed to read the gas refund of a Safe execTransaction call', error)
-    return null
-  }
-}
-
-const getGasRefundWarning = (gasRefund: SafeTxGasRefund | null): HumanizerWarning[] =>
-  gasRefund
-    ? [
-        getWarning(
-          gasRefund.refundReceiver
-            ? 'This transaction also sends a separate payment to the address below as a "gas refund", on top of what is shown above. Only proceed if you expect this'
-            : 'This transaction also sends a separate payment to whoever broadcasts it, as a "gas refund", on top of what is shown above. Only proceed if you expect this',
-          'SAFE{WALLET}_GAS_REFUND',
-          undefined,
-          gasRefund.refundReceiver
-        )
-      ]
-    : []
 
 // Always adds a "gas refund" row when the transaction pays one, regardless of whether the
 // resolved ERC-7730 descriptor's own fields happen to surface `refundReceiver`/`gasToken`/
@@ -1544,15 +1509,7 @@ const appendGasRefundRow = (
   // row with the label folded into its own content instead.
   const refundRow: HumanizerErc7730Row = {
     type: 'call',
-    value: [
-      getLabel('Gas refund to'),
-      gasRefund.refundReceiver
-        ? getAddressVisualization(gasRefund.refundReceiver)
-        : getText('whoever broadcasts this transaction'),
-      gasRefund.minAmount > 0n
-        ? getToken(gasRefund.gasToken, gasRefund.minAmount)
-        : getText('amount depends on gas used')
-    ]
+    value: getGasRefundVisualization(gasRefund)
   }
 
   return fullVisualization.map((visualization) =>
@@ -1577,7 +1534,10 @@ const getSafeTxMessageWarnings = (message: Message): HumanizerWarning[] => {
   warnings.push(...getGasRefundWarning(getSafeTxGasRefund(message)))
 
   const safeTxCalls = getSafeTxCallsFromMessage(message) || []
-  safeTxCalls.forEach((safeTxCall) => warnings.push(...getSafeCallWarnings(safeTxCall)))
+  // The Safe signing the message is the one that makes these calls
+  const { verifyingContract } = message.content.domain
+  const safeAddr = typeof verifyingContract === 'string' ? verifyingContract : undefined
+  safeTxCalls.forEach((safeTxCall) => warnings.push(...getSafeCallWarnings(safeTxCall, safeAddr)))
 
   return dedupeWarnings(warnings)
 }
@@ -1735,7 +1695,9 @@ export const humanizeCallWithErc7730 = (
         gasRefund
       ),
       warnings: dedupeWarnings([
-        ...resolvedDescriptor.innerCalls.flatMap((innerCall) => getSafeCallWarnings(innerCall)),
+        ...resolvedDescriptor.innerCalls.flatMap((innerCall) =>
+          getSafeCallWarnings(innerCall, call.to)
+        ),
         ...getGasRefundWarning(gasRefund),
         ...collectedWarnings
       ])
