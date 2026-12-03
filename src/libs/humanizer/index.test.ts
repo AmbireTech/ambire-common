@@ -6114,6 +6114,56 @@ describe('Safe execTransaction calls made by a Safe owner', () => {
     expect(getWarningCodes(irCall.warnings)).toContain('SAFE{WALLET}_GAS_REFUND')
   })
 
+  const DATA_OFFSET_WORD = 2
+  /** Sets one of the first words of the calldata to `word`, padded to 32 bytes */
+  const setAbiWord = (callData: string, wordIndex: number, word: string): string => {
+    const wordStart = 10 + wordIndex * 64
+    return `${callData.slice(0, wordStart)}${word.padStart(64, '0')}${callData.slice(
+      wordStart + 64
+    )}`
+  }
+
+  test.each([
+    ['is strictly encoded', false],
+    ["has signatures that aren't padded", true]
+  ])(
+    'shows the call Safe runs when the data offset points at the value word and the calldata %s',
+    async (_name, trimSignaturePadding) => {
+      // Safe reads the value word (0) as the length of the data, so it runs an empty call. The
+      // 0xdeadbeef bytes where the data is usually encoded aren't part of the call Safe runs
+      const strictData = setAbiWord(
+        encodeExecTransaction({
+          to: RECIPIENT,
+          data: '0xdeadbeef',
+          operation: 0,
+          signatures: ethers.hexlify(new Uint8Array(65).fill(1))
+        }),
+        DATA_OFFSET_WORD,
+        '20'
+      )
+      const data = trimSignaturePadding
+        ? strictData.slice(0, strictData.length - 31 * 2)
+        : strictData
+
+      const { descriptor } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+      expect(descriptor?.innerCalls).toEqual([{ to: RECIPIENT, value: 0n, data: '0x' }])
+    }
+  )
+
+  test("doesn't show a call as its inner call when the data offset points at a length past the end of the calldata", async () => {
+    // At offset 0 the `to` word is read as the length of the data, far more than there is
+    const data = setAbiWord(
+      encodeExecTransaction({ to: RECIPIENT, data: '0xdeadbeef', operation: 0 }),
+      DATA_OFFSET_WORD,
+      '0'
+    )
+
+    const { descriptor } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+    expect(descriptor?.innerCalls).toBeUndefined()
+  })
+
   /** Sets the 12 bytes in front of the address in an ABI word, which an address leaves empty */
   const setBytesInFrontOfAddress = (callData: string, wordIndex: number): string => {
     const wordStart = 10 + wordIndex * 64
@@ -6358,6 +6408,37 @@ describe('Safe execTransaction calls made by a Safe owner', () => {
             'SAFE{WALLET}_DELEGATE_CALL',
             undefined,
             UNKNOWN_CONTRACT
+          )
+        ])
+      )
+    })
+
+    test('shows a call whose operation word holds more than a 0 or a 1 as the execTransaction call, with the delegate call warning', async () => {
+      const OPERATION_WORD = 3
+      const data = encodeExecTransaction({ to: RECIPIENT, data: '0x', operation: 0 })
+      // Safe keeps only the last byte of the word, so 0x0100 runs as a plain call, but the
+      // Safe module reads all of it (256) and warns about a delegate call
+      const operationWordEnd = 10 + (OPERATION_WORD + 1) * 64
+      const dataWithWideOperation = `${data.slice(0, operationWordEnd - 4)}0100${data.slice(
+        operationWordEnd
+      )}`
+
+      const { descriptor, irCall } = await humanizeWithBundledRegistry(
+        buildOwnerAccountOp(dataWithWideOperation)
+      )
+
+      expect(descriptor?.innerCalls).toBeUndefined()
+      expect(descriptor?.path).toBe('registry/safe/calldata-SafeL2-1.4.1.json')
+      expect(getRowLabels(irCall.fullVisualization)).toEqual(
+        expect.arrayContaining(['Operation type', 'To'])
+      )
+      expect(irCall.warnings).toEqual(
+        expect.arrayContaining([
+          getWarning(
+            DELEGATE_CALL_WARNING_CONTENT,
+            'SAFE{WALLET}_DELEGATE_CALL',
+            undefined,
+            RECIPIENT
           )
         ])
       )
