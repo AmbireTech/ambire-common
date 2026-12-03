@@ -47,6 +47,8 @@ export const ERC20_TRANSFER_SELECTOR = '0xa9059cbb'
 export const PERMIT2_APPROVE_SELECTOR = '0x87517c45'
 export const PERMIT2_ADDRESS = '0x000000000022d473030f116ddee9f6b43ac78ba3'
 export const SAFE_TX_PRIMARY_TYPE = 'SafeTx'
+/** The selector of Safe's `execTransaction` (see execTransactionAbi) */
+export const SAFE_EXEC_TRANSACTION_SELECTOR = '0x6a761202'
 export const SAFE_PROXY_SINGLETON_SLOT = 0n
 
 // How many levels of calls embedded in other calls are shown in the UI. The humanizer

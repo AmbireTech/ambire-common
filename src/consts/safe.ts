@@ -89,12 +89,33 @@ export const multiSendAddr = '0x9641d764fc13c8B624c04430C7356C1C7C8102e2'
 
 export const safeNullOwner = '0x0000000000000000000000000000000000000002'
 
+/**
+ * Safe's own batch contracts (MultiSend and MultiSendCallOnly), every deployment listed in
+ * `@safe-global/safe-deployments`. A Safe delegate calls one of them to run several calls at
+ * once, so a delegate call to one of them is expected and doesn't need a warning
+ */
 export const allowedMulticallContracts = [
+  // v1.4.1 MultiSendCallOnly (canonical)
   multiSendAddr,
+  // v1.5.0 MultiSendCallOnly (canonical)
   '0xA83c336B20401Af773B6219BA5027174338D1836',
+  // v1.3.0 MultiSendCallOnly (canonical, eip155, zksync)
   '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D',
   '0xA1dabEF33b3B82c7814B6D82A79e50F4AC44102B',
-  '0x8D29bE29923b68abfDD21e541b9374737B49cdAD'
+  '0xf220D3b4DFb23C4ade8C88E526C1353AbAcbC38F',
+  // v1.4.1 MultiSendCallOnly (zksync)
+  '0x0408EF011960d02349d50286D20531229BCef773',
+  // v1.1.1 MultiSend (canonical)
+  '0x8D29bE29923b68abfDD21e541b9374737B49cdAD',
+  // v1.3.0 MultiSend (canonical, eip155, zksync)
+  '0xA238CBeb142c10Ef7Ad8442C6D1f9E89e07e7761',
+  '0x998739BFdAAdde7C933B942a68053933098f9EDa',
+  '0x0dFcccB95225ffB03c6FBB2559B530C2B7C8A912',
+  // v1.4.1 MultiSend (canonical, zksync)
+  '0x38869bf66a61cF6bDB996A6aE40D5853Fd43B526',
+  '0x309D0B190FeCCa8e1D5D8309a16F7e3CB133E885',
+  // v1.5.0 MultiSend (canonical)
+  '0x218543288004CD07832472D464648173c77D7eB7'
 ]
 
 /**

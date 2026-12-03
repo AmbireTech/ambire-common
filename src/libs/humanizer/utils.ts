@@ -1,6 +1,7 @@
 import type { TypedDataDomain } from 'ethers'
 import { getAddress, Hex, isAddress, isHex, zeroAddress } from 'viem'
 
+import { CALLDATA_SELECTOR_HEX_LENGTH } from '../decodeCall'
 import {
   HumanizerErc7730Row,
   HumanizerMeta,
@@ -490,4 +491,45 @@ export const eToNative = (address: string): string =>
 export const padCallData = (data: Hex, staticArgsCount: number): Hex => {
   const expectedCallLength = 2 + 8 + staticArgsCount * 64
   return data.padEnd(expectedCallLength, '0') as Hex
+}
+
+/** Hex length of one 32-byte ABI word, without the 0x prefix */
+export const ABI_WORD_HEX_LENGTH = 64
+const ADDRESS_HEX_LENGTH = 40
+
+/**
+ * One 32-byte word of the arguments in calldata, as hex without the 0x prefix. `wordIndex` counts
+ * the words after the function selector, from 0. Null if the calldata is too short to hold it
+ */
+export const getAbiWord = (callData: string, wordIndex: number): string | null => {
+  const wordStart = CALLDATA_SELECTOR_HEX_LENGTH + wordIndex * ABI_WORD_HEX_LENGTH
+  const wordEnd = wordStart + ABI_WORD_HEX_LENGTH
+  if (callData.length < wordEnd) return null
+
+  return callData.slice(wordStart, wordEnd)
+}
+
+/** One word of the arguments in calldata (see getAbiWord) as a number. Null if it can't be read */
+export const getAbiWordAsBigInt = (callData: string, wordIndex: number): bigint | null => {
+  const word = getAbiWord(callData, wordIndex)
+  if (word === null) return null
+
+  try {
+    return BigInt(`0x${word}`)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The last 20 bytes of one word of the arguments in calldata (see getAbiWord), as 0x prefixed hex.
+ * This is the address that a contract compiled with ABI coder v1 (e.g. Safe) reads from the word:
+ * it ignores the 12 bytes in front of it. Not checked or checksummed. Null if the calldata is too
+ * short to hold the word
+ */
+export const getAbiWordAsAddressHex = (callData: string, wordIndex: number): string | null => {
+  const word = getAbiWord(callData, wordIndex)
+  if (word === null) return null
+
+  return `0x${word.slice(-ADDRESS_HEX_LENGTH)}`
 }
