@@ -674,6 +674,9 @@ describe('SwapAndBridge Controller', () => {
       completedRoute,
       oldRoute
     ] as any)
+    jest
+      .spyOn(activityCtrl, 'getAccountOpsForAccount')
+      .mockReturnValue([getSubmittedAccountOp('0xhash', undefined, 'success')])
 
     const restoredController = buildSwapAndBridgeController(persistedStorage)
     await restoredController.initForm('restore-active-routes-test')
@@ -685,6 +688,52 @@ describe('SwapAndBridge Controller', () => {
       inProgressRoute
     ])
     restoredController.unloadScreen('restore-active-routes-test', true)
+    restoredController.activeRoutes = []
+  })
+  test('BUG: should remove a restored swap or bridge whose transaction is not in the activity', async () => {
+    const persistedStorage = new StorageController(produceMemoryStore())
+    const getStoredRoute = (activeRouteId: string, userTxHash: string) => ({
+      serviceProviderId: 'socket',
+      fromAssetAddress: '0x0000000000000000000000000000000000000000',
+      toAssetAddress: '0x0000000000000000000000000000000000000000',
+      steps: [],
+      sender: accounts[0]!.addr,
+      activeRouteId,
+      userTxIndex: 0,
+      userTxHash,
+      identifiedBy: { type: 'Transaction', identifier: userTxHash },
+      route: {
+        fromChainId: 1,
+        toChainId: 10,
+        providerId: 'socket',
+        currentUserTxIndex: 0,
+        userTxs: [],
+        steps: []
+      },
+      routeStatus: 'in-progress'
+    })
+    const trackedRoute = getStoredRoute('tracked-route', '0xtracked-route-transaction')
+    await persistedStorage.set('swapAndBridgeActiveRoutes', [
+      trackedRoute,
+      getStoredRoute('untracked-route', '0xuntracked-route-transaction')
+    ] as any)
+    jest
+      .spyOn(activityCtrl, 'getAccountOpsForAccount')
+      .mockReturnValue([getSubmittedAccountOp(trackedRoute.userTxHash, undefined, 'success')])
+
+    const restoredController = buildSwapAndBridgeController(persistedStorage)
+    await restoredController.initialLoadPromise
+    // the restored routes are checked against the activity once it loads, without waiting for it
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0)
+    })
+
+    expect(restoredController.activeRoutes.map(({ activeRouteId }) => activeRouteId)).toEqual([
+      'tracked-route'
+    ])
+    await expect(persistedStorage.get('swapAndBridgeActiveRoutes', [])).resolves.toEqual([
+      trackedRoute
+    ])
     restoredController.activeRoutes = []
   })
   test('BUG: should update a restored swap or bridge whose status is checked right after a restart', async () => {

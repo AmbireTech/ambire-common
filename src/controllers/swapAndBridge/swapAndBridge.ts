@@ -866,7 +866,11 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     // result also saves it, which cleans the leftovers out of storage.
     try {
       const storedActiveRoutes: unknown[] = await this.#storage.get('swapAndBridgeActiveRoutes', [])
-      this.activeRoutes = storedActiveRoutes.filter(getIsRestorableActiveRoute)
+      const restoredActiveRoutes = storedActiveRoutes.filter(getIsRestorableActiveRoute)
+      this.activeRoutes = restoredActiveRoutes
+      // Not awaited, as the activity may take a while to load and the form doesn't need it
+      // eslint-disable-next-line @typescript-eslint/no-floating-promises
+      this.#removeUntrackableRoutes(restoredActiveRoutes)
     } catch (error) {
       this.emitError({
         error: error instanceof Error ? error : new Error('Unable to restore swaps and bridges'),
@@ -3561,6 +3565,34 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
    * replaced that transaction and was mined, it's the account op that replaced it, as only one
    * of them can go through.
    */
+  /**
+   * Removes the restored routes whose transaction is not in the activity (e.g. its account was
+   * removed), as their status is never checked and they would stay in progress for good.
+   * Only for restored routes, as a new route is in progress before its transaction is added.
+   */
+  async #removeUntrackableRoutes(restoredActiveRoutes: SwapAndBridgeActiveRoute[]) {
+    try {
+      await this.#activity.initialLoadPromise
+      const untrackableRouteIds = new Set(
+        restoredActiveRoutes
+          .filter((activeRoute) => !this.#findActiveRouteAccountOp(activeRoute))
+          .map(({ activeRouteId }) => activeRouteId)
+      )
+      if (!untrackableRouteIds.size) return
+
+      this.activeRoutes = this.activeRoutes.filter(
+        ({ activeRouteId }) => !untrackableRouteIds.has(activeRouteId)
+      )
+      this.emitUpdate()
+    } catch (error) {
+      this.emitError({
+        error: error instanceof Error ? error : new Error('Unable to clean up the restored routes'),
+        level: 'silent',
+        message: 'Unable to clean up the swaps and bridges restored after a restart.'
+      })
+    }
+  }
+
   #findActiveRouteAccountOp(activeRoute: SwapAndBridgeActiveRoute) {
     // All of the account's ops are searched, not only the latest ones, because the user
     // may send other transactions while the route is in progress

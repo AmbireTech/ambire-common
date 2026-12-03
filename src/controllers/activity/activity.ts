@@ -297,7 +297,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
 
   #persistence: AccountOpsPersistence
 
-  #initialLoadPromise?: Promise<void>
+  initialLoadPromise?: Promise<void>
 
   #accounts: IAccountsController
 
@@ -411,8 +411,8 @@ export class ActivityController extends EventEmitter implements IActivityControl
     this.#safe = safe
     this.#featureFlags = featureFlags
     this.#onContractsDeployed = onContractsDeployed
-    this.#initialLoadPromise = this.#load().finally(() => {
-      this.#initialLoadPromise = undefined
+    this.initialLoadPromise = this.#load().finally(() => {
+      this.initialLoadPromise = undefined
     })
   }
 
@@ -500,7 +500,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
     lastTransactionDate: Date | null
     addressPoisoningMatch: AddressPoisoningMatch | null
   }> {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
     // Both are required. Answering without an account would have to fall back to every
     // account, reporting another one's recipients as this user's own history.
     if (!toAddress || !accountId)
@@ -580,7 +580,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
     filters: Filters,
     pagination: Pagination = { fromPage: 0, itemsPerPage: 10 }
   ) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
     this.#externalAccountOps = await this.#storage.get(
       'externalAccountOps',
       this.#externalAccountOps
@@ -875,7 +875,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
     filters: Filters,
     pagination: Pagination = { fromPage: 0, itemsPerPage: 10 }
   ) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     const messagesKey = getAccountOpsAccountKey(this.#signedMessages, filters.account)
     const filteredItems = (messagesKey && this.#signedMessages[messagesKey]) || []
@@ -914,7 +914,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
 
   /** Returns the account ops that the account submitted from this device on one network. */
   async getInternalAccountOps(accountAddr: string, chainId: bigint): Promise<SubmittedAccountOp[]> {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     return this.#accountsOps[accountAddr]?.[chainId.toString()] || []
   }
@@ -935,7 +935,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
   }
 
   async addAccountOp(accountOp: SubmittedAccountOp) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     const { accountAddr, chainId } = accountOp
 
@@ -1085,7 +1085,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
     callId,
     shouldLearnTokens = false
   }: AddExternalAccountOpParams): Promise<void> {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     // a duplication guard
     const chainIdString = chainId.toString()
@@ -1229,7 +1229,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
     balanceChanges: BalanceChange[] | Error,
     nftBalanceChanges: NftBalanceChange[] = []
   ) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     // get the latest instance just in case
     const accountOp = this.findByIdentifiedBy(identifiedBy, accountAddr, chainId)
@@ -1269,7 +1269,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
    * end of an operation
    */
   async backfillAccountOpBalanceChanges(accountOp: AccountOpBalanceChangesBackfillReference) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     // take the latest #accountOp, not a stale one from the UI
     const currentAccountOp = this.findByIdentifiedBy(
@@ -1329,7 +1329,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
     accountOp: SubmittedAccountOp,
     taskId: string
   ): Promise<SubmittedAccountOp | null> {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     // take the latest #accountOp, not a stale one from the UI
     const currentAccountOp = this.findByIdentifiedBy(
@@ -1613,7 +1613,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
     portfoliosToUpdate: PortfoliosToUpdate
     shouldFetchSafeTxns: boolean
   }> {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     if (!this.#accountsOps[accountAddr])
       return {
@@ -2022,7 +2022,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
     receipts?: BalanceChangesReceipt[],
     nftBalanceChanges: NftBalanceChange[] = []
   ) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     try {
       if (accountOp.chainId !== network.chainId) {
@@ -2069,7 +2069,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
   }
 
   async addSignedMessage(signedMessage: SignedMessage, account: string) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     if (!this.#signedMessages[account]) this.#signedMessages[account] = []
 
@@ -2091,7 +2091,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
    * the switch does not resolve while the history is still short.
    */
   async onSelectedAccountChange(accountAddr: Account['addr']) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     // Never rejects: it reports its own read failures and leaves the short window in place.
     await this.#persistence.ensureRecentLoaded(
@@ -2108,7 +2108,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
   }
 
   async removeAccountData(address: Account['addr']) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     // Resolved before the deletes: a key differing only in casing would otherwise survive
     // both here and in the backend, leaving the removed account's history in place.
@@ -2199,7 +2199,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
   }
 
   async findMessage(account: string, filter: (item: SignedMessage) => boolean) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     if (!this.#signedMessages[account]) return null
 
