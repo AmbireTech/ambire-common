@@ -73,8 +73,7 @@ describe('getPaymasterService', () => {
         getPaymasterService(10n, { paymasterService: { '0xa': { url: HTTPS_URL, id: '' } } })?.url
       ).toBe(HTTPS_URL)
       expect(
-        getPaymasterService(10n, { paymasterService: { '0x0a': { url: HTTPS_URL, id: '' } } })
-          ?.url
+        getPaymasterService(10n, { paymasterService: { '0x0a': { url: HTTPS_URL, id: '' } } })?.url
       ).toBe(HTTPS_URL)
     })
 
