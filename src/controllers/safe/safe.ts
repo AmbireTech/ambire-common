@@ -79,9 +79,10 @@ export class SafeController extends EventEmitter implements ISafeController {
   #onSafeApiSettingChangeUnsubscribe?: () => void
 
   /**
-   * The last time a request to fetch pending Safe txns was made, per Safe
+   * The last time a request to fetch pending Safe txns was made, per Safe, and whether it was
+   * a background check, which updates the counts only and builds no requests
    */
-  #pendingFetchedAt: Record<string, number> = {}
+  #pendingFetchedAt: Record<string, { at: number; isBackgroundCheck: boolean }> = {}
 
   #updateOtherSafesPendingCountsPromise?: Promise<void>
 
@@ -594,10 +595,21 @@ export class SafeController extends EventEmitter implements ISafeController {
     return verifiedPending
   }
 
-  shouldSkipFetchPending(safeAddr: string, maxAge = FETCH_SAFE_TXNS): boolean {
+  /**
+   * Whether the pending txns of a Safe were fetched less than `maxAge` ago. A background check
+   * builds no requests, so it counts only with `countBackgroundChecks`, for updates that need
+   * just the counts.
+   */
+  shouldSkipFetchPending(
+    safeAddr: string,
+    maxAge = FETCH_SAFE_TXNS,
+    { countBackgroundChecks = false }: { countBackgroundChecks?: boolean } = {}
+  ): boolean {
     const fetchedAt = this.#pendingFetchedAt[safeAddr]
+    if (!fetchedAt) return false
+    if (fetchedAt.isBackgroundCheck && !countBackgroundChecks) return false
 
-    return fetchedAt !== undefined && Date.now() - fetchedAt < maxAge
+    return Date.now() - fetchedAt.at < maxAge
   }
 
   /**
@@ -613,7 +625,7 @@ export class SafeController extends EventEmitter implements ISafeController {
     await this.#featureFlags.initialLoadPromise
     if (!this.#canSyncWithSafeApiFor(isBackgroundCheck)) return null
 
-    this.#pendingFetchedAt[safeAddr] = Date.now()
+    this.#pendingFetchedAt[safeAddr] = { at: Date.now(), isBackgroundCheck }
     const pending = await fetchAllPending(networks, safeAddr)
     if (!pending) return null
     // Opted out while the request was on its way: its answer would bring back the counts
@@ -720,6 +732,10 @@ export class SafeController extends EventEmitter implements ISafeController {
     isBackgroundCheck: boolean
   ) {
     await this.#featureFlags.initialLoadPromise
+    // A background check starts right after the app is built, so the accounts, the hidden
+    // requests and the imported keys may still be loading
+    await this.initialLoadPromise
+    await this.#keystore.initialLoadPromise
     if (!this.#canSyncWithSafeApiFor(isBackgroundCheck)) return
 
     this.#clearCountsOfSafesWithoutOwner(selectedAccountAddr)
@@ -729,7 +745,9 @@ export class SafeController extends EventEmitter implements ISafeController {
         !!account.safeCreation &&
         account.addr !== selectedAccountAddr &&
         !!this.#keystore.getAccountKeys(account).length &&
-        !this.shouldSkipFetchPending(account.addr, FETCH_OTHER_SAFES_PENDING)
+        !this.shouldSkipFetchPending(account.addr, FETCH_OTHER_SAFES_PENDING, {
+          countBackgroundChecks: true
+        })
     )
     let isFirstRequest = true
 

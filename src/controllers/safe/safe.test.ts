@@ -535,23 +535,34 @@ describe('SafeController pending counts', () => {
     accountStates,
     importedKeyAddrs = [OWNER],
     refreshedAccountStates = {},
-    providers = {}
+    providers = {},
+    loadingLater = []
   }: {
     accountStates: PendingCountsAccountStates
     importedKeyAddrs?: string[]
     // what a refresh of the account states returns, per Safe
     refreshedAccountStates?: PendingCountsAccountStates
     providers?: Record<string, unknown>
+    // what is still loading from storage until `finishLoading` is called
+    loadingLater?: ('accounts' | 'keys')[]
   }) => {
     const keystoreState = { isUnlocked: true }
+    const allAccounts = [
+      safeAccount(SAFE_A),
+      safeAccount(SAFE_B),
+      { addr: NOT_A_SAFE, associatedKeys: [] }
+    ]
+    const areAccountsLoadingLater = loadingLater.includes('accounts')
+    const areKeysLoadingLater = loadingLater.includes('keys')
+    let loadedKeyAddrs = areKeysLoadingLater ? [] : importedKeyAddrs
+    let finishLoadingFromStorage = () => {}
+    const loadingFromStorage = new Promise<void>((resolve) => {
+      finishLoadingFromStorage = resolve
+    })
     const accounts = {
-      accounts: [
-        safeAccount(SAFE_A),
-        safeAccount(SAFE_B),
-        { addr: NOT_A_SAFE, associatedKeys: [] }
-      ],
+      accounts: areAccountsLoadingLater ? [] : allAccounts,
       accountStates,
-      initialLoadPromise: Promise.resolve(),
+      initialLoadPromise: areAccountsLoadingLater ? loadingFromStorage : Promise.resolve(),
       getOrFetchAccountStates: jest.fn(async (addr: string) => accountStates[addr]),
       updateAccountState: jest.fn(async (addr: string) => {
         const refreshed = refreshedAccountStates[addr]
@@ -570,15 +581,21 @@ describe('SafeController pending counts', () => {
         get isUnlocked() {
           return keystoreState.isUnlocked
         },
+        initialLoadPromise: areKeysLoadingLater ? loadingFromStorage : Promise.resolve(),
         getAccountKeys: ({ associatedKeys }: { associatedKeys: string[] }) =>
-          importedKeyAddrs
+          loadedKeyAddrs
             .filter((addr) => associatedKeys.includes(addr))
             .map((addr) => ({ addr, type: 'internal' }))
       } as any,
       featureFlags
     })
+    const finishLoading = () => {
+      accounts.accounts = allAccounts
+      loadedKeyAddrs = importedKeyAddrs
+      finishLoadingFromStorage()
+    }
 
-    return { controller, accounts, importedKeyAddrs, keystoreState }
+    return { controller, accounts, importedKeyAddrs, keystoreState, finishLoading }
   }
 
   // The owners who sign the messages below, a different one for each confirmation
@@ -1299,6 +1316,52 @@ describe('SafeController pending counts', () => {
 
       expect(fetchAllPending).toHaveBeenCalledTimes(1)
       expect(controller.pendingCountBySafe[SAFE_A]).toEqual({ '1': 1 })
+    })
+
+    it.each([['accounts' as const], ['keys' as const]])(
+      'BUG: lets a background check started before the %s load fetch all Safes once they load',
+      async (loadingLater) => {
+        const { controller, keystoreState, finishLoading } = createPendingCountsController({
+          accountStates: {
+            [SAFE_A]: { '1': { isDeployed: true, threshold: 1, nonce: 0n } },
+            [SAFE_B]: { '10': { isDeployed: true, threshold: 1, nonce: 3n } }
+          },
+          loadingLater: [loadingLater]
+        })
+        // the app starts locked when the system wakes it for a background check
+        keystoreState.isUnlocked = false
+
+        const backgroundCheck = controller.updateOtherSafesPendingCounts(undefined, {
+          isBackgroundCheck: true
+        })
+        // gives the check time to pick the Safes, as it would while the storage is slow
+        await new Promise((resolve) => {
+          setTimeout(resolve, 0)
+        })
+        finishLoading()
+        await backgroundCheck
+
+        expect(controller.pendingCountBySafe).toEqual({
+          [SAFE_A]: { '1': 1 },
+          [SAFE_B]: { '10': 1 }
+        })
+      }
+    )
+
+    it('BUG: lets the selected Safe be fetched again right after a background check', async () => {
+      const { controller, keystoreState } = createPendingCountsController({
+        accountStates: { [SAFE_A]: { '1': { isDeployed: true, threshold: 1, nonce: 0n } } }
+      })
+      await controller.initialLoadPromise
+      keystoreState.isUnlocked = false
+
+      await controller.updateOtherSafesPendingCounts(undefined, { isBackgroundCheck: true })
+
+      // a background check builds no requests, so unlocking must fetch the selected Safe again
+      expect(controller.shouldSkipFetchPending(SAFE_A)).toBe(false)
+      // the counts it got are still fresh for the other Safes' updates
+      await controller.updateOtherSafesPendingCounts(undefined, { isBackgroundCheck: true })
+      expect(fetchAllPending).toHaveBeenCalledTimes(1)
     })
 
     it('stops before the next Safe request when it gets locked midway', async () => {
