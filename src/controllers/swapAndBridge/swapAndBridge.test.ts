@@ -687,6 +687,43 @@ describe('SwapAndBridge Controller', () => {
     restoredController.unloadScreen('restore-active-routes-test', true)
     restoredController.activeRoutes = []
   })
+  test('BUG: should update a restored swap or bridge whose status is checked right after a restart', async () => {
+    const persistedStorage = new StorageController(produceMemoryStore())
+    const userTxHash = '0xrestored-route-transaction'
+    await persistedStorage.set('swapAndBridgeActiveRoutes', [
+      {
+        serviceProviderId: 'socket',
+        fromAssetAddress: '0x0000000000000000000000000000000000000000',
+        toAssetAddress: '0x0000000000000000000000000000000000000000',
+        steps: [],
+        sender: accounts[0]!.addr,
+        activeRouteId: 'restored-route',
+        userTxIndex: 0,
+        userTxHash,
+        identifiedBy: { type: 'Transaction', identifier: userTxHash },
+        route: {
+          fromChainId: 1,
+          toChainId: 10,
+          providerId: 'socket',
+          currentUserTxIndex: 0,
+          userTxs: [],
+          steps: []
+        },
+        routeStatus: 'in-progress'
+      }
+    ] as any)
+    jest
+      .spyOn(activityCtrl, 'getAccountOpsForAccount')
+      .mockReturnValue([getSubmittedAccountOp(userTxHash, undefined, 'success', 1n)])
+    jest.spyOn(socketAPIMock, 'getRouteStatus').mockResolvedValue({ status: 'completed' })
+
+    const restoredController = buildSwapAndBridgeController(persistedStorage)
+    // a background wake-up checks the statuses as soon as the controllers are built
+    await restoredController.continuouslyUpdateActiveRoutes()
+
+    expect(restoredController.activeRoutes[0]?.routeStatus).toBe('completed')
+    restoredController.activeRoutes = []
+  })
   test('should initForm', async () => {
     await swapAndBridgeController.initForm('1')
     expect(swapAndBridgeController.sessionIds).toContain('1')

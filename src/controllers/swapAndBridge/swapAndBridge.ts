@@ -4079,6 +4079,8 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
   }
 
   async #continuouslyUpdateActiveRoutes() {
+    // The routes in progress are restored from storage, e.g. for a check right after a restart
+    await this.initialLoadPromise
     this.#continuouslyUpdateActiveRoutesSessionId = this.#getActiveRoutesInProgressSessionId()
 
     if (!this.activeRoutesInProgress.length) {
