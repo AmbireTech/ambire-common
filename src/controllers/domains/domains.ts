@@ -207,17 +207,6 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
     return !this.#featureFlags || this.#keepEnsProfilesUpToDate
   }
 
-  /** Resolvers enabled for the current feature-flag state */
-  get #activeResolvers(): NameResolver[] {
-    const featureFlags = this.#featureFlags
-    return this.#resolvers.filter(
-      (resolver) =>
-        !resolver.featureFlag ||
-        !featureFlags ||
-        featureFlags.isFeatureEnabled(resolver.featureFlag)
-    )
-  }
-
   #context(): ResolveContext {
     return {
       getProvider: (chainId: string) =>
@@ -351,7 +340,7 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
    * Resolves a domain and persists it to state only if resolution succeeds.
    */
   async resolveDomain({ domain }: { domain: string }) {
-    const resolver = matchNameResolver(this.#activeResolvers, domain)
+    const resolver = matchNameResolver(this.#resolvers, domain)
 
     // No service owns this domain (unsupported TLD, or the owning service is disabled). Mark it
     // failed and emit so a UI awaiting this resolution settles instead of hanging forever. With the
@@ -575,7 +564,7 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
     // Skip a service whose network is disabled: without a provider its batch would only fail and
     // retry forever. Dropping it silently lets the other services resolve (reverse lookup has no
     // user-facing error).
-    const reverseResolvers = this.#activeResolvers.filter((resolver) => {
+    const reverseResolvers = this.#resolvers.filter((resolver) => {
       if (!resolver.capabilities.reverse) return false
       const requiredChainId = resolver.requiredChainId(this.#defaultNetworksMode)
       return !requiredChainId || this.#isNetworkEnabled(BigInt(requiredChainId))

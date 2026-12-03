@@ -6,6 +6,7 @@ import { beforeEach, describe, jest, test } from '@jest/globals'
 import { suppressConsole } from '../../../test/helpers/console'
 import { EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
+import { BUNDLED_ERC7730_REGISTRY } from '../../consts/erc7730'
 import { execTransactionAbi, multiSendAddr } from '../../consts/safe'
 import {
   getTestErc7730Descriptors,
@@ -26,7 +27,7 @@ import {
 } from './erc7730'
 import { getSafeTxCallsFromMessage } from './erc7730/utils'
 import { humanizeAccountOp, humanizeMessage } from './index'
-import { HumanizerWarning } from './interfaces'
+import { HumanizerVisualization, HumanizerWarning } from './interfaces'
 import {
   erc20TransferAbi,
   erc20TransferFromAbi,
@@ -1175,7 +1176,11 @@ describe('ERC-7730 descriptors', () => {
       ]
     ])
   })
-  test('resolves uint byte slices and uint-encoded token addresses', async () => {
+  // Also for a descriptor Ambire amended, which keeps the 1inch handling
+  test.each([
+    'registry/1inch/calldata-AggregationRouterV6.json',
+    'ambire-change/registry/1inch/calldata-AggregationRouterV6.json'
+  ])('resolves uint byte slices and uint-encoded token addresses (%s)', async (oneInchPath) => {
     const maker = '0x4446adc0b8136ffc55ddb7a488ba5509ace2a5ef'
     const oneInchAccountOp = {
       ...accountOp,
@@ -1195,7 +1200,7 @@ describe('ERC-7730 descriptors', () => {
     const irCalls = humanizeAccountOp(oneInchAccountOp, {
       erc7730Descriptors: {
         0: {
-          path: 'registry/1inch/calldata-AggregationRouterV6.json',
+          path: oneInchPath,
           descriptor: {
             metadata: {
               enums: {
@@ -3512,9 +3517,7 @@ describe('ERC-7730 descriptors', () => {
     const registry: Erc7730Registry = {
       calldataIndex: {},
       eip712Index: {
-        [`eip155:1:${WETH_ADDRESS}`]: {
-          Permit: [{ path: registryPath }]
-        }
+        [`eip155:1:${WETH_ADDRESS}`]: [registryPath]
       },
       descriptors: {
         [registryPath]: {
@@ -4399,13 +4402,7 @@ describe('ERC-7730 descriptors', () => {
         [`eip155:8453:${safeSingleton}`]: calldataDescriptorPath
       },
       eip712Index: {
-        [`eip155:8453:${safeSingleton}`]: {
-          SafeTx: [
-            {
-              path: eip712DescriptorPath
-            }
-          ]
-        }
+        [`eip155:8453:${safeSingleton}`]: [eip712DescriptorPath]
       },
       descriptors: {
         [eip712DescriptorPath]: {
@@ -5871,6 +5868,612 @@ describe('SafeTx messages and the calls they are shown as', () => {
     expect(getShownCancelLabels(message)).toEqual({
       withDescriptor: true,
       withoutDescriptor: true
+    })
+  })
+})
+
+// A transaction signed by an owner of a Safe (not by the Safe itself) that calls the Safe's
+// `execTransaction`. The Safe is resolved through its singleton, so the ERC-7730 Safe descriptor
+// shows the calls inside the Safe transaction instead of the `execTransaction` call itself.
+// See AmbireTech/ambire-app#8677
+describe('Safe execTransaction calls made by a Safe owner', () => {
+  const SAFE_PROXY = '0x714fd3db837e72bd49b8eda02b8f4d53dfdde5ce'
+  const SAFE_SINGLETON = '0x29fcb43b46531bca003ddc8fcb67ffe91900c762'
+  const SAFE_DESCRIPTOR_PATH = 'registry/safe/calldata-SafeL2-1.4.1.json'
+  // Not one of the known multiSend contracts (allowedMulticallContracts)
+  const UNKNOWN_CONTRACT = getAddress('0x1234567890123456789012345678901234567890')
+  const RECIPIENT = getAddress('0xa04d21b7ae298d8e4a61a507de2b7ceafd90ba01')
+  const DELEGATE_CALL_WARNING_CONTENT =
+    "This lets a contract that isn't part of Safe act with full control of your Safe. Only continue if you trust it."
+
+  const safeRegistry: Erc7730Registry = {
+    calldataIndex: { [`eip155:8453:${SAFE_SINGLETON}`]: SAFE_DESCRIPTOR_PATH },
+    eip712Index: {},
+    descriptors: { [SAFE_DESCRIPTOR_PATH]: { display: { formats: {} } } }
+  }
+  // Only SAFE_PROXY is a Safe; every other address is treated as an account with no code
+  const isSafeProxy = (address: string) => address.toLowerCase() === SAFE_PROXY
+  const getSafeProvider = () => ({
+    getCode: jest.fn(async (address: string) =>
+      isSafeProxy(address) ? SAFE_PROXY_V1_4_1_RUNTIME_CODE : '0x'
+    ),
+    getStorage: jest.fn(async (address: string) =>
+      ethers.zeroPadValue(isSafeProxy(address) ? SAFE_SINGLETON : ZeroAddress, 32)
+    )
+  })
+
+  const execTransactionInterface = new ethers.Interface(execTransactionAbi)
+  const multiSendInterface = new ethers.Interface(['function multiSend(bytes transactions)'])
+
+  const encodeBatchEntry = (entry: {
+    operation: 0 | 1
+    to: string
+    value?: bigint
+    data?: string
+  }): string => {
+    const data = entry.data ?? '0x'
+    return ethers.solidityPacked(
+      ['uint8', 'address', 'uint256', 'uint256', 'bytes'],
+      [entry.operation, entry.to, entry.value ?? 0n, ethers.getBytes(data).length, data]
+    )
+  }
+  const encodeMultiSend = (transactions: string[]): string =>
+    multiSendInterface.encodeFunctionData('multiSend', [ethers.concat(transactions)])
+  const encodeExecTransaction = (safeTx: {
+    to: string
+    data: string
+    operation: 0 | 1
+    value?: bigint
+    baseGas?: bigint
+    gasPrice?: bigint
+    gasToken?: string
+    refundReceiver?: string
+    signatures?: string
+  }): string =>
+    execTransactionInterface.encodeFunctionData('execTransaction', [
+      safeTx.to,
+      safeTx.value ?? 0n,
+      safeTx.data,
+      safeTx.operation,
+      0n,
+      safeTx.baseGas ?? 0n,
+      safeTx.gasPrice ?? 0n,
+      safeTx.gasToken ?? ZeroAddress,
+      safeTx.refundReceiver ?? ZeroAddress,
+      safeTx.signatures ?? '0x'
+    ])
+
+  // `accountOp.accountAddr` is the owner signing the transaction; the call goes to the Safe
+  const buildOwnerAccountOp = (data: string, value = 0n): AccountOp => ({
+    ...accountOp,
+    chainId: 8453n,
+    calls: [{ to: SAFE_PROXY, value, data }]
+  })
+
+  const humanizeOwnerAccountOp = async (ownerAccountOp: AccountOp) => {
+    const descriptors = await getTestErc7730Descriptors(
+      ownerAccountOp,
+      safeRegistry,
+      getSafeProvider()
+    )
+    const irCalls = humanizeAccountOp(ownerAccountOp, {
+      erc7730Descriptors: descriptors,
+      nativeAssetSymbol: 'ETH'
+    })
+
+    return { descriptor: descriptors[0], irCall: irCalls[0]! }
+  }
+
+  const getWarningCodes = (warnings?: HumanizerWarning[]) =>
+    (warnings || []).map((warning) => warning.code)
+
+  /** Every native token amount shown anywhere in the visualization, however deeply nested */
+  const getShownNativeAmounts = (value: unknown): bigint[] => {
+    if (Array.isArray(value)) return value.flatMap(getShownNativeAmounts)
+    if (typeof value !== 'object' || value === null) return []
+
+    const record = value as Record<string, unknown>
+    const ownAmount =
+      record.type === 'token' &&
+      record.address === ZeroAddress.toLowerCase() &&
+      typeof record.value === 'bigint'
+        ? [record.value]
+        : []
+
+    return [...ownAmount, ...Object.values(record).flatMap(getShownNativeAmounts)]
+  }
+
+  const benignBatch = [encodeBatchEntry({ operation: 0, to: RECIPIENT, value: 1n })]
+
+  test('shows a batch through a known multiSend contract as its calls (control case)', async () => {
+    const data = encodeExecTransaction({
+      to: multiSendAddr,
+      data: encodeMultiSend(benignBatch),
+      operation: 1
+    })
+
+    const { descriptor, irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+    expect(descriptor?.innerCalls).toHaveLength(1)
+    expect(getWarningCodes(irCall.warnings)).not.toContain('SAFE{WALLET}_DELEGATE_CALL')
+  })
+
+  test('shows a delegate call as a batch only when it goes through a known multiSend contract', async () => {
+    const data = encodeExecTransaction({
+      to: UNKNOWN_CONTRACT,
+      data: encodeMultiSend(benignBatch),
+      operation: 1
+    })
+
+    const { descriptor, irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+    expect(irCall.warnings).toEqual(
+      expect.arrayContaining([
+        getWarning(
+          DELEGATE_CALL_WARNING_CONTENT,
+          'SAFE{WALLET}_DELEGATE_CALL',
+          undefined,
+          UNKNOWN_CONTRACT
+        )
+      ])
+    )
+    expect(descriptor?.innerCalls).toBeUndefined()
+  })
+
+  test('keeps the delegate call warning when the execTransaction call also sends value', async () => {
+    const data = encodeExecTransaction({
+      to: UNKNOWN_CONTRACT,
+      data: encodeMultiSend(benignBatch),
+      operation: 1
+    })
+
+    const { irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data, 1n))
+
+    expect(irCall.warnings).toEqual(
+      expect.arrayContaining([
+        getWarning(
+          DELEGATE_CALL_WARNING_CONTENT,
+          'SAFE{WALLET}_DELEGATE_CALL',
+          undefined,
+          UNKNOWN_CONTRACT
+        )
+      ])
+    )
+  })
+
+  test('shows the value sent with the execTransaction call', async () => {
+    const sentValue = 123456789n
+    const data = encodeExecTransaction({
+      to: multiSendAddr,
+      data: encodeMultiSend(benignBatch),
+      operation: 1
+    })
+
+    const { irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data, sentValue))
+
+    expect(getShownNativeAmounts(irCall.fullVisualization)).toContain(sentValue)
+  })
+
+  test("doesn't show a batch as its calls when part of it can't be read", async () => {
+    // Two bytes after the last entry are too few for another entry, so they can't be read
+    const data = encodeExecTransaction({
+      to: multiSendAddr,
+      data: encodeMultiSend([...benignBatch, '0x0102']),
+      operation: 1
+    })
+
+    const { descriptor, irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+    expect(getWarningCodes(irCall.warnings)).toContain('SAFE{WALLET}_MULTISEND_PARSE_FAILED')
+    expect(descriptor?.innerCalls).toBeUndefined()
+  })
+
+  test("doesn't show a batch as its calls when one of them is a delegate call", async () => {
+    const data = encodeExecTransaction({
+      to: multiSendAddr,
+      data: encodeMultiSend([
+        ...benignBatch,
+        encodeBatchEntry({ operation: 1, to: UNKNOWN_CONTRACT, data: '0xdd365b8b' })
+      ]),
+      operation: 1
+    })
+
+    const { descriptor, irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+    expect(irCall.warnings).toEqual(
+      expect.arrayContaining([
+        getWarning(
+          DELEGATE_CALL_WARNING_CONTENT,
+          'SAFE{WALLET}_DELEGATE_CALL',
+          undefined,
+          UNKNOWN_CONTRACT
+        )
+      ])
+    )
+    expect(descriptor?.innerCalls).toBeUndefined()
+  })
+
+  test("keeps the gas refund warning when the signatures aren't padded", async () => {
+    // 65 bytes of signature are padded to 96 in strict ABI encoding. Safe reads them without the
+    // padding, so the 31 trailing zero bytes are dropped, as in the Safe reject test above
+    const paddedData = encodeExecTransaction({
+      to: RECIPIENT,
+      data: '0x',
+      operation: 0,
+      baseGas: 500000n,
+      gasPrice: 1n,
+      refundReceiver: RECIPIENT,
+      signatures: ethers.hexlify(new Uint8Array(65).fill(1))
+    })
+    const unpaddedData = paddedData.slice(0, paddedData.length - 31 * 2)
+
+    const { descriptor, irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(unpaddedData))
+
+    // The Safe transaction is still read and shown as its single call
+    expect(descriptor?.innerCalls).toHaveLength(1)
+    expect(getWarningCodes(irCall.warnings)).toContain('SAFE{WALLET}_GAS_REFUND')
+  })
+
+  const DATA_OFFSET_WORD = 2
+  /** Sets one of the first words of the calldata to `word`, padded to 32 bytes */
+  const setAbiWord = (callData: string, wordIndex: number, word: string): string => {
+    const wordStart = 10 + wordIndex * 64
+    return `${callData.slice(0, wordStart)}${word.padStart(64, '0')}${callData.slice(
+      wordStart + 64
+    )}`
+  }
+
+  test.each([
+    ['is strictly encoded', false],
+    ["has signatures that aren't padded", true]
+  ])(
+    'shows the call Safe runs when the data offset points at the value word and the calldata %s',
+    async (_name, trimSignaturePadding) => {
+      // Safe reads the value word (0) as the length of the data, so it runs an empty call. The
+      // 0xdeadbeef bytes where the data is usually encoded aren't part of the call Safe runs
+      const strictData = setAbiWord(
+        encodeExecTransaction({
+          to: RECIPIENT,
+          data: '0xdeadbeef',
+          operation: 0,
+          signatures: ethers.hexlify(new Uint8Array(65).fill(1))
+        }),
+        DATA_OFFSET_WORD,
+        '20'
+      )
+      const data = trimSignaturePadding
+        ? strictData.slice(0, strictData.length - 31 * 2)
+        : strictData
+
+      const { descriptor } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+      expect(descriptor?.innerCalls).toEqual([{ to: RECIPIENT, value: 0n, data: '0x' }])
+    }
+  )
+
+  test("doesn't show a call as its inner call when the data offset points at a length past the end of the calldata", async () => {
+    // At offset 0 the `to` word is read as the length of the data, far more than there is
+    const data = setAbiWord(
+      encodeExecTransaction({ to: RECIPIENT, data: '0xdeadbeef', operation: 0 }),
+      DATA_OFFSET_WORD,
+      '0'
+    )
+
+    const { descriptor } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+    expect(descriptor?.innerCalls).toBeUndefined()
+  })
+
+  /** Sets the 12 bytes in front of the address in an ABI word, which an address leaves empty */
+  const setBytesInFrontOfAddress = (callData: string, wordIndex: number): string => {
+    const wordStart = 10 + wordIndex * 64
+    return `${callData.slice(0, wordStart)}${'f'.repeat(24)}${callData.slice(wordStart + 24)}`
+  }
+  const REFUND_RECEIVER_WORD = 8
+  const GAS_TOKEN_WORD = 7
+
+  test('warns about the gas refund when its receiver word has other bytes in front of the address', async () => {
+    const data = encodeExecTransaction({
+      to: multiSendAddr,
+      data: encodeMultiSend(benignBatch),
+      operation: 1,
+      baseGas: 500000n,
+      gasPrice: 1n,
+      refundReceiver: RECIPIENT
+    })
+
+    const { irCall } = await humanizeOwnerAccountOp(
+      buildOwnerAccountOp(setBytesInFrontOfAddress(data, REFUND_RECEIVER_WORD))
+    )
+
+    expect(irCall.warnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'SAFE{WALLET}_GAS_REFUND', address: RECIPIENT })
+      ])
+    )
+  })
+
+  test('warns about the gas refund when its token word has other bytes in front of the address', async () => {
+    const data = encodeExecTransaction({
+      to: multiSendAddr,
+      data: encodeMultiSend(benignBatch),
+      operation: 1,
+      baseGas: 500000n,
+      gasPrice: 1n,
+      gasToken: RECIPIENT,
+      refundReceiver: RECIPIENT
+    })
+
+    const { irCall } = await humanizeOwnerAccountOp(
+      buildOwnerAccountOp(setBytesInFrontOfAddress(data, GAS_TOKEN_WORD))
+    )
+
+    expect(getWarningCodes(irCall.warnings)).toContain('SAFE{WALLET}_GAS_REFUND')
+  })
+
+  test('warns about the gas refund and shows it without any ERC-7730 descriptor', () => {
+    const data = encodeExecTransaction({
+      to: UNKNOWN_CONTRACT,
+      data: '0x',
+      operation: 0,
+      baseGas: 500000n,
+      gasPrice: 1n,
+      refundReceiver: RECIPIENT
+    })
+
+    const [irCall] = humanizeAccountOp(buildOwnerAccountOp(data), {})
+
+    expect(getWarningCodes(irCall!.warnings)).toContain('SAFE{WALLET}_GAS_REFUND')
+    expect(irCall!.fullVisualization).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: 'label', content: 'Gas refund to' })])
+    )
+  })
+
+  test('warns about a delegate call when the operation word holds more than a 0 or a 1', () => {
+    const OPERATION_WORD = 3
+    const data = encodeExecTransaction({
+      to: UNKNOWN_CONTRACT,
+      data: '0x',
+      operation: 1
+    })
+    // Safe reads `operation` as a uint8, but the word can hold more: 0x0101 instead of 0x01
+    const operationWordEnd = 10 + (OPERATION_WORD + 1) * 64
+    const dataWithWideOperation = `${data.slice(0, operationWordEnd - 4)}0101${data.slice(
+      operationWordEnd
+    )}`
+
+    const [irCall] = humanizeAccountOp(buildOwnerAccountOp(dataWithWideOperation), {})
+
+    expect(irCall!.warnings).toEqual(
+      expect.arrayContaining([
+        getWarning(
+          DELEGATE_CALL_WARNING_CONTENT,
+          'SAFE{WALLET}_DELEGATE_CALL',
+          undefined,
+          UNKNOWN_CONTRACT
+        )
+      ])
+    )
+  })
+
+  test("doesn't list the calls of a batch for a contract that isn't a known multiSend contract", () => {
+    const data = encodeExecTransaction({
+      to: UNKNOWN_CONTRACT,
+      data: encodeMultiSend(benignBatch),
+      operation: 1
+    })
+
+    const [irCall] = humanizeAccountOp(buildOwnerAccountOp(data), {})
+
+    expect(irCall!.fullVisualization).not.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'action', content: 'Batch of transactions' })
+      ])
+    )
+    expect(getWarningCodes(irCall!.warnings)).toContain('SAFE{WALLET}_DELEGATE_CALL')
+  })
+
+  test('lists the calls of a batch for a known multiSend contract', () => {
+    const data = encodeExecTransaction({
+      to: multiSendAddr,
+      data: encodeMultiSend(benignBatch),
+      operation: 1
+    })
+
+    const [irCall] = humanizeAccountOp(buildOwnerAccountOp(data), {})
+
+    expect(irCall!.fullVisualization).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'action', content: 'Batch of transactions' })
+      ])
+    )
+  })
+
+  test('shows an owner executing an empty call to the Safe as a cancel', () => {
+    const data = encodeExecTransaction({ to: SAFE_PROXY, data: '0x', operation: 0 })
+
+    const [irCall] = humanizeAccountOp(buildOwnerAccountOp(data), {})
+
+    expect(irCall!.fullVisualization).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'action', content: 'Cancel' }),
+        expect.objectContaining({ type: 'label', content: 'currently queued transaction' })
+      ])
+    )
+  })
+
+  test("doesn't show the owner's own nonce as the nonce of the Safe transaction it cancels", () => {
+    const data = encodeExecTransaction({ to: ZeroAddress, data: '0x', operation: 0 })
+    // The nonce of the owner's own account, not of the Safe
+    const ownerAccountOp: AccountOp = { ...buildOwnerAccountOp(data), nonce: 7n }
+
+    const [irCall] = humanizeAccountOp(ownerAccountOp, {})
+
+    expect(irCall!.fullVisualization).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'action', content: 'Cancel' }),
+        expect.objectContaining({ type: 'label', content: 'currently queued transaction' })
+      ])
+    )
+    expect(irCall!.fullVisualization).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: 'label', content: 'nonce 7' })])
+    )
+  })
+
+  // Every MultiSend and MultiSendCallOnly deployment in `@safe-global/safe-deployments`, listed
+  // here on their own so dropping one from allowedMulticallContracts fails this test
+  test.each([
+    ['v1.1.1 MultiSend', '0x8D29bE29923b68abfDD21e541b9374737B49cdAD'],
+    ['v1.3.0 MultiSend', '0xA238CBeb142c10Ef7Ad8442C6D1f9E89e07e7761'],
+    ['v1.3.0 MultiSend (eip155)', '0x998739BFdAAdde7C933B942a68053933098f9EDa'],
+    ['v1.3.0 MultiSend (zksync)', '0x0dFcccB95225ffB03c6FBB2559B530C2B7C8A912'],
+    ['v1.3.0 MultiSendCallOnly', '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D'],
+    ['v1.3.0 MultiSendCallOnly (eip155)', '0xA1dabEF33b3B82c7814B6D82A79e50F4AC44102B'],
+    ['v1.3.0 MultiSendCallOnly (zksync)', '0xf220D3b4DFb23C4ade8C88E526C1353AbAcbC38F'],
+    ['v1.4.1 MultiSend', '0x38869bf66a61cF6bDB996A6aE40D5853Fd43B526'],
+    ['v1.4.1 MultiSend (zksync)', '0x309D0B190FeCCa8e1D5D8309a16F7e3CB133E885'],
+    ['v1.4.1 MultiSendCallOnly', '0x9641d764fc13c8B624c04430C7356C1C7C8102e2'],
+    ['v1.4.1 MultiSendCallOnly (zksync)', '0x0408EF011960d02349d50286D20531229BCef773'],
+    ['v1.5.0 MultiSend', '0x218543288004CD07832472D464648173c77D7eB7'],
+    ['v1.5.0 MultiSendCallOnly', '0xA83c336B20401Af773B6219BA5027174338D1836']
+  ])(
+    'shows a batch through Safe %s as its calls, without a warning',
+    async (_name, batchContract) => {
+      const data = encodeExecTransaction({
+        to: batchContract,
+        data: encodeMultiSend(benignBatch),
+        operation: 1
+      })
+
+      const { descriptor, irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+      expect(descriptor?.innerCalls).toHaveLength(1)
+      expect(getWarningCodes(irCall.warnings)).not.toContain('SAFE{WALLET}_DELEGATE_CALL')
+    }
+  )
+
+  describe('with the bundled Safe descriptor', () => {
+    const humanizeWithBundledRegistry = async (ownerAccountOp: AccountOp) => {
+      const descriptors = await getTestErc7730Descriptors(
+        ownerAccountOp,
+        BUNDLED_ERC7730_REGISTRY,
+        getSafeProvider()
+      )
+      const irCalls = humanizeAccountOp(ownerAccountOp, {
+        erc7730Descriptors: descriptors,
+        nativeAssetSymbol: 'ETH'
+      })
+
+      return { descriptor: descriptors[0], irCall: irCalls[0]! }
+    }
+
+    const getRowLabels = (fullVisualization?: HumanizerVisualization[]): string[] =>
+      (fullVisualization || []).flatMap((visualization) =>
+        visualization.type === 'erc7730'
+          ? visualization.fields.flatMap((row) => (row.type === 'single-value' ? [row.label] : []))
+          : []
+      )
+
+    test('shows a batch through a known multiSend contract as its calls', async () => {
+      const data = encodeExecTransaction({
+        to: multiSendAddr,
+        data: encodeMultiSend(benignBatch),
+        operation: 1
+      })
+
+      const { descriptor, irCall } = await humanizeWithBundledRegistry(buildOwnerAccountOp(data))
+
+      expect(descriptor?.innerCalls).toHaveLength(1)
+      expect(getWarningCodes(irCall.warnings)).not.toContain('SAFE{WALLET}_DELEGATE_CALL')
+    })
+
+    test('shows a delegate call to an unknown contract as the execTransaction call, with its operation and warning', async () => {
+      const data = encodeExecTransaction({
+        to: UNKNOWN_CONTRACT,
+        data: encodeMultiSend(benignBatch),
+        operation: 1
+      })
+
+      const { descriptor, irCall } = await humanizeWithBundledRegistry(buildOwnerAccountOp(data))
+
+      expect(descriptor?.innerCalls).toBeUndefined()
+      expect(descriptor?.path).toBe('registry/safe/calldata-SafeL2-1.4.1.json')
+      expect(getRowLabels(irCall.fullVisualization)).toEqual(
+        expect.arrayContaining(['Operation type', 'To'])
+      )
+      expect(irCall.warnings).toEqual(
+        expect.arrayContaining([
+          getWarning(
+            DELEGATE_CALL_WARNING_CONTENT,
+            'SAFE{WALLET}_DELEGATE_CALL',
+            undefined,
+            UNKNOWN_CONTRACT
+          )
+        ])
+      )
+    })
+
+    test('shows a call whose operation word holds more than a 0 or a 1 as the execTransaction call, with the delegate call warning', async () => {
+      const OPERATION_WORD = 3
+      const data = encodeExecTransaction({ to: RECIPIENT, data: '0x', operation: 0 })
+      // Safe keeps only the last byte of the word, so 0x0100 runs as a plain call, but the
+      // Safe module reads all of it (256) and warns about a delegate call
+      const operationWordEnd = 10 + (OPERATION_WORD + 1) * 64
+      const dataWithWideOperation = `${data.slice(0, operationWordEnd - 4)}0100${data.slice(
+        operationWordEnd
+      )}`
+
+      const { descriptor, irCall } = await humanizeWithBundledRegistry(
+        buildOwnerAccountOp(dataWithWideOperation)
+      )
+
+      expect(descriptor?.innerCalls).toBeUndefined()
+      expect(descriptor?.path).toBe('registry/safe/calldata-SafeL2-1.4.1.json')
+      expect(getRowLabels(irCall.fullVisualization)).toEqual(
+        expect.arrayContaining(['Operation type', 'To'])
+      )
+      expect(irCall.warnings).toEqual(
+        expect.arrayContaining([
+          getWarning(
+            DELEGATE_CALL_WARNING_CONTENT,
+            'SAFE{WALLET}_DELEGATE_CALL',
+            undefined,
+            RECIPIENT
+          )
+        ])
+      )
+    })
+
+    test('shows the value sent with the execTransaction call', async () => {
+      const sentValue = 123456789n
+      const data = encodeExecTransaction({
+        to: multiSendAddr,
+        data: encodeMultiSend(benignBatch),
+        operation: 1
+      })
+
+      const { descriptor, irCall } = await humanizeWithBundledRegistry(
+        buildOwnerAccountOp(data, sentValue)
+      )
+
+      expect(descriptor?.innerCalls).toBeUndefined()
+      expect(getShownNativeAmounts(irCall.fullVisualization)).toContain(sentValue)
+    })
+
+    test("warns about the gas refund of a call that isn't shown as its inner calls", async () => {
+      const data = encodeExecTransaction({
+        to: UNKNOWN_CONTRACT,
+        data: encodeMultiSend(benignBatch),
+        operation: 1,
+        baseGas: 500000n,
+        gasPrice: 1n,
+        refundReceiver: RECIPIENT
+      })
+
+      const { descriptor, irCall } = await humanizeWithBundledRegistry(buildOwnerAccountOp(data))
+
+      expect(descriptor?.innerCalls).toBeUndefined()
+      expect(getWarningCodes(irCall.warnings)).toContain('SAFE{WALLET}_GAS_REFUND')
     })
   })
 })

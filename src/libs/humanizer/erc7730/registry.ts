@@ -5,26 +5,24 @@ import {
   ERC20_TRANSFER_SELECTOR,
   PERMIT2_ADDRESS,
   PERMIT2_APPROVE_SELECTOR,
+  SAFE_EXEC_TRANSACTION_SELECTOR,
   SAFE_TX_PRIMARY_TYPE
 } from '@/libs/humanizer/erc7730/consts'
 
 import { FEE_COLLECTOR } from '../../../consts/addresses'
-import { execTransactionAbi } from '../../../consts/safe'
 import { Message } from '../../../interfaces/userRequest'
 import { AccountOp } from '../../accountOp/accountOp'
 import { Call } from '../../accountOp/types'
 import { CALLDATA_SELECTOR_HEX_LENGTH } from '../../decodeCall'
-import { decodeMultiSend, SuccessfullyDecoded } from '../../safe/helpers'
-import { getAbiBytesCalldataWithPadding, multiSendInterface } from './calldata'
-import { getEip712EncodeTypeHash } from './eip712'
+import { getExactSafeTxCalls } from '../../safe/helpers'
+import { ABI_WORD_HEX_LENGTH, getAbiWordAsAddressHex, getAbiWordAsBigInt } from '../utils'
+import { getEip712FormatPrimaryType, getIncludes, mergeDescriptors } from './descriptor'
+import { getEip712EncodeTypeHash, getEip712EncodeTypeHashFromString } from './eip712'
 import { humanizeCallWithErc7730 } from './humanize'
 import { MULTICALL_DESCRIPTOR, MULTICALL_SELECTOR } from './multicall'
 import {
-  Erc7730CalldataIndex,
   Erc7730CallDescriptors,
   Erc7730Descriptor,
-  Erc7730Eip712Index,
-  Erc7730Eip712IndexEntry,
   Erc7730Field,
   Erc7730Known,
   Erc7730Resolution,
@@ -32,192 +30,18 @@ import {
   Erc7730TypedDataTypes,
   Erc7730Want
 } from './types'
-import {
-  getRegistryKey,
-  getSafeSingletonKey,
-  getSafeTxCallsFromMessage,
-  isHexOfLength,
-  isPlainObject
-} from './utils'
+import { getRegistryKey, getSafeSingletonKey, getSafeTxCallsFromMessage } from './utils'
 
 /** How deep `includes` chains and nested calls are followed before giving up. */
 export const ERC7730_MAX_RESOLUTION_DEPTH = 5
 
-const safeExecTransactionInterface = new Interface(execTransactionAbi)
-const safeExecTransactionSelector =
-  safeExecTransactionInterface.getFunction('execTransaction')?.selector
 const erc20ApproveInterface = new Interface(['function approve(address _spender, uint256 _value)'])
 const erc20TransferInterface = new Interface(['function transfer(address _to, uint256 _value)'])
 const permit2ApproveInterface = new Interface([
   'function approve(address token, address spender, uint160 amount, uint48 expiration)'
 ])
-const ABI_WORD_HEX_LENGTH = 64
-const EXEC_TRANSACTION_STATIC_WORDS = 10
 const ERC2612_PERMIT_ENCODE_TYPE_HASH =
   '0x6e71edae12b1b97f4d1f60370fef10105fa2faae0126114a169c64845d6126c9'
-
-const isDecimalString = (value: string) =>
-  !!value && [...value].every((char) => char >= '0' && char <= '9')
-
-const isRegistryKey = (key: string): boolean => {
-  const parts = key.split(':')
-
-  return (
-    parts.length === 3 &&
-    parts[0] === 'eip155' &&
-    isDecimalString(parts[1]!) &&
-    isHexOfLength(parts[2]!, 40)
-  )
-}
-
-const isHexHash = (value: string): boolean => isHexOfLength(value, 64)
-
-function throwInvalidRegistryData(path: string): never {
-  throw new Error(`Invalid ERC-7730 registry data: ${path}`)
-}
-
-export const validateCalldataIndex = (
-  payload: unknown,
-  path: string
-): payload is Erc7730CalldataIndex => {
-  if (!isPlainObject(payload)) throwInvalidRegistryData(path)
-
-  const index = payload
-
-  Object.entries(index).forEach(([key, value]) => {
-    if (!isRegistryKey(key) || typeof value !== 'string') throwInvalidRegistryData(path)
-  })
-
-  return true
-}
-
-const validateEip712IndexEntry = (
-  entry: unknown,
-  path: string
-): entry is Erc7730Eip712IndexEntry => {
-  if (!isPlainObject(entry)) throwInvalidRegistryData(path)
-
-  const indexEntry = entry
-  if (typeof indexEntry.path !== 'string') throwInvalidRegistryData(path)
-
-  const { encodeTypeHashes } = indexEntry
-  if (
-    encodeTypeHashes !== undefined &&
-    (!Array.isArray(encodeTypeHashes) ||
-      encodeTypeHashes.some((hash: unknown) => typeof hash !== 'string' || !isHexHash(hash)))
-  ) {
-    throwInvalidRegistryData(path)
-  }
-
-  return true
-}
-
-export const validateEip712Index = (
-  payload: unknown,
-  path: string
-): payload is Erc7730Eip712Index => {
-  if (!isPlainObject(payload)) throwInvalidRegistryData(path)
-
-  const index = payload
-
-  Object.entries(index).forEach(([registryKey, primaryTypes]) => {
-    if (!isRegistryKey(registryKey) || !isPlainObject(primaryTypes)) {
-      throwInvalidRegistryData(path)
-    }
-
-    const primaryTypesIndex = primaryTypes
-
-    Object.entries(primaryTypesIndex).forEach(([primaryType, entries]) => {
-      if (typeof primaryType !== 'string' || !Array.isArray(entries)) {
-        throwInvalidRegistryData(path)
-      }
-
-      const indexEntries = entries
-      indexEntries.forEach((entry) => validateEip712IndexEntry(entry, path))
-    })
-  })
-
-  return true
-}
-
-const validateDescriptorField = (field: unknown, path: string): field is Erc7730Field => {
-  if (!isPlainObject(field)) throwInvalidRegistryData(path)
-
-  const descriptorField = field
-
-  if (descriptorField.path !== undefined && typeof descriptorField.path !== 'string')
-    throwInvalidRegistryData(path)
-  if (descriptorField.label !== undefined && typeof descriptorField.label !== 'string')
-    throwInvalidRegistryData(path)
-  if (descriptorField.format !== undefined && typeof descriptorField.format !== 'string') {
-    throwInvalidRegistryData(path)
-  }
-
-  const { encryption } = descriptorField
-  if (encryption !== undefined) {
-    if (!isPlainObject(encryption)) throwInvalidRegistryData(path)
-    if (encryption.fallbackLabel !== undefined && typeof encryption.fallbackLabel !== 'string')
-      throwInvalidRegistryData(path)
-  }
-
-  const { fields } = descriptorField
-  if (fields !== undefined) {
-    if (!Array.isArray(fields)) throwInvalidRegistryData(path)
-
-    const nestedFields = fields
-    nestedFields.forEach((nestedField) => validateDescriptorField(nestedField, path))
-  }
-
-  return true
-}
-
-export const validateDescriptor = (
-  payload: unknown,
-  path: string
-): payload is Erc7730Descriptor => {
-  if (!isPlainObject(payload)) throwInvalidRegistryData(path)
-
-  const descriptor = payload
-  const { includes } = descriptor
-
-  if (
-    includes !== undefined &&
-    typeof includes !== 'string' &&
-    (!Array.isArray(includes) ||
-      includes.some((includePath: unknown) => typeof includePath !== 'string'))
-  ) {
-    throwInvalidRegistryData(path)
-  }
-
-  const { display } = descriptor
-  if (display === undefined) return true
-  if (!isPlainObject(display)) throwInvalidRegistryData(path)
-
-  const { formats, definitions } = display
-  if (definitions !== undefined && !isPlainObject(definitions)) throwInvalidRegistryData(path)
-  if (formats === undefined) return true
-  if (!isPlainObject(formats)) throwInvalidRegistryData(path)
-
-  const descriptorFormats = formats
-
-  Object.values(descriptorFormats).forEach((format: unknown) => {
-    if (!isPlainObject(format)) throwInvalidRegistryData(path)
-
-    const descriptorFormat = format
-    if (descriptorFormat.intent !== undefined && typeof descriptorFormat.intent !== 'string') {
-      throwInvalidRegistryData(path)
-    }
-
-    const { fields } = descriptorFormat
-    if (fields === undefined) return
-    if (!Array.isArray(fields)) throwInvalidRegistryData(path)
-
-    const descriptorFields = fields
-    descriptorFields.forEach((field) => validateDescriptorField(field, path))
-  })
-
-  return true
-}
 
 const getErc20ApproveDescriptor = (
   path: string,
@@ -381,71 +205,6 @@ const ERC2612_PERMIT_DESCRIPTOR: Erc7730ResolvedDescriptor = {
   }
 }
 
-/**
- * The path of a descriptor with a leading slash, from a registry path, a path with a leading
- * slash or a URL (whose path is used), so that each descriptor has one key.
- */
-export const normalizeDescriptorPath = (pathOrUrl: string): string => {
-  try {
-    const url = new URL(pathOrUrl)
-    return `${url.pathname}${url.search}`
-  } catch {
-    return pathOrUrl.startsWith('/') ? pathOrUrl : `/${pathOrUrl}`
-  }
-}
-
-/**
- * The path (with a leading slash) of the descriptor an `includes` entry points at, resolved
- * against the path of the descriptor that includes it the way a file path is: `..` goes up a
- * folder and a leading `/` starts at the root of the registry. Resolved segment by segment rather
- * than with `URL`, which would percent-encode spaces and non-ASCII characters and cut the path at
- * a `#` or a `?`, while the registry keeps its descriptors under their plain file names.
- *
- * `scripts/updateErc7730Registry.js` resolves includes the same way to decide which files to
- * bundle - keep the two in sync (`bundledRegistry.test.ts` checks them against each other).
- */
-export const resolveIncludePath = (includePath: string, parentPath: string): string => {
-  if (includePath.startsWith('http://') || includePath.startsWith('https://')) {
-    return normalizeDescriptorPath(includePath)
-  }
-
-  const parentFolderSegments = includePath.startsWith('/')
-    ? []
-    : normalizeDescriptorPath(parentPath).split('/').slice(0, -1)
-  const segments = [...parentFolderSegments, ...includePath.split('/')].reduce<string[]>(
-    (resolved, segment) => {
-      if (segment === '' || segment === '.') return resolved
-      if (segment === '..') return resolved.slice(0, -1)
-
-      return [...resolved, segment]
-    },
-    []
-  )
-
-  return `/${segments.join('/')}`
-}
-
-const mergeDescriptors = (
-  base: Erc7730Descriptor,
-  override: Erc7730Descriptor
-): Erc7730Descriptor => {
-  const merge = (left: unknown, right: unknown): unknown => {
-    if (isPlainObject(left) && isPlainObject(right)) {
-      return Object.keys(right).reduce<Record<string, unknown>>(
-        (acc, key) => ({
-          ...acc,
-          [key]: merge(acc[key], right[key])
-        }),
-        { ...left }
-      )
-    }
-
-    return right === undefined ? left : right
-  }
-
-  return merge(base, override) as Erc7730Descriptor
-}
-
 const applyBuiltInFormatOverrides = (
   descriptor: Erc7730Descriptor,
   builtInDescriptor: Erc7730ResolvedDescriptor
@@ -550,35 +309,16 @@ const getTypedMessageChainId = (message: Message): bigint | null => {
   }
 }
 
-const getAbiWord = (data: string, wordIndex: number): string | null => {
-  const wordStart = CALLDATA_SELECTOR_HEX_LENGTH + wordIndex * ABI_WORD_HEX_LENGTH
-  const wordEnd = wordStart + ABI_WORD_HEX_LENGTH
-  if (data.length < wordEnd) return null
-
-  return data.slice(wordStart, wordEnd)
-}
-
-const getAbiWordAsBigInt = (data: string, wordIndex: number): bigint | null => {
-  const word = getAbiWord(data, wordIndex)
-  if (!word) return null
-
-  try {
-    return BigInt(`0x${word}`)
-  } catch {
-    return null
-  }
-}
-
 const getAbiWordAsAddress = (data: string, wordIndex: number): string | null => {
-  const word = getAbiWord(data, wordIndex)
-  if (!word) return null
-
-  const address = `0x${word.slice(-40)}`
-  return isAddress(address) ? getAddress(address) : null
+  const address = getAbiWordAsAddressHex(data, wordIndex)
+  return address !== null && isAddress(address) ? getAddress(address) : null
 }
 
+/**
+ * The `bytes` at `offset` (counted from the end of the selector), read the way Safe reads them:
+ * the offset can point anywhere, also into the first words. Null if they run past the calldata
+ */
 const getAbiBytesAtOffset = (data: string, offset: bigint): string | null => {
-  if (offset < BigInt(EXEC_TRANSACTION_STATIC_WORDS * 32)) return null
   if (offset > BigInt(Number.MAX_SAFE_INTEGER)) return null
 
   const lengthStart = CALLDATA_SELECTOR_HEX_LENGTH + Number(offset) * 2
@@ -601,88 +341,57 @@ const getAbiBytesAtOffset = (data: string, offset: bigint): string | null => {
   return `0x${data.slice(valueStart, valueEnd)}`
 }
 
-const getSafeTxCallsFromExecTransactionHead = (call: Call): Call[] | null => {
-  if (!call.data || !isHexString(call.data)) return null
+/** What an `execTransaction` call asks the Safe to do: its target, value, data and operation */
+type ExecTransactionSafeTx = { to: string; value: bigint; data: string; operation: bigint }
 
-  const selector = call.data.slice(0, CALLDATA_SELECTOR_HEX_LENGTH).toLowerCase()
-  if (selector !== safeExecTransactionSelector) {
-    return null
-  }
-
-  const to = getAbiWordAsAddress(call.data, 0)
-  const value = getAbiWordAsBigInt(call.data, 1)
-  const dataOffset = getAbiWordAsBigInt(call.data, 2)
-  const operation = getAbiWordAsBigInt(call.data, 3)
+/**
+ * Reads the Safe transaction from `execTransaction` calldata using only its first words and its
+ * `data` bytes, the way Safe reads them. Safe accepts calldata that strict ABI decoding rejects
+ * (e.g. `signatures` without their trailing padding), so this keeps such transactions readable.
+ * `to` is the last 20 bytes of its word, as in Safe. `operation` is its whole word, while Safe
+ * keeps only the last byte, so a word with other bytes set is never read as a 0 or a 1
+ */
+const readExecTransactionSafeTxFromHead = (callData: string): ExecTransactionSafeTx | null => {
+  const to = getAbiWordAsAddress(callData, 0)
+  const value = getAbiWordAsBigInt(callData, 1)
+  const dataOffset = getAbiWordAsBigInt(callData, 2)
+  const operation = getAbiWordAsBigInt(callData, 3)
   if (!to || value === null || dataOffset === null || operation === null) return null
 
-  const data = getAbiBytesAtOffset(call.data, dataOffset)
+  const data = getAbiBytesAtOffset(callData, dataOffset)
   if (data === null) return null
 
-  if (operation === 0n) return [{ to, data, value }]
-  if (operation !== 1n) return null
-
-  try {
-    const multiSendDecoded = multiSendInterface.decodeFunctionData(
-      'multiSend',
-      getAbiBytesCalldataWithPadding(data)
-    )
-    const transactionsHex = multiSendDecoded[0]
-    if (typeof transactionsHex !== 'string') return null
-
-    return decodeMultiSend(transactionsHex)
-      .filter((transaction): transaction is SuccessfullyDecoded => transaction.success)
-      .map((transaction) => ({
-        to: transaction.to,
-        data: transaction.data,
-        value: transaction.value
-      }))
-  } catch {
-    return null
-  }
+  return { to, value, data, operation }
 }
 
+/**
+ * The calls inside a Safe `execTransaction` call, if they do exactly what the Safe transaction
+ * does: the transaction itself if it's a plain call, or the calls of a batch it runs through a
+ * known multiSend contract (see getExactSafeTxCalls). Null otherwise, e.g. a delegate call to any
+ * other contract, a batch that can't be fully read or that has a delegate call in it, or a call
+ * that also sends value to the Safe. Such calls are shown as the `execTransaction` call itself
+ */
 const getSafeTxCallsFromExecTransactionCall = (call: Call): Call[] | null => {
   if (!call.data || !isHexString(call.data)) return null
 
-  try {
-    const decoded = safeExecTransactionInterface.decodeFunctionData('execTransaction', call.data)
-    const [to, value, data, operation] = decoded
+  const selector = call.data.slice(0, CALLDATA_SELECTOR_HEX_LENGTH).toLowerCase()
+  if (selector !== SAFE_EXEC_TRANSACTION_SELECTOR) return null
 
-    if (typeof to !== 'string' || !isAddress(to)) return null
-    if (typeof data !== 'string' || !isHexString(data)) return null
+  // The value goes to the Safe itself, which none of the calls inside would show
+  if (call.value !== 0n) return null
 
-    const bigintValue = BigInt(value)
-    const bigintOperation = BigInt(operation)
+  const safeTx = readExecTransactionSafeTxFromHead(call.data)
+  if (!safeTx) return null
+  // Safe fails on any other last byte, and keeps only the last byte of a wider word (see
+  // readExecTransactionSafeTxFromHead), so such a call is shown as the `execTransaction` call
+  if (safeTx.operation !== 0n && safeTx.operation !== 1n) return null
 
-    if (bigintOperation === 0n) {
-      return [
-        {
-          to,
-          data,
-          value: bigintValue
-        }
-      ]
-    }
-
-    if (bigintOperation !== 1n) return null
-
-    const multiSendDecoded = multiSendInterface.decodeFunctionData(
-      'multiSend',
-      getAbiBytesCalldataWithPadding(data)
-    )
-    const transactionsHex = multiSendDecoded[0]
-    if (typeof transactionsHex !== 'string') return null
-
-    return decodeMultiSend(transactionsHex)
-      .filter((transaction): transaction is SuccessfullyDecoded => transaction.success)
-      .map((transaction) => ({
-        to: transaction.to,
-        data: transaction.data,
-        value: transaction.value
-      }))
-  } catch {
-    return getSafeTxCallsFromExecTransactionHead(call)
-  }
+  return getExactSafeTxCalls({
+    to: safeTx.to,
+    value: safeTx.value.toString(),
+    data: safeTx.data,
+    operation: Number(safeTx.operation)
+  })
 }
 
 export const getAddressFromStorageSlot = (slotValue: string): string | null => {
@@ -693,40 +402,46 @@ export const getAddressFromStorageSlot = (slotValue: string): string | null => {
 }
 
 /**
- * Picks the index entry matching a typed message. Entries without `encodeTypeHashes` match
- * anything; otherwise the message's own hash has to be among them. A message whose hash could not
- * be computed falls back to the sole entry, when there is exactly one.
+ * Picks the descriptor of a typed message among the candidates the index lists for its contract:
+ * the one with a format for the message's primary type and encoded type hash. A message whose hash
+ * could not be computed falls back to the sole candidate with a format of its primary type.
  */
-export const selectEip712IndexEntry = (
-  entries: Erc7730Eip712IndexEntry[],
+export const selectEip712DescriptorPath = (
+  candidates: { path: string; formats: string[] }[],
+  primaryType: string,
   encodeTypeHash: string | null
-): Erc7730Eip712IndexEntry | null => {
-  if (!encodeTypeHash) return entries.length === 1 ? entries[0]! : null
-
-  return (
-    entries.find(
-      (entry) =>
-        !entry.encodeTypeHashes?.length ||
-        entry.encodeTypeHashes.some((hash) => hash.toLowerCase() === encodeTypeHash)
-    ) || null
+): string | null => {
+  const ofPrimaryType = candidates.filter(({ formats }) =>
+    formats.some((format) => getEip712FormatPrimaryType(format) === primaryType)
   )
+  if (!encodeTypeHash) return ofPrimaryType.length === 1 ? ofPrimaryType[0]!.path : null
+
+  const selected = ofPrimaryType.find(({ formats }) =>
+    formats.some((format) => getEip712EncodeTypeHashFromString(format) === encodeTypeHash)
+  )
+
+  return selected?.path ?? null
 }
 
 const getEip712Key = (chainId: bigint, verifyingContract: string, primaryType: string): string =>
   `${getRegistryKey(chainId, verifyingContract)}:${primaryType}`
 
 /**
- * Merges a descriptor with everything its `includes` point at, collecting a want for any include
- * not yet fetched. Returns null while anything is still missing, so the caller reports its wants
- * and is asked again next round.
+ * Merges a descriptor with everything its `includes` point at (by path, as the registry script
+ * writes them), at any depth, collecting a want for any include not looked up yet. Returns null
+ * while anything is still missing, so the caller reports its wants and is asked again next round.
+ * An include already on the chain being merged is skipped, so includes that loop still end
  */
 const mergeIncludes = (
   path: string,
   known: Erc7730Known,
   wants: Erc7730Want[],
-  depth = 0
+  chain: ReadonlySet<string> = new Set()
 ): Erc7730Descriptor | null => {
-  const descriptor = known.descriptorsByPath[path]
+  // An own property only: a name such as `toString` must not read what every object inherits
+  const descriptor = Object.prototype.hasOwnProperty.call(known.descriptorsByPath, path)
+    ? known.descriptorsByPath[path]
+    : undefined
   // undefined means not asked for yet; null means asked for and unavailable, so stop asking
   if (descriptor === undefined) {
     wants.push({ kind: 'includedDescriptor', path })
@@ -735,17 +450,14 @@ const mergeIncludes = (
   }
   if (!descriptor) return null
 
-  const includes = descriptor.includes
-    ? Array.isArray(descriptor.includes)
-      ? descriptor.includes
-      : [descriptor.includes]
-    : []
+  const includes = getIncludes(descriptor)
 
-  if (!includes.length || depth >= ERC7730_MAX_RESOLUTION_DEPTH) return descriptor
+  if (!includes.length) return descriptor
 
-  const included = includes.map((includePath) =>
-    mergeIncludes(resolveIncludePath(includePath, path), known, wants, depth + 1)
-  )
+  const nextChain = new Set(chain).add(path)
+  const included = includes
+    .filter((includePath) => !nextChain.has(includePath))
+    .map((includePath) => mergeIncludes(includePath, known, wants, nextChain))
   if (included.some((one) => !one)) return null
 
   const mergedIncludes = included.reduce<Erc7730Descriptor>(
@@ -1026,7 +738,7 @@ const resolveInnerCalls = (
   return resolved
 }
 
-/** What the controller still has to fetch before an accountOp can be fully described. */
+/** What the controller still has to look up before an accountOp can be fully described. */
 export const planErc7730Wants = (accountOp: AccountOp, known: Erc7730Known): Erc7730Want[] =>
   accountOp.calls.flatMap(
     (call) =>
@@ -1035,7 +747,7 @@ export const planErc7730Wants = (accountOp: AccountOp, known: Erc7730Known): Erc
       }).wants
   )
 
-/** The descriptor for each call that has one, given everything fetched so far. */
+/** The descriptor for each call that has one, given everything looked up so far. */
 export const resolveErc7730Descriptors = (
   accountOp: AccountOp,
   known: Erc7730Known

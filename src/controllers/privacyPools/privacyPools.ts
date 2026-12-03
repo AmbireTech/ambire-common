@@ -295,7 +295,8 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
       this.#registry,
       (chainId) => this.#refreshPoolStats(chainId),
       // Read when a sync asks, by which time the history module exists
-      (seedId) => this.#history.hasSessions() && seedId === this.#getSelectedSeedId()
+      (seedId) => this.#history.hasSessions() && seedId === this.#getSelectedSeedId(),
+      (seedId, chainId, notes) => this.#expectedChanges.reconcileSyncedNotes(seedId, chainId, notes)
     )
     this.#builtCalls = new PrivacyPoolsBuiltCalls(ctx)
     this.#expectedChanges = new PrivacyPoolsExpectedChanges(this.#sync)
@@ -1049,11 +1050,11 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
 
   /**
    * Called by `MainController` with finished transactions. A deposit or ragequit that landed syncs
-   * its account once, then its expected change is deleted. One that failed deletes it at once.
-   * Never rejects.
+   * its account once; its expected change stays until the notes include it. One that failed deletes
+   * its expected change at once. Never rejects.
    */
   async onAccountOpsFinalized(ops: SubmittedAccountOp[]): Promise<void> {
-    const landed = new Map<string, { seedId: string; chainId: string; changeIds: number[] }>()
+    const landed = new Map<string, { seedId: string; chainId: string }>()
     let hasDeleted = false
 
     ops.forEach(({ chainId, status, calls }) => {
@@ -1082,22 +1083,14 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
         const key = `${builtCall.seedId}:${builtCall.chainId}`
         const group = landed.get(key) || {
           seedId: builtCall.seedId,
-          chainId: builtCall.chainId,
-          changeIds: []
+          chainId: builtCall.chainId
         }
-        if (changeId !== null) group.changeIds.push(changeId)
         landed.set(key, group)
       })
     })
 
     await Promise.all(
-      [...landed.values()].map(async ({ seedId, chainId, changeIds }) => {
-        await this.#syncOnce(seedId, chainId)
-
-        changeIds.forEach((changeId) => {
-          if (this.#expectedChanges.delete(changeId)) hasDeleted = true
-        })
-      })
+      [...landed.values()].map(async ({ seedId, chainId }) => this.#syncOnce(seedId, chainId))
     )
 
     if (hasDeleted) this.emitUpdate()

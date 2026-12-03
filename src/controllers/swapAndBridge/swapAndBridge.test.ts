@@ -15,6 +15,7 @@ import EmittableError from '../../classes/EmittableError'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
 import humanizerInfo from '../../consts/humanizer/humanizerInfo.json'
 import { networks } from '../../consts/networks'
+import { Network } from '../../interfaces/network'
 import { IProvidersController } from '../../interfaces/provider'
 import { IRequestsController } from '../../interfaces/requests'
 import { Storage } from '../../interfaces/storage'
@@ -223,7 +224,7 @@ const bannerCtrl = new BannerController(
   }),
   surveyCtrl,
   '1.0.0',
-  new FeatureFlagsController({}, storageCtrl)
+  new FeatureFlagsController(storageCtrl)
 )
 const selectedAccountCtrl = new SelectedAccountController({
   storage: storageCtrl,
@@ -236,7 +237,7 @@ const selectedAccountCtrl = new SelectedAccountController({
 const addressBookCtrl = new AddressBookController(storageCtrl, accountsCtrl, selectedAccountCtrl)
 
 const callRelayer = relayerCall.bind({ url: '', fetch })
-const featureFlagsCtrl = new FeatureFlagsController({}, storageCtrl)
+const featureFlagsCtrl = new FeatureFlagsController(storageCtrl)
 const erc7730Ctrl = new Erc7730Controller({
   registry: EMPTY_ERC7730_REGISTRY,
   providers: providersCtrl,
@@ -431,6 +432,7 @@ const transferCtrl = new TransferController(
   erc7730Ctrl,
   contractInfoCtrl,
   'browser-webkit',
+  () => ({}),
   privacyPoolsCtrl
 )
 
@@ -2596,6 +2598,26 @@ describe('SwapAndBridge Controller', () => {
 
     expect(hideSpy).not.toHaveBeenCalled()
     hideSpy.mockRestore()
+  })
+  test('recordIntentActivity does not read the receipt on a disabled destination network, nor report an error', async () => {
+    const baseProvider = providersCtrl.providers['8453']!
+    const receiptSpy = jest.spyOn(baseProvider, 'getTransactionReceipt')
+    const disabledNetworksSpy = jest
+      .spyOn(networksCtrl, 'disabledNetworks', 'get')
+      .mockReturnValue([{ chainId: 8453n } as Network])
+    const emittedErrorsBefore = swapAndBridgeController.emittedErrors.length
+
+    await swapAndBridgeController.recordIntentActivity(
+      '0xbe0a59b6b409f9e61f96f2a18be67d8caf086e59785a24120f0df54693e8a197',
+      { route: { fromChainId: 1, toChainId: 8453 } } as any,
+      'completed'
+    )
+
+    expect(receiptSpy).not.toHaveBeenCalled()
+    expect(swapAndBridgeController.emittedErrors).toHaveLength(emittedErrorsBefore)
+
+    disabledNetworksSpy.mockRestore()
+    receiptSpy.mockRestore()
   })
   test('should switch fromAmountFieldMode', () => {
     swapAndBridgeController.updateForm({ fromSelectedToken: PORTFOLIO_TOKENS[0] }) // select USDT for easier calcs

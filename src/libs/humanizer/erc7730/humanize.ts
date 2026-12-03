@@ -10,7 +10,6 @@ import {
 } from 'ethers'
 
 import { decodeGeneralAdapterCall } from '../modules/Bundler3/generalAdapter'
-import { execTransactionAbi } from '../../../consts/safe'
 import { Message } from '../../../interfaces/userRequest'
 import { AccountOp } from '../../accountOp/accountOp'
 import { Call } from '../../accountOp/types'
@@ -26,6 +25,7 @@ import {
 import { getSetAllowanceResetText } from '../modules/Allowance'
 import { getDelegateCallWarning, getSafeHumanization } from '../modules/Safe'
 import {
+  ABI_WORD_HEX_LENGTH,
   dedupeWarnings,
   eToNative,
   flattenHumanizerVisualizations,
@@ -35,13 +35,16 @@ import {
   getErc7730RowLabel,
   getErc7730RowValues,
   getErc7730Visualization,
-  getLabel,
   getText,
   getToken,
   getWarning,
   uintToAddress
 } from '../utils'
-import { MAX_DISPLAYED_NESTED_CALLDATA_DEPTH, SAFE_TX_PRIMARY_TYPE } from './consts'
+import {
+  getErc7730RegistryPath,
+  MAX_DISPLAYED_NESTED_CALLDATA_DEPTH,
+  SAFE_TX_PRIMARY_TYPE
+} from './consts'
 import { getEip712EncodeType, getEip712EncodeTypeHashFromString } from './eip712'
 import {
   Erc7730Descriptor,
@@ -58,7 +61,12 @@ import {
   isPlainObject,
   parseIntegerLiteral
 } from './utils'
-import { buildSafeTxGasRefund } from './safeTxGasRefund'
+import {
+  buildSafeTxGasRefund,
+  getExecTransactionGasRefund,
+  getGasRefundVisualization,
+  getGasRefundWarning
+} from './safeTxGasRefund'
 import type { SafeTxGasRefund } from './safeTxGasRefund'
 
 type DescriptorFormatMatch = {
@@ -98,8 +106,6 @@ type VisibilityResult = {
 }
 
 const MAX_INTERPOLATED_VALUE_LENGTH = 80
-const ABI_WORD_HEX_LENGTH = 64
-const safeExecTransactionInterface = new Interface(execTransactionAbi)
 
 const isMapReference = (value: unknown): value is Erc7730MapReference =>
   isPlainObject(value) && typeof value.map === 'string' && typeof value.keyPath === 'string'
@@ -117,10 +123,18 @@ const toBigIntOrNull = (value: unknown): bigint | null => {
   return null
 }
 
-const normalizeComparableValue = (value: unknown): string | number | boolean | null => {
+/**
+ * Numbers are compared as text, since a decoded transaction holds them as a `bigint` while a
+ * descriptor writes them as a number or as a string. A whole number is written in full, as
+ * `toString` writes 1e21 and above with an exponent
+ */
+const normalizeComparableValue = (value: unknown): string | boolean | null => {
   if (typeof value === 'bigint') return value.toString()
+  if (typeof value === 'number') {
+    return Number.isInteger(value) ? BigInt(value).toString() : value.toString()
+  }
   if (typeof value === 'string') return value.toLowerCase()
-  if (typeof value === 'number' || typeof value === 'boolean' || value === null) return value
+  if (typeof value === 'boolean' || value === null) return value
 
   return String(value)
 }
@@ -132,10 +146,11 @@ const getVisibility = (rule: Erc7730VisibleRule | undefined, value: unknown): Vi
   if (!rule || rule === 'always' || rule === 'optional') return { visible: true, valid: true }
   if (rule === 'never') return { visible: false, valid: true }
 
-  if (rule.mustBe) {
+  const requiredValues = rule.mustMatch ?? rule.mustBe
+  if (requiredValues) {
     return {
       visible: false,
-      valid: rule.mustBe.some((expectedValue) => matchesPrimitive(value, expectedValue))
+      valid: requiredValues.some((expectedValue) => matchesPrimitive(value, expectedValue))
     }
   }
 
@@ -648,6 +663,19 @@ const formatFieldValue = (
     }
   }
 
+  // A token's ticker: its icon and symbol, with no amount. The zero address and 0xEeee… are the
+  // native token of the network, as in the other token formats
+  if (field.format === 'tokenTicker') {
+    const tokenAddress = typeof value === 'bigint' ? uintToAddress(value) : value
+    if (typeof tokenAddress === 'string' && isAddress(tokenAddress)) {
+      return [
+        getToken(eToNative(tokenAddress), 0n, getChainIdFromField(field, context, base), {
+          isTickerOnly: true
+        })
+      ]
+    }
+  }
+
   if (field.format === 'amount') {
     const amount = toBigIntOrNull(value)
     const tokenAddress = getTokenAddressFromField(field, context, base) || ZeroAddress
@@ -748,8 +776,8 @@ const getNestedErc7730CalldataValue = (
   }
   context.collectedNestedCalls?.push(nestedCall)
 
-  // The descriptor of the contract the embedded call actually goes to, fetched for it by the
-  // registry. The descriptor of the call that carries it stands in only when both go to the same
+  // The descriptor of the contract the embedded call actually goes to, looked up for it through
+  // the registry. The descriptor of the call that carries it stands in only when both go to the same
   // contract, which is the one case where it describes the embedded call too. For any other
   // contract the embedded call is left to the plain humanizer modules further down, rather than
   // described by a format of an unrelated contract that happens to share a selector.
@@ -1122,7 +1150,9 @@ const interpolateIntentParts = (
     // An encrypted amount is formatted as its fallback text, never as a token
     if (
       !matchingField.encryption &&
-      (matchingField.format === 'amount' || matchingField.format === 'tokenAmount') &&
+      (matchingField.format === 'amount' ||
+        matchingField.format === 'tokenAmount' ||
+        matchingField.format === 'tokenTicker') &&
       !formattedValue.some((item) => item.type === 'token')
     ) {
       return null
@@ -1173,8 +1203,18 @@ const formatToVisualizations = (
   ]
 }
 
+/**
+ * Whether a descriptor is one of 1inch's, by its path in the registry (`registry/1inch/...`), also
+ * when Ambire amended it (`ambire-change/registry/1inch/...`) or wrote it (`ambire-new/...`)
+ */
+const isOneInchDescriptor = (descriptorPath?: string) => {
+  if (!descriptorPath) return false
+
+  return getErc7730RegistryPath(descriptorPath).startsWith('registry/1inch/')
+}
+
 const isOneInchFillOrderFormat = (formatKey: string, descriptorPath?: string) =>
-  !!descriptorPath?.includes('registry/1inch/') && formatKey.startsWith('fillOrder(')
+  isOneInchDescriptor(descriptorPath) && formatKey.startsWith('fillOrder(')
 
 const hasResolvableTokenReference = (field: Erc7730Field, context: FormatContext): boolean => {
   const resolvedField = resolveFieldReference(field, context)
@@ -1207,7 +1247,7 @@ const hideOneInchMinimumReceiveWithoutToken = (
   context: FormatContext,
   fullVisualization: HumanizerVisualization[]
 ): HumanizerVisualization[] => {
-  if (!context.descriptorPath?.includes('registry/1inch/')) return fullVisualization
+  if (!isOneInchDescriptor(context.descriptorPath)) return fullVisualization
 
   const minimumReceiveField = match.format.fields
     ?.map((field) => resolveFieldReference(field, context))
@@ -1441,7 +1481,8 @@ const getNestedCalldataDepthWarnings = (
   ]
 }
 
-const getSafeCallWarnings = (call: Call, safeAddr = call.to): HumanizerWarning[] => {
+/** The warnings for a call a Safe (`safeAddr`) makes, e.g. a change to its owners */
+const getSafeCallWarnings = (call: Call, safeAddr: string | undefined): HumanizerWarning[] => {
   return getSafeHumanization(safeAddr, call.to, call.value, call.data)?.warnings || []
 }
 
@@ -1452,34 +1493,6 @@ const getSafeTxGasRefund = (message: Message): SafeTxGasRefund | null => {
   const { baseGas, gasPrice, gasToken, refundReceiver } = message.content.message
   return buildSafeTxGasRefund(baseGas, gasPrice, gasToken, refundReceiver)
 }
-
-// Same fields as getSafeTxGasRefund, decoded straight from a broadcast execTransaction call's
-// calldata instead of a signed SafeTx message.
-const getExecTransactionGasRefund = (data: string): SafeTxGasRefund | null => {
-  if (!isHexString(data)) return null
-
-  try {
-    const [, , , , , baseGas, gasPrice, gasToken, refundReceiver] =
-      safeExecTransactionInterface.decodeFunctionData('execTransaction', data)
-    return buildSafeTxGasRefund(baseGas, gasPrice, gasToken, refundReceiver)
-  } catch {
-    return null
-  }
-}
-
-const getGasRefundWarning = (gasRefund: SafeTxGasRefund | null): HumanizerWarning[] =>
-  gasRefund
-    ? [
-        getWarning(
-          gasRefund.refundReceiver
-            ? 'This transaction also sends a separate payment to the address below as a "gas refund", on top of what is shown above. Only proceed if you expect this'
-            : 'This transaction also sends a separate payment to whoever broadcasts it, as a "gas refund", on top of what is shown above. Only proceed if you expect this',
-          'SAFE{WALLET}_GAS_REFUND',
-          undefined,
-          gasRefund.refundReceiver
-        )
-      ]
-    : []
 
 // Always adds a "gas refund" row when the transaction pays one, regardless of whether the
 // resolved ERC-7730 descriptor's own fields happen to surface `refundReceiver`/`gasToken`/
@@ -1496,15 +1509,7 @@ const appendGasRefundRow = (
   // row with the label folded into its own content instead.
   const refundRow: HumanizerErc7730Row = {
     type: 'call',
-    value: [
-      getLabel('Gas refund to'),
-      gasRefund.refundReceiver
-        ? getAddressVisualization(gasRefund.refundReceiver)
-        : getText('whoever broadcasts this transaction'),
-      gasRefund.minAmount > 0n
-        ? getToken(gasRefund.gasToken, gasRefund.minAmount)
-        : getText('amount depends on gas used')
-    ]
+    value: getGasRefundVisualization(gasRefund)
   }
 
   return fullVisualization.map((visualization) =>
@@ -1529,7 +1534,10 @@ const getSafeTxMessageWarnings = (message: Message): HumanizerWarning[] => {
   warnings.push(...getGasRefundWarning(getSafeTxGasRefund(message)))
 
   const safeTxCalls = getSafeTxCallsFromMessage(message) || []
-  safeTxCalls.forEach((safeTxCall) => warnings.push(...getSafeCallWarnings(safeTxCall)))
+  // The Safe signing the message is the one that makes these calls
+  const { verifyingContract } = message.content.domain
+  const safeAddr = typeof verifyingContract === 'string' ? verifyingContract : undefined
+  safeTxCalls.forEach((safeTxCall) => warnings.push(...getSafeCallWarnings(safeTxCall, safeAddr)))
 
   return dedupeWarnings(warnings)
 }
@@ -1645,12 +1653,16 @@ export const humanizeCallWithErc7730 = (
   nativeAssetSymbol?: string,
   /**
    * Set only by the registry, which runs the formatting to find out which calls are embedded in
-   * this one so it can fetch a descriptor for each of them.
+   * this one so it can ask for a descriptor for each of them.
    */
   collectedNestedCalls?: Call[]
 ): IrCall | null => {
   if (resolvedDescriptor.innerCalls?.length) {
     if (!call.to) return null
+    // The value of the call goes to the Safe itself and the inner call rows don't show it. The
+    // registry doesn't break such a call down into inner calls (see
+    // getSafeTxCallsFromExecTransactionCall), so this only guards against one that slips through
+    if (call.value !== 0n) return null
 
     // These inner calls are executed by the Safe itself (`call.to`), not by whoever asked it to -
     // see `getInnerCallRows` for why that distinction matters for its "reject" detection.
@@ -1683,7 +1695,9 @@ export const humanizeCallWithErc7730 = (
         gasRefund
       ),
       warnings: dedupeWarnings([
-        ...resolvedDescriptor.innerCalls.flatMap((innerCall) => getSafeCallWarnings(innerCall)),
+        ...resolvedDescriptor.innerCalls.flatMap((innerCall) =>
+          getSafeCallWarnings(innerCall, call.to)
+        ),
         ...getGasRefundWarning(gasRefund),
         ...collectedWarnings
       ])
