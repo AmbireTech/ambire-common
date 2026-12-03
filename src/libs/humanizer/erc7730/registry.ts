@@ -369,8 +369,10 @@ type ExecTransactionSafeTx = { to: string; value: bigint; data: string; operatio
 
 /**
  * Reads the Safe transaction from `execTransaction` calldata using only its first words and its
- * `data` bytes. Safe accepts calldata that strict ABI decoding rejects (e.g. `signatures` without
- * their trailing padding), so this keeps such transactions readable
+ * `data` bytes, the way Safe reads them. Safe accepts calldata that strict ABI decoding rejects
+ * (e.g. `signatures` without their trailing padding), so this keeps such transactions readable.
+ * `to` is the last 20 bytes of its word, as in Safe. `operation` is its whole word, while Safe
+ * keeps only the last byte, so a word with other bytes set is never read as a 0 or a 1
  */
 const readExecTransactionSafeTxFromHead = (callData: string): ExecTransactionSafeTx | null => {
   const to = getAbiWordAsAddress(callData, 0)
@@ -383,22 +385,6 @@ const readExecTransactionSafeTxFromHead = (callData: string): ExecTransactionSaf
   if (data === null) return null
 
   return { to, value, data, operation }
-}
-
-const readExecTransactionSafeTx = (callData: string): ExecTransactionSafeTx | null => {
-  try {
-    const [to, value, data, operation] = safeExecTransactionInterface.decodeFunctionData(
-      'execTransaction',
-      callData
-    )
-    if (typeof to !== 'string' || !isAddress(to)) return null
-    if (typeof data !== 'string' || !isHexString(data)) return null
-
-    return { to, value: BigInt(value), data, operation: BigInt(operation) }
-  } catch {
-    // Not strictly ABI encoded, but it may still be calldata Safe accepts
-    return readExecTransactionSafeTxFromHead(callData)
-  }
 }
 
 /**
@@ -417,8 +403,10 @@ const getSafeTxCallsFromExecTransactionCall = (call: Call): Call[] | null => {
   // The value goes to the Safe itself, which none of the calls inside would show
   if (call.value !== 0n) return null
 
-  const safeTx = readExecTransactionSafeTx(call.data)
+  const safeTx = readExecTransactionSafeTxFromHead(call.data)
   if (!safeTx) return null
+  // Safe fails on any other last byte, and keeps only the last byte of a wider word (see
+  // readExecTransactionSafeTxFromHead), so such a call is shown as the `execTransaction` call
   if (safeTx.operation !== 0n && safeTx.operation !== 1n) return null
 
   return getExactSafeTxCalls({

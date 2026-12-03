@@ -6363,6 +6363,37 @@ describe('Safe execTransaction calls made by a Safe owner', () => {
       )
     })
 
+    test('shows a call whose operation word holds more than a 0 or a 1 as the execTransaction call, with the delegate call warning', async () => {
+      const OPERATION_WORD = 3
+      const data = encodeExecTransaction({ to: RECIPIENT, data: '0x', operation: 0 })
+      // Safe keeps only the last byte of the word, so 0x0100 runs as a plain call, but the
+      // Safe module reads all of it (256) and warns about a delegate call
+      const operationWordEnd = 10 + (OPERATION_WORD + 1) * 64
+      const dataWithWideOperation = `${data.slice(0, operationWordEnd - 4)}0100${data.slice(
+        operationWordEnd
+      )}`
+
+      const { descriptor, irCall } = await humanizeWithBundledRegistry(
+        buildOwnerAccountOp(dataWithWideOperation)
+      )
+
+      expect(descriptor?.innerCalls).toBeUndefined()
+      expect(descriptor?.path).toBe('registry/safe/calldata-SafeL2-1.4.1.json')
+      expect(getRowLabels(irCall.fullVisualization)).toEqual(
+        expect.arrayContaining(['Operation type', 'To'])
+      )
+      expect(irCall.warnings).toEqual(
+        expect.arrayContaining([
+          getWarning(
+            DELEGATE_CALL_WARNING_CONTENT,
+            'SAFE{WALLET}_DELEGATE_CALL',
+            undefined,
+            RECIPIENT
+          )
+        ])
+      )
+    })
+
     test('shows the value sent with the execTransaction call', async () => {
       const sentValue = 123456789n
       const data = encodeExecTransaction({
