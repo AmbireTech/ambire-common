@@ -1318,6 +1318,22 @@ describe('SafeController pending counts', () => {
       expect(controller.pendingCountBySafe[SAFE_A]).toEqual({ '1': 1 })
     })
 
+    it('BUG: lets background checks waiting for the same update share one run', async () => {
+      const { controller, keystoreState } = createPendingCountsController({
+        accountStates: { [SAFE_B]: { '1': { isDeployed: true, threshold: 1, nonce: 0n } } }
+      })
+      await controller.initialLoadPromise
+      keystoreState.isUnlocked = false
+
+      const regularUpdate = controller.updateOtherSafesPendingCounts(SAFE_A)
+      const backgroundChecks = [1, 2].map(() =>
+        controller.updateOtherSafesPendingCounts(SAFE_A, { isBackgroundCheck: true })
+      )
+      await Promise.all([regularUpdate, ...backgroundChecks])
+
+      expect(fetchAllPending).toHaveBeenCalledTimes(1)
+    })
+
     it.each([['accounts' as const], ['keys' as const]])(
       'BUG: lets a background check started before the %s load fetch all Safes once they load',
       async (loadingLater) => {

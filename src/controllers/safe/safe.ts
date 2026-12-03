@@ -665,11 +665,15 @@ export class SafeController extends EventEmitter implements ISafeController {
     selectedAccountAddr?: string,
     { isBackgroundCheck = false }: { isBackgroundCheck?: boolean } = {}
   ) {
-    if (this.#updateOtherSafesPendingCountsPromise) {
-      if (!isBackgroundCheck) return this.#updateOtherSafesPendingCountsPromise
+    let runningUpdate = this.#updateOtherSafesPendingCountsPromise
+    if (runningUpdate) {
+      if (!isBackgroundCheck) return runningUpdate
       // A regular update stops while the wallet is locked, so a background check runs after
       // it instead of taking its result. The Safes it has just fetched are skipped as fresh.
-      await this.#updateOtherSafesPendingCountsPromise
+      await runningUpdate
+      // Another background check that waited for the same update may have started first
+      runningUpdate = this.#updateOtherSafesPendingCountsPromise
+      if (runningUpdate) return runningUpdate
     }
 
     this.#updateOtherSafesPendingCountsPromise = this.#updateOtherSafesPendingCounts(
