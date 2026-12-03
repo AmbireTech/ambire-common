@@ -466,6 +466,24 @@ describe('ContinuousUpdatesController intervals', () => {
     expect(interval.currentTimeout).toBe(TRENDING_TOKENS_INACTIVE_UPDATE_INTERVAL)
   })
 
+  test('fetches trending tokens once when the first view opens while the first fetch still runs', async () => {
+    const { mainCtrl } = await prepareTest()
+    const updateSpy = mainCtrl.dapps.updateTrendingTokens as jest.Mock
+    // Slow enough for the view to open while the fetch from the initial load still runs
+    updateSpy.mockImplementation(() => wait(1000))
+    await waitForContinuousUpdatesCtrlReady(mainCtrl)
+    await jest.advanceTimersByTimeAsync(100)
+    expect(updateSpy).toHaveBeenCalledTimes(1)
+
+    mainCtrl.ui.addView({ id: '1', type: 'popup', currentRoute: 'dashboard', isReady: true })
+    await jest.advanceTimersByTimeAsync(2000)
+
+    expect(updateSpy).toHaveBeenCalledTimes(1)
+    expect(mainCtrl.continuousUpdates!.updateTrendingTokensInterval.currentTimeout).toBe(
+      TRENDING_TOKENS_ACTIVE_UPDATE_INTERVAL
+    )
+  })
+
   test('skips the trending fetch when the last update is still fresh', async () => {
     const { mainCtrl } = await prepareTest()
     await waitForContinuousUpdatesCtrlReady(mainCtrl)
