@@ -5,16 +5,17 @@ import {
   ERC20_TRANSFER_SELECTOR,
   PERMIT2_ADDRESS,
   PERMIT2_APPROVE_SELECTOR,
+  SAFE_EXEC_TRANSACTION_SELECTOR,
   SAFE_TX_PRIMARY_TYPE
 } from '@/libs/humanizer/erc7730/consts'
 
 import { FEE_COLLECTOR } from '../../../consts/addresses'
-import { execTransactionAbi } from '../../../consts/safe'
 import { Message } from '../../../interfaces/userRequest'
 import { AccountOp } from '../../accountOp/accountOp'
 import { Call } from '../../accountOp/types'
 import { CALLDATA_SELECTOR_HEX_LENGTH } from '../../decodeCall'
 import { getExactSafeTxCalls } from '../../safe/helpers'
+import { ABI_WORD_HEX_LENGTH, getAbiWordAsAddressHex, getAbiWordAsBigInt } from '../utils'
 import { getEip712FormatPrimaryType, getIncludes, mergeDescriptors } from './descriptor'
 import { getEip712EncodeTypeHash, getEip712EncodeTypeHashFromString } from './eip712'
 import { humanizeCallWithErc7730 } from './humanize'
@@ -34,15 +35,11 @@ import { getRegistryKey, getSafeSingletonKey, getSafeTxCallsFromMessage } from '
 /** How deep `includes` chains and nested calls are followed before giving up. */
 export const ERC7730_MAX_RESOLUTION_DEPTH = 5
 
-const safeExecTransactionInterface = new Interface(execTransactionAbi)
-const safeExecTransactionSelector =
-  safeExecTransactionInterface.getFunction('execTransaction')?.selector
 const erc20ApproveInterface = new Interface(['function approve(address _spender, uint256 _value)'])
 const erc20TransferInterface = new Interface(['function transfer(address _to, uint256 _value)'])
 const permit2ApproveInterface = new Interface([
   'function approve(address token, address spender, uint160 amount, uint48 expiration)'
 ])
-const ABI_WORD_HEX_LENGTH = 64
 const ERC2612_PERMIT_ENCODE_TYPE_HASH =
   '0x6e71edae12b1b97f4d1f60370fef10105fa2faae0126114a169c64845d6126c9'
 
@@ -312,31 +309,9 @@ const getTypedMessageChainId = (message: Message): bigint | null => {
   }
 }
 
-const getAbiWord = (data: string, wordIndex: number): string | null => {
-  const wordStart = CALLDATA_SELECTOR_HEX_LENGTH + wordIndex * ABI_WORD_HEX_LENGTH
-  const wordEnd = wordStart + ABI_WORD_HEX_LENGTH
-  if (data.length < wordEnd) return null
-
-  return data.slice(wordStart, wordEnd)
-}
-
-const getAbiWordAsBigInt = (data: string, wordIndex: number): bigint | null => {
-  const word = getAbiWord(data, wordIndex)
-  if (!word) return null
-
-  try {
-    return BigInt(`0x${word}`)
-  } catch {
-    return null
-  }
-}
-
 const getAbiWordAsAddress = (data: string, wordIndex: number): string | null => {
-  const word = getAbiWord(data, wordIndex)
-  if (!word) return null
-
-  const address = `0x${word.slice(-40)}`
-  return isAddress(address) ? getAddress(address) : null
+  const address = getAbiWordAsAddressHex(data, wordIndex)
+  return address !== null && isAddress(address) ? getAddress(address) : null
 }
 
 /**
@@ -400,7 +375,7 @@ const getSafeTxCallsFromExecTransactionCall = (call: Call): Call[] | null => {
   if (!call.data || !isHexString(call.data)) return null
 
   const selector = call.data.slice(0, CALLDATA_SELECTOR_HEX_LENGTH).toLowerCase()
-  if (selector !== safeExecTransactionSelector) return null
+  if (selector !== SAFE_EXEC_TRANSACTION_SELECTOR) return null
 
   // The value goes to the Safe itself, which none of the calls inside would show
   if (call.value !== 0n) return null

@@ -25,6 +25,7 @@ import {
 import { getSetAllowanceResetText } from '../modules/Allowance'
 import { getDelegateCallWarning, getSafeHumanization } from '../modules/Safe'
 import {
+  ABI_WORD_HEX_LENGTH,
   dedupeWarnings,
   eToNative,
   flattenHumanizerVisualizations,
@@ -105,7 +106,6 @@ type VisibilityResult = {
 }
 
 const MAX_INTERPOLATED_VALUE_LENGTH = 80
-const ABI_WORD_HEX_LENGTH = 64
 
 const isMapReference = (value: unknown): value is Erc7730MapReference =>
   isPlainObject(value) && typeof value.map === 'string' && typeof value.keyPath === 'string'

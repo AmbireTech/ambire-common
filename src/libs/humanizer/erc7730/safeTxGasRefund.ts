@@ -1,8 +1,17 @@
-import { getAddress, Interface, isAddress, isHexString, ZeroAddress } from 'ethers'
+import { getAddress, isAddress, isHexString, ZeroAddress } from 'ethers'
 
-import { execTransactionAbi } from '../../../consts/safe'
+import { CALLDATA_SELECTOR_HEX_LENGTH } from '../../decodeCall'
 import { HumanizerVisualization, HumanizerWarning } from '../interfaces'
-import { getAddressVisualization, getLabel, getText, getToken, getWarning } from '../utils'
+import {
+  getAbiWordAsAddressHex,
+  getAbiWordAsBigInt,
+  getAddressVisualization,
+  getLabel,
+  getText,
+  getToken,
+  getWarning
+} from '../utils'
+import { SAFE_EXEC_TRANSACTION_SELECTOR } from './consts'
 
 /** Details of a Safe transaction's additional gas-refund payment. */
 export type SafeTxGasRefund = {
@@ -63,25 +72,11 @@ export const buildSafeTxGasRefund = (
   }
 }
 
-const EXEC_TRANSACTION_SELECTOR = new Interface(execTransactionAbi).getFunction(
-  'execTransaction'
-)?.selector
-const SELECTOR_HEX_LENGTH = 10
-const ABI_WORD_HEX_LENGTH = 64
-const ADDRESS_HEX_LENGTH = 40
 // Positions of the static `execTransaction` arguments a gas refund is made of
 const BASE_GAS_WORD = 5
 const GAS_PRICE_WORD = 6
 const GAS_TOKEN_WORD = 7
 const REFUND_RECEIVER_WORD = 8
-
-const getAbiWord = (callData: string, wordIndex: number): string | null => {
-  const wordStart = SELECTOR_HEX_LENGTH + wordIndex * ABI_WORD_HEX_LENGTH
-  const wordEnd = wordStart + ABI_WORD_HEX_LENGTH
-  if (callData.length < wordEnd) return null
-
-  return callData.slice(wordStart, wordEnd)
-}
 
 /**
  * The gas refund a Safe `execTransaction` call pays, read from its calldata. Its arguments are
@@ -92,24 +87,19 @@ const getAbiWord = (callData: string, wordIndex: number): string | null => {
  */
 export const getExecTransactionGasRefund = (callData: string): SafeTxGasRefund | null => {
   if (!isHexString(callData)) return null
-  if (callData.slice(0, SELECTOR_HEX_LENGTH).toLowerCase() !== EXEC_TRANSACTION_SELECTOR) {
-    return null
-  }
+  const selector = callData.slice(0, CALLDATA_SELECTOR_HEX_LENGTH).toLowerCase()
+  if (selector !== SAFE_EXEC_TRANSACTION_SELECTOR) return null
 
-  const baseGas = getAbiWord(callData, BASE_GAS_WORD)
-  const gasPrice = getAbiWord(callData, GAS_PRICE_WORD)
-  const gasToken = getAbiWord(callData, GAS_TOKEN_WORD)
-  const refundReceiver = getAbiWord(callData, REFUND_RECEIVER_WORD)
+  // `callData` is hex, so each word is read as long as the calldata is long enough to hold it
+  const baseGas = getAbiWordAsBigInt(callData, BASE_GAS_WORD)
+  const gasPrice = getAbiWordAsBigInt(callData, GAS_PRICE_WORD)
+  const gasToken = getAbiWordAsAddressHex(callData, GAS_TOKEN_WORD)
+  const refundReceiver = getAbiWordAsAddressHex(callData, REFUND_RECEIVER_WORD)
   if (baseGas === null || gasPrice === null || gasToken === null || refundReceiver === null) {
     return null
   }
 
-  return buildSafeTxGasRefund(
-    BigInt(`0x${baseGas}`),
-    BigInt(`0x${gasPrice}`),
-    `0x${gasToken.slice(-ADDRESS_HEX_LENGTH)}`,
-    `0x${refundReceiver.slice(-ADDRESS_HEX_LENGTH)}`
-  )
+  return buildSafeTxGasRefund(baseGas, gasPrice, gasToken, refundReceiver)
 }
 
 /** The warning that a Safe transaction also pays a gas refund, or none if it pays no refund */
