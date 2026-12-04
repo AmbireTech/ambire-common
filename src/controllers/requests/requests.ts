@@ -2813,8 +2813,14 @@ export class RequestsController extends EventEmitter implements IRequestsControl
       )
     }
 
+    const isAutoLoginAllowedForOrigin = AutoLoginController.isAutoLoginAllowedForOrigin(
+      parsedSiwe,
+      request.session.origin
+    )
+    if (!isAutoLoginAllowedForOrigin) autoLoginStatus = 'unsupported'
+
     // Try to auto-login
-    if (status === 'valid' && parsedSiwe) {
+    if (status === 'valid' && parsedSiwe && isAutoLoginAllowedForOrigin) {
       try {
         autoLoginStatus = this.#autoLogin.getAutoLoginStatus(parsedSiwe)
 
@@ -2866,7 +2872,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
           parsedMessage: parsedSiwe,
           autoLoginStatus,
           siweValidityStatus: status,
-          isAutoLoginEnabledByUser: this.#autoLogin.settings.enabled,
+          isAutoLoginEnabledByUser: isAutoLoginAllowedForOrigin && this.#autoLogin.settings.enabled,
           autoLoginDuration: this.#autoLogin.settings.duration
         }
       }
