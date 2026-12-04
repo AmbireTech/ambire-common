@@ -30,7 +30,7 @@ import {
 import { EIP7702Auth } from '../../consts/7702'
 import { FEE_COLLECTOR } from '../../consts/addresses'
 import { PIMLICO } from '../../consts/bundlers'
-import { EIP_7702_AMBIRE_ACCOUNT, SINGLETON } from '../../consts/deploy'
+import { SINGLETON } from '../../consts/deploy'
 import gasTankFeeTokens from '../../consts/gasTankFeeTokens'
 import { ESTIMATE_UPDATE_INTERVAL, GAS_PRICE_UPDATE_INTERVAL } from '../../consts/intervals'
 import { SAFE_API_TIMEOUT_MS } from '../../consts/safe'
@@ -81,7 +81,7 @@ import {
 } from '../../interfaces/signAccountOp'
 import { SigningAuthRequirement } from '../../interfaces/signingAuth'
 import { UserRequest } from '../../interfaces/userRequest'
-import { getContractImplementation, getUserOpDelegator } from '../../libs/7702/7702'
+import { getContractImplementation } from '../../libs/7702/7702'
 import {
   canBecomeSmarter,
   isAmbireV1LinkedAccount,
@@ -95,8 +95,7 @@ import {
   AccountOp,
   GasFeePayment,
   getAccountOpNonce,
-  getPq1BroadcastBlocker,
-  getSignableCalls
+  getPq1BroadcastBlocker
 } from '../../libs/accountOp/accountOp'
 import {
   getEarlierPendingAccountOp,
@@ -169,23 +168,17 @@ import {
 import {
   adjustEntryPointAuthorization,
   get7702Sig,
-  get7702UserOpTypedData,
   getEIP712Signature,
   getEntryPointAuthorization,
-  getExecuteSignature,
-  getTypedData,
-  wrapStandard,
-  wrapUnprotected
+  getExecuteSignature
 } from '../../libs/signMessage/signMessage'
 import { isPermit2Interaction } from '../../libs/simulation/detectPermit2Interaction'
 import { getGasUsed } from '../../libs/singleton/singleton'
 import { UserOperation } from '../../libs/userOperation/types'
 import {
   getActivatorCall,
-  getPackedUserOp,
   getUserOpCalldata,
-  getUserOperation,
-  getUserOpHash
+  getUserOperation
 } from '../../libs/userOperation/userOperation'
 import { BundlerSwitcher } from '../../services/bundlers/bundlerSwitcher'
 import { GasSpeeds } from '../../services/bundlers/types'
@@ -5373,51 +5366,19 @@ export class SignAccountOpController
     }
   }
 
-  /** Signs the userOp hash with the account's key and sets the signature on the userOp */
+  /**
+   * Signs the userOp with the account's key and sets the signature on the userOp.
+   * The account decides what gets signed, see BaseAccount.getUserOpSigningData
+   */
   async #signUserOperation(userOperation: UserOperation, accountState: AccountOnchainState) {
     const signer = await this.#getDefaultSigner()
-    // Which signature format a 7702 EOA needs is dictated by the delegator
-    // it points to, not by the key type: the Ambire 7702 account validates
-    // the Ambire4337AccountOp typed data in unprotected mode, while the
-    // GridPlus one expects the standard AmbireOperation wrapping that smart
-    // accounts use. Getting this wrong fails the userOp with AA24.
-    const delegator = getUserOpDelegator({
-      eip7702Auth: userOperation.eip7702Auth,
-      delegatedContract: accountState.delegatedContract,
-      chainId: this.#network.chainId,
+    const { typedData, wrapSignature } = this.baseAccount.getUserOpSigningData({
+      userOp: userOperation,
+      accountOp: this.accountOp,
+      accountState,
       accountKeys: this.accountKeyStoreKeys
     })
-    const signsAsAmbire7702Eoa =
-      accountState.isEOA && delegator.toLowerCase() === EIP_7702_AMBIRE_ACCOUNT.toLowerCase()
-    if (!signsAsAmbire7702Eoa) {
-      const typedData = getTypedData(
-        this.#network.chainId,
-        this.accountOp.accountAddr,
-        getUserOpHash(userOperation, this.#network.chainId)
-      )
-      const signature = wrapStandard(
-        await this.#withHardwareWalletSigningRequest(
-          getEIP712SigningRequest(typedData),
-          () =>
-            signer.signTypedData(typedData, {
-              chainId: this.#network.chainId,
-              provider: this.provider
-            }),
-          signer
-        )
-      )
-      userOperation.signature = signature
-      this.#updateAccountOp({ signature })
-      return
-    }
-
-    const typedData = get7702UserOpTypedData(
-      this.#network.chainId,
-      getSignableCalls(this.accountOp),
-      getPackedUserOp(userOperation),
-      getUserOpHash(userOperation, this.#network.chainId)
-    )
-    const signature = wrapUnprotected(
+    const signature = wrapSignature(
       await this.#withHardwareWalletSigningRequest(
         getEIP712SigningRequest(typedData),
         () =>
