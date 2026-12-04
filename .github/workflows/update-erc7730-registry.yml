@@ -1,0 +1,403 @@
+name: Update the ERC-7730 registry
+
+# The wallet describes transactions and messages with the ERC-7730 ("clear signing") descriptors it
+# ships with (see `src/consts/erc7730/index.ts`). Every Thursday this regenerates
+# `src/consts/erc7730/registry.json` with `npm run humanizer:update:erc7730Registry` (see
+# `scripts/erc7730/AGENTS.md`), then:
+#
+# - The registry changed: opens a PR with the changes (or updates the PR that is already open),
+#   runs the unit tests and the lint and type check on it, and merges it when all of them pass.
+#   An update that passes is not reviewed: the checks of the script are what stops an unexpected
+#   upstream change. If a test or check fails, the PR stays open and the maintainers are tagged in
+#   a comment.
+# - The registry didn't change: closes the PR of an earlier run, which would only revert newer
+#   changes.
+# - The script (or opening the PR) failed: turns the PR into a draft "update failed" PR (or opens
+#   one) with an empty commit, the output of the script in its body, and a comment that tags the
+#   maintainers. Merging the PR failed: tags the maintainers on it. While the update fails, no
+#   upstream change reaches the wallet, so fix it soon (see section 5 of
+#   `scripts/erc7730/AGENTS.md`) and run the workflow again by hand. A run whose script passes
+#   turns the draft back into an update PR, or closes it when there is nothing to update.
+#
+# So an open PR from `automation/update-erc7730-registry` that the current run doesn't merge means
+# that someone needs to look at the update.
+#
+# Run it by hand with "Allow many removals" to save a registry from which many contracts really
+# were removed.
+#
+# `generate` only reads the repository, as it installs the dependencies and runs the script. The
+# jobs that write install nothing.
+#
+# A PR opened with the workflow's token doesn't start other workflows, so this calls the unit
+# tests and the lint and type check itself, on the commit of the PR. Requires "Allow GitHub Actions
+# to create and approve pull requests" in the repository's Actions settings.
+#
+# The commits are made through GitHub's API rather than `git commit`, so that GitHub signs them:
+# the base branch only accepts signed commits. The merge commit is made by GitHub too.
+
+on:
+  schedule:
+    # Every Thursday at 07:00 UTC
+    - cron: '0 7 * * 4'
+  workflow_dispatch:
+    inputs:
+      allow_many_removals:
+        description: 'Allow many removals (many contracts really were removed from the registry)'
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+
+env:
+  BASE_BRANCH: v2
+  PR_BRANCH: automation/update-erc7730-registry
+  REGISTRY_PATH: src/consts/erc7730/registry.json
+  ARTIFACT_NAME: erc7730-registry
+  OUTPUT_ARTIFACT_NAME: erc7730-registry-output
+  # Comma-separated GitHub logins: assigned to the PR and tagged when the update or its tests fail
+  MAINTAINERS: JIOjosBG,Oxbobby
+  PR_TITLE: 'Update: the ERC-7730 registry'
+  FAILED_PR_TITLE: 'Failed: the update of the ERC-7730 registry'
+
+jobs:
+  generate:
+    name: Generate the registry
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      base_sha: ${{ steps.changes.outputs.base_sha }}
+      base_registry_sha: ${{ steps.changes.outputs.base_registry_sha }}
+      changed: ${{ steps.changes.outputs.changed }}
+    steps:
+      # First, so that the output file exists for the failure report whichever step fails
+      - name: Prepare the output folder 🗂️
+        run: |
+          mkdir -p "$RUNNER_TEMP/erc7730-registry"
+          touch "$RUNNER_TEMP/erc7730-registry-output.log"
+
+      - name: Checkout code 🛎️
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+          persist-credentials: false
+
+      - name: Install Node.js ⚙️
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+
+      # The script runs with ts-node and imports from `src`
+      - name: Install NPM packages ♾️🕳️
+        run: npm ci
+
+      - name: Update the registry 🔄
+        env:
+          ERC7730_REGISTRY_SUMMARY_PATH: ${{ runner.temp }}/erc7730-registry/summary.md
+          ERC7730_REGISTRY_ALLOW_MANY_REMOVALS: ${{ inputs.allow_many_removals && 'true' || '' }}
+        # `shell: bash` runs with `pipefail`, so the step fails when the script fails. Without it the
+        # default shell is `bash -e`, and the exit code of `tee` would hide a failed script
+        shell: bash
+        run: npm run humanizer:update:erc7730Registry 2>&1 | tee "$RUNNER_TEMP/erc7730-registry-output.log"
+
+      - name: Check for changes 🔍
+        id: changes
+        run: |
+          echo "base_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          # The blob sha of the file on the base branch, which the contents API needs to replace
+          # it. Read here, as that API doesn't return it for files over 1 MB
+          echo "base_registry_sha=$(git rev-parse --verify --quiet "HEAD:$REGISTRY_PATH" || true)" >> "$GITHUB_OUTPUT"
+          if git diff --quiet -- "$REGISTRY_PATH"; then
+            echo "The registry hasn't changed"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Prepare the upload 🗂️
+        if: steps.changes.outputs.changed == 'true'
+        run: cp "$REGISTRY_PATH" "$RUNNER_TEMP/erc7730-registry/registry.json"
+
+      - name: Upload the registry 📦
+        if: steps.changes.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          # A single directory, so that the files are at the root of the artifact
+          path: ${{ runner.temp }}/erc7730-registry
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload the output of the script 📦
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.OUTPUT_ARTIFACT_NAME }}
+          path: ${{ runner.temp }}/erc7730-registry-output.log
+          if-no-files-found: error
+          retention-days: 7
+
+  pull-request:
+    name: Open, update or close the PR
+    needs: generate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      pr_number: ${{ steps.pr.outputs.pr_number }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Close the outdated PR 🧹
+        # The registry on the base branch is already up to date (e.g. it was updated by hand), so
+        # an open PR from an earlier run would only revert newer changes
+        if: needs.generate.outputs.changed == 'false'
+        run: |
+          open_pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$PR_BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[].number' | head -n 1)
+          if [ -n "$open_pr_number" ]; then
+            gh pr close "$open_pr_number" --repo "$GITHUB_REPOSITORY" --delete-branch \
+              --comment "The update passed, and the ERC-7730 registry on $BASE_BRANCH is already up to date."
+          fi
+
+      - name: Download the registry 📦
+        if: needs.generate.outputs.changed == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ runner.temp }}/erc7730-registry
+
+      - name: Open or update the PR 📬
+        id: pr
+        if: needs.generate.outputs.changed == 'true'
+        env:
+          BASE_SHA: ${{ needs.generate.outputs.base_sha }}
+          BASE_REGISTRY_SHA: ${{ needs.generate.outputs.base_registry_sha }}
+          WORKFLOW_PATH: .github/workflows/update-erc7730-registry.yml
+        run: |
+          registry_file="$RUNNER_TEMP/erc7730-registry/registry.json"
+          body_file="$RUNNER_TEMP/erc7730-registry-pr-body.md"
+          # The script's summary lists the added, changed and removed descriptors
+          {
+            cat "$RUNNER_TEMP/erc7730-registry/summary.md"
+            echo
+            echo "---"
+            echo
+            echo "Opened by [\`$WORKFLOW_PATH\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$BASE_BRANCH/$WORKFLOW_PATH). The workflow merges this PR when the unit tests and the lint and type check pass on it. Don't push to this branch: the next run replaces it."
+          } > "$body_file"
+
+          # The branch is recreated from the commit the registry was generated from on every run,
+          # so it only ever holds the commit below
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$PR_BRANCH" --silent 2> /dev/null; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/$PR_BRANCH" \
+              -f sha="$BASE_SHA" -F force=true --silent
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/heads/$PR_BRANCH" -f sha="$BASE_SHA" --silent
+          fi
+
+          # Committed through the API, so that GitHub signs the commit. The file is passed as a
+          # JSON file, as its base64 is longer than the limit of a single command-line argument
+          content_path="$RUNNER_TEMP/erc7730-registry.base64"
+          request_path="$RUNNER_TEMP/erc7730-registry-commit.json"
+          base64 -w 0 "$registry_file" > "$content_path"
+          jq -n --rawfile content "$content_path" \
+            --arg sha "$BASE_REGISTRY_SHA" \
+            --arg branch "$PR_BRANCH" \
+            '{message: "update: the ERC-7730 registry", content: $content, branch: $branch} + (if $sha == "" then {} else {sha: $sha} end)' \
+            > "$request_path"
+          head_sha=$(gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/$REGISTRY_PATH" --input "$request_path" --jq '.commit.sha')
+
+          open_pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$PR_BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[].number' | head -n 1)
+          if [ -n "$open_pr_number" ]; then
+            # Also turns the draft PR of an earlier failed update back into an update PR
+            gh pr edit "$open_pr_number" --repo "$GITHUB_REPOSITORY" --title "$PR_TITLE" --body-file "$body_file"
+            if [ "$(gh pr view "$open_pr_number" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')" = "true" ]; then
+              gh pr ready "$open_pr_number" --repo "$GITHUB_REPOSITORY"
+            fi
+            pr_number="$open_pr_number"
+          else
+            pr_url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$PR_BRANCH" \
+              --title "$PR_TITLE" \
+              --body-file "$body_file")
+            pr_number="${pr_url##*/}"
+          fi
+
+          echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+
+  tests:
+    name: Unit tests
+    needs: [generate, pull-request]
+    if: needs.generate.outputs.changed == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/tests.yml
+    with:
+      ref: ${{ needs.pull-request.outputs.head_sha }}
+    secrets: inherit
+
+  checks:
+    name: Lint and type check
+    needs: [generate, pull-request]
+    if: needs.generate.outputs.changed == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/checks.yml
+    with:
+      ref: ${{ needs.pull-request.outputs.head_sha }}
+
+  merge:
+    name: Merge the PR
+    needs: [generate, pull-request, tests, checks]
+    if: needs.generate.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ needs.pull-request.outputs.pr_number }}
+      HEAD_SHA: ${{ needs.pull-request.outputs.head_sha }}
+    steps:
+      - name: Merge the PR 🔀
+        # Only the commit that was tested: the merge fails if the branch changed since
+        run: |
+          gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --merge --match-head-commit "$HEAD_SHA"
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$PR_BRANCH" --silent
+
+  report-failed-tests:
+    name: Report the failed tests on the PR
+    needs: [generate, pull-request, tests, checks]
+    if: >-
+      always() &&
+      needs.generate.outputs.changed == 'true' &&
+      needs.pull-request.result == 'success' &&
+      (needs.tests.result == 'failure' || needs.checks.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ needs.pull-request.outputs.pr_number }}
+      HEAD_SHA: ${{ needs.pull-request.outputs.head_sha }}
+      TESTS_RESULT: ${{ needs.tests.result }}
+      CHECKS_RESULT: ${{ needs.checks.result }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Comment on the PR 💬
+        run: |
+          mentions=""
+          for login in ${MAINTAINERS//,/ }; do mentions+="@$login "; done
+          body_file="$RUNNER_TEMP/comment.md"
+          {
+            echo "${mentions}the registry update was not merged, as the CI failed on $HEAD_SHA: $RUN_URL"
+            echo
+            echo "- Unit tests: $TESTS_RESULT"
+            echo "- Lint and type check: $CHECKS_RESULT"
+            echo
+            echo "Fix the code on \`$BASE_BRANCH\` and run the workflow again, or merge this PR by hand once it is fixed here."
+          } > "$body_file"
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$body_file"
+
+  report-failure:
+    name: Report the failure on the PR
+    needs: [generate, pull-request, merge]
+    if: >-
+      always() &&
+      (needs.generate.result == 'failure' || needs.pull-request.result == 'failure' || needs.merge.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GENERATE_RESULT: ${{ needs.generate.result }}
+      PULL_REQUEST_RESULT: ${{ needs.pull-request.result }}
+      MERGE_RESULT: ${{ needs.merge.result }}
+      PR_NUMBER: ${{ needs.pull-request.outputs.pr_number }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      DOCS_URL: ${{ github.server_url }}/${{ github.repository }}/blob/v2/scripts/erc7730/AGENTS.md#5-when-upstream-merges-it-the-update-fails-that-is-expected
+    steps:
+      - name: Download the output of the script 📦
+        if: needs.generate.result == 'failure'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.OUTPUT_ARTIFACT_NAME }}
+          path: ${{ runner.temp }}/erc7730-registry-output
+
+      - name: Report on the PR 🚨
+        run: |
+          mentions=""
+          for login in ${MAINTAINERS//,/ }; do mentions+="@$login "; done
+          comment_file="$RUNNER_TEMP/comment.md"
+
+          # Only the merge failed: the PR holds the tested registry, so it is kept as it is
+          if [ "$PULL_REQUEST_RESULT" = "success" ] && [ -n "$PR_NUMBER" ]; then
+            echo "${mentions}the tests passed, but merging this PR failed: $RUN_URL" > "$comment_file"
+            gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$comment_file"
+            exit 0
+          fi
+
+          output_file="$RUNNER_TEMP/erc7730-registry-output/erc7730-registry-output.log"
+          body_file="$RUNNER_TEMP/pr-body.md"
+          {
+            echo "The update of the ERC-7730 registry failed, so nothing was updated: $RUN_URL"
+            echo
+            echo "- Generate the registry: $GENERATE_RESULT"
+            echo "- Open, update or close the PR: $PULL_REQUEST_RESULT"
+            if [ -s "$output_file" ]; then
+              echo
+              echo "The last lines of the script's output:"
+              echo
+              echo '````text'
+              tail -n 40 "$output_file"
+              echo '````'
+            fi
+            echo
+            echo "While the update fails, no upstream change reaches the wallet. A failure of the script is often expected, e.g. after upstream merged a change that Ambire amends: see [what to do]($DOCS_URL). Fix it on \`$BASE_BRANCH\`, then run the workflow again from the Actions tab. A run whose script passes turns this draft into an update PR, or closes it."
+            echo
+            echo "This draft holds only an empty commit, as GitHub doesn't open a PR without one. Don't merge it."
+          } > "$body_file"
+
+          # The branch holds only an empty commit on top of the base branch: a PR needs a commit,
+          # and the failed update has nothing to commit. Made through the API, so GitHub signs it
+          base_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BASE_BRANCH" --jq '.object.sha')
+          base_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$base_sha" --jq '.tree.sha')
+          empty_commit_sha=$(gh api -X POST "repos/$GITHUB_REPOSITORY/git/commits" \
+            -f message="chore: the update of the ERC-7730 registry failed (see the PR)" \
+            -f tree="$base_tree" -f "parents[]=$base_sha" --jq '.sha')
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$PR_BRANCH" --silent 2> /dev/null; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/$PR_BRANCH" \
+              -f sha="$empty_commit_sha" -F force=true --silent
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/heads/$PR_BRANCH" -f sha="$empty_commit_sha" --silent
+          fi
+
+          open_pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$PR_BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[].number' | head -n 1)
+          if [ -n "$open_pr_number" ]; then
+            gh pr edit "$open_pr_number" --repo "$GITHUB_REPOSITORY" --title "$FAILED_PR_TITLE" \
+              --body-file "$body_file" --add-assignee "$MAINTAINERS"
+            if [ "$(gh pr view "$open_pr_number" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')" = "false" ]; then
+              gh pr ready "$open_pr_number" --repo "$GITHUB_REPOSITORY" --undo
+            fi
+            pr_number="$open_pr_number"
+          else
+            pr_url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$PR_BRANCH" \
+              --draft --title "$FAILED_PR_TITLE" --body-file "$body_file" --assignee "$MAINTAINERS")
+            pr_number="${pr_url##*/}"
+          fi
+
+          # A comment on every failure, as editing the body notifies no one
+          echo "${mentions}the update of the ERC-7730 registry failed: $RUN_URL (details in the description)" > "$comment_file"
+          gh pr comment "$pr_number" --repo "$GITHUB_REPOSITORY" --body-file "$comment_file"

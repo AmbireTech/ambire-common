@@ -1768,20 +1768,30 @@ export class ActivityController extends EventEmitter implements IActivityControl
                 markMutated(accountOp)
                 txIds.push(txnId)
               } else {
-                const limit = !provider.batchMaxCount || provider.batchMaxCount > 1 ? 100 : 3
                 txIds.push(
                   ...accountOp.calls
                     .filter((call) => !!call.status && call.txnId)
                     .map((call) => call.txnId)
-                    .slice(0, limit)
                 )
               }
 
-              const getReceipts = () =>
-                Promise.all(
+              // Every txn is looked up, as the op is confirmed only once all of them have a
+              // receipt. An RPC without batching gets fewer requests at once
+              const maxReceiptRequestsAtOnce =
+                !provider.batchMaxCount || provider.batchMaxCount > 1 ? 100 : 3
+              const getReceipts = async () => {
+                const allReceipts: (TransactionReceipt | null)[] = []
+                for (let from = 0; from < txIds.length; from += maxReceiptRequestsAtOnce) {
                   // no catch, throw an error if one promise doesn't complete
-                  txIds.map((txnId) => (txnId ? provider.getTransactionReceipt(txnId) : null))
-                )
+                  const someReceipts = await Promise.all(
+                    txIds
+                      .slice(from, from + maxReceiptRequestsAtOnce)
+                      .map((txnId) => (txnId ? provider.getTransactionReceipt(txnId) : null))
+                  )
+                  allReceipts.push(...someReceipts)
+                }
+                return allReceipts
+              }
               const receipts = await getReceipts()
               for (let i = 0; i < receipts.length; i++) {
                 let receipt = receipts[i]
@@ -1833,6 +1843,26 @@ export class ActivityController extends EventEmitter implements IActivityControl
                   // if it's not an userOp or it is, but isSuccess was not found
                   if (isSuccess === undefined) isSuccess = !!receipt.status
 
+                  const foundTokens = isSuccess
+                    ? filterStaticBlacklistedAddrs(
+                        await getTransferLogTokens(receipt.logs, accountOp.accountAddr),
+                        accountOp.chainId
+                      )
+                    : []
+                  foundTokens.forEach((tokenAddr) => foundTokensForBalanceChanges.add(tokenAddr))
+
+                  // The receipts of a batch's confirmed calls are looked up on every check too,
+                  // as the balance changes need all of them. Only the first one is a new
+                  // confirmation, so refreshing the status, the portfolio and the tokens to learn
+                  // again would only repeat it
+                  if (isIdentifiedByMultipleTxn(accountOp.identifiedBy)) {
+                    const callOfReceipt = accountOp.calls.find((call) => call.txnId === txnId)
+                    const isCallConfirmedBefore =
+                      callOfReceipt?.status === AccountOpStatus.Success ||
+                      callOfReceipt?.status === AccountOpStatus.Failure
+                    if (isCallConfirmedBefore) continue
+                  }
+
                   accountOp.confirmedAt = Date.now()
                   const updatedOpIfAny = updateOpStatus(
                     accountOp,
@@ -1852,15 +1882,8 @@ export class ActivityController extends EventEmitter implements IActivityControl
                     await this.#onContractsDeployed(network)
                   }
 
-                  const foundTokens = isSuccess
-                    ? filterStaticBlacklistedAddrs(
-                        await getTransferLogTokens(receipt.logs, accountOp.accountAddr),
-                        accountOp.chainId
-                      )
-                    : []
                   if (foundTokens.length)
                     this.#portfolio.addTokensToBeLearned(foundTokens, accountOp.chainId)
-                  foundTokens.forEach((tokenAddr) => foundTokensForBalanceChanges.add(tokenAddr))
 
                   accountOp.blockNumber = receipt.blockNumber
 

@@ -3003,6 +3003,13 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       return
     }
 
+    // A disabled network has no provider, as its RPC must not be called, so its receipt
+    // can't be read. Expected, so it isn't reported as an error
+    const isNetworkDisabled = this.#networks.disabledNetworks.some(
+      (n) => n.chainId === BigInt(chainId)
+    )
+    if (isNetworkDisabled) return
+
     const provider = this.#providers.providers[chainId.toString()]
     if (!provider) {
       const message = 'recordIntentActivity: no provider found'
@@ -3914,6 +3921,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       erc7730: this.#erc7730,
       contractInfo: this.#contractInfo,
       privacyPools: this.#privacyPools,
+      getMevProtectionClient: () => this.#providers.getMevProtectionClient(network.chainId),
       fromRequestId: randomId(), // the account op and the request are fabricated,
       accountOp,
       shouldSimulate: false,

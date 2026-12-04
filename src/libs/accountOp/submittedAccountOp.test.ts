@@ -4,7 +4,8 @@ import {
   getAccountOpRecipients,
   getCallsWithTxnIds,
   getSubmittedAccountOpNonce,
-  SubmittedAccountOp
+  SubmittedAccountOp,
+  updateOpStatus
 } from './submittedAccountOp'
 import { AccountOpStatus, Call } from './types'
 
@@ -64,6 +65,102 @@ describe('SubmittedAccountOp', () => {
 
       expect(op.calls[0]!.txnId).toBeUndefined()
       expect(op.calls[0]!.status).toBeUndefined()
+    })
+  })
+
+  describe('updateOpStatus of a batch sent as one txn per call', () => {
+    const APPROVE_HASH = '0xaaaa'
+    const SWAP_HASH = '0xbbbb'
+
+    const approveAndSwap = () => {
+      const op = {
+        status: AccountOpStatus.BroadcastedButNotConfirmed,
+        calls: [
+          { id: 'approve', to: USDC, value: 0n, data: '0x' },
+          { id: 'swap', to: BOB, value: 0n, data: '0x' }
+        ],
+        identifiedBy: { type: 'MultipleTxns', identifier: `${APPROVE_HASH}-${SWAP_HASH}` }
+      } as SubmittedAccountOp
+      op.calls = getCallsWithTxnIds(op)
+
+      return op
+    }
+
+    const receiptOf = (hash: string, blockNumber: number, fee: bigint) =>
+      ({ hash, blockNumber, blockHash: `0xblock${blockNumber}`, fee, gasUsed: 21000n }) as any
+
+    test('keeps the swap pending while only its approval is confirmed, over several checks', () => {
+      const op = approveAndSwap()
+      const approveReceipt = receiptOf(APPROVE_HASH, 100, 1n)
+
+      // Activity looks up the receipts of all the calls on each check, so the approval's
+      // receipt comes again while the swap is still pending
+      expect(updateOpStatus(op, AccountOpStatus.Success, approveReceipt)).toBeNull()
+      expect(updateOpStatus(op, AccountOpStatus.Success, approveReceipt)).toBeNull()
+
+      expect(op.status).toBe(AccountOpStatus.BroadcastedButNotConfirmed)
+      expect(op.calls[0]).toMatchObject({ status: AccountOpStatus.Success, blockNumber: 100 })
+      expect(op.calls[1]!.status).toBe(AccountOpStatus.BroadcastedButNotConfirmed)
+      expect(op.calls[1]!.blockNumber).toBeUndefined()
+    })
+
+    test('confirms the batch once the swap has its own receipt, with each call keeping its own', () => {
+      const op = approveAndSwap()
+      const approveReceipt = receiptOf(APPROVE_HASH, 100, 1n)
+      updateOpStatus(op, AccountOpStatus.Success, approveReceipt)
+      updateOpStatus(op, AccountOpStatus.Success, approveReceipt)
+
+      const confirmedOp = updateOpStatus(op, AccountOpStatus.Success, receiptOf(SWAP_HASH, 103, 5n))
+
+      expect(confirmedOp).toBe(op)
+      expect(op.status).toBe(AccountOpStatus.Success)
+      expect(op.calls[0]).toMatchObject({ blockNumber: 100, fee: { amount: 1n } })
+      expect(op.calls[1]).toMatchObject({ blockNumber: 103, fee: { amount: 5n } })
+    })
+
+    test('confirms both calls when their receipts come in the same check', () => {
+      const op = approveAndSwap()
+
+      expect(
+        updateOpStatus(op, AccountOpStatus.Success, receiptOf(APPROVE_HASH, 100, 1n))
+      ).toBeNull()
+      expect(updateOpStatus(op, AccountOpStatus.Success, receiptOf(SWAP_HASH, 100, 5n))).toBe(op)
+      expect(op.calls.map((call) => call.status)).toEqual([
+        AccountOpStatus.Success,
+        AccountOpStatus.Success
+      ])
+    })
+
+    test('matches the receipt hash case-insensitively', () => {
+      const op = approveAndSwap()
+
+      updateOpStatus(op, AccountOpStatus.Success, receiptOf(SWAP_HASH.toUpperCase(), 103, 5n))
+
+      expect(op.calls[1]!.status).toBe(AccountOpStatus.Success)
+      expect(op.calls[0]!.status).toBe(AccountOpStatus.BroadcastedButNotConfirmed)
+    })
+
+    test('updates the first unconfirmed call when there is no matching receipt', () => {
+      const op = approveAndSwap()
+
+      // e.g. a stuck batch, which has no receipt
+      updateOpStatus(op, AccountOpStatus.BroadcastButStuck)
+      expect(op.calls[0]!.status).toBe(AccountOpStatus.BroadcastButStuck)
+
+      // e.g. a replaced txn, whose receipt carries another hash
+      updateOpStatus(op, AccountOpStatus.Success, receiptOf('0xcccc', 104, 2n))
+      expect(op.calls[1]!.status).toBe(AccountOpStatus.Success)
+    })
+
+    test('updates the first unconfirmed call when the receipt has no hash', () => {
+      const op = approveAndSwap()
+      const receiptWithoutHash = receiptOf(SWAP_HASH, 103, 5n)
+      delete receiptWithoutHash.hash
+
+      expect(() =>
+        updateOpStatus(op, AccountOpStatus.Success, receiptWithoutHash as any)
+      ).not.toThrow()
+      expect(op.calls[0]!.status).toBe(AccountOpStatus.Success)
     })
   })
 
