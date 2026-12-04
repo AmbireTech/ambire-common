@@ -6516,7 +6516,9 @@ describe('SIWE auto-login and signing authentication', () => {
   ].join('\n')
 
   const buildSiweRequest = async (
-    controller: Awaited<ReturnType<typeof prepareTest>>['controller']
+    controller: Awaited<ReturnType<typeof prepareTest>>['controller'],
+    session = MOCK_SESSION,
+    message = SIWE_MESSAGE
   ) => {
     const resolve = jest.fn()
 
@@ -6525,10 +6527,10 @@ describe('SIWE auto-login and signing authentication', () => {
       params: {
         request: {
           method: 'personal_sign',
-          params: [SIWE_MESSAGE, '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'],
-          session: MOCK_SESSION
+          params: [message, '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'],
+          session
         } as any,
-        dappPromise: { id: 'testID', resolve, reject: () => {}, session: MOCK_SESSION }
+        dappPromise: { id: 'testID', resolve, reject: () => {}, session }
       }
     })
 
@@ -6548,6 +6550,27 @@ describe('SIWE auto-login and signing authentication', () => {
     // The request opens the sign message screen instead, which is where the confirmation is asked
     expect(controller.userRequests.length).toBe(1)
     expect(controller.userRequests[0]!.kind).toBe('siwe')
+
+    jest.restoreAllMocks()
+  })
+
+  test('does not sign on the user behalf for an http origin, even with an active policy', async () => {
+    const { controller, autoLoginCtrl } = await prepareTest(true, false, 'browser-webkit')
+    const httpSession = new Session({ tabId: 1, url: 'http://test-dApp.com' })
+
+    jest.spyOn(autoLoginCtrl, 'getAutoLoginStatus').mockReturnValue('active')
+    const autoLoginSpy = jest
+      .spyOn(autoLoginCtrl, 'autoLogin')
+      .mockResolvedValue({ signature: '0xdeadbeef' } as any)
+
+    const resolve = await buildSiweRequest(controller, httpSession)
+
+    expect(autoLoginSpy).not.toHaveBeenCalled()
+    expect(resolve).not.toHaveBeenCalled()
+    expect(controller.userRequests.length).toBe(1)
+    expect(controller.userRequests[0]!.kind).toBe('siwe')
+    expect((controller.userRequests[0] as any).meta.params.autoLoginStatus).toBe('unsupported')
+    expect((controller.userRequests[0] as any).meta.params.isAutoLoginEnabledByUser).toBe(false)
 
     jest.restoreAllMocks()
   })
