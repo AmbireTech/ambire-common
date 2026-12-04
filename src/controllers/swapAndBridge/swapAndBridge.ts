@@ -3912,6 +3912,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       erc7730: this.#erc7730,
       contractInfo: this.#contractInfo,
       privacyPools: this.#privacyPools,
+      getMevProtectionClient: () => this.#providers.getMevProtectionClient(network.chainId),
       fromRequestId: randomId(), // the account op and the request are fabricated,
       accountOp,
       shouldSimulate: false,
