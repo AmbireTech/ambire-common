@@ -4217,6 +4217,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
           erc7730: this.#erc7730,
           contractInfo: this.#contractInfo,
           privacyPools: this.#privacyPools,
+          getMevProtectionClient: () => this.#providers.getMevProtectionClient(network.chainId),
           fromRequestId: requestId,
           accountOp: providedAccountOp
             ? {

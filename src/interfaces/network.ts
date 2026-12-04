@@ -119,6 +119,16 @@ export interface Network {
    * Initial polling interval for pending account operation statuses.
    */
   refreshInterval?: number
+  /**
+   * The RPC of an MEV protection service (e.g. Flashbots). When set, signed raw
+   * transactions are sent only through it, so they skip the public waiting room (mempool).
+   * Every other request keeps going to `selectedRpcUrl`. Unset or empty means sending the
+   * usual way (empty is how the UI turns it off, as undefined doesn't survive the messaging).
+   *
+   * It can carry the user's own settings, such as their refund address, so it must never be
+   * logged or reported.
+   */
+  mevProtectionRpcUrl?: string
 }
 
 export interface SupportedNetworks extends Network {
