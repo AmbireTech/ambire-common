@@ -514,7 +514,8 @@ describe('RequestsController ', () => {
       expect(updateAccountStateSpy).toHaveBeenCalledWith(
         '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8',
         'pending',
-        [1n]
+        [1n],
+        { maxDataAgeMs: 0 }
       )
       const loaderWindow = controller.requestWindow.windowProps
       expect(loaderWindow).not.toBe(null)
@@ -661,6 +662,96 @@ describe('RequestsController ', () => {
         [
           {
             title: 'Transaction queued',
+            message: 'Queued pending transactions are available on your Dashboard.'
+          }
+        ]
+      ])
+
+      await controller.rejectUserRequests(
+        'Test cleanup',
+        controller.userRequests.map(({ id }) => id)
+      )
+    })
+
+    test('shows a transaction that an app sends while the request window closes', async () => {
+      const { controller, accountsCtrl, uiCtrl } = await prepareTest(true)
+      let releaseStateFetch!: () => void
+      const stateFetchGate = new Promise<void>((resolve) => {
+        releaseStateFetch = resolve
+      })
+      jest.spyOn(accountsCtrl, 'updateAccountState').mockImplementation(async (_addr, blockTag) => {
+        if (blockTag === 'pending') await stateFetchGate
+      })
+      await controller.addUserRequests([{ ...DAPP_CONNECT_REQUEST, id: 'closed-request' }])
+      const createNotification = jest.spyOn(uiCtrl.notification, 'create')
+      const closeView = uiCtrl.requestView.close.bind(uiCtrl.requestView)
+      let build: Promise<void> | undefined
+      jest.spyOn(uiCtrl.requestView, 'close').mockImplementationOnce(async (winId) => {
+        await closeView(winId)
+        build = buildDappTransaction(controller, {
+          id: 'arrived-while-closing-test',
+          resolve: jest.fn(),
+          reject: jest.fn()
+        })
+        await wait(0)
+      })
+
+      await controller.closeRequestWindow()
+      expect(controller.hasPendingUserRequest).toBe(true)
+
+      releaseStateFetch()
+      await build
+
+      expect(controller.currentUserRequest?.kind).toBe('calls')
+      expect(controller.requestWindow.windowProps).not.toBe(null)
+      expect(createNotification).not.toHaveBeenCalled()
+
+      await controller.rejectUserRequests(
+        'Test cleanup',
+        controller.userRequests.map(({ id }) => id)
+      )
+    })
+
+    test('notifies once with the full count when the user closes the loader while other transactions wait', async () => {
+      const { controller, accountsCtrl, uiCtrl } = await prepareTest(true)
+      let releaseStateFetch!: () => void
+      const stateFetchGate = new Promise<void>((resolve) => {
+        releaseStateFetch = resolve
+      })
+      jest
+        .spyOn(accountsCtrl, 'updateAccountState')
+        .mockImplementation(async (_addr, blockTag, networks) => {
+          if (blockTag === 'pending' && networks?.includes(1n)) await stateFetchGate
+        })
+      await controller.build({
+        type: 'calls',
+        params: {
+          executionType: 'queue',
+          userRequestParams: {
+            calls: [{ to: ZeroAddress, value: 1n, data: '0x' }],
+            meta: { accountAddr: '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8', chainId: 10n }
+          }
+        }
+      })
+
+      const build = buildDappTransaction(controller, {
+        id: 'closed-loader-with-queue-test',
+        resolve: jest.fn(),
+        reject: jest.fn()
+      })
+      await wait(0)
+      await controller.requestWindow.openWindowPromise
+      const createNotification = jest.spyOn(uiCtrl.notification, 'create')
+
+      await controller.closeRequestWindow()
+      releaseStateFetch()
+      await build
+
+      expect(controller.userRequests.map(({ meta }) => meta.chainId)).toEqual([10n, 1n])
+      expect(createNotification.mock.calls).toEqual([
+        [
+          {
+            title: '2 transactions queued',
             message: 'Queued pending transactions are available on your Dashboard.'
           }
         ]

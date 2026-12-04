@@ -16,18 +16,14 @@ import { SwapAndBridgeFormStatus } from '@/libs/swapAndBridge/constants'
 
 import EmittableError from '../../classes/EmittableError'
 import SwapAndBridgeError from '../../classes/SwapAndBridgeError'
+import { ACCOUNT_STATE_FETCH_FALLBACK_TIMEOUT_MS } from '../../consts/account'
 import {
   SAFE_DEPLOYMENT_PREPARATION_FAILED_MESSAGE,
   SAFE_DEPLOYMENT_UNAVAILABLE_MESSAGE,
   SAFE_NETWORKS
 } from '../../consts/safe'
 import { MAX_DAPP_CALLS_PER_REQUEST } from '../../consts/safeguards/dappRequestSpam'
-import {
-  Account,
-  AccountOnchainState,
-  IAccountsController,
-  SafeAccountCreation
-} from '../../interfaces/account'
+import { Account, IAccountsController, SafeAccountCreation } from '../../interfaces/account'
 import { IActivityController } from '../../interfaces/activity'
 import { AutoLoginStatus, IAutoLoginController } from '../../interfaces/autoLogin'
 import { Banner } from '../../interfaces/banner'
@@ -155,8 +151,6 @@ const STATUS_WRAPPED_METHODS = {
 
 /** How long a resolved transitional request stays, so the app request it was blocking can arrive */
 const TRANSITIONAL_REQUEST_REMOVAL_DELAY_MS = 300
-/** How long a new calls request waits for a fresh account state before it uses the saved one */
-const ACCOUNT_STATE_FETCH_FALLBACK_TIMEOUT_MS = 5000
 
 /** Dapp requests whose screen warns about the app, without a signing controller doing it */
 const DAPP_VERIFICATION_REQUEST_KINDS: UserRequest['kind'][] = [
@@ -1066,39 +1060,6 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     }
   }
 
-  /**
-   * Tries to update the account state for ACCOUNT_STATE_FETCH_FALLBACK_TIMEOUT_MS. If that
-   * fails, uses the previous account state if it exists, otherwise waits for the fetch to
-   * complete (no matter how long it takes). This is done in an attempt to always have the latest
-   * nonce, but without blocking the UI for too long if the RPC is slow to respond.
-   */
-  async #getAccountStateWithFallback(
-    accountAddr: string,
-    chainId: bigint
-  ): Promise<AccountOnchainState | undefined> {
-    const accountStateBefore = this.#accounts.accountStates?.[accountAddr]?.[chainId.toString()]
-
-    let fallbackTimeoutId: ReturnType<typeof setTimeout> | undefined
-    const accountState = await Promise.race([
-      this.#accounts
-        .updateAccountState(accountAddr, 'pending', [chainId])
-        .then(() => this.#accounts.accountStates[accountAddr]?.[chainId.toString()]),
-      // Fallback to the old account state if it exists and the fetch takes too long
-      accountStateBefore
-        ? // `undefined` included intentionally - previous `accountStateBefore` may not always exist
-          new Promise<AccountOnchainState | undefined>((res) => {
-            fallbackTimeoutId = setTimeout(
-              () => res(accountStateBefore),
-              ACCOUNT_STATE_FETCH_FALLBACK_TIMEOUT_MS
-            )
-          })
-        : new Promise<AccountOnchainState>(() => {}) // Explicitly never-resolving promise
-    ])
-    clearTimeout(fallbackTimeoutId)
-
-    return accountState
-  }
-
   /** Tells the user that the transactions waiting to be opened stay in the queue. */
   async #notifyQueuedTransactions() {
     // Signed Safe transactions were already waiting in the queue, so they don't count as new
@@ -1293,6 +1254,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     // and that call must not find the next request on screen and dismiss it.
     const requestShownAtCall = this.currentUserRequest
     const requestIdsAtCall = new Set(this.userRequests.map((r) => r.id))
+    const pendingUserRequestsAtCall = [...this.#pendingUserRequests]
 
     await this.#awaitPendingPromises()
 
@@ -1303,6 +1265,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
       if (requestShownAtCall && this.userRequests.includes(requestShownAtCall)) {
         await this.#handleRequestWindowClose(undefined, {
           requestIdsSnapshot: requestIdsAtCall,
+          pendingUserRequestsSnapshot: pendingUserRequestsAtCall,
           isUserInitiated
         })
       }
@@ -1331,6 +1294,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
 
       await this.#handleRequestWindowClose(this.requestWindow.windowProps.id, {
         requestIdsSnapshot: requestIdsSnapshotAtClose,
+        pendingUserRequestsSnapshot: pendingUserRequestsAtCall,
         isUserInitiated
       })
     } finally {
@@ -1342,7 +1306,8 @@ export class RequestsController extends EventEmitter implements IRequestsControl
    * `winId` is omitted when the request was rendered inline and had no window of its own.
    * `requestIdsSnapshot` is passed by `closeRequestWindow` so the requests to reject are the
    * ones that existed when the close started, not when the close animation finished. It is
-   * omitted on the `windowRemoved` event path, where the close was not initiated here.
+   * omitted on the `windowRemoved` event path, where the close was not initiated here. The same
+   * goes for `pendingUserRequestsSnapshot`, the loaders the close is meant for.
    * `isUserInitiated` is false when the wallet closed the view on its own behalf.
    */
   async #handleRequestWindowClose(
@@ -1351,8 +1316,13 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     // did not say", which is what lets the remembered flag below answer for the event path
     {
       requestIdsSnapshot,
+      pendingUserRequestsSnapshot,
       isUserInitiated
-    }: { requestIdsSnapshot?: Set<UserRequest['id']>; isUserInitiated?: boolean } = {}
+    }: {
+      requestIdsSnapshot?: Set<UserRequest['id']>
+      pendingUserRequestsSnapshot?: PendingUserRequest[]
+      isUserInitiated?: boolean
+    } = {}
   ) {
     // The `windowRemoved` path has no caller to say who asked for the close, so it falls back
     // to what the wallet recorded when it started one.
@@ -1379,14 +1349,16 @@ export class RequestsController extends EventEmitter implements IRequestsControl
       this.requestWindow.windowProps = null
       this.requestWindow.loaded = false
       this.requestWindow.pendingMessage = null
-      if (isUserInitiatedClose) {
-        this.#pendingUserRequests.forEach((p) => {
-          p.isClosed = true
-        })
-      }
+      const closedPendingUserRequests = isUserInitiatedClose
+        ? pendingUserRequestsSnapshot || this.#pendingUserRequests
+        : []
+      closedPendingUserRequests.forEach((p) => {
+        p.isClosed = true
+      })
       await this.#setCurrentUserRequest(null)
 
-      await this.#notifyQueuedTransactions()
+      // A closed loader notifies once its transaction is queued, and that count includes these
+      if (!closedPendingUserRequests.length) await this.#notifyQueuedTransactions()
 
       for (const r of this.userRequests) {
         // A prompt holding app requests is rejected with the view instead, as are its requests
@@ -3930,10 +3902,13 @@ export class RequestsController extends EventEmitter implements IRequestsControl
         addExecutionType = 'queue'
       }
       await this.addUserRequests([userRequest], { executionType: addExecutionType, ...addOptions })
-      if (pending?.isClosed) await this.#notifyQueuedTransactions()
     } finally {
       if (speedUpKey) this.#speedUpsBeingBuilt.delete(speedUpKey)
       if (pending) await this.#removePendingUserRequest(pending)
+      // Sent once, after the last closed loader is done, even when its transaction failed to build
+      const isLastClosedPendingUserRequest =
+        pending?.isClosed && !this.#pendingUserRequests.some((p) => p.isClosed)
+      if (isLastClosedPendingUserRequest) await this.#notifyQueuedTransactions()
     }
   }
 
@@ -4204,7 +4179,17 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     } else {
       const account = this.#accounts.accounts.find((x) => x.addr === meta.accountAddr)!
 
-      const accountState = await this.#getAccountStateWithFallback(meta.accountAddr, meta.chainId)
+      // Always fetched, to start with the latest nonce, but without blocking the UI for too long
+      // when the RPC is slow. With no saved state, it waits for the fetch however long it takes.
+      const accountState = await this.#accounts.getOrFetchAccountOnChainState(
+        meta.accountAddr,
+        meta.chainId,
+        {
+          blockTag: 'pending',
+          maxDataAgeMs: 0,
+          fallbackAfterMs: ACCOUNT_STATE_FETCH_FALLBACK_TIMEOUT_MS
+        }
+      )
 
       if (!accountState) {
         this.emitError({
