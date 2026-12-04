@@ -13,7 +13,7 @@ name: Update the ERC-7730 registry
 # - The registry didn't change: closes the PR of an earlier run, which would only revert newer
 #   changes.
 # - The script (or opening or merging the PR) failed: opens an issue assigned to the maintainers
-#   and adds it to the project board, or comments on the issue that is already open. While the
+#   or comments on the issue that is already open. While the
 #   update fails, no upstream change reaches the wallet, so fix it soon (see section 5 of
 #   `scripts/erc7730/AGENTS.md`) and run the workflow again by hand. A run whose script passes
 #   closes the issue.
@@ -26,9 +26,7 @@ name: Update the ERC-7730 registry
 #
 # A PR opened with the workflow's token doesn't start other workflows, so this calls the unit
 # tests and the lint and type check itself, on the commit of the PR. Requires "Allow GitHub Actions
-# to create and approve pull requests" in the repository's Actions settings, and the
-# `ORG_PROJECTS_TOKEN` secret (a token that can edit the organization's projects) to add the issue
-# to the project board.
+# to create and approve pull requests" in the repository's Actions settings.
 #
 # The commit is made through GitHub's API rather than `git commit`, so that GitHub signs it:
 # the base branch only accepts signed commits. The merge commit is made by GitHub too.
@@ -58,9 +56,6 @@ env:
   # Comma-separated GitHub logins: assigned to the issue and tagged when the tests of the PR fail
   MAINTAINERS: JIOjosBG,Oxbobby
   ISSUE_TITLE: The weekly update of the ERC-7730 registry failed
-  PROJECT_OWNER: ${{ github.repository_owner }}
-  PROJECT_NUMBER: 39
-  PROJECT_COLUMN: Priority bugs
 
 jobs:
   generate:
@@ -340,7 +335,6 @@ jobs:
           path: ${{ runner.temp }}/erc7730-registry-output
 
       - name: Open the issue, or comment on the open one 🚨
-        id: issue
         run: |
           output_file="$RUNNER_TEMP/erc7730-registry-output/erc7730-registry-output.log"
           body_file="$RUNNER_TEMP/issue.md"
@@ -365,55 +359,10 @@ jobs:
           issue_number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$ISSUE_TITLE\" in:title" \
             --json number,title --jq 'map(select(.title == env.ISSUE_TITLE)) | .[0].number // empty')
           if [ -n "$issue_number" ]; then
-            # Already assigned and on the board, where someone may have moved it on
+            # Already assigned
             gh issue comment "$issue_number" --repo "$GITHUB_REPOSITORY" --body-file "$body_file"
             exit 0
           fi
 
-          issue_url=$(gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" \
-            --body-file "$body_file" --assignee "$MAINTAINERS")
-          issue_node_id=$(gh api "repos/$GITHUB_REPOSITORY/issues/${issue_url##*/}" --jq '.node_id')
-          echo "issue_node_id=$issue_node_id" >> "$GITHUB_OUTPUT"
-
-      - name: Add the issue to the project board 📋
-        if: steps.issue.outputs.issue_node_id != ''
-        env:
-          # The workflow's token can't edit the organization's projects
-          GH_TOKEN: ${{ secrets.ORG_PROJECTS_TOKEN }}
-          ISSUE_NODE_ID: ${{ steps.issue.outputs.issue_node_id }}
-        run: |
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::error::The ORG_PROJECTS_TOKEN secret is not set, so the issue was not added to project $PROJECT_NUMBER"
-            exit 1
-          fi
-
-          project=$(gh api graphql -F number="$PROJECT_NUMBER" -f owner="$PROJECT_OWNER" -f query='
-            query($owner: String!, $number: Int!) {
-              organization(login: $owner) {
-                projectV2(number: $number) {
-                  id
-                  fields(first: 50) { nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } }
-                }
-              }
-            }')
-          project_id=$(jq -r '.data.organization.projectV2.id' <<< "$project")
-          # The columns of a board are the options of a single select field, usually "Status"
-          columns=$(jq -c --arg column "$PROJECT_COLUMN" \
-            '[.data.organization.projectV2.fields.nodes[] | select(.options) | {field: .id, option: (.options[] | select(.name == $column) | .id)}]' \
-            <<< "$project")
-          if [ "$(jq length <<< "$columns")" != 1 ]; then
-            echo "::error::Expected one \"$PROJECT_COLUMN\" column in project $PROJECT_NUMBER, found: $columns"
-            exit 1
-          fi
-
-          item_id=$(gh api graphql -f project="$project_id" -f content="$ISSUE_NODE_ID" -f query='
-            mutation($project: ID!, $content: ID!) {
-              addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } }
-            }' --jq '.data.addProjectV2ItemById.item.id')
-          gh api graphql --silent -f project="$project_id" -f item="$item_id" \
-            -f field="$(jq -r '.[0].field' <<< "$columns")" -f option="$(jq -r '.[0].option' <<< "$columns")" -f query='
-            mutation($project: ID!, $item: ID!, $field: ID!, $option: String!) {
-              updateProjectV2ItemFieldValue(
-                input: { projectId: $project, itemId: $item, fieldId: $field, value: { singleSelectOptionId: $option } }
-              ) { projectV2Item { id } }
-            }'
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" \
+            --body-file "$body_file" --assignee "$MAINTAINERS"
