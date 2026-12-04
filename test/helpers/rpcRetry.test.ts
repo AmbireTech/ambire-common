@@ -1,4 +1,5 @@
 import { describe, expect, it, jest } from '@jest/globals'
+import { runInNewContext } from 'vm'
 
 import { createFetchWithRpcRetry, getRetryDelayMs, isJsonRpcBody } from './rpcRetry'
 
@@ -19,7 +20,7 @@ const respond = (status: number, headers: Record<string, string> = {}) =>
 const HANG = 'hang'
 
 /** A fetch that answers with the given responses or errors, one per call, in order */
-const sequenceFetch = (...answers: (Response | Error | DOMException | typeof HANG)[]) => {
+const sequenceFetch = (...answers: unknown[]) => {
   const answersLeft = [...answers]
   return jest.fn<typeof fetch>(async (_input, init) => {
     const answer = answersLeft.shift()
@@ -30,7 +31,8 @@ const sequenceFetch = (...answers: (Response | Error | DOMException | typeof HAN
         init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
       })
     }
-    // Checked this way because a DOMException is not an `instanceof Error` in the test sandbox
+    // Checked this way because an error from another context, like a DOMException, is not an
+    // `instanceof Error` in the test sandbox
     if (!(answer instanceof Response)) throw answer
     return answer
   })
@@ -92,6 +94,44 @@ describe('createFetchWithRpcRetry', () => {
 
     expect((await fetchWithRetry(RPC_URL, post())).status).toBe(200)
     expect(baseFetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('retries a connection error made outside the context of the test file, as fetch makes it', async () => {
+    // The fetch of the platform makes its errors outside the context Jest runs a test file in,
+    // so they are not an `instanceof` the TypeError of the test file
+    const outsideError: unknown = runInNewContext('new TypeError("fetch failed")')
+    expect(outsideError instanceof TypeError).toBe(false)
+    const baseFetch = sequenceFetch(outsideError, respond(200))
+    const { fetchWithRetry } = makeFetch(baseFetch)
+
+    expect((await fetchWithRetry(RPC_URL, post())).status).toBe(200)
+    expect(baseFetch).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    'eth_sendRawTransaction',
+    'eth_sendUserOperation',
+    'eth_sendBundle',
+    'eth_sendPrivateTransaction'
+  ])('never sends a %s request again, as the RPC may have taken it already', async (method) => {
+    const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: [] })
+    const baseFetch = sequenceFetch(respond(502), respond(200))
+    const { fetchWithRetry } = makeFetch(baseFetch)
+
+    expect((await fetchWithRetry(RPC_URL, post(body))).status).toBe(502)
+    expect(baseFetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('never sends a batch again when one of its requests sends a transaction', async () => {
+    const body = JSON.stringify([
+      JSON.parse(RPC_BODY),
+      { jsonrpc: '2.0', id: 2, method: 'eth_sendRawTransaction', params: ['0x00'] }
+    ])
+    const baseFetch = sequenceFetch(new TypeError('fetch failed'), respond(200))
+    const { fetchWithRetry } = makeFetch(baseFetch)
+
+    await expect(fetchWithRetry(RPC_URL, post(body))).rejects.toThrow('fetch failed')
+    expect(baseFetch).toHaveBeenCalledTimes(1)
   })
 
   it('passes on the last answer once all attempts are used, so the test fails with the real cause', async () => {

@@ -127,9 +127,22 @@ const getRetryDelayMs = (
  * The failures of `fetch` that come from the connection (a dropped connection, a DNS hiccup),
  * which the platform reports as a `TypeError`. An aborted request is not one of them: it was
  * aborted on purpose, e.g. by the timeout of the provider.
+ *
+ * Checked by name, not with `instanceof`: Jest runs each test file in its own context, while
+ * the errors of the platform's `fetch` are made outside of it, so they are not an `instanceof`
+ * the `TypeError` a test file sees.
  */
 const isNetworkError = (error: unknown): boolean =>
-  error instanceof TypeError && error.name !== 'AbortError'
+  typeof error === 'object' && error !== null && 'name' in error && error.name === 'TypeError'
+
+/**
+ * Whether the request sends a transaction (`eth_sendRawTransaction`, `eth_sendUserOperation`,
+ * `eth_sendBundle`, etc.). Such a request is never sent again: the RPC may have taken it
+ * before the answer was lost, and sending it again would fail with an error such as "already
+ * known" that hides what happened.
+ */
+const sendsTransaction = (methods: string[]): boolean =>
+  methods.some((method) => method.startsWith('eth_send'))
 
 const getUrl = (input: Parameters<typeof fetch>[0]): string =>
   typeof input === 'string' ? input : 'url' in input ? input.url : input.href
@@ -160,8 +173,8 @@ const startAttemptTimer = (
  * answer within `attemptTimeoutMs`. Tests talk to live RPCs, and without this a single such
  * hiccup fails a test that has nothing to do with it.
  *
- * For tests only: the wallet itself does not retry these requests. Any other request, and any
- * other error, is passed on untouched. When all attempts fail, the last answer or error is
+ * For tests only: the wallet itself does not retry these requests. Requests that are not
+ * JSON-RPC or that send a transaction, and any other error, are passed on untouched. When all attempts fail, the last answer or error is
  * passed on, so a test still fails with the real cause.
  */
 const createFetchWithRpcRetry = (
@@ -172,7 +185,7 @@ const createFetchWithRpcRetry = (
 
   return async (input, init) => {
     const methods = getJsonRpcMethods(init?.body)
-    if (!methods) return baseFetch(input, init)
+    if (!methods || sendsTransaction(methods)) return baseFetch(input, init)
 
     let timedOutAttempts = 0
 
