@@ -55,10 +55,8 @@ import { ErrorRef, IEventEmitterRegistryController } from '../../interfaces/even
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
 import { Hex } from '../../interfaces/hex'
 import {
-  ExternalKey,
   ExternalSignerControllers,
   IKeystoreController,
-  InternalKey,
   Key,
   KeystoreSignerInterface
 } from '../../interfaces/keystore'
@@ -205,6 +203,13 @@ import { EstimationController } from '../estimation/estimation'
 import { EstimationStatus } from '../estimation/types'
 import { GasPriceController } from '../gasPrice/gasPrice'
 import HumanizationController from '../humanization/humanization'
+import {
+  MAX_REESTIMATES,
+  MISSING_GAS_FEE_PAYMENT_MESSAGE,
+  RAW_TXN_BROADCAST_OPTIONS,
+  REESTIMATES_BEFORE_SLOWING_DOWN,
+  SLOWED_DOWN_REESTIMATE_STEP
+} from './consts'
 import { discoverTxnTokens } from './discoverTxnTokens'
 import {
   getBroadcastServiceErrorMessage,
@@ -235,73 +240,15 @@ import {
   SignAccountOpPreferenceController
 } from './signAccountOpPreference'
 import { TxnReplacement } from './txnReplacement'
-import { SafeOwnerApprovalUiMethod } from './types'
+import {
+  OnBroadcastFailed,
+  OnBroadcastSuccess,
+  OnPartialBroadcast,
+  SafeOwnerApprovalUiMethod,
+  SignAccountOpUpdateProps
+} from './types'
 
 import type { SpeedCalc, Status } from '../../interfaces/signAccountOp'
-// Re-exporting for backwards compatibility with existing importers
-export { FeeSpeed, noStateUpdateStatuses, SigningStatus }
-export type { SpeedCalc, Status }
-
-/**
- * How many reestimates run at the normal interval before the loop slows down,
- * assuming the user left the request open without acting on it.
- */
-const REESTIMATES_BEFORE_SLOWING_DOWN = 10
-
-/** Each slowed-down reestimate waits this much longer than the previous one. */
-const SLOWED_DOWN_REESTIMATE_STEP = 10000
-
-/** After this many reestimates the loop gives up and stops refetching. */
-export const MAX_REESTIMATES = 20
-
-/**
- * Broadcast options that build a raw transaction and sign it with the fee payer key.
- * The others (bundler, relayer) only submit what's already signed, without a key.
- */
-const RAW_TXN_BROADCAST_OPTIONS = [
-  BROADCAST_OPTIONS.bySelf,
-  BROADCAST_OPTIONS.bySelf7702,
-  BROADCAST_OPTIONS.byOtherEOA,
-  BROADCAST_OPTIONS.delegation
-]
-
-export type SignAccountOpUpdateProps = {
-  gasPrices?: GasSpeeds
-  rpcGasPrices?: GasSpeeds
-  customGasPrices?: GasSpeeds
-  customGasLimit?: bigint
-  /** Drops the custom gas prices and gas limit and goes back to the network gas prices */
-  shouldResetCustomGas?: boolean
-  feeToken?: TokenResult
-  pendingFeeTokenPreference?: TokenResult | null
-  paidBy?: string
-  paidByKeyType?: Key['type']
-  speed?: FeeSpeed
-  shouldPersistSpeed?: boolean
-  signingKeyAddr?: Key['addr']
-  signingKeyType?: InternalKey['type'] | ExternalKey['type']
-  signedTransactionsCount?: number | null
-  hasNewEstimation?: boolean
-  accountOpData?: Partial<AccountOp>
-}
-
-export type OnboardingSuccessProps = {
-  submittedAccountOp: SubmittedAccountOp
-  accountOp: AccountOp
-  type: SignAccountOpType
-  fromRequestId: string | number
-}
-
-export type OnBroadcastSuccess = (props: OnboardingSuccessProps) => Promise<void>
-
-export type OnBroadcastFailed = (accountOp: AccountOp) => void
-
-/**
- * Called when only the first txns of a batch broadcast one by one went out,
- * e.g. the approval of a swap was sent but the swap itself was rejected on the device.
- * Receives the sent part, so it can be recorded and tracked until confirmed.
- */
-export type OnPartialBroadcast = (sentAccountOp: SubmittedAccountOp) => Promise<void>
 
 export class SignAccountOpController
   extends HumanizationController
@@ -4869,10 +4816,11 @@ export class SignAccountOpController
       return this.#emitSigningErrorAndResetToReadyToSign({ message })
     }
 
-    const missingGasFeePaymentMessage = `Unable to sign the transaction. During the preparation step, required information about paying the gas fee was found missing. ${RETRY_TO_INIT_ACCOUNT_OP_MSG}`
     const hasGasFeePayment = !!this.accountOp.gasFeePayment && !!this.selectedOption
     if (!hasGasFeePayment && !this.isCollectingSafeSignatureOnly) {
-      return this.#emitSigningErrorAndResetToReadyToSign({ message: missingGasFeePaymentMessage })
+      return this.#emitSigningErrorAndResetToReadyToSign({
+        message: MISSING_GAS_FEE_PAYMENT_MESSAGE
+      })
     }
 
     if (!this.estimation.estimation) {
@@ -4956,367 +4904,16 @@ export class SignAccountOpController
     }
 
     try {
-      if (isSafeDeploy) {
-        this.#updateAccountOp({ signature: '0x' })
-      } else if (
-        this.account.safeCreation &&
-        !isSafeDeploy &&
-        (this.#isSignedSafeSpeedUp ||
-          (!!this.#accountOp.signed && this.#accountOp.signed.length >= this.threshold)) &&
-        broadcastOption !== BROADCAST_OPTIONS.byBundler
-      ) {
-        // all's good, proceed to broadcast
-      } else if (
-        this.account.safeCreation &&
-        !isSafeDeploy &&
-        (this.#accountOp.signed?.length || 0) < this.threshold
-      ) {
-        const safeSigner = await this.#keystore.getSigner(signingKeyAddr!, signingKeyType!)
-        if (safeSigner.init) safeSigner.init(this.#externalSignerControllers[signingKeyType!])
-
-        const { safeTxn, typedData, safeTxnHash, signingRequest } =
-          this.#getSafeSigningData(accountState)
-        const signature = (await this.#withHardwareWalletSigningRequest(
-          signingRequest,
-          () =>
-            safeSigner.signTypedData(typedData, {
-              chainId: this.#network.chainId,
-              provider: this.provider
-            }),
-          safeSigner
-        )) as Hex
-
-        // The first free nonce, past this device's own pending txns, still goes out in one click.
-        // So does a Replace, which takes the nonce of the pending txn to go through in its place
-        const isReplacingWithPendingNonce =
-          this.#replacement?.kind === 'newCalls' &&
-          this.#customSafeNonce === this.#getReplacedAccountNonce()
-        const isQuickBroadcast =
-          this.#canSafeQuickBroadcast &&
-          (!this.#customSafeNonce ||
-            this.#customSafeNonce === this.#getAccountNextNonce(accountState.nonce) ||
-            isReplacingWithPendingNonce)
-        if (!isQuickBroadcast) {
-          await this.#shareSafeSignature({
-            safeTxn,
-            safeTxnHash,
-            owner: this.#accountOp.signingKeyAddr as Hex,
-            signature,
-            // read now, as another owner may have proposed it while this one was signing
-            shouldPropose: this.#shouldProposeSafeTxn(getSigs(this.accountOp.signature))
-          })
-
-          this.status = { type: SigningStatus.Queued }
-        }
-
-        this.#addSafeOwnerSignature(signingKeyAddr!, signature, safeTxnHash)
-
-        // change to quick broadcast mode so we could sign immediately
-        // the userOp and broadcast it
-        if (isQuickBroadcast && broadcastOption === BROADCAST_OPTIONS.byBundler) {
-          this.status = { type: SigningStatus.SafeQuickBroadcastBundler }
-        }
-      } else if (!this.accountOp.gasFeePayment || !this.selectedOption) {
-        // Only collecting a Safe signature goes without a fee payment, everything below pays it
-        return this.#emitSigningErrorAndResetToReadyToSign({
-          message: missingGasFeePaymentMessage,
-          accountState
-        })
-      } else if (
-        broadcastOption === BROADCAST_OPTIONS.bySelf ||
-        broadcastOption === BROADCAST_OPTIONS.bySelf7702
-      ) {
-        // plain EOA
-        // rawTxn, No SA signatures
-        // or 7702, calling executeBySender(). No SA signatures
-        this.#updateAccountOp({ signature: '0x' })
-      } else if (broadcastOption === BROADCAST_OPTIONS.byOtherEOA) {
-        // SA, EOA pays fee. execute() needs a signature
-        // A speed up reuses the signature of the pending transaction, a cancel has new calls
-        if (!this.isSpeedUpTransaction || this.#isNewCancel) {
-          // fetch the nonce if needed. A cancel signs with the nonce of the pending transaction
-          // it replaces, so only one of the two can go through
-          const replacedNonce = this.#getReplacedAccountNonce()
-          const nonce =
-            replacedNonce ??
-            // The op is sent right away, so it skips the nonces of the ops this device sent that
-            // the RPC may not count yet
-            this.#getAccountNextNonce(
-              await this.baseAccount.getBroadcastNonce(
-                this.#activity,
-                this.accountOp,
-                this.provider
-              )
-            )
-          if (nonce !== this.accountOp.nonce) this.#updateNonce(nonce)
-
-          const signer = await this.#getDefaultSigner()
-          this.#updateAccountOp({
-            signature: await this.#withHardwareWalletSigningRequest(
-              getExecuteSigningRequest({
-                accountOp: this.accountOp,
-                accountState,
-                network: this.#network
-              }),
-              () =>
-                getExecuteSignature(
-                  this.#network,
-                  this.accountOp,
-                  accountState,
-                  signer,
-                  this.provider
-                ),
-              signer
-            )
-          })
-        }
-      } else if (broadcastOption === BROADCAST_OPTIONS.delegation) {
-        // a delegation request has been made
-        if (!this.accountOp.meta) {
-          this.#updateAccountOp({ meta: {} })
-        }
-
-        const contract =
-          this.accountOp.meta?.setDelegation || this.accountOp.calls.length > 1
-            ? getContractImplementation(this.#network.chainId, this.accountKeyStoreKeys)
-            : (ZeroAddress as Hex)
-        if (this.accountOp.meta) {
-          if (isExternalSignerInvolved)
-            this.shouldSignAuth = { type: '7702', text: 'Step 1/2 preparing account' }
-
-          const signer = await this.#getDefaultSigner()
-          // The broadcast sends the txn with this same nonce, so the authorization matches it.
-          // Only a speed-up or a Replace keeps the nonce it already has
-          const txnNonce =
-            this.#replacement && typeof this.accountOp.eoaNonce === 'bigint'
-              ? this.accountOp.eoaNonce
-              : await this.#getEoaBroadcastNonce(this.accountOp.accountAddr)
-          this.#updateAccountOp({ eoaNonce: txnNonce })
-          const authorization = {
-            chainId: this.#network.chainId,
-            contract,
-            // because we're broadcasting by ourselves, we need to add 1 to the nonce
-            // as the sender nonce (the curr acc) gets incremented before the
-            // authrorization validation
-            nonce: txnNonce + 1n
-          }
-          this.accountOp.meta.delegation = get7702Sig(
-            this.#network.chainId,
-            authorization.nonce,
-            contract,
-            await this.#withHardwareWalletSigningRequest(
-              get7702AuthorizationSigningRequest(authorization),
-              () => signer.sign7702(authorization),
-              signer
-            )
-          )
-          if (isExternalSignerInvolved)
-            this.shouldSignAuth = { type: '7702', text: 'Step 2/2 signing transaction' }
-        }
-        this.#updateAccountOp({ signature: '0x' })
-      } else if (broadcastOption === BROADCAST_OPTIONS.byBundler) {
-        const erc4337Estimation = estimation.bundlerEstimation as Erc4337GasLimits
-
-        const paymaster = erc4337Estimation.paymaster
-        if (paymaster.shouldIncludePayment()) this.#addFeePayment()
-
-        // fix three problems:
-        // 1) when we do eip7702Auth, initial estimation is not enough
-        // 2) we estimate with the gas tank but if the user chooses
-        // native, it could result in low gas limit => txn price too low.
-        // In both cases, we re-estimate before broadcast
-        // 3) some bundlers require a re-estimate before broadcast
-        let shouldReestimate =
-          (!this.account.safeCreation &&
-            !!erc4337Estimation.feeCallType &&
-            paymaster.getFeeCallType([this.selectedOption.token]) !==
-              erc4337Estimation.feeCallType) ||
-          this.bundlerSwitcher.getBundler().shouldReestimateBeforeBroadcast(this.#network)
-
-        // sign the 7702 authorization if needed
-        let eip7702Auth
-        if (this.baseAccount.shouldSignAuthorization(BROADCAST_OPTIONS.byBundler)) {
-          const signer = await this.#getDefaultSigner()
-          if (isExternalSignerInvolved)
-            this.shouldSignAuth = { type: '7702', text: 'Step 1/2 preparing account' }
-          const contract = getContractImplementation(
-            this.#network.chainId,
-            this.accountKeyStoreKeys
-          )
-          // The bundler's own EOA sends the txn, so the authorization takes the next nonce of
-          // this EOA. Read fresh, as a pending or just mined txn makes the cached one wrong
-          const authorizationNonce = await this.#getEoaBroadcastNonce(this.accountOp.accountAddr)
-          const authorization = {
-            chainId: this.#network.chainId,
-            contract,
-            nonce: authorizationNonce
-          }
-          eip7702Auth = get7702Sig(
-            this.#network.chainId,
-            authorizationNonce,
-            contract,
-            await this.#withHardwareWalletSigningRequest(
-              get7702AuthorizationSigningRequest(authorization),
-              () => signer.sign7702(authorization),
-              signer
-            )
-          )
-          if (isExternalSignerInvolved)
-            this.shouldSignAuth = { type: '7702', text: 'Step 2/2 signing transaction' }
-          if (isUsingPaymaster) {
-            this.status = { type: SigningStatus.WaitingForPaymaster }
-            this.emitUpdate()
-          }
-          shouldReestimate = true
-        }
-
-        if (shouldSignDeployAuth) {
-          const signer = await this.#getDefaultSigner()
-          const epActivatorTypedData = await getEntryPointAuthorization(
-            this.account.addr,
-            this.#network.chainId,
-            accountState.nonce
-          )
-          const epSignature = await this.#withHardwareWalletSigningRequest(
-            getEIP712SigningRequest(epActivatorTypedData),
-            () =>
-              getEIP712Signature(
-                epActivatorTypedData,
-                this.account,
-                accountState,
-                signer,
-                this.#network,
-                false,
-                undefined,
-                true,
-                this.provider
-              ),
-            signer
-          )
-          if (!this.accountOp.meta) {
-            this.#updateAccountOp({ meta: {} })
-          }
-          if (this.accountOp.meta)
-            this.accountOp.meta.entryPointAuthorization = adjustEntryPointAuthorization(
-              epSignature.signature
-            )
-
-          // after signing is complete, go to paymaster mode
-          if (isUsingPaymaster) {
-            this.shouldSignAuth = {
-              type: 'V2Deploy',
-              text: 'Step 2/2 signing transaction'
-            }
-            this.status = { type: SigningStatus.WaitingForPaymaster }
-            this.emitUpdate()
-          }
-
-          shouldReestimate = true
-        }
-
-        const initialUserOp = await this.#getInitialUserOp(shouldReestimate, eip7702Auth)
-        const paymasterInfo = await this.#getPaymasterUserOp(initialUserOp, paymaster, eip7702Auth)
-        if (paymasterInfo.required) {
-          if (paymasterInfo.success) {
-            this.accountOp.gasFeePayment.isSponsored = paymaster.isSponsored()
-            this.status = { type: SigningStatus.InProgress }
-            this.emitUpdate()
-          } else {
-            const errorResponse = paymasterInfo.errorResponse as PaymasterErrorReponse
-            this.status = { type: SigningStatus.ReadyToSign }
-            const isGasFeeUnderpriced = isUnderpriced(errorResponse.message)
-            if (isGasFeeUnderpriced) this.#requestGasFeeChangedConfirmation()
-
-            this.#simulateAndEstimateOrSimulateInterval.restart({ runImmediately: true })
-
-            // if the paymaster has failed because the txn was underpriced, prompt
-            // the user to accept the new price and continue quickly instead of
-            // displaying an error
-            if (!isGasFeeUnderpriced) {
-              this.emitError({
-                level: 'major',
-                message: errorResponse.message,
-                error: errorResponse.error
-              })
-            }
-
-            this.emitUpdate()
-            return
-          }
-        }
-
-        // query the application state from memory to understand if the user
-        // hasn't actually rejected the request while waiting for the
-        // paymaster to respond
-        if (this.#stopRefetching) return
-
-        const userOperation = paymasterInfo.required ? paymasterInfo.userOp! : initialUserOp
-
-        // safe accounts have their signature prepopulated
-        if (!this.account.safeCreation) {
-          const signer = await this.#getDefaultSigner()
-          // Which signature format a 7702 EOA needs is dictated by the delegator
-          // it points to, not by the key type: the Ambire 7702 account validates
-          // the Ambire4337AccountOp typed data in unprotected mode, while the
-          // GridPlus one expects the standard AmbireOperation wrapping that smart
-          // accounts use. Getting this wrong fails the userOp with AA24.
-          const delegator = getUserOpDelegator({
-            eip7702Auth: userOperation.eip7702Auth,
-            delegatedContract: accountState.delegatedContract,
-            chainId: this.#network.chainId,
-            accountKeys: this.accountKeyStoreKeys
-          })
-          const signsAsAmbire7702Eoa =
-            accountState.isEOA && delegator.toLowerCase() === EIP_7702_AMBIRE_ACCOUNT.toLowerCase()
-          if (!signsAsAmbire7702Eoa) {
-            const typedData = getTypedData(
-              this.#network.chainId,
-              this.accountOp.accountAddr,
-              getUserOpHash(userOperation, this.#network.chainId)
-            )
-            const signature = wrapStandard(
-              await this.#withHardwareWalletSigningRequest(
-                getEIP712SigningRequest(typedData),
-                () =>
-                  signer.signTypedData(typedData, {
-                    chainId: this.#network.chainId,
-                    provider: this.provider
-                  }),
-                signer
-              )
-            )
-            userOperation.signature = signature
-            this.#updateAccountOp({ signature })
-          } else {
-            const typedData = get7702UserOpTypedData(
-              this.#network.chainId,
-              getSignableCalls(this.accountOp),
-              getPackedUserOp(userOperation),
-              getUserOpHash(userOperation, this.#network.chainId)
-            )
-            const signature = wrapUnprotected(
-              await this.#withHardwareWalletSigningRequest(
-                getEIP712SigningRequest(typedData),
-                () =>
-                  signer.signTypedData(typedData, {
-                    chainId: this.#network.chainId,
-                    provider: this.provider
-                  }),
-                signer
-              )
-            )
-            userOperation.signature = signature
-            this.#updateAccountOp({ signature })
-          }
-        }
-
-        this.#updateAccountOp({ asUserOperation: userOperation })
-      } else {
-        return this.#emitSigningErrorAndResetToReadyToSign({
-          message: `Unable to sign the transaction because the selected way of paying the fee is not supported. ${RETRY_TO_INIT_ACCOUNT_OP_MSG}`,
-          accountState
-        })
-      }
+      const isSigned = await this.#signForBroadcastOption({
+        accountState,
+        estimation,
+        broadcastOption,
+        isSafeDeploy,
+        isExternalSignerInvolved,
+        isUsingPaymaster,
+        shouldSignDeployAuth
+      })
+      if (!isSigned) return
 
       if (
         !this.status ||
@@ -5343,6 +4940,496 @@ export class SignAccountOpController
         accountState
       })
     }
+  }
+
+  /**
+   * The signing step of sign(): produces the signatures the account op needs for the
+   * selected broadcast option and stores them on it. A raw transaction is signed later,
+   * by the fee payer key, during the broadcast.
+   * Returns false when signing stopped early. Then the error is already emitted and the
+   * status is reset, or the request was rejected while waiting for the paymaster.
+   */
+  async #signForBroadcastOption({
+    accountState,
+    estimation,
+    broadcastOption,
+    isSafeDeploy,
+    isExternalSignerInvolved,
+    isUsingPaymaster,
+    shouldSignDeployAuth
+  }: {
+    accountState: AccountOnchainState
+    estimation: FullEstimationSummary
+    broadcastOption: string | undefined
+    isSafeDeploy: boolean
+    isExternalSignerInvolved: boolean
+    isUsingPaymaster: boolean
+    shouldSignDeployAuth: boolean
+  }): Promise<boolean> {
+    if (isSafeDeploy) {
+      this.#updateAccountOp({ signature: '0x' })
+      return true
+    }
+
+    const isSafe = !!this.account.safeCreation
+    const safeSignaturesCount = this.#accountOp.signed?.length || 0
+    if (
+      isSafe &&
+      (this.#isSignedSafeSpeedUp ||
+        (!!this.#accountOp.signed && safeSignaturesCount >= this.threshold)) &&
+      broadcastOption !== BROADCAST_OPTIONS.byBundler
+    ) {
+      // all's good, proceed to broadcast
+      return true
+    }
+
+    if (isSafe && safeSignaturesCount < this.threshold) {
+      await this.#signAsSafeOwner(accountState, broadcastOption)
+      return true
+    }
+
+    const selectedOption = this.selectedOption
+    if (!this.accountOp.gasFeePayment || !selectedOption) {
+      // Only collecting a Safe signature goes without a fee payment, everything below pays it
+      this.#emitSigningErrorAndResetToReadyToSign({
+        message: MISSING_GAS_FEE_PAYMENT_MESSAGE,
+        accountState
+      })
+      return false
+    }
+
+    if (
+      broadcastOption === BROADCAST_OPTIONS.bySelf ||
+      broadcastOption === BROADCAST_OPTIONS.bySelf7702
+    ) {
+      // plain EOA
+      // rawTxn, No SA signatures
+      // or 7702, calling executeBySender(). No SA signatures
+      this.#updateAccountOp({ signature: '0x' })
+      return true
+    }
+
+    if (broadcastOption === BROADCAST_OPTIONS.byOtherEOA) {
+      await this.#signExecuteForOtherEOA(accountState)
+      return true
+    }
+
+    if (broadcastOption === BROADCAST_OPTIONS.delegation) {
+      await this.#signDelegation(isExternalSignerInvolved)
+      return true
+    }
+
+    if (broadcastOption === BROADCAST_OPTIONS.byBundler) {
+      return this.#signUserOp({
+        accountState,
+        estimation,
+        selectedOption,
+        isExternalSignerInvolved,
+        isUsingPaymaster,
+        shouldSignDeployAuth
+      })
+    }
+
+    this.#emitSigningErrorAndResetToReadyToSign({
+      message: `Unable to sign the transaction because the selected way of paying the fee is not supported. ${RETRY_TO_INIT_ACCOUNT_OP_MSG}`,
+      accountState
+    })
+    return false
+  }
+
+  /**
+   * Adds the signature of the selected Safe owner to the Safe transaction. When it can't be
+   * broadcast right away (more signatures are needed, or a custom nonce is set), the
+   * signature is shared with the other owners and the op is queued
+   */
+  async #signAsSafeOwner(accountState: AccountOnchainState, broadcastOption: string | undefined) {
+    const { signingKeyAddr, signingKeyType } = this.accountOp
+    if (!signingKeyAddr || !signingKeyType) throw new Error('signing not set')
+
+    const safeSigner = await this.#keystore.getSigner(signingKeyAddr, signingKeyType)
+    if (safeSigner.init) safeSigner.init(this.#externalSignerControllers[signingKeyType])
+
+    const { safeTxn, typedData, safeTxnHash, signingRequest } =
+      this.#getSafeSigningData(accountState)
+    const signature = (await this.#withHardwareWalletSigningRequest(
+      signingRequest,
+      () =>
+        safeSigner.signTypedData(typedData, {
+          chainId: this.#network.chainId,
+          provider: this.provider
+        }),
+      safeSigner
+    )) as Hex
+
+    // The first free nonce, past this device's own pending txns, still goes out in one click.
+    // So does a Replace, which takes the nonce of the pending txn to go through in its place
+    const isReplacingWithPendingNonce =
+      this.#replacement?.kind === 'newCalls' &&
+      this.#customSafeNonce === this.#getReplacedAccountNonce()
+    const isQuickBroadcast =
+      this.#canSafeQuickBroadcast &&
+      (!this.#customSafeNonce ||
+        this.#customSafeNonce === this.#getAccountNextNonce(accountState.nonce) ||
+        isReplacingWithPendingNonce)
+    if (!isQuickBroadcast) {
+      await this.#shareSafeSignature({
+        safeTxn,
+        safeTxnHash,
+        owner: this.#accountOp.signingKeyAddr as Hex,
+        signature,
+        // read now, as another owner may have proposed it while this one was signing
+        shouldPropose: this.#shouldProposeSafeTxn(getSigs(this.accountOp.signature))
+      })
+
+      this.status = { type: SigningStatus.Queued }
+    }
+
+    this.#addSafeOwnerSignature(signingKeyAddr, signature, safeTxnHash)
+
+    // change to quick broadcast mode so we could sign immediately
+    // the userOp and broadcast it
+    if (isQuickBroadcast && broadcastOption === BROADCAST_OPTIONS.byBundler) {
+      this.status = { type: SigningStatus.SafeQuickBroadcastBundler }
+    }
+  }
+
+  /**
+   * SA, EOA pays fee. execute() needs a signature.
+   * A speed up reuses the signature of the pending transaction, a cancel has new calls
+   */
+  async #signExecuteForOtherEOA(accountState: AccountOnchainState) {
+    if (this.isSpeedUpTransaction && !this.#isNewCancel) return
+
+    // fetch the nonce if needed. A cancel signs with the nonce of the pending transaction
+    // it replaces, so only one of the two can go through
+    const replacedNonce = this.#getReplacedAccountNonce()
+    const nonce =
+      replacedNonce ??
+      // The op is sent right away, so it skips the nonces of the ops this device sent that
+      // the RPC may not count yet
+      this.#getAccountNextNonce(
+        await this.baseAccount.getBroadcastNonce(this.#activity, this.accountOp, this.provider)
+      )
+    if (nonce !== this.accountOp.nonce) this.#updateNonce(nonce)
+
+    const signer = await this.#getDefaultSigner()
+    this.#updateAccountOp({
+      signature: await this.#withHardwareWalletSigningRequest(
+        getExecuteSigningRequest({
+          accountOp: this.accountOp,
+          accountState,
+          network: this.#network
+        }),
+        () =>
+          getExecuteSignature(this.#network, this.accountOp, accountState, signer, this.provider),
+        signer
+      )
+    })
+  }
+
+  /**
+   * A delegation request has been made: signs the 7702 authorization the EOA broadcasts
+   * by itself to set (or clear) its delegation. The account op itself needs no signature
+   */
+  async #signDelegation(isExternalSignerInvolved: boolean) {
+    if (!this.accountOp.meta) {
+      this.#updateAccountOp({ meta: {} })
+    }
+
+    const contract =
+      this.accountOp.meta?.setDelegation || this.accountOp.calls.length > 1
+        ? getContractImplementation(this.#network.chainId, this.accountKeyStoreKeys)
+        : (ZeroAddress as Hex)
+    if (this.accountOp.meta) {
+      if (isExternalSignerInvolved)
+        this.shouldSignAuth = { type: '7702', text: 'Step 1/2 preparing account' }
+
+      const signer = await this.#getDefaultSigner()
+      // The broadcast sends the txn with this same nonce, so the authorization matches it.
+      // Only a speed-up or a Replace keeps the nonce it already has
+      const txnNonce =
+        this.#replacement && typeof this.accountOp.eoaNonce === 'bigint'
+          ? this.accountOp.eoaNonce
+          : await this.#getEoaBroadcastNonce(this.accountOp.accountAddr)
+      this.#updateAccountOp({ eoaNonce: txnNonce })
+      const authorization = {
+        chainId: this.#network.chainId,
+        contract,
+        // because we're broadcasting by ourselves, we need to add 1 to the nonce
+        // as the sender nonce (the curr acc) gets incremented before the
+        // authrorization validation
+        nonce: txnNonce + 1n
+      }
+      this.accountOp.meta.delegation = get7702Sig(
+        this.#network.chainId,
+        authorization.nonce,
+        contract,
+        await this.#withHardwareWalletSigningRequest(
+          get7702AuthorizationSigningRequest(authorization),
+          () => signer.sign7702(authorization),
+          signer
+        )
+      )
+      if (isExternalSignerInvolved)
+        this.shouldSignAuth = { type: '7702', text: 'Step 2/2 signing transaction' }
+    }
+    this.#updateAccountOp({ signature: '0x' })
+  }
+
+  /**
+   * Builds the userOp for a bundler broadcast and signs everything it needs: the 7702
+   * authorization or the entry point authorization when required, then the userOp itself
+   * (a Safe has it prepopulated). Returns false when the paymaster refused the userOp or
+   * the request was rejected while waiting for it
+   */
+  async #signUserOp({
+    accountState,
+    estimation,
+    selectedOption,
+    isExternalSignerInvolved,
+    isUsingPaymaster,
+    shouldSignDeployAuth
+  }: {
+    accountState: AccountOnchainState
+    estimation: FullEstimationSummary
+    selectedOption: FeePaymentOption
+    isExternalSignerInvolved: boolean
+    isUsingPaymaster: boolean
+    shouldSignDeployAuth: boolean
+  }): Promise<boolean> {
+    const erc4337Estimation = estimation.bundlerEstimation as Erc4337GasLimits
+
+    const paymaster = erc4337Estimation.paymaster
+    if (paymaster.shouldIncludePayment()) this.#addFeePayment()
+
+    // fix three problems:
+    // 1) when we do eip7702Auth, initial estimation is not enough
+    // 2) we estimate with the gas tank but if the user chooses
+    // native, it could result in low gas limit => txn price too low.
+    // In both cases, we re-estimate before broadcast
+    // 3) some bundlers require a re-estimate before broadcast
+    let shouldReestimate =
+      (!this.account.safeCreation &&
+        !!erc4337Estimation.feeCallType &&
+        paymaster.getFeeCallType([selectedOption.token]) !== erc4337Estimation.feeCallType) ||
+      this.bundlerSwitcher.getBundler().shouldReestimateBeforeBroadcast(this.#network)
+
+    // sign the 7702 authorization if needed
+    let eip7702Auth: EIP7702Auth | undefined
+    if (this.baseAccount.shouldSignAuthorization(BROADCAST_OPTIONS.byBundler)) {
+      eip7702Auth = await this.#signBundlerEip7702Authorization({
+        isExternalSignerInvolved,
+        isUsingPaymaster
+      })
+      shouldReestimate = true
+    }
+
+    if (shouldSignDeployAuth) {
+      await this.#signEntryPointAuthorization(accountState, isUsingPaymaster)
+      shouldReestimate = true
+    }
+
+    const initialUserOp = await this.#getInitialUserOp(shouldReestimate, eip7702Auth)
+    const paymasterInfo = await this.#getPaymasterUserOp(initialUserOp, paymaster, eip7702Auth)
+    if (paymasterInfo.required) {
+      if (paymasterInfo.success) {
+        // read again, as the fee selection could have been cleared while waiting for the paymaster
+        const gasFeePayment = this.accountOp.gasFeePayment
+        if (!gasFeePayment) {
+          this.#emitSigningErrorAndResetToReadyToSign({
+            message: MISSING_GAS_FEE_PAYMENT_MESSAGE,
+            accountState
+          })
+          return false
+        }
+
+        gasFeePayment.isSponsored = paymaster.isSponsored()
+        this.status = { type: SigningStatus.InProgress }
+        this.emitUpdate()
+      } else {
+        const errorResponse = paymasterInfo.errorResponse as PaymasterErrorReponse
+        this.status = { type: SigningStatus.ReadyToSign }
+        const isGasFeeUnderpriced = isUnderpriced(errorResponse.message)
+        if (isGasFeeUnderpriced) this.#requestGasFeeChangedConfirmation()
+
+        this.#simulateAndEstimateOrSimulateInterval.restart({ runImmediately: true })
+
+        // if the paymaster has failed because the txn was underpriced, prompt
+        // the user to accept the new price and continue quickly instead of
+        // displaying an error
+        if (!isGasFeeUnderpriced) {
+          this.emitError({
+            level: 'major',
+            message: errorResponse.message,
+            error: errorResponse.error
+          })
+        }
+
+        this.emitUpdate()
+        return false
+      }
+    }
+
+    // query the application state from memory to understand if the user
+    // hasn't actually rejected the request while waiting for the
+    // paymaster to respond
+    if (this.#stopRefetching) return false
+
+    const userOperation = paymasterInfo.required ? paymasterInfo.userOp! : initialUserOp
+
+    // safe accounts have their signature prepopulated
+    if (!this.account.safeCreation) await this.#signUserOperation(userOperation, accountState)
+
+    this.#updateAccountOp({ asUserOperation: userOperation })
+    return true
+  }
+
+  /**
+   * Signs the 7702 authorization that the bundler's userOp carries to delegate the EOA.
+   * The bundler's own EOA sends the txn, so the authorization takes the next nonce of this EOA
+   */
+  async #signBundlerEip7702Authorization({
+    isExternalSignerInvolved,
+    isUsingPaymaster
+  }: {
+    isExternalSignerInvolved: boolean
+    isUsingPaymaster: boolean
+  }): Promise<EIP7702Auth> {
+    const signer = await this.#getDefaultSigner()
+    if (isExternalSignerInvolved)
+      this.shouldSignAuth = { type: '7702', text: 'Step 1/2 preparing account' }
+    const contract = getContractImplementation(this.#network.chainId, this.accountKeyStoreKeys)
+    // The bundler's own EOA sends the txn, so the authorization takes the next nonce of
+    // this EOA. Read fresh, as a pending or just mined txn makes the cached one wrong
+    const authorizationNonce = await this.#getEoaBroadcastNonce(this.accountOp.accountAddr)
+    const authorization = {
+      chainId: this.#network.chainId,
+      contract,
+      nonce: authorizationNonce
+    }
+    const eip7702Auth = get7702Sig(
+      this.#network.chainId,
+      authorizationNonce,
+      contract,
+      await this.#withHardwareWalletSigningRequest(
+        get7702AuthorizationSigningRequest(authorization),
+        () => signer.sign7702(authorization),
+        signer
+      )
+    )
+    if (isExternalSignerInvolved)
+      this.shouldSignAuth = { type: '7702', text: 'Step 2/2 signing transaction' }
+    if (isUsingPaymaster) {
+      this.status = { type: SigningStatus.WaitingForPaymaster }
+      this.emitUpdate()
+    }
+
+    return eip7702Auth
+  }
+
+  /**
+   * Signs the authorization that adds the entry point as a signer of a V2 account,
+   * so its first userOp can go through the bundler
+   */
+  async #signEntryPointAuthorization(accountState: AccountOnchainState, isUsingPaymaster: boolean) {
+    const signer = await this.#getDefaultSigner()
+    const epActivatorTypedData = await getEntryPointAuthorization(
+      this.account.addr,
+      this.#network.chainId,
+      accountState.nonce
+    )
+    const epSignature = await this.#withHardwareWalletSigningRequest(
+      getEIP712SigningRequest(epActivatorTypedData),
+      () =>
+        getEIP712Signature(
+          epActivatorTypedData,
+          this.account,
+          accountState,
+          signer,
+          this.#network,
+          false,
+          undefined,
+          true,
+          this.provider
+        ),
+      signer
+    )
+    if (!this.accountOp.meta) {
+      this.#updateAccountOp({ meta: {} })
+    }
+    if (this.accountOp.meta)
+      this.accountOp.meta.entryPointAuthorization = adjustEntryPointAuthorization(
+        epSignature.signature
+      )
+
+    // after signing is complete, go to paymaster mode
+    if (isUsingPaymaster) {
+      this.shouldSignAuth = {
+        type: 'V2Deploy',
+        text: 'Step 2/2 signing transaction'
+      }
+      this.status = { type: SigningStatus.WaitingForPaymaster }
+      this.emitUpdate()
+    }
+  }
+
+  /** Signs the userOp hash with the account's key and sets the signature on the userOp */
+  async #signUserOperation(userOperation: UserOperation, accountState: AccountOnchainState) {
+    const signer = await this.#getDefaultSigner()
+    // Which signature format a 7702 EOA needs is dictated by the delegator
+    // it points to, not by the key type: the Ambire 7702 account validates
+    // the Ambire4337AccountOp typed data in unprotected mode, while the
+    // GridPlus one expects the standard AmbireOperation wrapping that smart
+    // accounts use. Getting this wrong fails the userOp with AA24.
+    const delegator = getUserOpDelegator({
+      eip7702Auth: userOperation.eip7702Auth,
+      delegatedContract: accountState.delegatedContract,
+      chainId: this.#network.chainId,
+      accountKeys: this.accountKeyStoreKeys
+    })
+    const signsAsAmbire7702Eoa =
+      accountState.isEOA && delegator.toLowerCase() === EIP_7702_AMBIRE_ACCOUNT.toLowerCase()
+    if (!signsAsAmbire7702Eoa) {
+      const typedData = getTypedData(
+        this.#network.chainId,
+        this.accountOp.accountAddr,
+        getUserOpHash(userOperation, this.#network.chainId)
+      )
+      const signature = wrapStandard(
+        await this.#withHardwareWalletSigningRequest(
+          getEIP712SigningRequest(typedData),
+          () =>
+            signer.signTypedData(typedData, {
+              chainId: this.#network.chainId,
+              provider: this.provider
+            }),
+          signer
+        )
+      )
+      userOperation.signature = signature
+      this.#updateAccountOp({ signature })
+      return
+    }
+
+    const typedData = get7702UserOpTypedData(
+      this.#network.chainId,
+      getSignableCalls(this.accountOp),
+      getPackedUserOp(userOperation),
+      getUserOpHash(userOperation, this.#network.chainId)
+    )
+    const signature = wrapUnprotected(
+      await this.#withHardwareWalletSigningRequest(
+        getEIP712SigningRequest(typedData),
+        () =>
+          signer.signTypedData(typedData, {
+            chainId: this.#network.chainId,
+            provider: this.provider
+          }),
+        signer
+      )
+    )
+    userOperation.signature = signature
+    this.#updateAccountOp({ signature })
   }
 
   /**

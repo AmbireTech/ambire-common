@@ -146,7 +146,7 @@ import { TxnReplacement } from '../signAccountOp/txnReplacement'
 import type { EIP712TypedData, SafeMultisigTransactionResponse } from '@safe-global/types-kit'
 import type { SubmittedAccountOp } from '../../libs/accountOp/submittedAccountOp'
 import type { Call } from '../../libs/accountOp/types'
-import type { OnBroadcastFailed, OnBroadcastSuccess } from '../signAccountOp/signAccountOp'
+import type { OnBroadcastFailed, OnBroadcastSuccess } from '../signAccountOp/types'
 
 const STATUS_WRAPPED_METHODS = {
   buildSwapAndBridgeUserRequest: 'INITIAL'
