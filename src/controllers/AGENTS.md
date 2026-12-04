@@ -179,6 +179,7 @@ ALWAYS update this list when creating a new controller, and provide a one-senten
 - **SafeController** – Integrates with Safe (Gnosis Safe) multisig wallets for transaction and message fetching.
 - **SelectedAccountController** – Tracks the currently selected account - a regular one, or a Privacy Pools one in its place - and derives its data (e.g., portfolio and auto login policies)
 - **SignAccountOpController** – Prepares and signs transactions (accountOps); uses `EstimationController` and `GasPriceController` internally
+- **SafeOwnerApprovalsController** – A sub-controller of the `SignAccountOpController` of a Safe: prepares, sends and confirms the onchain approvals (`approveHash`) of the Safe transaction by its smart account owners.
 - **SignMessageController** – Used to sign offchain messages (e.g., personal_sign, EIP-712) and SIWE messages;
 - **StorageController** – Persists and migrates application state across versions.
 - **SurveyController** – Fetches and submits in-app survey questions and responses.

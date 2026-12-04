@@ -140,6 +140,7 @@ import { AbstractPaymaster } from '../../libs/paymaster/abstractPaymaster'
 import { GetOptions, TokenResult } from '../../libs/portfolio'
 import { getSafeFeePayerRank, isUnlinkedSafeFeePayer } from '../../libs/safe/feePayerLinks'
 import { getSafeTxn } from '../../libs/safe/helpers'
+import { getSafeSmartAccountOwners } from '../../libs/safe/ownerApproval'
 import {
   canHotOwnersMeetSafeThreshold,
   confirm,
@@ -221,13 +222,7 @@ import {
   SignAccountOpType,
   toMevProtectionError
 } from './helper'
-import {
-  getSafeOwnerApprovalAccountOp,
-  getSafeOwnerApprovalFailureMessage,
-  getSafeSmartAccountOwners,
-  SafeOwnerApprovalWait,
-  waitForSafeOwnerApproval
-} from './safeOwnerApproval'
+import { CreateSafeOwnerApprovalParams, SafeOwnerApprovalsController } from './safeOwnerApprovals'
 import {
   SignAccountOpFeeTokenPreference,
   SignAccountOpPreferenceController
@@ -306,27 +301,10 @@ export class SignAccountOpController
   #customSafeNonce: bigint | null = null
 
   /**
-   * Safes only: the transaction of a smart account owner (Ambire v1, v2 or another Safe) that
-   * approves this Safe transaction onchain with `approveHash`, as smart accounts can't sign it.
-   * Created when the user picks the owner and kept while it's for the same owner and Safe
-   * transaction and isn't signed yet, see initSafeOwnerApproval
+   * Safes only: the onchain approvals of the Safe transaction by its smart account owners, see
+   * SafeOwnerApprovalsController
    */
-  safeOwnerApproval: SignAccountOpController | null = null
-
-  /** Safes only: the smart account owners whose approval was sent but isn't confirmed yet */
-  pendingSafeOwnerApprovals: string[] = []
-
-  /**
-   * Safes only: the id of the last initSafeOwnerApproval request that finished, so the UI knows
-   * safeOwnerApproval is the result of its request and not of an older one
-   */
-  safeOwnerApprovalRequestId: string | null = null
-
-  /** The Safe transaction hash that safeOwnerApproval approves */
-  #safeOwnerApprovalHash: string | null = null
-
-  /** Discards the results of an older initSafeOwnerApproval once a newer one starts */
-  #safeOwnerApprovalInitId = 0
+  safeOwnerApprovals: SafeOwnerApprovalsController
 
   #networks: INetworksController
 
@@ -349,9 +327,6 @@ export class SignAccountOpController
   }
 
   #isDestroyed = false
-
-  /** Safes only: the checks for sent approvals of smart account owners, stopped on destroy */
-  #safeOwnerApprovalWaits = new Set<SafeOwnerApprovalWait>()
 
   /**
    * The network gas prices, never the custom ones the user sets. With the `rpcWithBundlerFallback`
@@ -725,6 +700,26 @@ export class SignAccountOpController
     this.#safeTxNotShownAsCallsWarning = getSafeTxNotShownAsCallsWarning(this.#accountOp)
     this.#replacement = replacement
     this.#updateSafeEip712Data()
+    this.safeOwnerApprovals = new SafeOwnerApprovalsController({
+      accounts,
+      activity,
+      provider,
+      safeAddr: account.addr,
+      getAccountOp: () => this.accountOp,
+      getSafeSmartAccountOwners: () => this.safeSmartAccountOwners,
+      getSafeTxnHash: (safeState) => this.#getSafeSigningData(safeState).safeTxnHash,
+      recordApproval: (ownerAddr, safeTxnHash) =>
+        this.#recordSafeOwnerApproval(ownerAddr, safeTxnHash),
+      waitUntilApprovalCanBeCreated: async () => {
+        await this.#signAccountOpPreference.initialLoadPromise
+      },
+      createApproval: (params) => this.#createSafeOwnerApproval(params)
+    })
+    this.safeOwnerApprovals.onUpdate(
+      (forceEmit) => this.propagateUpdate(forceEmit),
+      'safeOwnerApprovals'
+    )
+    this.safeOwnerApprovals.onError((error) => this.emitError(error), 'safeOwnerApprovals')
 
     // Only a Safe's signature is made of its owners' signatures, signed over the Safe
     // transaction hash (txnId). Another account can also come with a signature and a txnId,
@@ -744,7 +739,7 @@ export class SignAccountOpController
       )
       const notSigned = getImportedSignersThatHaveNotSigned(this.#accountOp.signed, [
         ...accountState.importedAccountKeys.map((k) => k.addr),
-        ...this.#safeSmartAccountOwnersToApprove
+        ...this.safeOwnerApprovals.ownersToApprove
       ])
 
       // make the status queued if there are no additional owners left to sign
@@ -3135,7 +3130,7 @@ export class SignAccountOpController
       )
       const notSigned = getImportedSignersThatHaveNotSigned(this.#accountOp.signed, [
         ...this.accountKeyStoreKeys.map((k) => k.addr),
-        ...this.#safeSmartAccountOwnersToApprove
+        ...this.safeOwnerApprovals.ownersToApprove
       ])
       if (this.#accountOp.signed.length < this.threshold && !notSigned.length) {
         this.status = { type: SigningStatus.Queued }
@@ -3168,8 +3163,7 @@ export class SignAccountOpController
   destroy() {
     super.destroy()
     this.#isDestroyed = true
-    this.#destroySafeOwnerApproval()
-    this.#safeOwnerApprovalWaits.forEach((approvalWait) => approvalWait.stop())
+    this.safeOwnerApprovals.destroy()
     // Stop intervals
     this.#simulateAndEstimateOrSimulateInterval.stop()
     this.#gasPriceInterval.stop()
@@ -3244,7 +3238,7 @@ export class SignAccountOpController
   pause() {
     this.#stopIntervals()
     this.unregisterFromRegistry()
-    this.safeOwnerApproval?.pause()
+    this.safeOwnerApprovals.pause()
   }
 
   #stopIntervals() {
@@ -3316,13 +3310,10 @@ export class SignAccountOpController
    * Also registers the controller in the controller registry.
    */
   resume() {
-    // controllers nested in another one (e.g. safeOwnerApproval) reach the UI through it
+    // controllers nested in another one (e.g. safeOwnerApprovals.approval) reach the UI through it
     if (this.#isRegistrable) this.registerInRegistry()
     this.#resumeIntervals()
-    // a signed approval (e.g. one already sent) has nothing left to estimate. Not checked by
-    // its broadcastStatus, as it goes back to INITIAL right after a successful broadcast
-    if (this.safeOwnerApproval && this.safeOwnerApproval.status?.type !== SigningStatus.Done)
-      this.safeOwnerApproval.resume()
+    this.safeOwnerApprovals.resume()
 
     this.emitUpdate()
   }
@@ -3934,13 +3925,6 @@ export class SignAccountOpController
     return getSafeSmartAccountOwners(state.associatedKeys, this.#accounts.accounts)
   }
 
-  /** The smart account owners that can still approve, i.e. haven't approved or sent one yet */
-  get #safeSmartAccountOwnersToApprove(): string[] {
-    return this.safeSmartAccountOwners.filter(
-      (owner) => !this.pendingSafeOwnerApprovals.includes(owner)
-    )
-  }
-
   /**
    * A Safe transaction with all the signatures it needs, so no key of the Safe signs it anymore.
    * E.g. one approved only by smart account owners, as none of the Safe's keys is in the wallet
@@ -3968,85 +3952,39 @@ export class SignAccountOpController
 
   /**
    * Safes only: prepares the transaction of a smart account owner that approves this Safe
-   * transaction onchain (safeOwnerApproval). The approval of the same owner is kept as long as
-   * it's for the same Safe transaction; picking another owner replaces it.
-   * Once done, successfully or not, `requestId` is set as safeOwnerApprovalRequestId
+   * transaction onchain (safeOwnerApprovals.approval). The approval of the same owner is kept as
+   * long as it's for the same Safe transaction; picking another owner replaces it.
+   * Once done, successfully or not, `requestId` is set as safeOwnerApprovals.requestId
    */
   async initSafeOwnerApproval(ownerAddr: string, requestId?: string) {
-    const initId = ++this.#safeOwnerApprovalInitId
-    try {
-      await this.#initSafeOwnerApproval(ownerAddr, initId)
-    } catch (error: any) {
-      if (initId !== this.#safeOwnerApprovalInitId) return
-
-      this.emitError({
-        level: 'major',
-        message: 'Unable to prepare the approval. Please try again.',
-        error
-      })
-    } finally {
-      if (initId === this.#safeOwnerApprovalInitId) {
-        this.safeOwnerApprovalRequestId = requestId ?? null
-        this.emitUpdate()
-      }
-    }
+    await this.safeOwnerApprovals.init(ownerAddr, requestId)
   }
 
-  async #initSafeOwnerApproval(ownerAddr: string, initId: number) {
-    const owner = this.#accounts.accounts.find(
-      (account) => account.addr.toLowerCase() === ownerAddr.toLowerCase()
-    )
-    if (!owner || !this.safeSmartAccountOwners.includes(owner.addr)) {
-      this.emitError({
-        level: 'major',
-        message: "This account can't approve this transaction.",
-        error: new Error(`initSafeOwnerApproval: ${ownerAddr} is not a smart account Safe owner`)
-      })
-      return
-    }
+  /** Lets the UI call the methods of safeOwnerApprovals.approval, like the ones of this controller */
+  async callSafeOwnerApprovalMethod<M extends SafeOwnerApprovalUiMethod>(
+    method: M,
+    args: Parameters<SignAccountOpController[M]>
+  ) {
+    await this.safeOwnerApprovals.callApprovalMethod(method, args)
+  }
 
-    // already approved or on its way
-    if (this.accountOp.signed?.includes(owner.addr)) return
-    if (this.pendingSafeOwnerApprovals.includes(owner.addr)) return
-    // the approval being sent is shown again; picking another owner has to wait for it
-    if (this.safeOwnerApproval?.isSignAndBroadcastInProgress) {
-      if (this.safeOwnerApproval.account.addr !== owner.addr) this.#refuseToReplaceSentApproval()
-      return
-    }
+  /**
+   * Signs and broadcasts safeOwnerApprovals.approval, once it's certain it still approves this Safe
+   * transaction. If the transaction changed in the meantime, the approval is prepared again
+   */
+  async signAndBroadcastSafeOwnerApproval() {
+    await this.safeOwnerApprovals.signAndBroadcast()
+  }
 
-    const accountState = await this.#accounts.getOrFetchAccountOnChainState(
-      this.account.addr,
-      this.accountOp.chainId
-    )
-    if (initId !== this.#safeOwnerApprovalInitId) return
-    if (!accountState) throw new Error('initSafeOwnerApproval: missing the Safe account state')
-
-    const { safeTxnHash } = this.#getSafeSigningData(accountState)
-    // e.g. approved before the window was closed, from the Safe app, or by an approval sent
-    // from here that was confirmed only after the wallet stopped waiting for it
-    const isAlreadyApproved = await this.#recordSafeOwnerApproval(owner.addr, safeTxnHash)
-    if (isAlreadyApproved || initId !== this.#safeOwnerApprovalInitId) return
-
-    if (this.#canReuseSafeOwnerApproval(owner.addr, safeTxnHash)) {
-      this.emitUpdate()
-      return
-    }
-
-    const ownerState = await this.#accounts.getOrFetchAccountOnChainState(
-      owner.addr,
-      this.accountOp.chainId
-    )
-    if (initId !== this.#safeOwnerApprovalInitId) return
-    if (!ownerState) throw new Error('initSafeOwnerApproval: missing the owner account state')
-    if (this.safeOwnerApproval?.isSignAndBroadcastInProgress) {
-      this.#refuseToReplaceSentApproval()
-      return
-    }
-
-    this.#destroySafeOwnerApproval()
-    await this.#signAccountOpPreference.initialLoadPromise
-    if (initId !== this.#safeOwnerApprovalInitId) return
-
+  /**
+   * Creates the transaction of a smart account owner that approves this Safe transaction,
+   * with its updates and errors passed on by SafeOwnerApprovalsController
+   */
+  #createSafeOwnerApproval({
+    owner,
+    accountOp,
+    onBroadcast
+  }: CreateSafeOwnerApprovalParams): SignAccountOpController {
     const approval = new SignAccountOpController({
       type: 'safe-owner-approval',
       callRelayer: this.#callRelayer,
@@ -4070,215 +4008,16 @@ export class SignAccountOpController
       getMevProtectionClient: this.#getMevProtectionClient,
       // not a request of its own, so broadcasting it doesn't resolve any request
       fromRequestId: `${this.fromRequestId}-safe-owner-approval-${owner.addr}`,
-      accountOp: getSafeOwnerApprovalAccountOp({
-        ownerAddr: owner.addr,
-        chainId: this.accountOp.chainId,
-        nonce: ownerState.nonce,
-        safeAddr: this.account.addr,
-        safeTxnHash
-      }),
+      accountOp,
       shouldSimulate: false,
       onBroadcastSuccess: async (props) => {
         await this.#onBroadcastSuccess(props)
-        // this approval, even if another one took its place in the meantime
-        this.#onSafeOwnerApprovalBroadcast(
-          approval,
-          owner.addr,
-          safeTxnHash,
-          props.submittedAccountOp
-        )
+        onBroadcast(props.submittedAccountOp)
       },
       onBroadcastFailed: this.#onBroadcastFailed
     })
-    approval.onUpdate((forceEmit) => this.propagateUpdate(forceEmit), 'safeOwnerApproval')
-    approval.onError((error) => this.emitError(error), 'safeOwnerApproval')
 
-    this.safeOwnerApproval = approval
-    this.#safeOwnerApprovalHash = safeTxnHash
-    this.emitUpdate()
-  }
-
-  /**
-   * Whether safeOwnerApproval is the approval of this owner for this Safe transaction that can
-   * be shown again. A signed one can't be signed again (e.g. it was sent, but never confirmed),
-   * so it's prepared anew, unless it's still being sent and is the one to wait for
-   */
-  #canReuseSafeOwnerApproval(ownerAddr: string, safeTxnHash: string): boolean {
-    const approval = this.safeOwnerApproval
-    if (!approval || approval.account.addr !== ownerAddr) return false
-    if (this.#safeOwnerApprovalHash !== safeTxnHash) return false
-
-    return approval.isSignAndBroadcastInProgress || approval.status?.type !== SigningStatus.Done
-  }
-
-  /**
-   * safeOwnerApproval can't be replaced while it's being signed or sent, as its send goes on
-   * regardless and would be left without the controller that tracks it
-   */
-  #refuseToReplaceSentApproval() {
-    this.emitError({
-      level: 'major',
-      message: 'Wait until the approval in progress is sent, then try again.',
-      error: new Error('initSafeOwnerApproval: the current approval is being signed or sent')
-    })
-  }
-
-  #destroySafeOwnerApproval() {
-    this.safeOwnerApproval?.destroy()
-    this.safeOwnerApproval = null
-    this.#safeOwnerApprovalHash = null
-  }
-
-  /** Lets the UI call the methods of safeOwnerApproval, like the ones of this controller */
-  async callSafeOwnerApprovalMethod<M extends SafeOwnerApprovalUiMethod>(
-    method: M,
-    args: Parameters<SignAccountOpController[M]>
-  ) {
-    if (!this.safeOwnerApproval) return
-
-    try {
-      await (this.safeOwnerApproval[method] as (...a: unknown[]) => unknown)(...args)
-    } catch (error: any) {
-      this.emitError({
-        level: 'major',
-        message: 'Something went wrong with the approval. Please try again.',
-        error
-      })
-    }
-  }
-
-  /**
-   * Signs and broadcasts safeOwnerApproval, once it's certain it still approves this Safe
-   * transaction. If the transaction changed in the meantime, the approval is prepared again
-   */
-  async signAndBroadcastSafeOwnerApproval() {
-    const approval = this.safeOwnerApproval
-    if (!approval) return
-
-    let isForCurrentTxn: boolean
-    try {
-      const accountState = await this.#accounts.getOrFetchAccountOnChainState(
-        this.account.addr,
-        this.accountOp.chainId
-      )
-      isForCurrentTxn =
-        !!accountState &&
-        this.#getSafeSigningData(accountState).safeTxnHash === this.#safeOwnerApprovalHash
-    } catch (error: any) {
-      this.emitError({
-        level: 'major',
-        message: 'Unable to send the approval. Please try again.',
-        error
-      })
-      return
-    }
-    if (isForCurrentTxn) {
-      await approval.signAndBroadcast()
-      return
-    }
-
-    const ownerAddr = approval.account.addr
-    this.#destroySafeOwnerApproval()
-    this.emitError({
-      level: 'major',
-      message: 'The transaction changed. Review the approval again before sending it.',
-      error: new Error('signAndBroadcastSafeOwnerApproval: the Safe transaction hash changed')
-    })
-    // done for the UI request that sent it, so the UI closes the approval to review it again
-    await this.initSafeOwnerApproval(ownerAddr, this.safeOwnerApprovalRequestId ?? undefined)
-  }
-
-  #onSafeOwnerApprovalBroadcast(
-    approval: SignAccountOpController,
-    ownerAddr: string,
-    safeTxnHash: string,
-    submittedAccountOp: SubmittedAccountOp
-  ) {
-    this.pendingSafeOwnerApprovals = [
-      ...this.pendingSafeOwnerApprovals.filter((owner) => owner !== ownerAddr),
-      ownerAddr
-    ]
-    // sent, so nothing is left to estimate
-    approval.pause()
-    this.emitUpdate()
-
-    void this.#confirmSafeOwnerApproval(ownerAddr, safeTxnHash, submittedAccountOp).catch(
-      (error: any) => {
-        // never leave the owner pending, it couldn't approve again for this transaction
-        this.pendingSafeOwnerApprovals = this.pendingSafeOwnerApprovals.filter(
-          (owner) => owner !== ownerAddr
-        )
-        this.emitError({
-          level: 'major',
-          message:
-            "The approval isn't confirmed yet. Check its status in your activity before approving again.",
-          error
-        })
-        this.emitUpdate()
-      }
-    )
-  }
-
-  /**
-   * Adds the approval as a signature of its owner once it's onchain. Asks the Safe itself, as
-   * it's what checks the approval when it executes, and stops early if the approval failed
-   */
-  async #confirmSafeOwnerApproval(
-    ownerAddr: string,
-    safeTxnHash: string,
-    submittedAccountOp: SubmittedAccountOp
-  ) {
-    const approvalWait = waitForSafeOwnerApproval({
-      safeAddr: this.account.addr,
-      ownerAddr,
-      safeTxnHash,
-      provider: this.provider,
-      getSentApprovalStatus: () =>
-        this.#activity.findByIdentifiedBy(
-          submittedAccountOp.identifiedBy,
-          submittedAccountOp.accountAddr,
-          submittedAccountOp.chainId
-        )?.status,
-      onCheckError: (error) =>
-        this.emitError({
-          level: 'silent',
-          message: 'Checking the Safe owner approval onchain failed',
-          error
-        })
-    })
-    this.#safeOwnerApprovalWaits.add(approvalWait)
-    const { isApproved, hasFailed } = await approvalWait.result.finally(() =>
-      this.#safeOwnerApprovalWaits.delete(approvalWait)
-    )
-    if (this.#isDestroyed) return
-
-    let isRecorded = false
-    if (isApproved) {
-      try {
-        isRecorded = await this.#recordSafeOwnerApproval(ownerAddr, safeTxnHash)
-      } catch (error: any) {
-        this.emitError({
-          level: 'silent',
-          message: 'Adding the Safe owner approval as a signature failed',
-          error
-        })
-      }
-    }
-    if (this.#isDestroyed) return
-
-    this.pendingSafeOwnerApprovals = this.pendingSafeOwnerApprovals.filter(
-      (owner) => owner !== ownerAddr
-    )
-    if (!isRecorded) {
-      this.emitError({
-        level: 'major',
-        message: getSafeOwnerApprovalFailureMessage({ isApproved, hasFailed }),
-        error: new Error(
-          `confirmSafeOwnerApproval: not recorded. Approved: ${isApproved}. Failed: ${hasFailed}`
-        )
-      })
-    }
-    this.emitUpdate()
+    return approval
   }
 
   /**

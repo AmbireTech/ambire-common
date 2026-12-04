@@ -1515,11 +1515,11 @@ export class MainController extends EventEmitter implements IMainController {
     } else if (
       type === 'safe-owner-approval' &&
       this.requests.currentUserRequest?.kind === 'calls' &&
-      this.requests.currentUserRequest.signAccountOp.safeOwnerApproval?.fromRequestId ===
+      this.requests.currentUserRequest.signAccountOp.safeOwnerApprovals.approval?.fromRequestId ===
         fromRequestId
     ) {
       safeOwnerApprovalParent = this.requests.currentUserRequest.signAccountOp
-      signAccountOp = safeOwnerApprovalParent.safeOwnerApproval
+      signAccountOp = safeOwnerApprovalParent.safeOwnerApprovals.approval
     } else if (
       this.requests.currentUserRequest?.kind === 'calls' &&
       this.requests.currentUserRequest.signAccountOp.fromRequestId === fromRequestId

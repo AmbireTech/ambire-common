@@ -1173,6 +1173,101 @@ describe('SignAccountOp Controller ', () => {
     )
   }
 
+  describe('state sent to the UI', () => {
+    // toJSON spreads `...this`, which leaves out `#` fields. Pinning the exact keys makes
+    // sure state moved into a module does not stop reaching the UI unnoticed
+    test('toJSON sends exactly these keys', async () => {
+      const { controller } = await initDefaultFeeSelection()
+
+      expect(Object.keys(controller.toJSON()).sort()).toEqual([
+        'account',
+        'accountKeyStoreKeys',
+        'accountOp',
+        'activeSigningKeyType',
+        'banners',
+        'baseAccount',
+        'broadcastPromise',
+        'broadcastStatus',
+        'bundlerSwitcher',
+        'canAccountBroadcastByItself',
+        'canBroadcast',
+        'canChangeSigningKey',
+        'canEnableErc4337',
+        'canSetCustomGas',
+        'canSetCustomGasPrices',
+        'customGasLimit',
+        'customGasPrices',
+        'delegatedContract',
+        'earlierPendingAccountOp',
+        'errors',
+        'estimation',
+        'feePayerKeyStoreKeys',
+        'feeSpeeds',
+        'feeToken',
+        'feeTokenPreference',
+        'feeTokenResult',
+        'fromRequestId',
+        'gasFeeChangedConfirmationRequired',
+        'gasPrice',
+        'gasPrices',
+        'gasSavedUSD',
+        'gasUsed',
+        'hardwareWalletSigningRequest',
+        'hasCustomGasPrices',
+        'hasSafeApiFailed',
+        'humanization',
+        'humanizationId',
+        'id',
+        'incomingTokenSaleRisks',
+        'isBroadcastInProgress',
+        'isCollectingSafeSignatureOnly',
+        'isErc4337Enabled',
+        'isFeePayerNotLinkedToSafe',
+        'isHumanizing',
+        'isInitialized',
+        'isRefetchingAccountState',
+        'isReplacedPendingAccountOpProcessed',
+        'isSafeFeePayerChoiceRequired',
+        'isSignAndBroadcastInProgress',
+        'isSignInProgress',
+        'isSponsored',
+        'isWaitingForPreviousTxn',
+        'name',
+        'networkFeeSpeeds',
+        'pendingFeeTokenPreference',
+        'previousFee',
+        'provider',
+        'readyToSign',
+        'replacementFeeLow',
+        'rpcGasPrices',
+        'safeEip712Data',
+        'safeFeePayerLinks',
+        'safeOwnerApprovals',
+        'safeSmartAccountOwners',
+        'safetyChecksLoading',
+        'selectedFeeSpeed',
+        'selectedOption',
+        'selectedOptionGasPrices',
+        'shouldSignAuth',
+        'signAndBroadcastPromise',
+        'signPromise',
+        'signedAccountOp',
+        'signedTransactionsCount',
+        'signingAuthRequirement',
+        'speedOptions',
+        'sponsor',
+        'status',
+        'statuses',
+        'threshold',
+        'traceCallDiscoveryStatus',
+        'traceCallTimeoutId',
+        'type',
+        'unpricedNativeTokenSymbol',
+        'warnings'
+      ])
+    })
+  })
+
   describe('refetchAccountState', () => {
     test('refreshes the account state and clears the loading state', async () => {
       const { controller, accountsCtrl, portfolio } = await initDefaultFeeSelection()
@@ -1676,7 +1771,7 @@ describe('SignAccountOp Controller ', () => {
 
       await controller.initSafeOwnerApproval(e2esmartAccount.addr)
 
-      const approval = controller.safeOwnerApproval!
+      const approval = controller.safeOwnerApprovals.approval!
       expect(approval).toBeTruthy()
       expect(approval.type).toBe('safe-owner-approval')
       expect(approval.account.addr).toBe(e2esmartAccount.addr)
@@ -1701,11 +1796,11 @@ describe('SignAccountOp Controller ', () => {
       const { controller } = await initSafeWithSmartAccountOwners()
 
       await controller.initSafeOwnerApproval(e2esmartAccount.addr, 'first-request')
-      expect(controller.safeOwnerApprovalRequestId).toBe('first-request')
+      expect(controller.safeOwnerApprovals.requestId).toBe('first-request')
 
       // also when it fails, so the UI stops waiting for it
       await controller.initSafeOwnerApproval(eoaSigner.keyPublicAddress, 'failing-request')
-      expect(controller.safeOwnerApprovalRequestId).toBe('failing-request')
+      expect(controller.safeOwnerApprovals.requestId).toBe('failing-request')
       controller.destroy()
     })
 
@@ -1713,23 +1808,25 @@ describe('SignAccountOp Controller ', () => {
       const { controller } = await initSafeWithSmartAccountOwners()
 
       await controller.initSafeOwnerApproval(e2esmartAccount.addr)
-      const firstApproval = controller.safeOwnerApproval!
+      const firstApproval = controller.safeOwnerApprovals.approval!
       const destroySpy = jest.spyOn(firstApproval, 'destroy')
 
       await controller.initSafeOwnerApproval(e2esmartAccount.addr)
-      expect(controller.safeOwnerApproval).toBe(firstApproval)
+      expect(controller.safeOwnerApprovals.approval).toBe(firstApproval)
       expect(destroySpy).not.toHaveBeenCalled()
 
       await controller.initSafeOwnerApproval(anotherSmartAccountOwner.addr)
       expect(destroySpy).toHaveBeenCalled()
-      expect(controller.safeOwnerApproval!.account.addr).toBe(anotherSmartAccountOwner.addr)
+      expect(controller.safeOwnerApprovals.approval!.account.addr).toBe(
+        anotherSmartAccountOwner.addr
+      )
       controller.destroy()
     })
 
     test('prepares the approval again when the one sent before was never confirmed', async () => {
       const { controller } = await initSafeWithSmartAccountOwners()
       await controller.initSafeOwnerApproval(e2esmartAccount.addr)
-      const sentApproval = controller.safeOwnerApproval!
+      const sentApproval = controller.safeOwnerApprovals.approval!
       // e.g. stuck with a fee too low, until the wallet stopped waiting for it
       sentApproval.updateStatus(SigningStatus.Done)
       const destroySpy = jest.spyOn(sentApproval, 'destroy')
@@ -1737,18 +1834,18 @@ describe('SignAccountOp Controller ', () => {
       await controller.initSafeOwnerApproval(e2esmartAccount.addr, 'approve-again')
 
       expect(destroySpy).toHaveBeenCalled()
-      const newApproval = controller.safeOwnerApproval!
+      const newApproval = controller.safeOwnerApprovals.approval!
       expect(newApproval).not.toBe(sentApproval)
       expect(newApproval.account.addr).toBe(e2esmartAccount.addr)
       expect(newApproval.status?.type).not.toBe(SigningStatus.Done)
-      expect(controller.safeOwnerApprovalRequestId).toBe('approve-again')
+      expect(controller.safeOwnerApprovals.requestId).toBe('approve-again')
       controller.destroy()
     })
 
     test('keeps a signed approval of the same owner while it is still being sent', async () => {
       const { controller, isSafeHashApprovedSpy } = await initSafeWithSmartAccountOwners()
       await controller.initSafeOwnerApproval(e2esmartAccount.addr)
-      const approval = controller.safeOwnerApproval!
+      const approval = controller.safeOwnerApprovals.approval!
       approval.updateStatus(SigningStatus.Done)
       const isInProgressSpy = jest
         .spyOn(approval, 'isSignAndBroadcastInProgress', 'get')
@@ -1764,7 +1861,7 @@ describe('SignAccountOp Controller ', () => {
 
       await controller.initSafeOwnerApproval(e2esmartAccount.addr)
 
-      expect(controller.safeOwnerApproval).toBe(approval)
+      expect(controller.safeOwnerApprovals.approval).toBe(approval)
       expect(destroySpy).not.toHaveBeenCalled()
       expect(onError).not.toHaveBeenCalled()
       controller.destroy()
@@ -1773,7 +1870,7 @@ describe('SignAccountOp Controller ', () => {
     test('counts an approval confirmed after the wallet stopped waiting for it', async () => {
       const { controller, isSafeHashApprovedSpy } = await initSafeWithSmartAccountOwners()
       await controller.initSafeOwnerApproval(e2esmartAccount.addr)
-      controller.safeOwnerApproval!.updateStatus(SigningStatus.Done)
+      controller.safeOwnerApprovals.approval!.updateStatus(SigningStatus.Done)
       // e.g. confirmed later on a slow network
       isSafeHashApprovedSpy.mockResolvedValue(true)
 
@@ -1802,7 +1899,7 @@ describe('SignAccountOp Controller ', () => {
       const { restore } = suppressConsole()
       const { controller } = await initSafeWithSmartAccountOwners()
       await controller.initSafeOwnerApproval(e2esmartAccount.addr)
-      const approval = controller.safeOwnerApproval!
+      const approval = controller.safeOwnerApprovals.approval!
       jest.spyOn(approval, 'isSignAndBroadcastInProgress', 'get').mockReturnValue(true)
       const destroySpy = jest.spyOn(approval, 'destroy')
       const onError = jest.fn()
@@ -1815,9 +1912,9 @@ describe('SignAccountOp Controller ', () => {
       await controller.initSafeOwnerApproval(anotherSmartAccountOwner.addr, 'another-owner')
 
       expect(destroySpy).not.toHaveBeenCalled()
-      expect(controller.safeOwnerApproval).toBe(approval)
+      expect(controller.safeOwnerApprovals.approval).toBe(approval)
       // done, so the UI stops waiting for an approval of the other owner
-      expect(controller.safeOwnerApprovalRequestId).toBe('another-owner')
+      expect(controller.safeOwnerApprovals.requestId).toBe('another-owner')
       expect(onError).toHaveBeenCalledWith(
         expect.objectContaining({
           message: 'Wait until the approval in progress is sent, then try again.'
@@ -1836,7 +1933,7 @@ describe('SignAccountOp Controller ', () => {
       await controller.initSafeOwnerApproval(eoaSigner.keyPublicAddress)
       await controller.initSafeOwnerApproval('0x000000000000000000000000000000000000dEaD')
 
-      expect(controller.safeOwnerApproval).toBeNull()
+      expect(controller.safeOwnerApprovals.approval).toBeNull()
       expect(onError).toHaveBeenCalledWith(
         expect.objectContaining({ message: "This account can't approve this transaction." })
       )
@@ -1851,7 +1948,7 @@ describe('SignAccountOp Controller ', () => {
 
       await controller.initSafeOwnerApproval(e2esmartAccount.addr)
 
-      expect(controller.safeOwnerApproval).toBeNull()
+      expect(controller.safeOwnerApprovals.approval).toBeNull()
       expect(controller.accountOp.signed).toEqual([e2esmartAccount.addr])
       expect(controller.accountOp.signature).toBe(
         safeLib.getSafeApprovedHashSignature(e2esmartAccount.addr)
@@ -1860,10 +1957,10 @@ describe('SignAccountOp Controller ', () => {
       expect(proposeSpy).toHaveBeenCalledWith(
         expect.anything(),
         controller.accountOp.chainId,
-        safeAccount.addr,
-        e2esmartAccount.addr,
+        safeAccount.addr as Hex,
+        e2esmartAccount.addr as Hex,
         safeLib.getSafeApprovedHashSignature(e2esmartAccount.addr),
-        controller.accountOp.txnId
+        controller.accountOp.txnId!
       )
       controller.destroy()
     })
@@ -1898,7 +1995,7 @@ describe('SignAccountOp Controller ', () => {
       expect(confirmSpy).toHaveBeenCalledWith(
         controller.accountOp.chainId,
         safeLib.getSafeApprovedHashSignature(e2esmartAccount.addr),
-        controller.accountOp.txnId
+        controller.accountOp.txnId!
       )
       controller.destroy()
     })
@@ -1908,7 +2005,7 @@ describe('SignAccountOp Controller ', () => {
       const { controller } = await initSafeWithSmartAccountOwners()
       await controller.initSafeOwnerApproval(e2esmartAccount.addr)
       const retryError = new Error('retry failed')
-      jest.spyOn(controller.safeOwnerApproval!, 'retry').mockRejectedValue(retryError)
+      jest.spyOn(controller.safeOwnerApprovals.approval!, 'retry').mockRejectedValue(retryError)
       const onError = jest.fn()
       controller.onError(onError)
 
@@ -1927,7 +2024,7 @@ describe('SignAccountOp Controller ', () => {
       const { restore } = suppressConsole()
       const { controller, accountsCtrl } = await initSafeWithSmartAccountOwners()
       await controller.initSafeOwnerApproval(e2esmartAccount.addr)
-      const approval = controller.safeOwnerApproval!
+      const approval = controller.safeOwnerApprovals.approval!
       const signAndBroadcastSpy = jest
         .spyOn(approval, 'signAndBroadcast')
         .mockResolvedValue(undefined)
@@ -1953,7 +2050,7 @@ describe('SignAccountOp Controller ', () => {
       const { restore } = suppressConsole()
       const { controller } = await initSafeWithSmartAccountOwners()
       await controller.initSafeOwnerApproval(e2esmartAccount.addr)
-      const approval = controller.safeOwnerApproval!
+      const approval = controller.safeOwnerApprovals.approval!
       const signAndBroadcastSpy = jest
         .spyOn(approval, 'signAndBroadcast')
         .mockResolvedValue(undefined)
@@ -1974,8 +2071,8 @@ describe('SignAccountOp Controller ', () => {
         })
       )
       // prepared again, for the transaction with the new nonce
-      expect(controller.safeOwnerApproval).not.toBe(approval)
-      expect(controller.safeOwnerApproval!.account.addr).toBe(e2esmartAccount.addr)
+      expect(controller.safeOwnerApprovals.approval).not.toBe(approval)
+      expect(controller.safeOwnerApprovals.approval!.account.addr).toBe(e2esmartAccount.addr)
       controller.destroy()
       restore()
     })
@@ -1983,7 +2080,7 @@ describe('SignAccountOp Controller ', () => {
     test('resumes the approval with the Safe request only while it is not signed', async () => {
       const { controller } = await initSafeWithSmartAccountOwners()
       await controller.initSafeOwnerApproval(e2esmartAccount.addr)
-      const approval = controller.safeOwnerApproval!
+      const approval = controller.safeOwnerApprovals.approval!
       const resumeSpy = jest.spyOn(approval, 'resume')
 
       controller.resume()
@@ -1999,7 +2096,7 @@ describe('SignAccountOp Controller ', () => {
     test('pauses and destroys the approval together with the Safe request', async () => {
       const { controller } = await initSafeWithSmartAccountOwners()
       await controller.initSafeOwnerApproval(e2esmartAccount.addr)
-      const approval = controller.safeOwnerApproval!
+      const approval = controller.safeOwnerApprovals.approval!
       const pauseSpy = jest.spyOn(approval, 'pause')
       const destroySpy = jest.spyOn(approval, 'destroy')
 
@@ -2008,7 +2105,7 @@ describe('SignAccountOp Controller ', () => {
 
       controller.destroy()
       expect(destroySpy).toHaveBeenCalled()
-      expect(controller.safeOwnerApproval).toBeNull()
+      expect(controller.safeOwnerApprovals.approval).toBeNull()
     })
   })
 
@@ -4620,7 +4717,9 @@ describe('unlimited approval warnings', () => {
 
 describe('broadcasting a batch one transaction at a time', () => {
   suppressConsoleBeforeEach(true)
-  afterEach(() => jest.restoreAllMocks())
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
 
   const batchGasPrices = {
     slow: { maxFeePerGas: toBeHex(200n) as Hex, maxPriorityFeePerGas: toBeHex(100n) as Hex },
@@ -6236,7 +6335,7 @@ describe('RPC gas prices with a bundler fallback', () => {
     expect(controller.feeSpeeds[identifier]).toEqual(customSpeeds)
     expect(controller.networkFeeSpeeds[identifier]).not.toEqual(networkSpeedsBefore)
     expect(controller.accountOp.gasFeePayment?.gasPrice).toBe(
-      BigInt(customGasPrices[controller.selectedFeeSpeed].maxFeePerGas)
+      BigInt(customGasPrices[controller.selectedFeeSpeed!].maxFeePerGas)
     )
     expect(getSpeed(controller, eoaAccount.addr, FeeSpeed.Slow).gasPrice).toBe(
       BigInt(customGasPrices.slow.maxFeePerGas)
