@@ -25,6 +25,7 @@ import { produceMemoryStore, waitForAccountsCtrlFirstLoad } from '../../../test/
 import { suppressConsole, suppressConsoleBeforeEach } from '../../../test/helpers/console'
 import { makeSelectorsApi, waitUntil } from '../../../test/helpers/contractInfo'
 import { makeFeatureFlagsWithSavedFlags } from '../../../test/helpers/featureFlags'
+import { assertAccountStateLoaded, assertPortfolioLoaded } from '../../../test/helpers/setupChecks'
 import {
   blacklistedDapp,
   customDapp,
@@ -716,49 +717,52 @@ const init = async (
   await portfolio.updateSelectedAccount(account.addr, updateWholePortfolio ? undefined : [network])
   const provider = getRpcProvider(network.rpcUrls, network.chainId)
 
-  if (portfolio.getAccountPortfolioState(account.addr)[op.chainId.toString()]!.result) {
-    portfolio!.getAccountPortfolioState(account.addr)[op.chainId.toString()]!.result!.tokens = [
-      {
-        amount: 1n,
-        chainId: op.chainId,
-        decimals: Number(18),
-        symbol: 'ETH',
-        name: 'Ether',
-        address: '0x0000000000000000000000000000000000000000',
-        flags: {
-          onGasTank: false,
-          rewardsType: null,
-          canTopUpGasTank: true,
-          isFeeToken: true
-        },
-        marketDataIn: [],
-        priceIn: [{ baseCurrency: 'usd', price: 1000.0 }] //  For the sake of simplicity we mocked 1 ETH = 1000 USD
+  // Both come from live RPCs. Stops here with the reason if either failed to load,
+  // instead of failing later with an unrelated error
+  const accountState = assertAccountStateLoaded(accountsCtrl, account.addr, network.chainId)
+  const portfolioResult = assertPortfolioLoaded(portfolio, account.addr, op.chainId)
+
+  portfolioResult.tokens = [
+    {
+      amount: 1n,
+      chainId: op.chainId,
+      decimals: Number(18),
+      symbol: 'ETH',
+      name: 'Ether',
+      address: '0x0000000000000000000000000000000000000000',
+      flags: {
+        onGasTank: false,
+        rewardsType: null,
+        canTopUpGasTank: true,
+        isFeeToken: true
       },
-      {
-        amount: 54409383n,
-        chainId: op.chainId,
-        decimals: Number(6),
-        symbol: 'USDC',
-        name: 'USD Coin',
-        address: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
-        flags: {
-          onGasTank: false,
-          rewardsType: null,
-          canTopUpGasTank: true,
-          isFeeToken: true
-        },
-        marketDataIn: [],
-        priceIn: [{ baseCurrency: 'usd', price: 1.0 }]
-      }
-    ]
-  }
+      marketDataIn: [],
+      priceIn: [{ baseCurrency: 'usd', price: 1000.0 }] //  For the sake of simplicity we mocked 1 ETH = 1000 USD
+    },
+    {
+      amount: 54409383n,
+      chainId: op.chainId,
+      decimals: Number(6),
+      symbol: 'USDC',
+      name: 'USD Coin',
+      address: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
+      flags: {
+        onGasTank: false,
+        rewardsType: null,
+        canTopUpGasTank: true,
+        isFeeToken: true
+      },
+      marketDataIn: [],
+      priceIn: [{ baseCurrency: 'usd', price: 1.0 }]
+    }
+  ]
 
   const bundlerSwitcher = new BundlerSwitcher(network, () => {
     return false
   })
   const baseAccount = getBaseAccount(
     account,
-    accountsCtrl.accountStates[account.addr]![network.chainId.toString()]!,
+    accountState,
     network,
     featureFlagsCtrl.isFeatureEnabled('erc4337'),
     featureFlagsCtrl.isFeatureEnabled('eip7702')
