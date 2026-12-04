@@ -28,9 +28,12 @@ name: Update the ERC-7730 registry
 # `generate` only reads the repository, as it installs the dependencies and runs the script. The
 # jobs that write install nothing.
 #
-# A PR opened with the workflow's token doesn't start other workflows, so this calls the unit
-# tests and the lint and type check itself, on the commit of the PR. Requires "Allow GitHub Actions
-# to create and approve pull requests" in the repository's Actions settings.
+# The PR's own workflows don't run: GitHub holds them for approval, as `github-actions[bot]` opens
+# the PR, and they expire once it is merged. So this calls the unit tests and the lint and type
+# check itself, on the commit of the PR. Before the update, it checks that every workflow that runs
+# on PRs is called here or listed in `NOT_NEEDED_PR_WORKFLOWS`, so that a new PR check can't be
+# skipped by mistake. Requires "Allow GitHub Actions to create and approve pull requests" in the
+# repository's Actions settings.
 #
 # The commits are made through GitHub's API rather than `git commit`, so that GitHub signs them:
 # the base branch only accepts signed commits. The merge commit is made by GitHub too.
@@ -57,6 +60,9 @@ env:
   REGISTRY_PATH: src/consts/erc7730/registry.json
   ARTIFACT_NAME: erc7730-registry
   OUTPUT_ARTIFACT_NAME: erc7730-registry-output
+  # Comma-separated workflows that run on PRs but are not needed before the merge (AI reviews).
+  # Every other workflow that runs on PRs must be called by a job of this workflow (`uses:`)
+  NOT_NEEDED_PR_WORKFLOWS: general-review.yml,security-review.yml
   # Comma-separated GitHub logins: assigned to the PR and tagged when the update or its tests fail
   MAINTAINERS: JIOjosBG,Oxbobby
   PR_TITLE: 'Update: the ERC-7730 registry'
@@ -94,6 +100,62 @@ jobs:
       # The script runs with ts-node and imports from `src`
       - name: Install NPM packages ♾️🕳️
         run: npm ci
+
+      # Fails when a workflow that runs on PRs is neither called here nor in NOT_NEEDED_PR_WORKFLOWS,
+      # or when that list names a workflow that no longer runs on PRs. In the output for the PR
+      - name: Check that every PR workflow is covered 🛡️
+        shell: bash
+        run: |
+          node - 2>&1 <<'EOF' | tee -a "$RUNNER_TEMP/erc7730-registry-output.log"
+          const fs = require('fs')
+          const path = require('path')
+          const yaml = require('js-yaml')
+
+          const directory = '.github/workflows'
+          const thisWorkflow = 'update-erc7730-registry.yml'
+          const prEvents = ['pull_request', 'pull_request_target']
+          const notNeeded = process.env.NOT_NEEDED_PR_WORKFLOWS.split(',').filter(Boolean)
+          const read = (file) => yaml.load(fs.readFileSync(path.join(directory, file), 'utf8'))
+          // `on` is an event name, a list of them, or a map keyed by them
+          const eventsOf = (on) => {
+            if (typeof on === 'string') return [on]
+            if (Array.isArray(on)) return on
+            return Object.keys(on ?? {})
+          }
+
+          const files = fs
+            .readdirSync(directory)
+            .filter((file) => file.endsWith('.yml') || file.endsWith('.yaml'))
+            .sort()
+          const prWorkflows = files.filter((file) =>
+            eventsOf(read(file).on).some((event) => prEvents.includes(event))
+          )
+          const called = Object.values(read(thisWorkflow).jobs)
+            .map((job) => job.uses)
+            .filter(Boolean)
+            .map((uses) => path.basename(uses))
+          const notCovered = prWorkflows.filter(
+            (file) => !called.includes(file) && !notNeeded.includes(file)
+          )
+          const notPrWorkflows = notNeeded.filter((file) => !prWorkflows.includes(file))
+
+          if (notCovered.length || notPrWorkflows.length) {
+            if (notCovered.length) {
+              console.error(
+                `These workflows run on PRs, but the update doesn't run them before it merges: ${notCovered.join(', ')}. Call each of them in a job of ${thisWorkflow} (like tests.yml), or add it to NOT_NEEDED_PR_WORKFLOWS if it is not needed before the merge`
+              )
+            }
+            if (notPrWorkflows.length) {
+              console.error(
+                `NOT_NEEDED_PR_WORKFLOWS names workflows that don't run on PRs: ${notPrWorkflows.join(', ')}. Remove them from it`
+              )
+            }
+            process.exit(1)
+          }
+          console.log(
+            `PR workflows: ${prWorkflows.join(', ')}. Called: ${called.join(', ')}. Not needed: ${notNeeded.join(', ')}`
+          )
+          EOF
 
       - name: Update the registry 🔄
         env:
