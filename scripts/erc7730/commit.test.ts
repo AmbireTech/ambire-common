@@ -24,9 +24,7 @@ const isAncestorIn =
 const select = (previousCommit?: string, history = HISTORY, isAncestor = isAncestorIn(history)) =>
   selectUpstreamCommit({ history, previousCommit, isAncestor, now: NOW })
 
-// TEMPORARY: skipped while `MIN_UPSTREAM_COMMIT_AGE_MS` is 0, as these tests expect the 14-day wait.
-// Turn them on again when the wait is restored
-describe.skip('selectUpstreamCommit', () => {
+describe('selectUpstreamCommit', () => {
   test('waits 14 days', () => {
     expect(MIN_UPSTREAM_COMMIT_AGE_MS).toBe(14 * DAY)
   })
