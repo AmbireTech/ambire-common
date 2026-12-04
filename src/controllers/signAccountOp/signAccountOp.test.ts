@@ -24,6 +24,7 @@ import { relayerUrl, trezorSlot7v24337Deployed, velcroUrl } from '../../../test/
 import { produceMemoryStore, waitForAccountsCtrlFirstLoad } from '../../../test/helpers'
 import { suppressConsole, suppressConsoleBeforeEach } from '../../../test/helpers/console'
 import { makeSelectorsApi, waitUntil } from '../../../test/helpers/contractInfo'
+import { makeFeatureFlagsWithSavedFlags } from '../../../test/helpers/featureFlags'
 import {
   blacklistedDapp,
   customDapp,
@@ -37,7 +38,7 @@ import {
 } from '../../../test/helpers/dapps'
 import { mockUiManager } from '../../../test/helpers/ui'
 import { mockBundlerRequestsBeforeEach } from '../../../test/mocks/bundler'
-import { EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
+import { declareSupportedSchema, EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
 import { RecurringTimeout } from '../../classes/recurringTimeout/recurringTimeout'
 import { Session } from '../../classes/session'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
@@ -119,6 +120,7 @@ import { KeystoreController } from '../keystore/keystore'
 import { NetworksController } from '../networks/networks'
 import { PhishingController } from '../phishing/phishing'
 import { PortfolioController } from '../portfolio/portfolio'
+import { PrivacyPoolsController } from '../privacyPools/privacyPools'
 import { ProvidersController } from '../providers/providers'
 import { SafeController } from '../safe/safe'
 import { SelectedAccountController } from '../selectedAccount/selectedAccount'
@@ -637,7 +639,7 @@ const init = async (
     () => ({ status: 'no-selected-account' }),
     surveyCtrl,
     'test',
-    new FeatureFlagsController({}, storageCtrl)
+    new FeatureFlagsController(storageCtrl)
   )
   const selectedAccountCtrl = new SelectedAccountController({
     storage: storageCtrl,
@@ -653,10 +655,14 @@ const init = async (
   await providersCtrl.initialLoadPromise
 
   // Only the tests that pass a selectors API fetch selectors, so the rest never wait on the real one
-  const featureFlagsCtrl = new FeatureFlagsController(
+  const featureFlagsCtrl = await makeFeatureFlagsWithSavedFlags(
     { apiForFunctionSelectors: !!options?.contractInfoFetch, ...options?.featureFlags },
     storageCtrl
   )
+  const tokenPrices = new TokenPricesController({
+    fetch,
+    isTokenPricesEnabled: () => featureFlagsCtrl.isFeatureEnabled('tokenPrices')
+  })
   const portfolio = new PortfolioController(
     storageCtrl,
     fetch,
@@ -669,11 +675,22 @@ const init = async (
     bannerCtrl,
     featureFlagsCtrl,
     ui,
-    new TokenPricesController({
-      fetch,
-      isTokenPricesEnabled: () => featureFlagsCtrl.isFeatureEnabled('tokenPrices')
-    })
+    tokenPrices
   )
+  const privacyPools = new PrivacyPoolsController({
+    keystore,
+    featureFlags: featureFlagsCtrl,
+    networks: networksCtrl,
+    providers: providersCtrl,
+    selectedAccount: selectedAccountCtrl,
+    storage: storageCtrl,
+    ui,
+    fetch,
+    circuitsBaseUrl: '',
+    onAccountsRemoved: () => Promise.resolve(),
+    getPendingAccountOps: () => [],
+    tokenPrices
+  })
   const continuouslyUpdatePhishingSpy = options?.dapps
     ? jest
         .spyOn(PhishingController.prototype, 'continuouslyUpdatePhishing')
@@ -835,7 +852,7 @@ const init = async (
   // the registry they pass
   const erc7730 = new Erc7730Controller({
     // Not the bundled registry, whose descriptors change with every refresh
-    registry: options?.erc7730Registry || EMPTY_ERC7730_REGISTRY,
+    registry: declareSupportedSchema(options?.erc7730Registry || EMPTY_ERC7730_REGISTRY),
     providers: options?.erc7730Providers,
     ui: ui
   })
@@ -867,6 +884,7 @@ const init = async (
     dapps,
     provider,
     phishing,
+    privacyPools,
     fromRequestId: 1,
     accountOp: op,
     shouldSimulate: false,
@@ -5810,7 +5828,7 @@ describe('Call data decoding', () => {
     const sharedContractInfo = new ContractInfoController({
       fetch: api.fetch,
       storage: sharedStorage,
-      featureFlags: new FeatureFlagsController({}, sharedStorage),
+      featureFlags: new FeatureFlagsController(sharedStorage),
       ui: uiCtrl
     })
 

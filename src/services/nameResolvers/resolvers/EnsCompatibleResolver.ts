@@ -1,7 +1,6 @@
 import { Address } from 'viem'
 import { normalize as ensNormalize } from 'viem/ens'
 
-import { FeatureFlags } from '@/consts/featureFlags'
 import {
   getEnsAvatar,
   getEnsExpiry,
@@ -28,7 +27,6 @@ export type EnsCompatibleConfig = {
   label: string
   universalResolver: Address
   chainId: { mainnet: string; testnet: string }
-  featureFlag?: keyof FeatureFlags
   isFallback?: boolean
   /** Present when the service has an ENS registrar/NameWrapper, which is what makes it expirable. */
   expiry?: { baseRegistrar: string; nameWrapper: { mainnet: string; testnet: string } }
@@ -43,8 +41,6 @@ export abstract class EnsCompatibleResolver implements NameResolver {
 
   readonly label: string
 
-  readonly featureFlag?: keyof FeatureFlags
-
   readonly isFallback: boolean
 
   readonly capabilities: { reverse: boolean; avatar: boolean; expiry: boolean }
@@ -58,7 +54,6 @@ export abstract class EnsCompatibleResolver implements NameResolver {
   constructor(config: EnsCompatibleConfig) {
     this.id = config.id
     this.label = config.label
-    this.featureFlag = config.featureFlag
     this.isFallback = config.isFallback ?? false
     this.universalResolver = config.universalResolver
     this.chainId = config.chainId

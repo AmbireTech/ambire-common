@@ -81,4 +81,12 @@ const getViemClientForProvider = (provider: RPCProvider): PublicClient => {
   return client
 }
 
-export { getProviderConnectionUrl, getRpcProvider, getViemClientForProvider }
+/**
+ * Asks the RPC which chain it serves. Providers created with a chain id never ask this
+ * themselves (ethers trusts the given chain id), so this is the way to make sure an RPC really
+ * is for the chain it's used for. An RPC of another chain answers every request for that chain.
+ */
+const fetchRpcChainId = async (provider: Pick<RPCProvider, 'send'>): Promise<bigint> =>
+  BigInt(await provider.send('eth_chainId', []))
+
+export { fetchRpcChainId, getProviderConnectionUrl, getRpcProvider, getViemClientForProvider }

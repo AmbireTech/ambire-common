@@ -67,6 +67,7 @@ import { INetworksController, Network } from '../../interfaces/network'
 import { IPhishingController } from '../../interfaces/phishing'
 import { Platform } from '../../interfaces/platform'
 import { IPortfolioController } from '../../interfaces/portfolio'
+import { IPrivacyPoolsController } from '../../interfaces/privacyPools'
 import { RPCProvider } from '../../interfaces/provider'
 import { SafeTx } from '../../interfaces/safe'
 import {
@@ -137,6 +138,7 @@ import {
   hasErc7730Humanization,
   UNLIMITED_APPROVAL_WARNING_CODE
 } from '../../libs/humanizer/utils'
+import { waitForMevProtectedTxnToBeConfirmed } from '../../libs/mevProtection/mevProtection'
 import { hasRelayerSupport } from '../../libs/networks/networks'
 import { AbstractPaymaster } from '../../libs/paymaster/abstractPaymaster'
 import { GetOptions, TokenResult } from '../../libs/portfolio'
@@ -154,6 +156,12 @@ import {
   propose,
   sortSigs
 } from '../../libs/safe/safe'
+import {
+  checkIncomingTokenSales,
+  getIncomingTokenSalesCheckKey,
+  getIncomingTokensToCheckSales,
+  IncomingTokenSaleRisk
+} from '../../libs/sellCheck/sellCheck'
 import {
   get7702AuthorizationSigningRequest,
   getEIP712SigningRequest,
@@ -185,6 +193,7 @@ import {
 import { BundlerSwitcher } from '../../services/bundlers/bundlerSwitcher'
 import { GasSpeeds } from '../../services/bundlers/types'
 import { failedPaymasters } from '../../services/paymaster/FailedPaymasters'
+import { MevProtectionClient, sendRawTransactionWithMevProtection } from '../../services/provider'
 import { ZERO_ADDRESS } from '../../services/socket/constants'
 import { getPendingBlockTagIfSupported } from '../../utils/getBlockTag'
 import isSameAddr from '../../utils/isSameAddr'
@@ -212,7 +221,8 @@ import {
   isReplacementRefused,
   isTxnAlreadyKnown,
   isUnderpriced,
-  SignAccountOpType
+  SignAccountOpType,
+  toMevProtectionError
 } from './helper'
 import {
   getSafeOwnerApprovalAccountOp,
@@ -381,7 +391,23 @@ export class SignAccountOpController
 
   #networks: INetworksController
 
+  #getMevProtectionClient?: () => MevProtectionClient | undefined
+
   #isRegistrable: boolean
+
+  #privacyPools: IPrivacyPoolsController
+
+  /**
+   * The names of the Privacy Pools accounts the calls deposit into, by call index (see
+   * `PrivacyPoolsController.getDepositAccountName`).
+   */
+  #getPrivacyPoolsAccountNames(): Record<number, string> {
+    return this.accountOp.calls.reduce<Record<number, string>>((names, call, index) => {
+      const name = this.#privacyPools.getDepositAccountName(this.#network.chainId, call)
+      if (name) names[index] = name
+      return names
+    }, {})
+  }
 
   #isDestroyed = false
 
@@ -491,6 +517,12 @@ export class SignAccountOpController
 
   signedTransactionsCount: number | null = null
 
+  /**
+   * True while a batch sent through an MEV protection service waits for its previous
+   * transaction to be confirmed, before the next one can be prepared and signed
+   */
+  isWaitingForPreviousTxn = false
+
   hardwareWalletSigningRequest: HardwareWalletSigningRequest | null = null
 
   /**
@@ -510,6 +542,18 @@ export class SignAccountOpController
   // the banner may be incorrectly triggered due to the perceived balance drop.
   // Once discovery completes and updates the portfolio, the banner will be hidden.
   traceCallDiscoveryStatus: TraceCallDiscoveryStatus = TraceCallDiscoveryStatus.NotStarted
+
+  /**
+   * The tokens the transaction adds to the account that a simulated sale, right after it, found
+   * can't be sold or keep a large part of the sale. Shown on the simulation's "Assets in" card.
+   */
+  incomingTokenSaleRisks: IncomingTokenSaleRisk[] = []
+
+  /**
+   * The calls and incoming tokens (not their amounts) the latest sale check ran for, so that it
+   * runs once for them
+   */
+  #incomingTokenSalesCheckKey: string | null = null
 
   // the calculated gas used for the transaction estimation
   // it now depends on a variety of options and hence the need to move it
@@ -664,7 +708,9 @@ export class SignAccountOpController
     onBroadcastSuccess,
     onBroadcastFailed,
     onPartialBroadcast,
-    replacement
+    replacement,
+    privacyPools,
+    getMevProtectionClient
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
     type?: SignAccountOpType
@@ -694,9 +740,18 @@ export class SignAccountOpController
     onPartialBroadcast?: OnPartialBroadcast
     /** Pass only when speeding up or canceling a pending transaction */
     replacement?: TxnReplacement
+    /** Names the Privacy Pools account each deposit in the batch goes to */
+    privacyPools: IPrivacyPoolsController
+    /**
+     * The client of the MEV protection service set up for the network, if any. Read when
+     * sending, so a service set up or turned off while signing is respected
+     */
+    getMevProtectionClient?: () => MevProtectionClient | undefined
   }) {
     super(eventEmitterRegistry, false)
     this.#isRegistrable = !!eventEmitterRegistry
+    this.#privacyPools = privacyPools
+    this.#getMevProtectionClient = getMevProtectionClient
     this.#networks = networks
     this.#type = type || 'default'
     this.#callRelayer = callRelayer
@@ -1766,7 +1821,12 @@ export class SignAccountOpController
       return false
     }
 
-    this.#setHumanization(humanizeAccountOp(this.accountOp), humanizationId)
+    this.#setHumanization(
+      humanizeAccountOp(this.accountOp, {
+        privacyPoolsAccountNames: this.#getPrivacyPoolsAccountNames()
+      }),
+      humanizationId
+    )
     this.learnTokens()
 
     return true
@@ -1783,7 +1843,8 @@ export class SignAccountOpController
 
     const erc7730Humanization = humanizeAccountOp(this.accountOp, {
       erc7730Descriptors,
-      nativeAssetSymbol: this.#network.nativeAssetSymbol
+      nativeAssetSymbol: this.#network.nativeAssetSymbol,
+      privacyPoolsAccountNames: this.#getPrivacyPoolsAccountNames()
     })
     if (
       !hasErc7730Humanization(erc7730Humanization) ||
@@ -1855,7 +1916,7 @@ export class SignAccountOpController
 
     await this.applyDescriptorFirstHumanization({
       humanizationId,
-      fetchDescriptor: () => this.#erc7730.getDescriptorsForAccountOp(this.accountOp),
+      lookUpDescriptor: () => this.#erc7730.getDescriptorsForAccountOp(this.accountOp),
       applyDescriptorHumanization: (erc7730Descriptors, currentHumanizationId) =>
         this.#setErc7730Humanization(currentHumanizationId, erc7730Descriptors),
       applyFallbackHumanization: (currentHumanizationId) =>
@@ -2647,6 +2708,64 @@ export class SignAccountOpController
     if (this.estimation.status === EstimationStatus.Error) {
       await this.#portfolio.overrideSimulationResults(this.accountOp)
     }
+
+    // Not awaited, so nothing waiting for the simulation and estimation waits for the sale check
+    // too: most transactions bring in no risky token. The check emits an update when it finds one
+    this.#checkIncomingTokenSales().catch((error) => {
+      // Without a result there's nothing to warn about, e.g. on an RPC without `eth_simulateV1`
+      this.emitError({
+        level: 'silent',
+        message: 'Error in signAccountOp.checkIncomingTokenSales',
+        error: error instanceof Error ? error : new Error(String(error))
+      })
+    })
+  }
+
+  /**
+   * Checks whether the tokens the transaction adds to the account can be sold, from the latest
+   * portfolio simulation. It runs once for each set of calls and incoming tokens, as the result
+   * doesn't change between the re-estimations, and in the background, after the simulation and
+   * estimation are done. Throws when the check can't start (e.g. the latest block can't be read).
+   * See `checkIncomingTokenSales`
+   */
+  async #checkIncomingTokenSales() {
+    if (!this.canUpdate()) return
+
+    const portfolioNetworkState = this.#portfolio.getAccountPortfolioState(
+      this.accountOp.accountAddr
+    )?.[this.accountOp.chainId.toString()]
+    const tokens =
+      portfolioNetworkState?.result && !portfolioNetworkState.criticalError
+        ? getIncomingTokensToCheckSales(portfolioNetworkState.result.tokens, this.accountOp.chainId)
+        : []
+    const checkKey = getIncomingTokenSalesCheckKey(this.accountOp, tokens)
+    if (checkKey === this.#incomingTokenSalesCheckKey) return
+
+    this.#incomingTokenSalesCheckKey = checkKey
+    // The risks found for other calls or tokens don't apply anymore
+    if (this.incomingTokenSaleRisks.length) {
+      this.incomingTokenSaleRisks = []
+      this.emitUpdate()
+    }
+    if (!tokens.length) return
+
+    const { risks, error } = await checkIncomingTokenSales({
+      provider: this.provider,
+      accountOp: this.accountOp,
+      tokens
+    })
+    // Some tokens weren't checked, so they have nothing to warn about. The rest still count
+    if (error)
+      this.emitError({
+        level: 'silent',
+        message: 'Error in signAccountOp.checkIncomingTokenSales',
+        error
+      })
+    // The calls or the incoming tokens changed while the check ran
+    if (checkKey !== this.#incomingTokenSalesCheckKey) return
+
+    this.incomingTokenSaleRisks = risks
+    if (risks.length) this.emitUpdate()
   }
 
   /**
@@ -3156,6 +3275,7 @@ export class SignAccountOpController
     this.pendingFeeTokenPreference = null
     this.status = null
     this.signedTransactionsCount = null
+    this.isWaitingForPreviousTxn = false
     this.hardwareWalletSigningRequest = null
   }
 
@@ -4022,6 +4142,8 @@ export class SignAccountOpController
       dapps: this.#dapps,
       erc7730: this.#erc7730,
       contractInfo: this.#contractInfo,
+      privacyPools: this.#privacyPools,
+      getMevProtectionClient: this.#getMevProtectionClient,
       // not a request of its own, so broadcasting it doesn't resolve any request
       fromRequestId: `${this.fromRequestId}-safe-owner-approval-${owner.addr}`,
       accountOp: getSafeOwnerApprovalAccountOp({
@@ -5492,8 +5614,26 @@ export class SignAccountOpController
           : 1
         this.#updateAccountOp({ eoaNonce: firstSentNonce })
         if (txnLength > 1) this.update({ signedTransactionsCount: 0 })
+        // With an MEV protection service set up, the signed txns go only through it. Never
+        // through the public RPC as a fallback, as that would expose what the user wants hidden
+        const mevProtectionClient = this.#getMevProtectionClient?.()
+        // This run's own promise, set by signAndBroadcast before the awaits above. A cancel
+        // clears it and a new Sign replaces it, which is how a run knows it was cancelled
+        const broadcastRun = this.broadcastPromise
         for (let i = 0; i < txnLength; i++) {
           const currentNonce = senderNonce + i
+          // The next txn of the batch is estimated on top of the previous one, which the public
+          // RPC only sees once it's confirmed, as the MEV protection service keeps it private
+          if (mevProtectionClient && i > 0) {
+            await waitForMevProtectedTxnToBeConfirmed({
+              provider: this.provider,
+              txnHash: multipleTxnsBroadcastRes[i - 1]!.hash,
+              // Also when a new Sign started after the cancel, or the screen was closed, so
+              // the rest of this batch is never signed and sent after all
+              isCancelled: () => this.#isDestroyed || this.broadcastPromise !== broadcastRun,
+              onWaitingChange: (isWaiting) => this.#setIsWaitingForPreviousTxn(isWaiting)
+            })
+          }
           const isDelegationBroadcast =
             gasFeePayment.broadcastOption === BROADCAST_OPTIONS.delegation
           const rawTxn = await buildRawTransaction(
@@ -5519,7 +5659,14 @@ export class SignAccountOpController
           )
 
           try {
-            if (isDelegationBroadcast) {
+            if (mevProtectionClient) {
+              multipleTxnsBroadcastRes.push({
+                hash: await sendRawTransactionWithMevProtection(
+                  mevProtectionClient,
+                  signedTxn as Hex
+                )
+              })
+            } else if (isDelegationBroadcast) {
               multipleTxnsBroadcastRes.push({
                 hash: await this.provider.send('eth_sendRawTransaction', [signedTxn])
               })
@@ -5530,7 +5677,9 @@ export class SignAccountOpController
             }
           } catch (sendError: unknown) {
             // The node already has this exact txn, so it went out
-            if (!isTxnAlreadyKnown(sendError)) throw sendError
+            if (!isTxnAlreadyKnown(sendError)) {
+              throw mevProtectionClient ? toMevProtectionError(sendError) : sendError
+            }
             multipleTxnsBroadcastRes.push({ hash: keccak256(signedTxn) })
           }
           if (txnLength > 1) this.update({ signedTransactionsCount: i + 1 })
@@ -6063,6 +6212,11 @@ export class SignAccountOpController
     this.#hwCleanup()
   }
 
+  #setIsWaitingForPreviousTxn(isWaiting: boolean) {
+    this.isWaitingForPreviousTxn = isWaiting
+    this.emitUpdate()
+  }
+
   cancelSignReq() {
     // Before the reset, as it rejects the request waiting on the device right away
     this.#isSigningCancelledByUser = true
@@ -6175,6 +6329,24 @@ export class SignAccountOpController
         title: significantBalanceDecreaseWarning.title,
         text: significantBalanceDecreaseWarning.text || significantBalanceDecreaseWarning.title,
         secondaryText: significantBalanceDecreaseWarning.secondaryText
+      })
+    }
+
+    // Shown on the simulation's "Assets in" card, which marks the tokens they're about
+    if (this.incomingTokenSaleRisks.some((risk) => risk.kind === 'cannot-sell')) {
+      banners.push({
+        id: WARNINGS.incomingTokenCannotBeSold.id,
+        type: 'error',
+        title: WARNINGS.incomingTokenCannotBeSold.title,
+        text: WARNINGS.incomingTokenCannotBeSold.text || WARNINGS.incomingTokenCannotBeSold.title
+      })
+    }
+    if (this.incomingTokenSaleRisks.some((risk) => risk.kind === 'high-sell-fee')) {
+      banners.push({
+        id: WARNINGS.incomingTokenHighSellFee.id,
+        type: 'warning',
+        title: WARNINGS.incomingTokenHighSellFee.title,
+        text: WARNINGS.incomingTokenHighSellFee.text || WARNINGS.incomingTokenHighSellFee.title
       })
     }
 
