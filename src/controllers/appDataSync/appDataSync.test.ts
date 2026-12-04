@@ -447,6 +447,34 @@ describe('AppDataSyncController', () => {
     expect(importingDevice.featureFlags.flags).toEqual(exportingDevice.featureFlags.flags)
   })
 
+  test('under max privacy, turns off the flags the other device does not know', async () => {
+    const exportingDevice = await makeExportingDevice()
+    await exportingDevice.featureFlags.setNewFeaturesOff(true)
+    const exported = parseAppDataSyncPayload(
+      getBytes(
+        await exportPayload(exportingDevice, [], {
+          includeSeeds: true,
+          appSettings: { themeType: 'dark' },
+          includeNetworks: false,
+          includeContacts: false
+        })
+      )
+    )
+    // As if the other device's version had no `tokenPrices` flag yet
+    delete exported.settings!.featureFlags.tokenPrices
+    const payload = serializeAppDataSyncPayload(exported)
+
+    const importingDevice = await makeImportingDevice({ withPassword: false })
+    expect(importingDevice.featureFlags.isFeatureEnabled('tokenPrices')).toBe(true)
+    await importingDevice.appDataSync.importData({ payload, password: EXPORTING_PASS })
+
+    expect(importingDevice.featureFlags.isFeatureEnabled('tokenPrices')).toBe(false)
+    // The flags it does know keep their synced values
+    expect(importingDevice.featureFlags.isFeatureEnabled('gasTank')).toBe(
+      exportingDevice.featureFlags.isFeatureEnabled('gasTank')
+    )
+  })
+
   test('sends no settings, networks or contacts unless the user chose them', async () => {
     const exportingDevice = await makeExportingDevice()
     await exportingDevice.featureFlags.setFeatureFlags({ ledgerSigningReports: true })

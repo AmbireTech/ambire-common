@@ -75,7 +75,7 @@ export class FeatureFlagsController extends EventEmitter implements IFeatureFlag
     // Reads can run in parallel, only the writes must not
     const [features, savedMaxPrivacy] = await Promise.all([
       this.#storage.get('flags', {}),
-      this.#storage.get('maxPrivacy', false) as Promise<unknown>
+      this.#storage.get('maxPrivacy', false)
     ])
     this.maxPrivacy = savedMaxPrivacy === true
     // Under max privacy, the flags added in a later version start off too
@@ -98,6 +98,8 @@ export class FeatureFlagsController extends EventEmitter implements IFeatureFlag
 
   /** Sets the flags the user changed. Max privacy stays as it is */
   async setFeatureFlags(flags: Partial<FeatureFlags>): Promise<void> {
+    // Otherwise the load, once done, would overwrite the change in memory
+    await this.initialLoadPromise
     const nextFlags = { ...this.#flags, ...pickKnownFlags(flags) }
     if (areFeatureFlagsEqual(nextFlags, this.#flags)) return
 
@@ -109,6 +111,7 @@ export class FeatureFlagsController extends EventEmitter implements IFeatureFlag
    * the swap providers are `MainController.setMaxPrivacy`'s to change.
    */
   async setMaxPrivacy(isEnabled: boolean): Promise<void> {
+    await this.initialLoadPromise
     const flags = isEnabled ? maxPrivacyFeatureFlags : defaultFeatureFlags
     await this.#saveFlagsAndMaxPrivacy({ ...flags }, isEnabled)
   }
@@ -118,6 +121,7 @@ export class FeatureFlagsController extends EventEmitter implements IFeatureFlag
    * features there are now stay as they are.
    */
   async setNewFeaturesOff(isOff: boolean): Promise<void> {
+    await this.initialLoadPromise
     if (isOff === this.maxPrivacy) return
 
     await this.#saveFlagsAndMaxPrivacy(this.#flags, isOff)
@@ -132,11 +136,13 @@ export class FeatureFlagsController extends EventEmitter implements IFeatureFlag
     this.maxPrivacy = maxPrivacy
     this.emitUpdate()
 
-    // Not in parallel: the storage must not be written to concurrently
-    if (hasMaxPrivacyChanged) await this.#storage.set('maxPrivacy', maxPrivacy)
-    // Saved with every change of max privacy too: it decides what the flags that aren't saved
-    // start as, so the ones there are now must be saved to keep their values
-    if (haveFlagsChanged || hasMaxPrivacyChanged) await this.#storage.set('flags', this.#flags)
+    // Not in parallel: the storage must not be written to concurrently.
+    // The flags are saved with every change of max privacy too, as it decides what the flags that
+    // aren't saved start as, so the ones there are now must be saved to keep their values. They go
+    // first: if the app stops between the two writes, the saved flags keep their values whatever
+    // max privacy is, while max privacy saved alone would turn off the flags not saved yet
+    await this.#storage.set('flags', this.#flags)
+    if (hasMaxPrivacyChanged) await this.#storage.set('maxPrivacy', this.maxPrivacy)
   }
 
   get flags() {

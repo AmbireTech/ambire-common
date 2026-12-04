@@ -1,7 +1,7 @@
 import { getBytes } from 'ethers'
 
 import EmittableError from '@/classes/EmittableError'
-import { FEATURE_FLAG_NAMES } from '@/consts/featureFlags'
+import { FEATURE_FLAG_NAMES, FeatureFlags, maxPrivacyFeatureFlags } from '@/consts/featureFlags'
 import EventEmitter from '@/controllers/eventEmitter/eventEmitter'
 import { Account, IAccountsController } from '@/interfaces/account'
 import { IAccountPickerController } from '@/interfaces/accountPicker'
@@ -243,12 +243,16 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
 
       // The app settings (like the theme) are kept by the app, so it applies them itself
       if (settings) {
-        const featureFlags = FEATURE_FLAG_NAMES.reduce(
+        // Under max privacy, a flag the other device's version doesn't know (so it isn't in the
+        // payload) starts off here, like a flag that isn't saved yet
+        const baseFlags: Partial<FeatureFlags> =
+          settings.maxPrivacy === true ? { ...maxPrivacyFeatureFlags } : {}
+        const featureFlags = FEATURE_FLAG_NAMES.reduce<Partial<FeatureFlags>>(
           (flags, flag) =>
             typeof settings.featureFlags[flag] === 'boolean'
               ? { ...flags, [flag]: settings.featureFlags[flag] }
               : flags,
-          {}
+          baseFlags
         )
         await this.#featureFlags.setFeatureFlags(featureFlags)
         // After the flags, so the ones synced are the ones kept. A payload of an older version

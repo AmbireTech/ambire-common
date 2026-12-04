@@ -171,6 +171,27 @@ describe('FeatureFlagsController max privacy', () => {
     })
   })
 
+  test('saves the flags before max privacy', async () => {
+    const { ctrl, storage } = await makeLoadedController({})
+
+    await ctrl.setNewFeaturesOff(true)
+
+    // If the app stops between the two writes, the saved flags must already hold every value
+    const savedKeys = jest.mocked(storage.set).mock.calls.map(([key]) => key)
+    expect(savedKeys).toEqual(['flags', 'maxPrivacy'])
+  })
+
+  test('keeps a change made while the flags are still loading', async () => {
+    const { storage } = makeStorage({})
+    const ctrl = new FeatureFlagsController(storage)
+
+    // Not waiting for the load first
+    await ctrl.setNewFeaturesOff(true)
+
+    expect(ctrl.maxPrivacy).toBe(true)
+    expect(ctrl.flags).toEqual(defaultFeatureFlags)
+  })
+
   test('sends max privacy and the flags in one update', async () => {
     const { ctrl } = await makeLoadedController({})
     const updates: { maxPrivacy: boolean; tokenPrices: boolean }[] = []

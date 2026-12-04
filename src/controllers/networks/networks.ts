@@ -638,8 +638,11 @@ export class NetworksController extends EventEmitter implements INetworksControl
 
     // Update the networks with the incoming new values. An empty explorer URL removes the explorer.
     const updatedNetwork = omitInvalidExplorerUrl({ ...networkData, ...changedNetwork })
-    // The RPCs the user removed are no longer theirs to show
-    if (updatedNetwork.userRpcUrls) {
+    // The RPCs the user removed are no longer theirs to show. Anything but a list (e.g. from
+    // another device's data) would break every later update of the network, so it's dropped
+    if (!Array.isArray(updatedNetwork.userRpcUrls)) {
+      delete updatedNetwork.userRpcUrls
+    } else {
       updatedNetwork.userRpcUrls = updatedNetwork.userRpcUrls.filter((rpcUrl) =>
         updatedNetwork.rpcUrls.includes(rpcUrl)
       )
@@ -756,12 +759,12 @@ export class NetworksController extends EventEmitter implements INetworksControl
    * Turns off every network but Ethereum, and turns Ethereum on if it's off (for max privacy).
    * Does nothing when there is no Ethereum (in testnet mode), as the wallet can't work without
    * any network.
+   *
+   * Not wrapped in `withStatus`: it's a step of `MainController.setMaxPrivacy`, which tracks its
+   * own status, and `withStatus` would skip it while another change of the networks is running,
+   * leaving max privacy on with the other networks still on.
    */
   async disableAllNetworksExceptEthereum() {
-    await this.withStatus('updateNetwork', () => this.#disableAllNetworksExceptEthereum())
-  }
-
-  async #disableAllNetworksExceptEthereum() {
     await this.initialLoadPromise
 
     const ethereum = this.allNetworks.find(({ chainId }) => chainId === ETHEREUM_CHAIN_ID)

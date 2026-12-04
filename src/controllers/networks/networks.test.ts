@@ -898,6 +898,17 @@ describe('Networks Controller - disable all networks except Ethereum', () => {
     expect(controller.networks.map(({ chainId }) => chainId)).toEqual(enabledChainIdsBefore)
   })
 
+  test('runs while another change of the networks is running', async () => {
+    const { controller } = await buildLoadedController()
+    // Like while the user saves an RPC: an action wrapped in `withStatus` would be skipped now
+    controller.statuses.updateNetwork = 'LOADING'
+
+    await controller.disableAllNetworksExceptEthereum()
+
+    expect(controller.networks.map(({ chainId }) => chainId)).toEqual([ETHEREUM_CHAIN_ID])
+    controller.statuses.updateNetwork = 'INITIAL'
+  })
+
   test('keeps the RPCs of the networks it turns off', async () => {
     const { controller } = await buildLoadedController()
     const other = controller.networks.find(({ chainId }) => chainId !== ETHEREUM_CHAIN_ID)!
@@ -954,6 +965,24 @@ describe('Networks Controller - RPCs the user added', () => {
 
     const updated = controller.allNetworks.find(({ chainId }) => chainId === network!.chainId)
     expect(updated?.userRpcUrls).toEqual([keptRpcUrl])
+  })
+})
+
+describe('Networks Controller - RPCs the user added, malformed', () => {
+  test('drops them when they are not a list, so the network can still be updated', async () => {
+    const { controller } = buildNetworksController()
+    await controller.initialLoadPromise
+    await settleBackgroundSync(controller)
+    const [network] = controller.networks
+    // Like a value from another device's data
+    const malformed = 'https://rpc.example.test' as unknown as string[]
+
+    await controller.updateNetwork({ userRpcUrls: malformed }, network!.chainId)
+    await controller.updateNetwork({ name: 'Renamed' }, network!.chainId)
+
+    const updated = controller.allNetworks.find(({ chainId }) => chainId === network!.chainId)
+    expect(updated?.name).toBe('Renamed')
+    expect(updated?.userRpcUrls).toBeUndefined()
   })
 })
 
