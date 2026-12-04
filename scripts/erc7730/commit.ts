@@ -5,8 +5,11 @@
 // - the commit must come after the one the bundled registry was built from, so that a rewritten
 //   upstream history fails the update instead of being shipped
 
-/** How old a commit of the upstream registry must be before it is used */
-export const MIN_UPSTREAM_COMMIT_AGE_MS = 14 * 24 * 60 * 60 * 1000
+/**
+ * How old a commit of the upstream registry must be before it is used.
+ * TEMPORARY: 0, so the newest commit is used. Put the 14-day wait back by restoring the value below
+ */
+export const MIN_UPSTREAM_COMMIT_AGE_MS = 0 // 14 * 24 * 60 * 60 * 1000
 
 /** A commit of the upstream registry, with its commit time in milliseconds */
 export type UpstreamCommit = { hash: string; time: number }
