@@ -2,7 +2,10 @@ import { toUtf8String } from 'ethers'
 
 import EmittableError from '../../classes/EmittableError'
 import ExternalSignerError from '../../classes/ExternalSignerError'
-import { ACCOUNT_DATA_REFRESH_AGE } from '../../consts/account'
+import {
+  ACCOUNT_DATA_REFRESH_AGE,
+  ACCOUNT_STATE_FETCH_FALLBACK_TIMEOUT_MS
+} from '../../consts/account'
 import { Account, IAccountsController } from '../../interfaces/account'
 import {
   DAPP_VERIFICATION_BANNER_IDS,
@@ -276,7 +279,10 @@ export class SignMessageController
       const accountState = await this.#accounts.getOrFetchAccountOnChainState(
         this.#account.addr,
         this.network.chainId,
-        { maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE }
+        {
+          maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE,
+          fallbackAfterMs: ACCOUNT_STATE_FETCH_FALLBACK_TIMEOUT_MS
+        }
       )
       if (this.#signingGeneration !== initializationGeneration) return
 
@@ -602,7 +608,10 @@ export class SignMessageController
       const accountState = await this.#accounts.getOrFetchAccountOnChainState(
         this.#account.addr,
         this.network.chainId,
-        { maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE }
+        {
+          maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE,
+          fallbackAfterMs: ACCOUNT_STATE_FETCH_FALLBACK_TIMEOUT_MS
+        }
       )
       if (!this.#isSigningOperationValidAfterAsyncOperation(signingGeneration)) return
       if (!accountState) {

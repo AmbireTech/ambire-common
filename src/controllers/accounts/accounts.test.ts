@@ -488,6 +488,26 @@ describe('AccountsController account state fetching', () => {
 
       expect((await read)?.currentBlock).toBe(11n)
     })
+
+    test('returns the saved state when the fetch is slower than fallbackAfterMs', async () => {
+      const { accountsCtrl, fetches } = ctrl
+      setSavedState(ACCOUNT_DATA_REFRESH_AGE + 1000)
+
+      const read = accountsCtrl.getOrFetchAccountOnChainState(ADDR_A, BASE.chainId, {
+        maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE,
+        fallbackAfterMs: 10
+      })
+      expect((await read)?.currentBlock).toBe(10n)
+      expect(fetches).toHaveLength(1)
+
+      // The slow fetch keeps going, and a later read joins it instead of starting another
+      const nextRead = accountsCtrl.getOrFetchAccountOnChainState(ADDR_A, BASE.chainId, {
+        maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE
+      })
+      fetches[0]!.resolve([makeAccountState(ADDR_A, 11n)])
+      expect((await nextRead)?.currentBlock).toBe(11n)
+      expect(fetches).toHaveLength(1)
+    })
   })
 
   describe('getLatestAccountNonce', () => {

@@ -235,7 +235,8 @@ export class AccountsController extends EventEmitter implements IAccountsControl
    * - Pass `force` when a transaction or a nonce error changed the
    * state, so a fetch that started before the call is not enough.
    * - Pass `maxDataAgeMs` to skip the networks whose state is newer than it. The saved state
-   * doesn't keep its block tag, so don't use it when the result must count pending transactions.
+   * doesn't keep its block tag, so when the result must count pending transactions pass 0, which
+   * always fetches.
    */
   async updateAccountState(
     accountAddr: Account['addr'],
@@ -259,7 +260,7 @@ export class AccountsController extends EventEmitter implements IAccountsControl
       : this.#networks.networks.map(({ chainId }) => chainId)
     const outdatedChainIds = requestedChainIds.filter((chainId) => {
       const updatedAt = this.accountStates[accountAddr]?.[chainId.toString()]?.updatedAt
-      return !updatedAt || now - updatedAt > maxDataAgeMs
+      return !updatedAt || now - updatedAt >= maxDataAgeMs
     })
     // An empty list would fetch every network
     if (!outdatedChainIds.length) return
@@ -649,24 +650,44 @@ export class AccountsController extends EventEmitter implements IAccountsControl
    * Returns the saved account state of a network, fetching it in the rare case it is missing.
    * A precaution, as code has assumed in the past that the state was fetched when it wasn't. With
    * `maxDataAgeMs` it also fetches a saved state older than that, joining a fetch that is already
-   * running, and returns a younger one at once. A failed fetch returns the saved state, or
-   * undefined when there is none.
+   * running, and returns a younger one at once. With `fallbackAfterMs` too, a fetch slower than
+   * that returns the saved state instead, if there is one. A failed fetch returns the saved
+   * state, or undefined when there is none.
    */
   async getOrFetchAccountOnChainState(
     addr: string,
     chainId: bigint,
-    { maxDataAgeMs }: { maxDataAgeMs?: number } = {}
+    {
+      blockTag = 'latest',
+      maxDataAgeMs,
+      fallbackAfterMs
+    }: { blockTag?: AccountStateBlockTag; maxDataAgeMs?: number; fallbackAfterMs?: number } = {}
   ): Promise<AccountOnchainState | undefined> {
-    if (maxDataAgeMs !== undefined) {
-      await this.updateAccountState(addr, 'latest', [chainId], { maxDataAgeMs })
+    const savedState = this.accountStates[addr]?.[chainId.toString()]
+
+    if (maxDataAgeMs === undefined) {
+      if (!savedState) await this.updateAccountState(addr, blockTag, [chainId])
+
       return this.accountStates[addr]?.[chainId.toString()]
     }
 
-    if (!this.accountStates[addr]?.[chainId.toString()]) {
-      await this.updateAccountState(addr, 'latest', [chainId])
+    const update = this.updateAccountState(addr, blockTag, [chainId], { maxDataAgeMs })
+    if (!savedState || fallbackAfterMs === undefined) {
+      await update
+
+      return this.accountStates[addr]?.[chainId.toString()]
     }
 
-    return this.accountStates[addr]?.[chainId.toString()]
+    let fallbackTimeoutId: ReturnType<typeof setTimeout> | undefined
+    const isUpdated = await Promise.race([
+      update.then(() => true),
+      new Promise<false>((resolve) => {
+        fallbackTimeoutId = setTimeout(() => resolve(false), fallbackAfterMs)
+      })
+    ])
+    clearTimeout(fallbackTimeoutId)
+
+    return isUpdated ? this.accountStates[addr]?.[chainId.toString()] : savedState
   }
 
   resetAccountsNewlyAddedState() {
