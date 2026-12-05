@@ -19,12 +19,8 @@ import { BindedRelayerCall } from '../../libs/relayerCall/relayerCall'
 import { EstimationController } from '../estimation/estimation'
 import { GasPriceController } from '../gasPrice/gasPrice'
 import { SignAccountOpType } from './helper'
-import {
-  OnBroadcastFailed,
-  OnBroadcastSuccess,
-  OnPartialBroadcast,
-  SignAccountOpController
-} from './signAccountOp'
+import { SignAccountOpController } from './signAccountOp'
+import { OnBroadcastFailed, OnBroadcastSuccess, OnPartialBroadcast } from './types'
 import { SignAccountOpPreferenceController } from './signAccountOpPreference'
 
 export class SignAccountOpTesterController extends SignAccountOpController {

@@ -81,7 +81,8 @@ import {
 } from '../../utils/numbers/formatters'
 import { generateUuid } from '../../utils/uuid'
 import EventEmitter from '../eventEmitter/eventEmitter'
-import { OnBroadcastSuccess, SignAccountOpController } from '../signAccountOp/signAccountOp'
+import { SignAccountOpController } from '../signAccountOp/signAccountOp'
+import { OnBroadcastSuccess } from '../signAccountOp/types'
 import { SignAccountOpPreferenceController } from '../signAccountOp/signAccountOpPreference'
 
 const DEFAULT_ADDRESS_STATE: AddressState = {

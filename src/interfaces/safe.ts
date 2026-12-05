@@ -30,3 +30,11 @@ export interface SafeTx {
  * - `preparation-failed` - preparing it failed for a reason that may be temporary
  */
 export type SafeDeploymentRequestError = 'unavailable' | 'preparation-failed'
+
+/** How waiting for a sent approval of a Safe smart account owner ended */
+export type SafeOwnerApprovalResult = {
+  /** The Safe has the approval onchain */
+  isApproved: boolean
+  /** The approval transaction failed, so it will never be onchain */
+  hasFailed: boolean
+}

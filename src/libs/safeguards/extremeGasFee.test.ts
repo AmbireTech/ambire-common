@@ -5,9 +5,8 @@ import {
   EXTREME_GAS_FEE_THRESHOLD_MAINNET_GWEI
 } from '../../consts/safeguards/extremeGasFee'
 import { getFeeSpeedIdentifier } from '../../controllers/signAccountOp/helper'
-import { FeeSpeed } from '../../controllers/signAccountOp/signAccountOp'
 import { FeePaymentOption } from '../estimate/interfaces'
-import { ISignAccountOpController } from '../../interfaces/signAccountOp'
+import { FeeSpeed, ISignAccountOpController } from '../../interfaces/signAccountOp'
 
 import {
   getExtremeGasFeeWarningState,

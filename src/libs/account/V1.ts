@@ -15,6 +15,8 @@ import { getBroadcastGas } from '../gasPrice/gasPrice'
 import { TokenResult } from '../portfolio'
 import { getSpoof } from './account'
 import { BaseAccount } from './BaseAccount'
+import { USER_OP_SIGNING_NOT_SUPPORTED_MESSAGE } from './consts'
+import { UserOpSigningData } from './types'
 
 // this class describes a plain EOA that cannot transition
 // to 7702 either because the network or the hardware wallet doesnt' support it
@@ -70,6 +72,11 @@ export class V1 extends BaseAccount {
   ): string {
     // the fee is always paid by another wallet (see getAvailableFeeOptions)
     return BROADCAST_OPTIONS.byOtherEOA
+  }
+
+  /** A V1 account has no entry point, so its fee is always paid by another wallet */
+  getUserOpSigningData(): UserOpSigningData {
+    throw new Error(USER_OP_SIGNING_NOT_SUPPORTED_MESSAGE)
   }
 
   canUseReceivingNativeForFee(): boolean {

@@ -47,7 +47,7 @@ import { RequestsController } from '@/controllers/requests/requests'
 import { SafeController } from '@/controllers/safe/safe'
 import { SelectedAccountController } from '@/controllers/selectedAccount/selectedAccount'
 import { SignAccountOpType } from '@/controllers/signAccountOp/helper'
-import { OnboardingSuccessProps } from '@/controllers/signAccountOp/signAccountOp'
+import { OnboardingSuccessProps } from '@/controllers/signAccountOp/types'
 import { SignAccountOpPreferenceController } from '@/controllers/signAccountOp/signAccountOpPreference'
 import { SignMessageController } from '@/controllers/signMessage/signMessage'
 import { StorageController } from '@/controllers/storage/storage'
@@ -1516,11 +1516,11 @@ export class MainController extends EventEmitter implements IMainController {
     } else if (
       type === 'safe-owner-approval' &&
       this.requests.currentUserRequest?.kind === 'calls' &&
-      this.requests.currentUserRequest.signAccountOp.safeOwnerApproval?.fromRequestId ===
+      this.requests.currentUserRequest.signAccountOp.safeOwnerApprovals.approval?.fromRequestId ===
         fromRequestId
     ) {
       safeOwnerApprovalParent = this.requests.currentUserRequest.signAccountOp
-      signAccountOp = safeOwnerApprovalParent.safeOwnerApproval
+      signAccountOp = safeOwnerApprovalParent.safeOwnerApprovals.approval
     } else if (
       this.requests.currentUserRequest?.kind === 'calls' &&
       this.requests.currentUserRequest.signAccountOp.fromRequestId === fromRequestId
