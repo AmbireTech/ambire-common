@@ -79,9 +79,10 @@ export class SafeController extends EventEmitter implements ISafeController {
   #onSafeApiSettingChangeUnsubscribe?: () => void
 
   /**
-   * The last time a request to fetch pending Safe txns was made, per Safe
+   * The last time a request to fetch pending Safe txns was made, per Safe, and whether it was
+   * a background check, which updates the counts only and builds no requests
    */
-  #pendingFetchedAt: Record<string, number> = {}
+  #pendingFetchedAt: Record<string, { at: number; isBackgroundCheck: boolean }> = {}
 
   #updateOtherSafesPendingCountsPromise?: Promise<void>
 
@@ -165,6 +166,15 @@ export class SafeController extends EventEmitter implements ISafeController {
   /** Background Safe API requests are made only while unlocked and not opted out */
   get #canSyncWithSafeApi() {
     return this.#keystore.isUnlocked && this.#isSafeApiEnabled
+  }
+
+  /**
+   * Like `#canSyncWithSafeApi`, except that a background check may also ask while the wallet
+   * is locked: the app starts locked when the system wakes it to look for new things to sign.
+   * Such a check only refreshes the pending counts, which become requests only once unlocked.
+   */
+  #canSyncWithSafeApiFor(isBackgroundCheck: boolean) {
+    return isBackgroundCheck ? this.#isSafeApiEnabled : this.#canSyncWithSafeApi
   }
 
   async #load() {
@@ -585,24 +595,37 @@ export class SafeController extends EventEmitter implements ISafeController {
     return verifiedPending
   }
 
-  shouldSkipFetchPending(safeAddr: string, maxAge = FETCH_SAFE_TXNS): boolean {
+  /**
+   * Whether the pending txns of a Safe were fetched less than `maxAge` ago. A background check
+   * builds no requests, so it counts only with `countBackgroundChecks`, for updates that need
+   * just the counts.
+   */
+  shouldSkipFetchPending(
+    safeAddr: string,
+    maxAge = FETCH_SAFE_TXNS,
+    { countBackgroundChecks = false }: { countBackgroundChecks?: boolean } = {}
+  ): boolean {
     const fetchedAt = this.#pendingFetchedAt[safeAddr]
+    if (!fetchedAt) return false
+    if (fetchedAt.isBackgroundCheck && !countBackgroundChecks) return false
 
-    return fetchedAt !== undefined && Date.now() - fetchedAt < maxAge
+    return Date.now() - fetchedAt.at < maxAge
   }
 
   /**
    * Fetches the pending txns and messages of a Safe and updates its pending counts.
-   * Returns null without asking the Safe API while the wallet is locked.
+   * Returns null without asking the Safe API while the wallet is locked, unless it is
+   * a background check (see `#canSyncWithSafeApiFor`).
    */
   async fetchPending(
     safeAddr: Hex,
-    networks: SafePendingFetchNetwork[]
+    networks: SafePendingFetchNetwork[],
+    { isBackgroundCheck = false }: { isBackgroundCheck?: boolean } = {}
   ): Promise<SafeResults | null> {
     await this.#featureFlags.initialLoadPromise
-    if (!this.#canSyncWithSafeApi) return null
+    if (!this.#canSyncWithSafeApiFor(isBackgroundCheck)) return null
 
-    this.#pendingFetchedAt[safeAddr] = Date.now()
+    this.#pendingFetchedAt[safeAddr] = { at: Date.now(), isBackgroundCheck }
     const pending = await fetchAllPending(networks, safeAddr)
     if (!pending) return null
     // Opted out while the request was on its way: its answer would bring back the counts
@@ -634,13 +657,28 @@ export class SafeController extends EventEmitter implements ISafeController {
    * skipped while its counts are younger than `FETCH_OTHER_SAFES_PENDING`, and until at least
    * one of its owners is imported, as without one the user cannot sign what is pending. The
    * counts of a Safe whose owners were all removed are cleared.
+   *
+   * With `isBackgroundCheck` it runs while the wallet is locked too (see
+   * `#canSyncWithSafeApiFor`). Without a selected account it covers all of the user's Safes.
    */
-  async updateOtherSafesPendingCounts(selectedAccountAddr?: string) {
-    if (this.#updateOtherSafesPendingCountsPromise)
-      return this.#updateOtherSafesPendingCountsPromise
+  async updateOtherSafesPendingCounts(
+    selectedAccountAddr?: string,
+    { isBackgroundCheck = false }: { isBackgroundCheck?: boolean } = {}
+  ) {
+    let runningUpdate = this.#updateOtherSafesPendingCountsPromise
+    if (runningUpdate) {
+      if (!isBackgroundCheck) return runningUpdate
+      // A regular update stops while the wallet is locked, so a background check runs after
+      // it instead of taking its result. The Safes it has just fetched are skipped as fresh.
+      await runningUpdate
+      // Another background check that waited for the same update may have started first
+      runningUpdate = this.#updateOtherSafesPendingCountsPromise
+      if (runningUpdate) return runningUpdate
+    }
 
     this.#updateOtherSafesPendingCountsPromise = this.#updateOtherSafesPendingCounts(
-      selectedAccountAddr
+      selectedAccountAddr,
+      isBackgroundCheck
     ).finally(() => {
       this.#updateOtherSafesPendingCountsPromise = undefined
     })
@@ -693,9 +731,16 @@ export class SafeController extends EventEmitter implements ISafeController {
     return this.#accounts.accountStates[safeAddr]
   }
 
-  async #updateOtherSafesPendingCounts(selectedAccountAddr?: string) {
+  async #updateOtherSafesPendingCounts(
+    selectedAccountAddr: string | undefined,
+    isBackgroundCheck: boolean
+  ) {
     await this.#featureFlags.initialLoadPromise
-    if (!this.#canSyncWithSafeApi) return
+    // A background check starts right after the app is built, so the accounts, the hidden
+    // requests and the imported keys may still be loading
+    await this.initialLoadPromise
+    await this.#keystore.initialLoadPromise
+    if (!this.#canSyncWithSafeApiFor(isBackgroundCheck)) return
 
     this.#clearCountsOfSafesWithoutOwner(selectedAccountAddr)
 
@@ -704,7 +749,9 @@ export class SafeController extends EventEmitter implements ISafeController {
         !!account.safeCreation &&
         account.addr !== selectedAccountAddr &&
         !!this.#keystore.getAccountKeys(account).length &&
-        !this.shouldSkipFetchPending(account.addr, FETCH_OTHER_SAFES_PENDING)
+        !this.shouldSkipFetchPending(account.addr, FETCH_OTHER_SAFES_PENDING, {
+          countBackgroundChecks: true
+        })
     )
     let isFirstRequest = true
 
@@ -723,18 +770,18 @@ export class SafeController extends EventEmitter implements ISafeController {
         isFirstRequest = false
 
         // the wallet may get locked (or opted out) while the Safes are updated one by one
-        if (!this.#canSyncWithSafeApi) return
+        if (!this.#canSyncWithSafeApiFor(isBackgroundCheck)) return
 
         const { threshold, nonce } = chainAccountState
-        await this.fetchPending(safe.addr as Hex, [{ chainId, threshold, nonce }]).catch(
-          (error) => {
-            this.emitError({
-              level: 'silent',
-              message: 'Failed to fetch the pending transactions of a Safe account',
-              error
-            })
-          }
-        )
+        await this.fetchPending(safe.addr as Hex, [{ chainId, threshold, nonce }], {
+          isBackgroundCheck
+        }).catch((error) => {
+          this.emitError({
+            level: 'silent',
+            message: 'Failed to fetch the pending transactions of a Safe account',
+            error
+          })
+        })
       }
     }
   }
