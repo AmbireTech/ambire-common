@@ -18,6 +18,7 @@ import { makeMainController } from '../../../test/helpers/mainController'
 import { mockUiManager } from '../../../test/helpers/ui'
 import { declareSupportedSchema } from '../../../test/mocks/erc7730Registry'
 import { InternalSigner } from '../../../test/keystore'
+import ExternalSignerError from '../../classes/ExternalSignerError'
 import { Session } from '../../classes/session'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
 import { Account, AccountOnchainState, IAccountsController } from '../../interfaces/account'
@@ -726,6 +727,42 @@ describe('SignMessageController', () => {
     expect(signMessageController.signedMessage?.signature).toBe(dummySignature)
 
     getSignerSpy.mockRestore() // cleans up the spy
+  })
+
+  test.each([
+    {
+      description: "shows a rejection on the device as the user's choice, not as a failure",
+      signerError: new ExternalSignerError('Rejected by your Ledger device.', {
+        isRejectedOnDevice: true
+      }),
+      expectedLevel: 'expected'
+    },
+    {
+      description: 'shows any other signer error as a failure',
+      signerError: new ExternalSignerError('Ledger device got disconnected.'),
+      expectedLevel: 'major'
+    }
+  ])('$description', async ({ signerError, expectedLevel }) => {
+    const signingKeyAddr = account.addr
+    const mockSigner = {
+      // @ts-expect-error for mocking purposes only
+      signMessage: jest.fn().mockRejectedValue(signerError),
+      key: { addr: signingKeyAddr, type: 'internal', dedicatedToOneSA: true, meta: {} }
+    }
+    // @ts-expect-error spy on the getSigner method and mock its implementation
+    const getSignerSpy = jest.spyOn(keystoreCtrl, 'getSigner').mockResolvedValue(mockSigner)
+    const levels: string[] = []
+    const unsubscribe = signMessageController.onError(({ level }) => levels.push(level))
+
+    await signMessageController.init({ messageToSign })
+    signMessageController.setSigners([{ addr: signingKeyAddr, type: 'internal' }])
+    await accountsCtrl.updateAccountState(messageToSign.accountAddr, 'latest')
+    await signMessageController.sign()
+
+    expect(levels).toEqual([expectedLevel])
+
+    unsubscribe()
+    getSignerSpy.mockRestore()
   })
 
   // Regression: a same-kind request replacing the installed message via init()
