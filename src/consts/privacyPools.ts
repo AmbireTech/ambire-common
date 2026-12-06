@@ -234,6 +234,16 @@ export const PRIVACY_POOLS_DEFAULT_BROADCASTER: PrivacyPoolsBroadcaster = '0xbow
 /** Every broadcaster, to check a stored choice against. */
 export const PRIVACY_POOLS_BROADCASTERS: PrivacyPoolsBroadcaster[] = ['0xbow', 'kohaku']
 
+/**
+ * Whether sending to Privacy Pools accounts (deposits) is paused. Sending from them, including
+ * getting funds back to the account that sent them, keeps working.
+ */
+export const ARE_PRIVACY_POOLS_DEPOSITS_PAUSED: boolean = true
+
+/** Shown wherever a deposit is refused while deposits are paused. */
+export const PRIVACY_POOLS_DEPOSITS_PAUSED_MESSAGE =
+  'Sending to private accounts is paused for now. You can still send from your private accounts as usual.'
+
 export const getPrivacyPoolsChainConfig = (chainId: bigint): PrivacyPoolsChainConfig | undefined =>
   PRIVACY_POOLS_CHAINS[chainId.toString()]
 

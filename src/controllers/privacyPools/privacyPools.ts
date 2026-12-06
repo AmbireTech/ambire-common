@@ -3,6 +3,7 @@ import type { MerkleTreeBuilder } from '@kohaku-eth/privacy-pools'
 import EmittableError from '../../classes/EmittableError'
 import { CONFIRMED_BLOCK_WAIT_TIMEOUT_MS } from '../../consts/activity'
 import {
+  ARE_PRIVACY_POOLS_DEPOSITS_PAUSED,
   getPrivacyPoolsAsset,
   getPrivacyPoolsChainConfig,
   getPrivacyPoolsTokenId,
@@ -924,6 +925,9 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
    * the pool stores and emits the sender's address.
    */
   async buildDepositCalls(params: PrivacyPoolsDepositParams): Promise<Call[]> {
+    // Checked first, so nothing is read or synced for a deposit that is refused anyway
+    if (ARE_PRIVACY_POOLS_DEPOSITS_PAUSED) throw privacyPoolsErrors.depositsPaused()
+
     const { seedId, chainId } = params
     await this.initialLoadPromise
 

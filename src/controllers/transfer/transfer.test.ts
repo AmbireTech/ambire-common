@@ -9,6 +9,7 @@ import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
 import { FEE_COLLECTOR } from '../../consts/addresses'
 import { BIP44_STANDARD_DERIVATION_TEMPLATE } from '../../consts/derivation'
 import { networks } from '../../consts/networks'
+import * as privacyPoolsConsts from '../../consts/privacyPools'
 import { StoredKey } from '../../interfaces/keystore'
 import { KeystoreSigner } from '../../libs/keystoreSigner/keystoreSigner'
 import { CollectionResult, TokenResult } from '../../libs/portfolio'
@@ -692,6 +693,16 @@ describe('Transfer Controller - address poisoning against own accounts', () => {
 
 describe('Transfer Controller - Privacy Pools recipient', () => {
   const PRIVACY_POOLS_SEED_ID = 'privacy-pools-seed'
+
+  // Whether deposits are paused, as set by the test, given back after it
+  let depositsPausedReplacement: ReturnType<typeof setDepositsPaused> | undefined
+  const setDepositsPaused = (isPaused: boolean) =>
+    jest.replaceProperty(privacyPoolsConsts, 'ARE_PRIVACY_POOLS_DEPOSITS_PAUSED', isPaused)
+
+  afterEach(() => {
+    depositsPausedReplacement?.restore()
+    depositsPausedReplacement = undefined
+  })
   const ETH_DEPOSIT_LIMITS = { minimumDepositAmount: 10n ** 16n, vettingFeeBPS: 50n }
 
   /** A transfer screen open on a portfolio with ETH on Ethereum and POL on Polygon. */
@@ -797,6 +808,7 @@ describe('Transfer Controller - Privacy Pools recipient', () => {
   })
 
   test('shows why the transfer cannot be prepared next to the form', async () => {
+    depositsPausedReplacement = setDepositsPaused(false)
     const { mainCtrl, transferController } = await prepareOpenTransfer()
     const buildDepositCalls = jest
       .spyOn(mainCtrl.privacyPools, 'buildDepositCalls')
@@ -823,6 +835,36 @@ describe('Transfer Controller - Privacy Pools recipient', () => {
     )
     expect(transferController.isPreparingPrivacyPoolsDeposit).toBe(false)
     expect(transferController.signAccountOpController).toBeNull()
+  })
+
+  test('does not prepare a deposit while deposits are paused, nor shows an error in the form', async () => {
+    depositsPausedReplacement = setDepositsPaused(true)
+    const { mainCtrl, transferController } = await prepareOpenTransfer()
+    const buildDepositCalls = jest.spyOn(mainCtrl.privacyPools, 'buildDepositCalls')
+    await transferController.update({ privacyPoolsRecipient: PRIVACY_POOLS_SEED_ID })
+
+    await transferController.update({ amount: '0.012' })
+
+    expect(transferController.isFormValid).toBe(true)
+    expect(buildDepositCalls).not.toHaveBeenCalled()
+    expect(transferController.privacyPoolsDepositError).toBeNull()
+    expect(transferController.isPreparingPrivacyPoolsDeposit).toBe(false)
+    expect(transferController.signAccountOpController).toBeNull()
+  })
+
+  test('refuses to build a deposit while deposits are paused', async () => {
+    depositsPausedReplacement = setDepositsPaused(true)
+    const { transferController } = await prepareOpenTransfer()
+
+    await expect(
+      transferController.buildPrivacyPoolsDepositCalls({
+        seedId: PRIVACY_POOLS_SEED_ID,
+        selectedToken: transferController.tokens.find(
+          ({ chainId, address }) => chainId === 1n && address === ZeroAddress
+        )!,
+        amount: '0.012'
+      })
+    ).rejects.toThrow(privacyPoolsConsts.PRIVACY_POOLS_DEPOSITS_PAUSED_MESSAGE)
   })
 
   test('resetting the form goes back to sending to an address', async () => {

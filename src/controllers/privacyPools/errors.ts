@@ -2,6 +2,7 @@ import type { PPv1NoteUnavailableReason } from '@kohaku-eth/privacy-pools'
 import { formatUnits } from 'ethers'
 
 import EmittableError from '../../classes/EmittableError'
+import { PRIVACY_POOLS_DEPOSITS_PAUSED_MESSAGE } from '../../consts/privacyPools'
 
 /** A refusal the user can act on. `reason` is logged, never shown. */
 const expectedError = (message: string, reason: string) =>
@@ -95,6 +96,7 @@ export const privacyPoolsErrors = {
     ),
 
   // Deposits
+  depositsPaused: () => expectedError(PRIVACY_POOLS_DEPOSITS_PAUSED_MESSAGE, 'deposits paused'),
   depositAccountRemoved: (seedId: string) =>
     expectedError(
       'This Privacy Pools account is no longer in your wallet.',
