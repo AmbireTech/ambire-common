@@ -20,6 +20,7 @@ import {
   PRIVACY_POOLS_READ_TIMEOUT,
   toPrivacyPoolsAssetAddress
 } from '../../consts/privacyPools'
+import * as privacyPoolsConsts from '../../consts/privacyPools'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
 import { IKeystoreController } from '../../interfaces/keystore'
 import { INetworksController } from '../../interfaces/network'
@@ -709,7 +710,11 @@ jest.mock('../../consts/privacyPools', () => {
 
   return {
     ...actual,
-    PRIVACY_POOLS_SUPPORTED_CHAIN_IDS: [...actual.PRIVACY_POOLS_SUPPORTED_CHAIN_IDS, 10n]
+    PRIVACY_POOLS_SUPPORTED_CHAIN_IDS: [...actual.PRIVACY_POOLS_SUPPORTED_CHAIN_IDS, 10n],
+    // Deposits are tested as they work when not paused. The tests that pause them set it
+    ARE_PRIVACY_POOLS_DEPOSITS_PAUSED: false,
+    // So `import * as` gets this object, whose values a test can replace, not a read-only copy
+    __esModule: true
   }
 })
 
@@ -2602,6 +2607,45 @@ describe('PrivacyPoolsController', () => {
 
       await expect(building).resolves.toHaveLength(1)
       expect(assetConfigReadCount).toBe(2)
+    })
+
+    describe('while deposits are paused', () => {
+      let paused: ReturnType<typeof pauseDeposits> | undefined
+      const pauseDeposits = () =>
+        jest.replaceProperty(privacyPoolsConsts, 'ARE_PRIVACY_POOLS_DEPOSITS_PAUSED', true)
+
+      afterEach(() => {
+        paused?.restore()
+        paused = undefined
+      })
+
+      it('refuses a deposit before reading or syncing anything', async () => {
+        const { controller } = await prepareTest()
+        paused = pauseDeposits()
+
+        const building = buildDeposit(controller)
+
+        await expect(building).rejects.toThrow(EmittableError)
+        await expect(building).rejects.toThrow(
+          privacyPoolsConsts.PRIVACY_POOLS_DEPOSITS_PAUSED_MESSAGE
+        )
+        expect(runningSyncs).toHaveLength(0)
+        expect(protocols.reduce((total, protocol) => total + protocol.prepareShieldCount, 0)).toBe(
+          0
+        )
+      })
+
+      it('builds a deposit again once they are no longer paused', async () => {
+        const { controller } = await prepareTest()
+        paused = pauseDeposits()
+        await expect(buildDeposit(controller)).rejects.toThrow(EmittableError)
+
+        paused.replaceValue(false)
+        const building = buildDeposit(controller)
+        await releaseSync('seed-b')
+
+        await expect(building).resolves.toHaveLength(1)
+      })
     })
 
     it('refuses a deposit into an account the wallet does not have', async () => {

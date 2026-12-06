@@ -4,7 +4,11 @@ import { BindedRelayerCall } from '@/libs/relayerCall/relayerCall'
 
 import EmittableError from '../../classes/EmittableError'
 import { FEE_COLLECTOR } from '../../consts/addresses'
-import { getPrivacyPoolsDepositAsset, getPrivacyPoolsTokenId } from '../../consts/privacyPools'
+import {
+  ARE_PRIVACY_POOLS_DEPOSITS_PAUSED,
+  getPrivacyPoolsDepositAsset,
+  getPrivacyPoolsTokenId
+} from '../../consts/privacyPools'
 import { IAccountsController } from '../../interfaces/account'
 import { IActivityController } from '../../interfaces/activity'
 import { IAddressBookController } from '../../interfaces/addressBook'
@@ -1580,6 +1584,8 @@ export class TransferController extends EventEmitter implements ITransferControl
     const seedId = this.privacyPoolsRecipient
     const token = this.#selectedToken
     if (!seedId || !token || !this.amount || !this.isFormValid) return
+    // The deposit is refused on sending instead, so the form shows no error while it is filled in
+    if (ARE_PRIVACY_POOLS_DEPOSITS_PAUSED) return
 
     this.#privacyPoolsDepositPreparationId += 1
     const preparationId = this.#privacyPoolsDepositPreparationId
