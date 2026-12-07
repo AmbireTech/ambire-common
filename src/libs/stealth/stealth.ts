@@ -14,6 +14,7 @@ import {
   randomBytes,
   SigningKey,
   toBeHex,
+  toQuantity,
   zeroPadValue
 } from 'ethers'
 
@@ -345,8 +346,8 @@ export const getStealthAnnouncementLogFilter = ({
 }) => ({
   address: ERC5564_ANNOUNCER_ADDRESS,
   topics: [ERC5564_ANNOUNCEMENT_TOPIC, zeroPadValue(toBeHex(STEALTH_SCHEME_ID), 32)],
-  fromBlock: toBeHex(fromBlock),
-  toBlock: toBlock === 'latest' ? toBlock : toBeHex(toBlock)
+  fromBlock: toQuantity(fromBlock),
+  toBlock: toBlock === 'latest' ? toBlock : toQuantity(toBlock)
 })
 
 /**

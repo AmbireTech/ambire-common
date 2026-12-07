@@ -418,6 +418,7 @@ describe('ERC-5564 announcements', () => {
       fromBlock: '0x64',
       toBlock: 'latest'
     })
+    expect(getStealthAnnouncementLogFilter({ fromBlock: 0n, toBlock: 255n }).fromBlock).toBe('0x0')
     expect(getStealthAnnouncementLogFilter({ fromBlock: 0n, toBlock: 255n }).toBlock).toBe('0xff')
     expect(ERC5564_ANNOUNCEMENT_TOPIC).toBe(
       ERC5564_ANNOUNCER_INTERFACE.getEvent('Announcement')?.topicHash
