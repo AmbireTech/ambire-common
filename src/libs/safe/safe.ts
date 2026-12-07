@@ -1259,8 +1259,11 @@ function recoverOwner(
   const safeOwner = getOwnerFromSafeTx(sig, confirmations)
   if (safeOwner) return safeOwner
 
-  // an ambire sig is always ecdsa
-  return recoverAddress(hash, sig)
+  // an ambire sig is always ecdsa. Other owners may sign through the Safe app with `eth_sign`
+  // (v + 4), and the confirmations passed may not have their signature yet, so it's recovered
+  // the way the Safe does. Any other v is left to recoverAddress, which rejects it
+  const signer = recoverEcdsaSigner(sig, hash, getBytes(sig)[SAFE_SIGNATURE_LENGTH - 1]!)
+  return signer ?? recoverAddress(hash, sig)
 }
 
 // the signature is 130 x number_of_sigs + 2 (0x) symbols long
