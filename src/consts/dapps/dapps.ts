@@ -479,6 +479,16 @@ export const predefinedDapps: Dapp[] = [
     description: 'Find networks and add them to your wallet in one click.',
     twitter: 'DefiLlama',
     category: 'Services'
+  },
+  // Not listed by DefiLlama, as it's a set of developer tools, not a protocol
+  {
+    id: 'eth.sh',
+    url: 'https://eth.sh',
+    name: 'ETH.sh',
+    icon: 'https://eth.sh/apple-touch-icon.png',
+    description: 'Tools for Ethereum developers, such as reading and testing transactions.',
+    twitter: 'ethdotsh',
+    category: 'Services'
   }
 ]
 
