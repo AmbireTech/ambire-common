@@ -369,7 +369,8 @@ export function getFeaturesByNetworkProperties(
   }
 
   if ([isSAEnabled, areContractsDeployed, erc4337, hasSingleton].every((p) => p !== 'LOADING')) {
-    const canBroadcast = (erc4337 as Erc4337settings).enabled
+    // Smart Accounts send through a bundler, the same check the estimation uses
+    const canBroadcast = !!(erc4337 as Erc4337settings).hasBundlerSupport
 
     if (!isSAEnabled || !canBroadcast) {
       updateFeature('saSupport', {
@@ -382,7 +383,7 @@ export function getFeaturesByNetworkProperties(
     }
 
     const erc4337Settings = {
-      enabled: is4337Enabled((erc4337 as Erc4337settings).enabled, network),
+      enabled: is4337Enabled(canBroadcast, network),
       hasPaymaster: network
         ? network.erc4337.hasPaymaster
         : (erc4337 as Erc4337settings).hasPaymaster
@@ -645,6 +646,13 @@ export const networkChainIdToHex = (chainId: number | bigint) => {
   }
 }
 
+/**
+ * Ambire v2 smart accounts can be used on a network when their contracts are deployed there
+ * and a bundler is available, the same check the estimation uses before asking the bundler.
+ */
+export const isAmbireV2SupportedOnNetwork = (network: Network): boolean =>
+  network.areContractsDeployed && !!network.erc4337.hasBundlerSupport
+
 export const getAccountNetworks = (
   networks: Network[],
   accountStates: AccountStates,
@@ -658,7 +666,7 @@ export const getAccountNetworks = (
     if (!acc.creation || isAmbireV1LinkedAccount(acc.creation.factoryAddr)) return networks
 
     // v2 SA
-    return networks.filter((network) => network.areContractsDeployed && network.erc4337.enabled)
+    return networks.filter(isAmbireV2SupportedOnNetwork)
   }
   if (!accountStates[acc.addr]) return networks
 
@@ -714,7 +722,7 @@ export const getSupportedNetworks = (
 
     // v2 SA
     return checkedNetworks.map((n) => {
-      if (n.areContractsDeployed && n.erc4337.enabled) return { ...n }
+      if (isAmbireV2SupportedOnNetwork(n)) return { ...n }
       return {
         ...n,
         isNotSupported: true,

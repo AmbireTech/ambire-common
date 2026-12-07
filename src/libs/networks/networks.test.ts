@@ -13,6 +13,7 @@ import wait from '../../utils/wait'
 import type { Account, AccountOnchainState, AccountStates } from '../../interfaces/account'
 import {
   fetchNetworkPriceIds,
+  getAccountNetworks,
   getFeaturesByNetworkProperties,
   getLoadingNetworkInfo,
   getNetworkInfo,
@@ -97,6 +98,42 @@ describe('Networks lib', () => {
       expect(saSupport2?.msg).toBe(
         "Unfortunately, this network doesn't support Smart Accounts. It can be used only with EOA accounts."
       )
+    })
+
+    describe('Smart account support depends on bundler support', () => {
+      const getSaSupport = (erc4337: NetworkInfo['erc4337']) =>
+        getFeaturesByNetworkProperties(
+          {
+            chainId: 1n,
+            isSAEnabled: true,
+            hasSingleton: true,
+            isOptimistic: false,
+            rpcNoStateOverride: false,
+            erc4337,
+            areContractsDeployed: true,
+            feeOptions: { is1559: true },
+            platformId: 'ethereum',
+            nativeAssetId: 'ethereum',
+            flagged: false
+          },
+          network
+        ).find((feature) => feature.id === 'saSupport')
+
+      test('is supported with a bundler even when the ERC-4337 flag is off', () => {
+        expect(
+          getSaSupport({ enabled: false, hasPaymaster: true, hasBundlerSupport: true })?.level
+        ).toBe('success')
+      })
+
+      test('is not supported without a bundler even when the ERC-4337 flag is on', () => {
+        expect(
+          getSaSupport({ enabled: true, hasPaymaster: true, hasBundlerSupport: false })
+        ).toMatchObject({
+          level: 'danger',
+          title: 'Smart contract wallets are not supported'
+        })
+        expect(getSaSupport({ enabled: true, hasPaymaster: true })?.level).toBe('danger')
+      })
     })
 
     describe('Token prices', () => {
@@ -813,6 +850,55 @@ describe('getSupportedNetworks', () => {
       '2': { ...undeployedAccountState }
     }
   }
+
+  describe('Ambire v2 smart accounts', () => {
+    const v2Account: Account = {
+      addr: '0x4444444444444444444444444444444444444444',
+      associatedKeys: [],
+      initialPrivileges: [],
+      creation: { factoryAddr: AMBIRE_ACCOUNT_FACTORY, bytecode: '0x', salt: '0x' },
+      preferences: { label: 'v2', pfp: '' }
+    }
+    const notSupportedReason = 'Ambire smart accounts are not supported on this network'
+
+    test('are supported where the contracts are deployed and a bundler is available, even with the ERC-4337 flag off', () => {
+      const [supportedNetwork] = getSupportedNetworks(
+        [{ ...network, erc4337: { enabled: false, hasPaymaster: true, hasBundlerSupport: true } }],
+        {},
+        v2Account
+      )
+
+      expect(supportedNetwork?.isNotSupported).toBeUndefined()
+      expect(
+        getAccountNetworks(
+          [
+            { ...network, erc4337: { enabled: false, hasPaymaster: true, hasBundlerSupport: true } }
+          ],
+          {},
+          v2Account
+        )
+      ).toHaveLength(1)
+    })
+
+    test('are not supported without a bundler, even with the ERC-4337 flag on', () => {
+      const networkWithoutBundler = {
+        ...network,
+        erc4337: { enabled: true, hasPaymaster: true, hasBundlerSupport: false }
+      }
+
+      expect(getSupportedNetworks([networkWithoutBundler], {}, v2Account)[0]).toMatchObject({
+        isNotSupported: true,
+        notSupportedReason
+      })
+      expect(getAccountNetworks([networkWithoutBundler], {}, v2Account)).toHaveLength(0)
+    })
+
+    test('are not supported where the contracts are not deployed', () => {
+      expect(
+        getSupportedNetworks([{ ...network, areContractsDeployed: false }], {}, v2Account)[0]
+      ).toMatchObject({ isNotSupported: true, notSupportedReason })
+    })
+  })
 
   test('allows an undeployed Safe on the explicitly allowed chain only', () => {
     const otherNetwork = { ...network, chainId: 2n, name: 'Other network' }
