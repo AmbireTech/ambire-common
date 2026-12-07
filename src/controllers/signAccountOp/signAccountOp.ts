@@ -3786,7 +3786,7 @@ export class SignAccountOpController
           // the paying EOA must hold gasLimit * maxFeePerGas upfront
           amountGasPrice = gasPrice
         } else {
-          // Relayer
+          // EOA delegation (txn type 4); the broadcast doesn't estimate its gas again
           simulatedGasLimit = gasUsed + option.gasUsed
           amountGasPrice = BigInt(increasedPrices.maxFeePerGas)
           gasPrice = BigInt(increasedPrices.maxFeePerGas)
@@ -3903,7 +3903,6 @@ export class SignAccountOpController
     // the nativeRatio could not be calculated. In that case, we do not
     // emit an error here but proceed and show an explanation to the user
     // in get errors()
-    // check test: Signing [Relayer]: ... priceIn | native/Ratio
     const identifier = getFeeSpeedIdentifier(this.selectedOption, this.accountOp.accountAddr)
     if (!this.feeSpeeds[identifier] || !this.feeSpeeds[identifier].length) {
       return null
@@ -4908,9 +4907,9 @@ export class SignAccountOpController
     // just in-case: before signing begins, we delete the feeCall;
     // if there's a need for it, it will be added later on in the code.
     // We need this precaution because this could happen:
-    // - try to broadcast with the relayer
-    // - the feel call gets added
-    // - the relayer broadcast fails
+    // - try to broadcast with the bundler
+    // - the fee call gets added
+    // - the bundler broadcast fails
     // - the user does another broadcast, this time with EOA pays for SA
     // - the fee call stays, causing a low gas limit revert
     delete this.#accountOp.feeCall

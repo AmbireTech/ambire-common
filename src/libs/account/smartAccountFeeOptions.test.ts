@@ -3,7 +3,9 @@ import { ZeroAddress } from 'ethers'
 import { describe, expect, test } from '@jest/globals'
 
 import { Account, AccountOnchainState } from '../../interfaces/account'
+import { IActivityController } from '../../interfaces/activity'
 import { Network } from '../../interfaces/network'
+import { RPCProvider } from '../../interfaces/provider'
 import { AccountOp } from '../accountOp/accountOp'
 import { BROADCAST_OPTIONS } from '../broadcast/broadcast'
 import { FeePaymentOption, FullEstimationSummary } from '../estimate/interfaces'
@@ -133,6 +135,23 @@ describe('V1 fee options', () => {
     allFeeOptions.forEach((feeOption) => {
       expect(v1.getBroadcastOption(feeOption, { op: accountOp })).toBe(BROADCAST_OPTIONS.byOtherEOA)
     })
+  })
+
+  test('broadcasts with the nonce of the op, like v2 accounts', async () => {
+    const activity = new Proxy({} as IActivityController, {
+      get: () => {
+        throw new Error('the activity should not be read')
+      }
+    })
+    const provider = new Proxy({} as RPCProvider, {
+      get: () => {
+        throw new Error('the provider should not be called')
+      }
+    })
+
+    await expect(
+      v1.getBroadcastNonce(activity, { ...accountOp, nonce: 7n }, provider)
+    ).resolves.toBe(7n)
   })
 })
 
