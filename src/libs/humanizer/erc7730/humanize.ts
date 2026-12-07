@@ -539,7 +539,6 @@ const getChainIdFromField = (
 }
 
 const isNativeTokenReference = (value: unknown): boolean => {
-  if (value === undefined || value === null || value === '') return true
   if (typeof value !== 'string' || !isAddress(value)) return false
 
   return eToNative(value).toLowerCase() === ZeroAddress.toLowerCase()
@@ -564,16 +563,36 @@ const getNativeCurrencyAddressesFromField = (
     .filter((value): value is string => typeof value === 'string' && isAddress(value))
 }
 
+/**
+ * Whether a descriptor is one of 1inch's, by its path in the registry (`registry/1inch/...`), also
+ * when Ambire amended it (`ambire-change/registry/1inch/...`) or wrote it (`ambire-new/...`)
+ */
+const isOneInchDescriptor = (descriptorPath?: string) => {
+  if (!descriptorPath) return false
+
+  return getErc7730RegistryPath(descriptorPath).startsWith('registry/1inch/')
+}
+
+/**
+ * Whether the amount of a field that names no token is the native token which the call sends. 1inch
+ * describes this way the input of swaps whose router takes the native token only when the call sends
+ * exactly that amount
+ */
+const isSentNativeAmount = (field: Erc7730Field, amount: bigint, context: FormatContext) => {
+  if (!isOneInchDescriptor(context.descriptorPath)) return false
+
+  const isTokenNamed = field.params?.tokenPath !== undefined || field.params?.token !== undefined
+  if (isTokenNamed || field.params?.nativeCurrencyAddress === undefined) return false
+
+  return amount > 0n && resolvePath('@.value', context, context.root) === amount
+}
+
 const getTokenAddressFromField = (
   field: Erc7730Field,
   context: FormatContext,
   base: unknown
 ): string | null => {
   const nativeAddresses = getNativeCurrencyAddressesFromField(field, context, base)
-  const hasTokenSource =
-    typeof field.params?.tokenPath === 'string' ||
-    field.params?.token !== undefined ||
-    nativeAddresses.length > 0
   const tokenPath =
     typeof field.params?.tokenPath === 'string'
       ? resolvePath(field.params.tokenPath, context, base)
@@ -581,10 +600,8 @@ const getTokenAddressFromField = (
   const tokenParam = resolveParamValue(field.params?.token, context, base)
   const tokenAddress = tokenPath ?? tokenParam
 
-  // A declared `token` that does not resolve (e.g. a key that the map does not have) is an unknown
-  // token and must not be shown as the native one
-  if (field.params?.token !== undefined && tokenAddress === undefined) return null
-  if (hasTokenSource && isNativeTokenReference(tokenAddress)) return ZeroAddress
+  // A token that does not resolve is unknown, it is never assumed to be the native one
+  if (isNativeTokenReference(tokenAddress)) return ZeroAddress
   if (typeof tokenAddress === 'bigint') {
     const uintAddress = uintToAddress(tokenAddress)
 
@@ -672,7 +689,10 @@ const formatFieldValue = (
       return [getText(valueToText(field.params.message))]
     }
 
-    const tokenAddress = getTokenAddressFromField(field, context, base)
+    const tokenAddress =
+      amount !== null && isSentNativeAmount(field, amount, context)
+        ? ZeroAddress
+        : getTokenAddressFromField(field, context, base)
     if (amount !== null && tokenAddress) {
       return [getToken(tokenAddress, amount, getChainIdFromField(field, context, base))]
     }
@@ -1216,16 +1236,6 @@ const formatToVisualizations = (
         : undefined
     )
   ]
-}
-
-/**
- * Whether a descriptor is one of 1inch's, by its path in the registry (`registry/1inch/...`), also
- * when Ambire amended it (`ambire-change/registry/1inch/...`) or wrote it (`ambire-new/...`)
- */
-const isOneInchDescriptor = (descriptorPath?: string) => {
-  if (!descriptorPath) return false
-
-  return getErc7730RegistryPath(descriptorPath).startsWith('registry/1inch/')
 }
 
 const isOneInchFillOrderFormat = (formatKey: string, descriptorPath?: string) =>

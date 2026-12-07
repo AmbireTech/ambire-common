@@ -1298,7 +1298,7 @@ describe('ERC-7730 descriptors', () => {
       ]
     ])
   })
-  test('treats missing token references in tokenAmount descriptors as native token', async () => {
+  test('does not assume the native token when a token reference does not resolve', async () => {
     const uniswapRouter = '0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45'
     const tokenIn = transactions.erc20[1]!.to
     const swapIface = new ethers.Interface([
@@ -1363,13 +1363,13 @@ describe('ERC-7730 descriptors', () => {
           {
             type: 'single-value',
             label: 'Minimum to Receive',
-            value: getToken(ZeroAddress, 1341586354762554134n, 1n)
+            value: getText('1341586354762554134')
           }
         ])
       ]
     ])
   })
-  test('treats nativeCurrencyAddress-only tokenAmount descriptors as native token', async () => {
+  test('does not assume the native token for nativeCurrencyAddress-only fields', async () => {
     const uniswapRouter = '0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45'
     const tokenIn = transactions.erc20[1]!.to
     const swapIface = new ethers.Interface([
@@ -1433,6 +1433,147 @@ describe('ERC-7730 descriptors', () => {
           {
             type: 'single-value',
             label: 'Minimum to Receive',
+            value: getText('1341586354762554134')
+          }
+        ])
+      ]
+    ])
+  })
+  test('shows the native token for a nativeCurrencyAddress-only field of 1inch when the call sends it', async () => {
+    const uniswapRouter = '0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45'
+    const tokenIn = transactions.erc20[1]!.to
+    const swapIface = new ethers.Interface([
+      'function exactInput((bytes path,address recipient,uint256 amountIn,uint256 amountOutMinimum) params)'
+    ])
+
+    accountOp.calls = [
+      {
+        to: uniswapRouter,
+        value: 1000000n,
+        data: swapIface.encodeFunctionData('exactInput', [
+          {
+            path: ethers.concat([tokenIn, '0x000bb8', WETH_ADDRESS]),
+            recipient: accountOp.accountAddr,
+            amountIn: 1000000n,
+            amountOutMinimum: 1341586354762554134n
+          }
+        ])
+      }
+    ]
+
+    const descriptor = {
+      display: {
+        formats: {
+          'exactInput((bytes path, address recipient, uint256 amountIn, uint256 amountOutMinimum) params)':
+            {
+              intent: 'Swap',
+              fields: [
+                {
+                  path: 'params.amountIn',
+                  label: 'Amount to Send',
+                  format: 'tokenAmount',
+                  params: { nativeCurrencyAddress: ZeroAddress }
+                },
+                {
+                  path: 'params.amountOutMinimum',
+                  label: 'Minimum to Receive',
+                  format: 'tokenAmount',
+                  params: { nativeCurrencyAddress: ZeroAddress }
+                }
+              ]
+            }
+        }
+      }
+    }
+
+    const irCalls = humanizeAccountOp(accountOp, {
+      erc7730Descriptors: {
+        0: { descriptor, path: 'registry/1inch/calldata-test.json' }
+      }
+    })
+
+    compareHumanizerVisualizations(irCalls, [
+      [
+        getErc7730Visualization('Swap', [
+          {
+            type: 'single-value',
+            label: 'Amount to Send',
+            value: getToken(ZeroAddress, 1000000n, 1n)
+          }
+        ])
+      ]
+    ])
+  })
+  test('does not assume the native token for other descriptors when the call sends the amount', async () => {
+    const uniswapRouter = '0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45'
+    const tokenIn = transactions.erc20[1]!.to
+    const swapIface = new ethers.Interface([
+      'function exactInput((bytes path,address recipient,uint256 amountIn,uint256 amountOutMinimum) params)'
+    ])
+
+    accountOp.calls = [
+      {
+        to: uniswapRouter,
+        value: 1341586354762554134n,
+        data: swapIface.encodeFunctionData('exactInput', [
+          {
+            path: ethers.concat([tokenIn, '0x000bb8', WETH_ADDRESS]),
+            recipient: accountOp.accountAddr,
+            amountIn: 1000000n,
+            amountOutMinimum: 1341586354762554134n
+          }
+        ])
+      }
+    ]
+
+    const descriptor = {
+      display: {
+        formats: {
+          'exactInput((bytes path, address recipient, uint256 amountIn, uint256 amountOutMinimum) params)':
+            {
+              intent: 'Swap',
+              fields: [
+                {
+                  path: 'params.amountIn',
+                  label: 'Amount to Send',
+                  format: 'tokenAmount',
+                  params: { tokenPath: 'params.path.[0:20]' }
+                },
+                {
+                  path: 'params.amountOutMinimum',
+                  label: 'Minimum to Receive',
+                  format: 'tokenAmount',
+                  params: { nativeCurrencyAddress: ZeroAddress }
+                }
+              ]
+            }
+        }
+      }
+    }
+
+    const irCalls = humanizeAccountOp(accountOp, {
+      erc7730Descriptors: {
+        0: { descriptor }
+      }
+    })
+
+    compareHumanizerVisualizations(irCalls, [
+      [
+        getErc7730Visualization('Swap', [
+          {
+            type: 'single-value',
+            label: 'Amount to Send',
+            value: getToken(tokenIn, 1000000n, 1n)
+          },
+          {
+            type: 'single-value',
+            label: 'Minimum to Receive',
+            value: getText('1341586354762554134')
+          },
+          // the sent value is still listed on its own
+          {
+            type: 'single-value',
+            label: 'Send',
             value: getToken(ZeroAddress, 1341586354762554134n, 1n)
           }
         ])
