@@ -53,11 +53,11 @@ import { SignMessageController } from '@/controllers/signMessage/signMessage'
 import { StorageController } from '@/controllers/storage/storage'
 import { SurveyController } from '@/controllers/survey/survey'
 import { SwapAndBridgeController } from '@/controllers/swapAndBridge/swapAndBridge'
+import { TokenPricesController } from '@/controllers/tokenPrices/tokenPrices'
 import { TransactionManagerController } from '@/controllers/transaction/transactionManager'
 import { TransferController } from '@/controllers/transfer/transfer'
 import { TransfersScannerController } from '@/controllers/transfersScanner/transfersScanner'
 import { UiController } from '@/controllers/ui/ui'
-import { TokenPricesController } from '@/controllers/tokenPrices/tokenPrices'
 import { VerificationController } from '@/controllers/verification/verification'
 import { WalletTokenController } from '@/controllers/walletToken/walletToken'
 import { Account, IAccountsController } from '@/interfaces/account'
@@ -121,7 +121,6 @@ import { KeyIterator, MAX_BULK_PRIVATE_KEYS } from '@/libs/keyIterator/keyIterat
 import { getAccountKeysCount } from '@/libs/keys/keys'
 import { getEnabledResolvers } from '@/libs/main/main'
 import { PrivacyPoolsProverFactory } from '@/libs/privacyPools/prover'
-import type { MerkleTreeBuilder } from '@kohaku-eth/privacy-pools'
 import { BindedRelayerCall, relayerCall } from '@/libs/relayerCall/relayerCall'
 import { SafeResults, toCallsUserRequest, toSigMessageUserRequests } from '@/libs/safe/safe'
 import { isNetworkReady } from '@/libs/selectedAccount/selectedAccount'
@@ -139,6 +138,8 @@ import { generateUuid } from '@/utils/uuid'
 import wait from '@/utils/wait'
 import { waitForBlockNumber } from '@/utils/waitForBlockNumber'
 import { withTimeout } from '@/utils/with-timeout'
+
+import type { MerkleTreeBuilder } from '@kohaku-eth/privacy-pools'
 
 type AccountsUpdate = {
   accountsToAdd: Account[]
@@ -2935,6 +2936,34 @@ export class MainController extends EventEmitter implements IMainController {
     this.ui.message.sendUiMessage(
       error ? { requestId, ok: false, error } : { requestId, ok: true, res }
     )
+  }
+
+  /**
+   * Turns max privacy on or off as a whole: the feature flags, the networks and the swap
+   * providers. On leaves only Ethereum on and turns off every swap provider. Off turns on every
+   * swap provider, but no network: a network that is off stays off until the user turns it on,
+   * like any other. The RPCs the user picked stay as they are.
+   */
+  async setMaxPrivacy(isEnabled: boolean) {
+    // Concurrent, as it changes nothing the other actions work with, so another action in
+    // progress must not keep the user from changing their privacy
+    await this.withStatus('setMaxPrivacy', () => this.#setMaxPrivacy(isEnabled), true)
+  }
+
+  async #setMaxPrivacy(isEnabled: boolean) {
+    await this.swapAndBridge.initialLoadPromise
+
+    const disabledSwapProviderIds = isEnabled
+      ? this.swapAndBridge.swapProviders.map(({ id }) => id)
+      : []
+    // Without waiting for Swap & Bridge to refetch its chains, tokens and quote for the providers,
+    // which is slow and is not part of changing the privacy
+    await this.swapAndBridge.setDisabledSwapProviderIds(disabledSwapProviderIds, {
+      shouldWaitForRefresh: false
+    })
+    if (isEnabled) await this.networks.disableAllNetworksExceptEthereum()
+    // Last, so the UI sees max privacy on only once everything else is off
+    await this.featureFlags.setMaxPrivacy(isEnabled)
   }
 
   destroy() {

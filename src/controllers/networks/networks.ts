@@ -4,7 +4,7 @@ import {
   RecurringTimeout
 } from '../../classes/recurringTimeout/recurringTimeout'
 import { NETWORKS_UPDATE_INTERVAL } from '../../consts/intervals'
-import { networks as predefinedNetworks } from '../../consts/networks'
+import { ETHEREUM_CHAIN_ID, networks as predefinedNetworks } from '../../consts/networks'
 import { testnetNetworks as predefinedTestnetNetworks } from '../../consts/testnetNetworks'
 import { IEventEmitterRegistryController, Statuses } from '../../interfaces/eventEmitter'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
@@ -637,10 +637,17 @@ export class NetworksController extends EventEmitter implements INetworksControl
     }, {} as Network)
 
     // Update the networks with the incoming new values. An empty explorer URL removes the explorer.
-    this.#networks[chainId.toString()] = omitInvalidExplorerUrl({
-      ...networkData,
-      ...changedNetwork
-    })
+    const updatedNetwork = omitInvalidExplorerUrl({ ...networkData, ...changedNetwork })
+    // The RPCs the user removed are no longer theirs to show. Anything but a list (e.g. from
+    // another device's data) would break every later update of the network, so it's dropped
+    if (!Array.isArray(updatedNetwork.userRpcUrls)) {
+      delete updatedNetwork.userRpcUrls
+    } else {
+      updatedNetwork.userRpcUrls = updatedNetwork.userRpcUrls.filter((rpcUrl) =>
+        updatedNetwork.rpcUrls.includes(rpcUrl)
+      )
+    }
+    this.#networks[chainId.toString()] = updatedNetwork
 
     await this.#storage.set('networks', this.#networks)
 
@@ -746,6 +753,29 @@ export class NetworksController extends EventEmitter implements INetworksControl
 
   async updateNetworks(network: Partial<Network>, chainIds: ChainId[]) {
     await this.withStatus('updateNetwork', () => this.#updateNetworks(network, chainIds))
+  }
+
+  /**
+   * Turns off every network but Ethereum, and turns Ethereum on if it's off (for max privacy).
+   * Does nothing when there is no Ethereum (in testnet mode), as the wallet can't work without
+   * any network.
+   *
+   * Not wrapped in `withStatus`: it's a step of `MainController.setMaxPrivacy`, which tracks its
+   * own status, and `withStatus` would skip it while another change of the networks is running,
+   * leaving max privacy on with the other networks still on.
+   */
+  async disableAllNetworksExceptEthereum() {
+    await this.initialLoadPromise
+
+    const ethereum = this.allNetworks.find(({ chainId }) => chainId === ETHEREUM_CHAIN_ID)
+    if (!ethereum) return
+
+    if (ethereum.disabled) await this.#updateNetwork({ disabled: false }, ETHEREUM_CHAIN_ID)
+
+    const chainIdsToDisable = this.networks
+      .filter(({ chainId }) => chainId !== ETHEREUM_CHAIN_ID)
+      .map(({ chainId }) => chainId)
+    if (chainIdsToDisable.length) await this.#updateNetworks({ disabled: true }, chainIdsToDisable)
   }
 
   /**

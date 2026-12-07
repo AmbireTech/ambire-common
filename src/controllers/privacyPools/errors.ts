@@ -161,7 +161,7 @@ export const privacyPoolsErrors = {
     ),
   withdrawalBundlerOptedOut: () =>
     expectedError(
-      'Sending from a Privacy Pools account needs "ERC-4337 smart account features", which you turned off. Turn it on in Settings > Privacy opt-outs to send.',
+      'Sending from a Privacy Pools account needs "ERC-4337 smart account features", which you turned off. Turn it on in Settings > Privacy to send.',
       'the user opted out of ERC-4337'
     ),
   withdrawalInvalidRecipient: () =>
