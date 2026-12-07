@@ -39,7 +39,7 @@ const notDeployedState = { isDeployed: false } as AccountOnchainState
 const deployedState = { isDeployed: true } as AccountOnchainState
 
 const getProvider = (getCode: () => Promise<string>) => {
-  const getCodeMock = jest.fn((_address: string) => getCode())
+  const getCodeMock = jest.fn<(address: string) => Promise<string>>(getCode)
   return { provider: { getCode: getCodeMock } as unknown as RPCProvider, getCodeMock }
 }
 
