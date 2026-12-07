@@ -32,6 +32,7 @@ import {
   isSafeContract,
   isSafeMessageHashValid,
   isSafeTxHashValid,
+  isSafeWithImportedOwner,
   SafeFetchedTransaction,
   SafePendingFetchNetwork,
   SafeResults,
@@ -773,9 +774,8 @@ export class SafeController extends EventEmitter implements ISafeController {
 
     const safesToUpdate = this.#accounts.accounts.filter(
       (account) =>
-        !!account.safeCreation &&
+        isSafeWithImportedOwner(account, this.#keystore) &&
         account.addr !== selectedAccountAddr &&
-        !!this.#keystore.getAccountKeys(account).length &&
         !this.shouldSkipFetchPending(account.addr, FETCH_OTHER_SAFES_PENDING, {
           countBackgroundChecks: true
         })
