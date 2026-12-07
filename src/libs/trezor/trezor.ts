@@ -1,3 +1,6 @@
+/** The code Trezor returns when the user rejects the request on the device */
+export const TREZOR_ACTION_CANCELLED_CODE = 'Failure_ActionCancelled'
+
 /**
  * Used to "translate" error codes returned by the Trezor device into a
  * human-readable messages. Although there is a message incoming from Trezor,
@@ -45,7 +48,7 @@ export const getMessageFromTrezorErrorCode = (
 
   if (errorCode === 'Method_Cancel') return 'Permission not granted.'
 
-  if (errorCode === 'Failure_ActionCancelled') return `Rejected by your ${deviceName} device.`
+  if (errorCode === TREZOR_ACTION_CANCELLED_CODE) return `Rejected by your ${deviceName} device.`
 
   if (
     errorMsg?.toLowerCase()?.includes('device disconnected during action') ||
