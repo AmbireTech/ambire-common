@@ -29,6 +29,15 @@ const STATE_OVERRIDE_TEST_RESULT = toBeHex(1, 32)
 /** How long to wait for our price API to return the price ids of a network. */
 export const NETWORK_PRICE_IDS_TIMEOUT_MS = 10000
 
+/**
+ * Whether a bundler is available on the network, which is how smart accounts send.
+ * Custom networks saved before `hasBundlerSupport` existed don't have it, and the ones with
+ * smart account support never get it filled in (see `#updateNetworkFeatures`), so `enabled`
+ * decides for them, as it did before.
+ */
+export const isBundlerAvailable = (erc4337: Erc4337settings): boolean =>
+  erc4337.hasBundlerSupport ?? erc4337.enabled
+
 // 4337 network support
 // if it is supported on the network (hasBundlerSupport),
 // we check if the network is predefinedNetwork and we
@@ -369,8 +378,8 @@ export function getFeaturesByNetworkProperties(
   }
 
   if ([isSAEnabled, areContractsDeployed, erc4337, hasSingleton].every((p) => p !== 'LOADING')) {
-    // Smart Accounts send through a bundler, the same check the estimation uses
-    const canBroadcast = !!(erc4337 as Erc4337settings).hasBundlerSupport
+    // Smart Accounts send through a bundler
+    const canBroadcast = isBundlerAvailable(erc4337 as Erc4337settings)
 
     if (!isSAEnabled || !canBroadcast) {
       updateFeature('saSupport', {
@@ -648,10 +657,10 @@ export const networkChainIdToHex = (chainId: number | bigint) => {
 
 /**
  * Ambire v2 smart accounts can be used on a network when their contracts are deployed there
- * and a bundler is available, the same check the estimation uses before asking the bundler.
+ * and a bundler is available (see `isBundlerAvailable`).
  */
 export const isAmbireV2SupportedOnNetwork = (network: Network): boolean =>
-  network.areContractsDeployed && !!network.erc4337.hasBundlerSupport
+  network.areContractsDeployed && isBundlerAvailable(network.erc4337)
 
 export const getAccountNetworks = (
   networks: Network[],

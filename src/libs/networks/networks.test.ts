@@ -132,7 +132,11 @@ describe('Networks lib', () => {
           level: 'danger',
           title: 'Smart contract wallets are not supported'
         })
-        expect(getSaSupport({ enabled: true, hasPaymaster: true })?.level).toBe('danger')
+      })
+
+      test('falls back to the ERC-4337 flag for networks saved without bundler support', () => {
+        expect(getSaSupport({ enabled: true, hasPaymaster: true })?.level).toBe('success')
+        expect(getSaSupport({ enabled: false, hasPaymaster: true })?.level).toBe('danger')
       })
     })
 
@@ -897,6 +901,23 @@ describe('getSupportedNetworks', () => {
       expect(
         getSupportedNetworks([{ ...network, areContractsDeployed: false }], {}, v2Account)[0]
       ).toMatchObject({ isNotSupported: true, notSupportedReason })
+    })
+
+    test('stay supported on a network saved without bundler support when the ERC-4337 flag is on', () => {
+      const savedNetwork = { ...network, erc4337: { enabled: true, hasPaymaster: false } }
+
+      expect(getSupportedNetworks([savedNetwork], {}, v2Account)[0]?.isNotSupported).toBeUndefined()
+      expect(getAccountNetworks([savedNetwork], {}, v2Account)).toHaveLength(1)
+    })
+
+    test('are not supported on a network saved without bundler support when the ERC-4337 flag is off', () => {
+      const savedNetwork = { ...network, erc4337: { enabled: false, hasPaymaster: false } }
+
+      expect(getSupportedNetworks([savedNetwork], {}, v2Account)[0]).toMatchObject({
+        isNotSupported: true,
+        notSupportedReason
+      })
+      expect(getAccountNetworks([savedNetwork], {}, v2Account)).toHaveLength(0)
     })
   })
 
