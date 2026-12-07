@@ -14,7 +14,7 @@ const networks: Network[] = [
     rpcNoStateOverride: false,
     chainId: 1n,
     explorerUrl: 'https://etherscan.io',
-    erc4337: { enabled: false, hasPaymaster: true, hasBundlerSupport: true },
+    erc4337: { enabled: true, hasPaymaster: true, hasBundlerSupport: true },
     isSAEnabled: true,
     areContractsDeployed: true,
     platformId: 'ethereum',
@@ -37,7 +37,7 @@ const networks: Network[] = [
     chainId: 137n,
     explorerUrl: 'https://polygonscan.com',
     erc4337: {
-      enabled: false,
+      enabled: true,
       hasPaymaster: true,
       hasBundlerSupport: true,
       bundlers: [PIMLICO],
@@ -192,7 +192,7 @@ const networks: Network[] = [
     chainId: 534352n,
     explorerUrl: 'https://scrollscan.com',
     erc4337: {
-      enabled: false,
+      enabled: true,
       hasPaymaster: true,
       hasBundlerSupport: true
     },
@@ -218,7 +218,7 @@ const networks: Network[] = [
     chainId: 56n,
     explorerUrl: 'https://bscscan.com/',
     erc4337: {
-      enabled: false,
+      enabled: true,
       hasPaymaster: true,
       hasBundlerSupport: true,
       bundlers: [PIMLICO],

@@ -463,9 +463,7 @@ describe('validateSendTransferAddress - recipient account not supported on the n
   it('does not warn when the account is supported on the network', () => {
     const result = validate({
       ...unsupported,
-      networks: [
-        { ...ethereum, areContractsDeployed: true, erc4337: { ...ethereum.erc4337, enabled: true } }
-      ]
+      networks: [{ ...ethereum, areContractsDeployed: true }]
     })
 
     expect(result.message).not.toBe(NOT_SUPPORTED_MESSAGE)

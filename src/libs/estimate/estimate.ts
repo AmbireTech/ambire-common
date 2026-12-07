@@ -1,10 +1,12 @@
 import { Call } from '@/libs/accountOp/types'
 
-import { AccountOnchainState } from '../../interfaces/account'
+import { Account, AccountOnchainState } from '../../interfaces/account'
 import { Network } from '../../interfaces/network'
 import { RPCProvider } from '../../interfaces/provider'
 import { BundlerSwitcher } from '../../services/bundlers/bundlerSwitcher'
 import { GasSpeeds } from '../../services/bundlers/types'
+import { withTimeout } from '../../utils/with-timeout'
+import { isAmbireV1LinkedAccount } from '../account/account'
 import { BaseAccount } from '../account/BaseAccount'
 import { AccountOp } from '../accountOp/accountOp'
 import { SubmittedAccountOp } from '../accountOp/submittedAccountOp'
@@ -13,6 +15,48 @@ import { ambireEstimateGas } from './ambireEstimation'
 import { bundlerEstimate, fetchBundlerGasPrice } from './estimateBundler'
 import { Erc4337GasLimits, FullEstimation, FullEstimationSummary } from './interfaces'
 import { providerEstimateGas } from './providerEstimateGas'
+
+/**
+ * Shown when an Ambire v1 account isn't deployed on a network that lacks the v1 factory,
+ * so the account can never be set up there.
+ */
+export const V1_ACCOUNT_CANNOT_BE_SET_UP_ERROR_MESSAGE =
+  "This account isn't set up on this network and can't be set up here. Use another account or switch to a different network."
+
+/** How long to wait for the v1 factory code before letting the user proceed without the check. */
+export const V1_FACTORY_CODE_TIMEOUT_MS = 8000
+
+/**
+ * Ambire v1 accounts are deployed by the v1 factory along with their first transaction.
+ * On a network where the factory has no code, the call to it would succeed without
+ * deploying the account or running the transaction, so the user would pay the fee for nothing.
+ * Returns an error only in that case and only for v1 accounts.
+ * If the factory code can't be read in time or at all, the failure is logged and no error
+ * is returned, so the user can still proceed.
+ */
+export async function getV1AccountCannotBeSetUpError(
+  account: Account,
+  accountState: AccountOnchainState,
+  provider: RPCProvider
+): Promise<Error | null> {
+  const factoryAddr = account.creation?.factoryAddr
+  if (!factoryAddr || !isAmbireV1LinkedAccount(factoryAddr)) return null
+  if (accountState.isDeployed) return null
+
+  let factoryCode: string
+  try {
+    factoryCode = await withTimeout(() => provider.getCode(factoryAddr), {
+      timeoutMs: V1_FACTORY_CODE_TIMEOUT_MS,
+      message: 'Reading the v1 factory code timed out'
+    })
+  } catch (e) {
+    console.error('Failed to read the v1 factory code, skipping the v1 set up check', e)
+    return null
+  }
+  if (factoryCode !== '0x') return null
+
+  return new Error(V1_ACCOUNT_CANNOT_BE_SET_UP_ERROR_MESSAGE)
+}
 
 // get all possible estimation combinations and leave it to the implementation
 // to decide which one is relevant depending on the case.
@@ -34,6 +78,21 @@ export async function getEstimation(
   switcher: BundlerSwitcher,
   pendingUserOp?: SubmittedAccountOp
 ): Promise<FullEstimation> {
+  const v1AccountCannotBeSetUpError = await getV1AccountCannotBeSetUpError(
+    baseAcc.getAccount(),
+    accountState,
+    provider
+  )
+  if (v1AccountCannotBeSetUpError) {
+    return {
+      provider: null,
+      ambire: v1AccountCannotBeSetUpError,
+      bundler: null,
+      flags: {},
+      criticalError: v1AccountCannotBeSetUpError
+    }
+  }
+
   const ambireEstimation = ambireEstimateGas(
     baseAcc,
     accountState,
