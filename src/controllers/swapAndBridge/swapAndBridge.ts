@@ -495,7 +495,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
   disabledSwapProviderIds: string[] = []
 
   // Holds the initial load promise, so that one can wait until it completes
-  initialLoadPromise?: Promise<void>
+  #initialLoadPromise?: Promise<void>
 
   #shouldDebounceFlags: { [key: string]: boolean } = {}
 
@@ -685,8 +685,8 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       }
     })
 
-    this.initialLoadPromise = this.#load().finally(() => {
-      this.initialLoadPromise = undefined
+    this.#initialLoadPromise = this.#load().finally(() => {
+      this.#initialLoadPromise = undefined
     })
 
     this.#updateQuoteInterval = new RecurringTimeout(
@@ -1150,7 +1150,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
   ) {
     const { preselectedFromToken, preselectedToToken, fromAmount, activeRouteIdToDelete } =
       params || {}
-    await this.initialLoadPromise
+    await this.#initialLoadPromise
 
     // if the provider is socket, convert the null addresses
     if (preselectedFromToken) {
@@ -3012,7 +3012,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     activeRoute: SwapAndBridgeActiveRoute,
     status: 'completed' | 'refunded'
   ) {
-    await this.initialLoadPromise
+    await this.#initialLoadPromise
 
     // when the status is completed, we expect the funds to land on the
     // destination chain => we use toChainId;
@@ -3068,7 +3068,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
   }
 
   async checkForActiveRoutesStatusUpdate() {
-    await this.initialLoadPromise
+    await this.#initialLoadPromise
     this.#lastActiveRoutesStatusCheckAt = Date.now()
     const fetchAndUpdateRoute = async (activeRoute: SwapAndBridgeActiveRoute) => {
       let status: SwapAndBridgeRouteStatus = null
@@ -4146,7 +4146,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
 
   async #continuouslyUpdateActiveRoutes() {
     // The routes in progress are restored from storage, e.g. for a check right after a restart
-    await this.initialLoadPromise
+    await this.#initialLoadPromise
     this.#continuouslyUpdateActiveRoutesSessionId = this.#getActiveRoutesInProgressSessionId()
 
     if (!this.activeRoutesInProgress.length) {
