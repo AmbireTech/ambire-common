@@ -22,7 +22,7 @@ import { BindedRelayerCall } from '@/libs/relayerCall/relayerCall'
 
 import ERC20 from '../../../contracts/compiled/IERC20.json'
 import EmittableError from '../../classes/EmittableError'
-import ExternalSignerError from '../../classes/ExternalSignerError'
+import ExternalSignerError, { isRejectedOnDevice } from '../../classes/ExternalSignerError'
 import {
   IRecurringTimeout,
   RecurringTimeout
@@ -32,6 +32,7 @@ import { FEE_COLLECTOR } from '../../consts/addresses'
 import { PIMLICO } from '../../consts/bundlers'
 import { EIP_7702_AMBIRE_ACCOUNT, SINGLETON } from '../../consts/deploy'
 import gasTankFeeTokens from '../../consts/gasTankFeeTokens'
+import { ACCOUNT_DATA_REFRESH_AGE } from '../../consts/account'
 import { ESTIMATE_UPDATE_INTERVAL, GAS_PRICE_UPDATE_INTERVAL } from '../../consts/intervals'
 import { SAFE_API_TIMEOUT_MS } from '../../consts/safe'
 import {
@@ -137,6 +138,7 @@ import {
   hasErc7730Humanization,
   UNLIMITED_APPROVAL_WARNING_CODE
 } from '../../libs/humanizer/utils'
+import { waitForMevProtectedTxnToBeConfirmed } from '../../libs/mevProtection/mevProtection'
 import { hasRelayerSupport } from '../../libs/networks/networks'
 import { AbstractPaymaster } from '../../libs/paymaster/abstractPaymaster'
 import { GetOptions, TokenResult } from '../../libs/portfolio'
@@ -191,6 +193,7 @@ import {
 import { BundlerSwitcher } from '../../services/bundlers/bundlerSwitcher'
 import { GasSpeeds } from '../../services/bundlers/types'
 import { failedPaymasters } from '../../services/paymaster/FailedPaymasters'
+import { MevProtectionClient, sendRawTransactionWithMevProtection } from '../../services/provider'
 import { ZERO_ADDRESS } from '../../services/socket/constants'
 import { getPendingBlockTagIfSupported } from '../../utils/getBlockTag'
 import isSameAddr from '../../utils/isSameAddr'
@@ -218,7 +221,8 @@ import {
   isReplacementRefused,
   isTxnAlreadyKnown,
   isUnderpriced,
-  SignAccountOpType
+  SignAccountOpType,
+  toMevProtectionError
 } from './helper'
 import {
   getSafeOwnerApprovalAccountOp,
@@ -387,6 +391,8 @@ export class SignAccountOpController
 
   #networks: INetworksController
 
+  #getMevProtectionClient?: () => MevProtectionClient | undefined
+
   #isRegistrable: boolean
 
   #privacyPools: IPrivacyPoolsController
@@ -510,6 +516,12 @@ export class SignAccountOpController
   bundlerSwitcher: BundlerSwitcher
 
   signedTransactionsCount: number | null = null
+
+  /**
+   * True while a batch sent through an MEV protection service waits for its previous
+   * transaction to be confirmed, before the next one can be prepared and signed
+   */
+  isWaitingForPreviousTxn = false
 
   hardwareWalletSigningRequest: HardwareWalletSigningRequest | null = null
 
@@ -697,7 +709,8 @@ export class SignAccountOpController
     onBroadcastFailed,
     onPartialBroadcast,
     replacement,
-    privacyPools
+    privacyPools,
+    getMevProtectionClient
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
     type?: SignAccountOpType
@@ -729,10 +742,16 @@ export class SignAccountOpController
     replacement?: TxnReplacement
     /** Names the Privacy Pools account each deposit in the batch goes to */
     privacyPools: IPrivacyPoolsController
+    /**
+     * The client of the MEV protection service set up for the network, if any. Read when
+     * sending, so a service set up or turned off while signing is respected
+     */
+    getMevProtectionClient?: () => MevProtectionClient | undefined
   }) {
     super(eventEmitterRegistry, false)
     this.#isRegistrable = !!eventEmitterRegistry
     this.#privacyPools = privacyPools
+    this.#getMevProtectionClient = getMevProtectionClient
     this.#networks = networks
     this.#type = type || 'default'
     this.#callRelayer = callRelayer
@@ -1223,7 +1242,7 @@ export class SignAccountOpController
         this.accountOp.accountAddr,
         'pending',
         [this.accountOp.chainId],
-        true
+        { force: true }
       )
       await this.#simulateAndEstimate()
     } catch (error) {
@@ -2608,6 +2627,14 @@ export class SignAccountOpController
     this.emitUpdate()
   }
 
+  #isNetworkPortfolioOutdated() {
+    const lastSuccessfulUpdate = this.#portfolio.getAccountPortfolioState(
+      this.accountOp.accountAddr
+    )?.[this.accountOp.chainId.toString()]?.lastSuccessfulUpdate
+
+    return !lastSuccessfulUpdate || Date.now() - lastSuccessfulUpdate > ACCOUNT_DATA_REFRESH_AGE
+  }
+
   /**
    * Updates the estimation and the portfolio simulation
    * for the current accountOp
@@ -2620,10 +2647,17 @@ export class SignAccountOpController
 
     if (shouldTraceCall) this.traceCall()
 
-    await Promise.all([
-      this.#portfolio.simulateAccountOp(this.accountOp),
-      this.estimation.estimate(this.accountOp).catch((e) => e)
-    ])
+    // The first estimate reads the fee tokens from the portfolio, so it waits for the simulation
+    // to refresh an outdated one. The fee options stay loading instead of changing later.
+    if (this.estimation.status === EstimationStatus.Initial && this.#isNetworkPortfolioOutdated()) {
+      await this.#portfolio.simulateAccountOp(this.accountOp)
+      await this.estimation.estimate(this.accountOp).catch((e) => e)
+    } else {
+      await Promise.all([
+        this.#portfolio.simulateAccountOp(this.accountOp),
+        this.estimation.estimate(this.accountOp).catch((e) => e)
+      ])
+    }
 
     // calculate the warnings after the portfolio is fetched
     this.calculateWarnings()
@@ -2660,7 +2694,7 @@ export class SignAccountOpController
         this.accountOp.accountAddr,
         'pending',
         [this.accountOp.chainId],
-        true
+        { force: true }
       )
       const pendingAccountState =
         this.#accounts.accountStates[this.accountOp.accountAddr]?.[
@@ -3241,6 +3275,7 @@ export class SignAccountOpController
     this.pendingFeeTokenPreference = null
     this.status = null
     this.signedTransactionsCount = null
+    this.isWaitingForPreviousTxn = false
     this.hardwareWalletSigningRequest = null
   }
 
@@ -4108,6 +4143,7 @@ export class SignAccountOpController
       erc7730: this.#erc7730,
       contractInfo: this.#contractInfo,
       privacyPools: this.#privacyPools,
+      getMevProtectionClient: this.#getMevProtectionClient,
       // not a request of its own, so broadcasting it doesn't resolve any request
       fromRequestId: `${this.fromRequestId}-safe-owner-approval-${owner.addr}`,
       accountOp: getSafeOwnerApprovalAccountOp({
@@ -4532,18 +4568,30 @@ export class SignAccountOpController
     return Number(gasSavedInNative) * nativePrice
   }
 
+  /**
+   * A cancel in the app isn't shown. A rejection on the device is shown, but as the user's
+   * choice (`expected`), not as a failure
+   */
+  #getSigningErrorLevel(isDeviceRejection: boolean): ErrorRef['level'] {
+    if (this.#isSigningCancelledByUser) return 'silent'
+
+    return isDeviceRejection ? 'expected' : 'major'
+  }
+
   #emitSigningErrorAndResetToReadyToSign({
     message,
     sendCrashReport,
+    isDeviceRejection = false,
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     accountState
   }: {
     message: string
     sendCrashReport?: boolean
+    isDeviceRejection?: boolean
     accountState?: AccountOnchainState
   }) {
     this.emitError({
-      level: this.#isSigningCancelledByUser ? 'silent' : 'major',
+      level: this.#getSigningErrorLevel(isDeviceRejection),
       message,
       error: new Error(message),
       sendCrashReport
@@ -4658,12 +4706,9 @@ export class SignAccountOpController
       if (newEstimate instanceof Error) {
         if (counter === 0) {
           await this.#accounts
-            .updateAccountState(
-              this.accountOp.accountAddr,
-              'pending',
-              [this.accountOp.chainId],
-              true
-            )
+            .updateAccountState(this.accountOp.accountAddr, 'pending', [this.accountOp.chainId], {
+              force: true
+            })
 
             .catch((e) => console.error(e))
           return this.#getInitialUserOp(true, eip7702Auth, 1)
@@ -4796,7 +4841,9 @@ export class SignAccountOpController
     if (errorResponse.message.indexOf('invalid account nonce') !== -1) {
       // continue on error as this is an attempt for an UX improvement
       await this.#accounts
-        .updateAccountState(this.accountOp.accountAddr, 'pending', [this.accountOp.chainId], true)
+        .updateAccountState(this.accountOp.accountAddr, 'pending', [this.accountOp.chainId], {
+          force: true
+        })
 
         .catch((e) => console.error(e))
     }
@@ -5320,6 +5367,7 @@ export class SignAccountOpController
       this.#emitSigningErrorAndResetToReadyToSign({
         message,
         sendCrashReport: error?.sendCrashReport,
+        isDeviceRejection: isRejectedOnDevice(error),
         accountState
       })
     }
@@ -5579,8 +5627,26 @@ export class SignAccountOpController
           : 1
         this.#updateAccountOp({ eoaNonce: firstSentNonce })
         if (txnLength > 1) this.update({ signedTransactionsCount: 0 })
+        // With an MEV protection service set up, the signed txns go only through it. Never
+        // through the public RPC as a fallback, as that would expose what the user wants hidden
+        const mevProtectionClient = this.#getMevProtectionClient?.()
+        // This run's own promise, set by signAndBroadcast before the awaits above. A cancel
+        // clears it and a new Sign replaces it, which is how a run knows it was cancelled
+        const broadcastRun = this.broadcastPromise
         for (let i = 0; i < txnLength; i++) {
           const currentNonce = senderNonce + i
+          // The next txn of the batch is estimated on top of the previous one, which the public
+          // RPC only sees once it's confirmed, as the MEV protection service keeps it private
+          if (mevProtectionClient && i > 0) {
+            await waitForMevProtectedTxnToBeConfirmed({
+              provider: this.provider,
+              txnHash: multipleTxnsBroadcastRes[i - 1]!.hash,
+              // Also when a new Sign started after the cancel, or the screen was closed, so
+              // the rest of this batch is never signed and sent after all
+              isCancelled: () => this.#isDestroyed || this.broadcastPromise !== broadcastRun,
+              onWaitingChange: (isWaiting) => this.#setIsWaitingForPreviousTxn(isWaiting)
+            })
+          }
           const isDelegationBroadcast =
             gasFeePayment.broadcastOption === BROADCAST_OPTIONS.delegation
           const rawTxn = await buildRawTransaction(
@@ -5606,7 +5672,14 @@ export class SignAccountOpController
           )
 
           try {
-            if (isDelegationBroadcast) {
+            if (mevProtectionClient) {
+              multipleTxnsBroadcastRes.push({
+                hash: await sendRawTransactionWithMevProtection(
+                  mevProtectionClient,
+                  signedTxn as Hex
+                )
+              })
+            } else if (isDelegationBroadcast) {
               multipleTxnsBroadcastRes.push({
                 hash: await this.provider.send('eth_sendRawTransaction', [signedTxn])
               })
@@ -5617,7 +5690,9 @@ export class SignAccountOpController
             }
           } catch (sendError: unknown) {
             // The node already has this exact txn, so it went out
-            if (!isTxnAlreadyKnown(sendError)) throw sendError
+            if (!isTxnAlreadyKnown(sendError)) {
+              throw mevProtectionClient ? toMevProtectionError(sendError) : sendError
+            }
             multipleTxnsBroadcastRes.push({ hash: keccak256(signedTxn) })
           }
           if (txnLength > 1) this.update({ signedTransactionsCount: i + 1 })
@@ -6016,7 +6091,9 @@ export class SignAccountOpController
           ? 'Broadcast failed because of a pending transaction. Please try again'
           : 'Signer key not supported on this network'
         this.#accounts
-          .updateAccountState(this.accountOp.accountAddr, 'pending', [this.accountOp.chainId], true)
+          .updateAccountState(this.accountOp.accountAddr, 'pending', [this.accountOp.chainId], {
+            force: true
+          })
           .then(() => this.#simulateAndEstimateOrSimulateInterval.restart({ runImmediately: true }))
           .catch((e) => e)
       } else if (isUnderpriced(getBroadcastServiceErrorMessage(_err))) {
@@ -6045,7 +6122,9 @@ export class SignAccountOpController
       ) {
         message = 'Pending transaction detected. Please try again in a few seconds'
         this.#accounts
-          .updateAccountState(this.accountOp.accountAddr, 'pending', [this.accountOp.chainId], true)
+          .updateAccountState(this.accountOp.accountAddr, 'pending', [this.accountOp.chainId], {
+            force: true
+          })
           .then(() => this.#simulateAndEstimateOrSimulateInterval.restart({ runImmediately: true }))
           .catch((e) => e)
       }
@@ -6089,9 +6168,9 @@ export class SignAccountOpController
       // when the speed up is no longer needed, or when the user cancelled the signing
       // (the device's rejection that follows isn't an error to them).
       level:
-        softFeeUpdateConfirmation || isSpeedUpNotNeeded || this.#isSigningCancelledByUser
+        softFeeUpdateConfirmation || isSpeedUpNotNeeded
           ? 'silent'
-          : 'major',
+          : this.#getSigningErrorLevel(isRejectedOnDevice(_err)),
       message,
       error: _err || new Error(message),
       sendCrashReport: _err && 'sendCrashReport' in _err ? _err.sendCrashReport : undefined
@@ -6144,6 +6223,11 @@ export class SignAccountOpController
     this.signAndBroadcastPromise = undefined
     this.status = { type: SigningStatus.ReadyToSign }
     this.#hwCleanup()
+  }
+
+  #setIsWaitingForPreviousTxn(isWaiting: boolean) {
+    this.isWaitingForPreviousTxn = isWaiting
+    this.emitUpdate()
   }
 
   cancelSignReq() {

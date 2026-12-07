@@ -39,6 +39,7 @@ import {
 import { mockUiManager } from '../../../test/helpers/ui'
 import { mockBundlerRequestsBeforeEach } from '../../../test/mocks/bundler'
 import { declareSupportedSchema, EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
+import ExternalSignerError from '../../classes/ExternalSignerError'
 import { RecurringTimeout } from '../../classes/recurringTimeout/recurringTimeout'
 import { Session } from '../../classes/session'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
@@ -1187,7 +1188,7 @@ describe('SignAccountOp Controller ', () => {
         controller.accountOp.accountAddr,
         'pending',
         [controller.accountOp.chainId],
-        true
+        { force: true }
       )
       expect(controller.isRefetchingAccountState).toBe(false)
     })
@@ -3123,6 +3124,42 @@ describe('throwBroadcastAccountOp', () => {
 
       expect(onError).toHaveBeenCalledWith(expect.objectContaining({ level: 'major' }))
     })
+
+    it("shows a rejection on the device as the user's choice, not as a failure", async () => {
+      const { controller } = await initEoaController()
+      const onError = jest.fn()
+      controller.onError(onError)
+
+      expect(() =>
+        controller.throwBroadcastAccountOp({
+          error: new ExternalSignerError('Rejected by your Ledger device.', {
+            isRejectedOnDevice: true
+          })
+        })
+      ).toThrow()
+
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({ level: 'expected', message: 'Rejected by your Ledger device.' })
+      )
+    })
+
+    it('keeps a rejection on the device silent after the user cancelled in the app', async () => {
+      const { controller } = await initEoaController()
+      const onError = jest.fn()
+      controller.onError(onError)
+
+      controller.cancelSignReq()
+
+      expect(() =>
+        controller.throwBroadcastAccountOp({
+          error: new ExternalSignerError('Rejected by your Ledger device.', {
+            isRejectedOnDevice: true
+          })
+        })
+      ).toThrow()
+
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ level: 'silent' }))
+    })
   })
 
   it('Should prefer message to error', async () => {
@@ -4998,7 +5035,9 @@ describe('broadcasting a batch one transaction at a time', () => {
       expect(() =>
         controller.throwBroadcastAccountOp({ error: nodeError('nonce too low') })
       ).toThrow('Pending transaction detected. Please try again in a few seconds')
-      expect(updateAccountState).toHaveBeenCalledWith(eoaAccount.addr, 'pending', [1n], true)
+      expect(updateAccountState).toHaveBeenCalledWith(eoaAccount.addr, 'pending', [1n], {
+        force: true
+      })
     })
   })
 
