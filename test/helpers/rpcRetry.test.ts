@@ -1,7 +1,12 @@
 import { describe, expect, it, jest } from '@jest/globals'
 import { runInNewContext } from 'vm'
 
-import { createFetchWithRpcRetry, getRetryDelayMs, isJsonRpcBody } from './rpcRetry'
+import {
+  createFetchWithGetRetry,
+  createFetchWithRpcRetry,
+  getRetryDelayMs,
+  isJsonRpcBody
+} from './rpcRetry'
 
 import type { RpcRetryOptions } from './rpcRetry'
 
@@ -18,6 +23,8 @@ const respond = (status: number, headers: Record<string, string> = {}) =>
 
 /** An answer of `sequenceFetch` that never comes, until the request is aborted */
 const HANG = 'hang'
+/** Like `HANG`, but rejects as `node-fetch` does: with an AbortError of its own */
+const HANG_NODE_FETCH = 'hang-node-fetch'
 
 /** A fetch that answers with the given responses or errors, one per call, in order */
 const sequenceFetch = (...answers: unknown[]) => {
@@ -29,6 +36,16 @@ const sequenceFetch = (...answers: unknown[]) => {
       // Like fetch, rejects with the reason of the signal once the request is aborted
       return new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+      })
+    }
+    if (answer === HANG_NODE_FETCH) {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () =>
+            reject(Object.assign(new Error('The user aborted a request.'), { name: 'AbortError' })),
+          { once: true }
+        )
       })
     }
     // Checked this way because an error from another context, like a DOMException, is not an
@@ -300,6 +317,85 @@ describe('createFetchWithRpcRetry', () => {
     await fetchWithRetry(RPC_URL, post())
 
     expect(wait).toHaveBeenCalledWith(1000, undefined)
+  })
+})
+
+/** A `node-fetch` error of the given type, e.g. `system` for a connection error */
+const nodeFetchError = (type: string) =>
+  Object.assign(new Error('request to https://relayer.example.com failed'), {
+    name: 'FetchError',
+    type
+  })
+
+describe('createFetchWithGetRetry', () => {
+  const RELAYER_URL = 'https://relayer.example.com/v2/identity/0x00/portfolio-additional'
+
+  const makeGetFetch = (
+    baseFetch: ReturnType<typeof sequenceFetch>,
+    overrides: Partial<RpcRetryOptions> = {}
+  ) =>
+    createFetchWithGetRetry(baseFetch, {
+      wait: async () => {},
+      random: () => 0.5,
+      ...overrides
+    })
+
+  it.each([
+    ['without a method', undefined],
+    ['with GET', { method: 'GET' }],
+    ['with get in lower case', { method: 'get' }]
+  ])('sends a request %s again when answered with 503', async (_, init) => {
+    const baseFetch = sequenceFetch(respond(503), respond(200))
+
+    expect((await makeGetFetch(baseFetch)(RELAYER_URL, init)).status).toBe(200)
+    expect(baseFetch).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['POST', 'PUT', 'PATCH', 'DELETE'])(
+    'never sends a %s request again, as it could change data twice',
+    async (method) => {
+      const baseFetch = sequenceFetch(respond(503), respond(200))
+
+      expect((await makeGetFetch(baseFetch)(RELAYER_URL, { method, body: '{}' })).status).toBe(503)
+      expect(baseFetch).toHaveBeenCalledTimes(1)
+    }
+  )
+
+  it('retries a connection error of node-fetch', async () => {
+    const baseFetch = sequenceFetch(nodeFetchError('system'), respond(200))
+
+    expect((await makeGetFetch(baseFetch)(RELAYER_URL)).status).toBe(200)
+    expect(baseFetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not retry another error of node-fetch, e.g. a body that is not JSON', async () => {
+    const error = nodeFetchError('invalid-json')
+    const baseFetch = sequenceFetch(error, respond(200))
+
+    await expect(makeGetFetch(baseFetch)(RELAYER_URL)).rejects.toBe(error)
+    expect(baseFetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('names the request when node-fetch runs out of time, instead of its own AbortError', async () => {
+    const baseFetch = sequenceFetch(HANG_NODE_FETCH, HANG_NODE_FETCH, respond(200))
+
+    await expect(makeGetFetch(baseFetch, { attemptTimeoutMs: 20 })(RELAYER_URL)).rejects.toThrow(
+      `[test GET] ${RELAYER_URL} did not answer GET within 0.02s (attempt 2/4)`
+    )
+    expect(baseFetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('frees the connection of a dropped answer whose body is a Node.js stream', async () => {
+    const resume = jest.fn()
+    // node-fetch gives the body as a Node.js stream, which has no `cancel`
+    const nodeFetchResponse = { status: 503, headers: new Headers(), body: { resume } }
+    // Cast only here: an answer of node-fetch is not a Response of the platform
+    const answers = [nodeFetchResponse as unknown as Response, respond(200)]
+    const baseFetch = jest.fn<typeof fetch>(async () => answers.shift()!)
+    const fetchWithRetry = createFetchWithGetRetry(baseFetch, { wait: async () => {} })
+
+    expect((await fetchWithRetry(RELAYER_URL)).status).toBe(200)
+    expect(resume).toHaveBeenCalledTimes(1)
   })
 })
 

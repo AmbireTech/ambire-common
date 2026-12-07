@@ -124,16 +124,21 @@ const getRetryDelayMs = (
 }
 
 /**
- * The failures of `fetch` that come from the connection (a dropped connection, a DNS hiccup),
- * which the platform reports as a `TypeError`. An aborted request is not one of them: it was
- * aborted on purpose, e.g. by the timeout of the provider.
+ * The failures of `fetch` that come from the connection (a dropped connection, a DNS hiccup).
+ * The platform's `fetch` reports them as a `TypeError`, and `node-fetch` as a `FetchError` of
+ * type `system`. An aborted request is not one of them: it was aborted on purpose, e.g. by the
+ * timeout of the provider.
  *
  * Checked by name, not with `instanceof`: Jest runs each test file in its own context, while
  * the errors of the platform's `fetch` are made outside of it, so they are not an `instanceof`
  * the `TypeError` a test file sees.
  */
-const isNetworkError = (error: unknown): boolean =>
-  typeof error === 'object' && error !== null && 'name' in error && error.name === 'TypeError'
+const isNetworkError = (error: unknown): boolean => {
+  if (typeof error !== 'object' || error === null || !('name' in error)) return false
+  if (error.name === 'TypeError') return true
+
+  return error.name === 'FetchError' && 'type' in error && error.type === 'system'
+}
 
 /**
  * Whether the request sends a transaction (`eth_sendRawTransaction`, `eth_sendUserOperation`,
@@ -146,6 +151,27 @@ const sendsTransaction = (methods: string[]): boolean =>
 
 const getUrl = (input: Parameters<typeof fetch>[0]): string =>
   typeof input === 'string' ? input : 'url' in input ? input.url : input.href
+
+/** The HTTP method of the request, in upper case. `GET` when none is set */
+const getMethod = (input: Parameters<typeof fetch>[0], init?: RequestInit): string => {
+  const method = init?.method ?? (typeof input === 'object' && 'method' in input && input.method)
+  return (method || 'GET').toUpperCase()
+}
+
+/**
+ * Frees the connection of an answer that is dropped. The body is a web stream for the
+ * platform's `fetch` and a Node.js stream for `node-fetch`.
+ */
+const discardBody = async (response: Response, logPrefix: string) => {
+  const body: unknown = response.body
+  try {
+    if (typeof body !== 'object' || body === null) return
+    if ('cancel' in body && typeof body.cancel === 'function') await body.cancel()
+    else if ('resume' in body && typeof body.resume === 'function') body.resume()
+  } catch (error) {
+    console.warn(`${logPrefix} could not discard the response body`, error)
+  }
+}
 
 /**
  * Gives one attempt `timeoutMs` of real time. The returned signal aborts when the time runs
@@ -168,39 +194,37 @@ const startAttemptTimer = (
 }
 
 /**
- * Wraps a fetch so that a JSON-RPC request is sent again when the RPC answers that it is
- * rate limited or briefly unavailable, when the connection drops, or when the RPC does not
- * answer within `attemptTimeoutMs`. Tests talk to live RPCs, and without this a single such
- * hiccup fails a test that has nothing to do with it.
- *
- * For tests only: the wallet itself does not retry these requests. Requests that are not
- * JSON-RPC or that send a transaction, and any other error, are passed on untouched. When all attempts fail, the last answer or error is
- * passed on, so a test still fails with the real cause.
+ * Wraps a fetch so that a request is sent again when the server answers that it is rate
+ * limited or briefly unavailable, when the connection drops, or when the server does not
+ * answer within `attemptTimeoutMs`. `describeRequest` picks the requests that may be sent
+ * again and names them in the messages: it returns `null` for any other request, which is
+ * passed on untouched. When all attempts fail, the last answer or error is passed on, so a
+ * test still fails with the real cause.
  */
-const createFetchWithRpcRetry = (
+const createRetryingFetch = (
+  kind: string,
   baseFetch: typeof fetch,
-  overrides: Partial<RpcRetryOptions> = {}
+  describeRequest: (input: Parameters<typeof fetch>[0], init?: RequestInit) => string | null,
+  overrides: Partial<RpcRetryOptions>
 ): typeof fetch => {
   const options = { ...DEFAULT_OPTIONS, ...overrides }
+  const logPrefix = `[test ${kind} retry]`
 
   return async (input, init) => {
-    const methods = getJsonRpcMethods(init?.body)
-    if (!methods || sendsTransaction(methods)) return baseFetch(input, init)
+    const description = describeRequest(input, init)
+    if (description === null) return baseFetch(input, init)
 
     let timedOutAttempts = 0
 
     for (let attempt = 1; ; attempt++) {
       const isLastAttempt = attempt >= options.maxAttempts
       let retryAfterHeader: string | null = null
-      const timer = startAttemptTimer(
-        init?.signal,
-        options.attemptTimeoutMs,
-        new Error(
-          `[test RPC] ${getUrl(input)} did not answer ${methods.join(', ')} within ${
-            options.attemptTimeoutMs / 1000
-          }s (attempt ${attempt}/${options.maxAttempts})`
-        )
+      const timeoutError = new Error(
+        `[test ${kind}] ${getUrl(input)} did not answer ${description} within ${
+          options.attemptTimeoutMs / 1000
+        }s (attempt ${attempt}/${options.maxAttempts})`
       )
+      const timer = startAttemptTimer(init?.signal, options.attemptTimeoutMs, timeoutError)
 
       try {
         const response = await baseFetch(input, { ...init, signal: timer.signal })
@@ -208,12 +232,9 @@ const createFetchWithRpcRetry = (
 
         retryAfterHeader = response.headers.get('retry-after')
         console.warn(
-          `[test RPC retry] ${getUrl(input)} answered ${response.status}, attempt ${attempt}/${options.maxAttempts}`
+          `${logPrefix} ${getUrl(input)} answered ${response.status}, attempt ${attempt}/${options.maxAttempts}`
         )
-        // Frees the connection of the answer that is dropped
-        await response.body?.cancel().catch((error: unknown) => {
-          console.warn('[test RPC retry] could not discard the response body', error)
-        })
+        await discardBody(response, logPrefix)
       } catch (error) {
         const hasTimedOut = timer.hasTimedOut()
         if (hasTimedOut) timedOutAttempts++
@@ -221,10 +242,12 @@ const createFetchWithRpcRetry = (
         const canRetry = hasTimedOut
           ? timedOutAttempts < options.maxTimedOutAttempts
           : isNetworkError(error)
-        if (isLastAttempt || !canRetry) throw error
+        // The platform's fetch rejects with the timeout error itself, while `node-fetch`
+        // rejects with an AbortError of its own, which would hide that the time ran out
+        if (isLastAttempt || !canRetry) throw hasTimedOut ? timeoutError : error
 
         console.warn(
-          `[test RPC retry] ${getUrl(input)} failed, attempt ${attempt}/${options.maxAttempts}`,
+          `${logPrefix} ${getUrl(input)} failed, attempt ${attempt}/${options.maxAttempts}`,
           error
         )
       } finally {
@@ -236,5 +259,55 @@ const createFetchWithRpcRetry = (
   }
 }
 
-export { createFetchWithRpcRetry, getRetryDelayMs, isJsonRpcBody, RETRYABLE_STATUSES }
+/**
+ * Wraps a fetch so that a JSON-RPC request is sent again when the RPC answers that it is
+ * rate limited or briefly unavailable, when the connection drops, or when the RPC does not
+ * answer within `attemptTimeoutMs`. Tests talk to live RPCs, and without this a single such
+ * hiccup fails a test that has nothing to do with it.
+ *
+ * For tests only: the wallet itself does not retry these requests. Requests that are not
+ * JSON-RPC or that send a transaction, and any other error, are passed on untouched. When all
+ * attempts fail, the last answer or error is passed on, so a test still fails with the real
+ * cause.
+ */
+const createFetchWithRpcRetry = (
+  baseFetch: typeof fetch,
+  overrides: Partial<RpcRetryOptions> = {}
+): typeof fetch =>
+  createRetryingFetch(
+    'RPC',
+    baseFetch,
+    (_input, init) => {
+      const methods = getJsonRpcMethods(init?.body)
+      return methods && !sendsTransaction(methods) ? methods.join(', ') : null
+    },
+    overrides
+  )
+
+/**
+ * Wraps a fetch so that a GET request is sent again on the same hiccups as
+ * `createFetchWithRpcRetry`. Meant for the services tests reach through `node-fetch` (the
+ * relayer, velcro and cena), whose GET requests only read data. Any other method is passed on
+ * untouched, as sending it twice could change data twice.
+ *
+ * For tests only: the wallet itself does not retry these requests.
+ */
+const createFetchWithGetRetry = (
+  baseFetch: typeof fetch,
+  overrides: Partial<RpcRetryOptions> = {}
+): typeof fetch =>
+  createRetryingFetch(
+    'GET',
+    baseFetch,
+    (input, init) => (getMethod(input, init) === 'GET' ? 'GET' : null),
+    overrides
+  )
+
+export {
+  createFetchWithGetRetry,
+  createFetchWithRpcRetry,
+  getRetryDelayMs,
+  isJsonRpcBody,
+  RETRYABLE_STATUSES
+}
 export type { RpcRetryOptions }

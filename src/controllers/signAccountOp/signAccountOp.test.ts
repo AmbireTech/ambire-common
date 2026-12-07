@@ -93,6 +93,7 @@ import { PERMIT2_ADDRESS_LOWERCASED } from '../../libs/simulation/detectPermit2I
 import * as accessListCallLib from '../../libs/tracer/accessListCall'
 import * as debugTraceCallLib from '../../libs/tracer/debugTraceCall'
 import * as ethSimulateV1Lib from '../../libs/tracer/ethSimulatev1'
+import * as fetchUtils from '../../utils/fetch'
 import { BundlerSwitcher } from '../../services/bundlers/bundlerSwitcher'
 import { GasSpeeds } from '../../services/bundlers/types'
 import { paymasterFactory } from '../../services/paymaster'
@@ -5547,9 +5548,16 @@ describe('Call data decoding', () => {
   const FAKE_CLOCK_STEP_MS = 10
   const FAKE_CLOCK_LIMIT_MS = 30 * 1000
   const LATE_RESULT_SETTLE_MS = 1000
+  // Longer than any test runs, so a held selector answer is never given up on
+  const HELD_SELECTORS_TIMEOUT_MS = 60 * 1000
+
+  // Set by a test that holds selector answers for longer than the selector fetch waits
+  let fetchWithTimeoutSpy: { mockRestore: () => void } | undefined
 
   afterEach(() => {
     jest.useRealTimers()
+    fetchWithTimeoutSpy?.mockRestore()
+    fetchWithTimeoutSpy = undefined
   })
 
   /**
@@ -5825,6 +5833,16 @@ describe('Call data decoding', () => {
 
   test('a request switched away from keeps decoding in the background, and shows it once switched back to', async () => {
     const { restore } = suppressConsole()
+    // The answers are held on purpose while the second request is set up, which loads live
+    // data and can take seconds. The selector fetch asks again for an answer it has waited on
+    // for SELECTOR_FIRST_FETCH_TIMEOUT_MS, which would add requests this test does not expect,
+    // so here it waits as long as the test needs
+    const { fetchWithTimeout } = fetchUtils
+    fetchWithTimeoutSpy = jest
+      .spyOn(fetchUtils, 'fetchWithTimeout')
+      .mockImplementation((fetch, url, options) =>
+        fetchWithTimeout(fetch, url, options, HELD_SELECTORS_TIMEOUT_MS)
+      )
     const api = makeSelectorsApi(API_SIGNATURES, { holdResponses: true })
     const sharedStorage = new StorageController(produceMemoryStore())
     const sharedContractInfo = new ContractInfoController({
