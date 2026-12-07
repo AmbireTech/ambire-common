@@ -50,6 +50,7 @@ import {
   Erc7730Descriptor,
   Erc7730DisplayFormat,
   Erc7730Field,
+  Erc7730Map,
   Erc7730MapReference,
   Erc7730ResolvedDescriptor,
   Erc7730TypedDataTypes,
@@ -109,6 +110,12 @@ const MAX_INTERPOLATED_VALUE_LENGTH = 80
 
 const isMapReference = (value: unknown): value is Erc7730MapReference =>
   isPlainObject(value) && typeof value.map === 'string' && typeof value.keyPath === 'string'
+
+const isMapDefinition = (value: unknown): value is Erc7730Map =>
+  isPlainObject(value) && isPlainObject(value.values)
+
+/** Addresses match in any letter case, as a descriptor and a transaction can write them differently */
+const toComparableMapKey = (key: string): string => (isAddress(key) ? key.toLowerCase() : key)
 
 const toBigIntOrNull = (value: unknown): bigint | null => {
   if (typeof value === 'bigint') return value
@@ -287,9 +294,14 @@ const resolveMapReference = (
   const map = resolvePath(reference.map, context, base)
   const key = resolvePath(reference.keyPath, context, base)
 
-  if (!isPlainObject(map) || key === undefined || key === null) return undefined
+  if (!isMapDefinition(map) || key === undefined || key === null) return undefined
 
-  return map[String(key)]
+  const comparableKey = toComparableMapKey(String(key))
+  const entry = Object.entries(map.values).find(
+    ([entryKey]) => toComparableMapKey(entryKey) === comparableKey
+  )
+
+  return entry?.[1]
 }
 
 const resolveParamValue = (
@@ -569,6 +581,9 @@ const getTokenAddressFromField = (
   const tokenParam = resolveParamValue(field.params?.token, context, base)
   const tokenAddress = tokenPath ?? tokenParam
 
+  // A declared `token` that does not resolve (e.g. a key that the map does not have) is an unknown
+  // token and must not be shown as the native one
+  if (field.params?.token !== undefined && tokenAddress === undefined) return null
   if (hasTokenSource && isNativeTokenReference(tokenAddress)) return ZeroAddress
   if (typeof tokenAddress === 'bigint') {
     const uintAddress = uintToAddress(tokenAddress)
