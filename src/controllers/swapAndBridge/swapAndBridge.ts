@@ -142,7 +142,7 @@ const isSwapAndBridge = (route: string | undefined) => route === 'swap-and-bridg
 const COW_SWAP_PROVIDER_ID = 'cowswap'
 
 /** The statuses of an active route that has finished, whether it went through or not */
-const FINISHED_ROUTE_STATUSES: SwapAndBridgeActiveRoute['routeStatus'][] = [
+export const FINISHED_ROUTE_STATUSES: SwapAndBridgeActiveRoute['routeStatus'][] = [
   'completed',
   'refunded',
   'failed'
