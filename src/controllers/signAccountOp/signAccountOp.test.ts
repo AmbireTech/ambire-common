@@ -39,6 +39,7 @@ import {
 import { mockUiManager } from '../../../test/helpers/ui'
 import { mockBundlerRequestsBeforeEach } from '../../../test/mocks/bundler'
 import { declareSupportedSchema, EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
+import ExternalSignerError from '../../classes/ExternalSignerError'
 import { RecurringTimeout } from '../../classes/recurringTimeout/recurringTimeout'
 import { Session } from '../../classes/session'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
@@ -3122,6 +3123,42 @@ describe('throwBroadcastAccountOp', () => {
       ).toThrow()
 
       expect(onError).toHaveBeenCalledWith(expect.objectContaining({ level: 'major' }))
+    })
+
+    it("shows a rejection on the device as the user's choice, not as a failure", async () => {
+      const { controller } = await initEoaController()
+      const onError = jest.fn()
+      controller.onError(onError)
+
+      expect(() =>
+        controller.throwBroadcastAccountOp({
+          error: new ExternalSignerError('Rejected by your Ledger device.', {
+            isRejectedOnDevice: true
+          })
+        })
+      ).toThrow()
+
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({ level: 'expected', message: 'Rejected by your Ledger device.' })
+      )
+    })
+
+    it('keeps a rejection on the device silent after the user cancelled in the app', async () => {
+      const { controller } = await initEoaController()
+      const onError = jest.fn()
+      controller.onError(onError)
+
+      controller.cancelSignReq()
+
+      expect(() =>
+        controller.throwBroadcastAccountOp({
+          error: new ExternalSignerError('Rejected by your Ledger device.', {
+            isRejectedOnDevice: true
+          })
+        })
+      ).toThrow()
+
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ level: 'silent' }))
     })
   })
 
