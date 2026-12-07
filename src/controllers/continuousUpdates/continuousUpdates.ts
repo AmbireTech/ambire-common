@@ -147,6 +147,9 @@ export class ContinuousUpdatesController extends EventEmitter {
 
   #trendingTokensFailedRetries = 0
 
+  /** The trending tokens fetch in progress, if any */
+  #trendingTokensFetchPromise: Promise<void> | undefined
+
   #walletState: WalletState
 
   // Holds the initial load promise, so that one can wait until it completes
@@ -370,6 +373,15 @@ export class ContinuousUpdatesController extends EventEmitter {
     await this.initialLoadPromise
     await this.#main.dapps.initialLoadPromise
 
+    // A view that closes and opens again during a fetch starts a new run, as stopping the timer
+    // forgets the run in progress. The freshness guard below sees only finished fetches, so wait
+    // for that one instead of fetching again. The run that started it handles its failure and
+    // sets the next cadence.
+    if (this.#trendingTokensFetchPromise) {
+      await this.#trendingTokensFetchPromise.catch(() => {})
+      return
+    }
+
     // Skip if the last successful update is still fresh — prevents redundant requests when the
     // background reloads multiple times within a short period (e.g. service worker wake-ups) and
     // makes "refresh on becoming active" a no-op unless the data is older than the current cadence.
@@ -384,7 +396,8 @@ export class ContinuousUpdatesController extends EventEmitter {
     }
 
     try {
-      await this.#main.dapps.updateTrendingTokens()
+      this.#trendingTokensFetchPromise = this.#main.dapps.updateTrendingTokens()
+      await this.#trendingTokensFetchPromise
       this.#trendingTokensFailedRetries = 0
 
       // Recover the normal cadence after a previously failed fetch bumped it down.
@@ -409,6 +422,8 @@ export class ContinuousUpdatesController extends EventEmitter {
           : TRENDING_TOKENS_FAILED_UPDATE_INTERVAL
       })
       throw err
+    } finally {
+      this.#trendingTokensFetchPromise = undefined
     }
   }
 

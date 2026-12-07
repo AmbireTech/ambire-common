@@ -545,6 +545,27 @@ describe('ContinuousUpdatesController intervals', () => {
     expect(interval.running).toBe(false)
   })
 
+  test('fetches trending tokens once when a view closes and opens again during a fetch', async () => {
+    const { mainCtrl } = await prepareTest()
+    const updateSpy = mainCtrl.dapps.updateTrendingTokens as jest.Mock
+    // Slow enough for the view to close and open again while the first fetch still runs
+    updateSpy.mockImplementation(() => wait(1000))
+    await waitForContinuousUpdatesCtrlReady(mainCtrl)
+    setIsUnlocked(mainCtrl, true)
+
+    await openView(mainCtrl)
+    expect(updateSpy).toHaveBeenCalledTimes(1)
+
+    await closeView(mainCtrl)
+    await openView(mainCtrl)
+    await jest.advanceTimersByTimeAsync(2000)
+
+    expect(updateSpy).toHaveBeenCalledTimes(1)
+    expect(mainCtrl.continuousUpdates!.getTimer('trendingTokens').currentTimeout).toBe(
+      TRENDING_TOKENS_ACTIVE_UPDATE_INTERVAL
+    )
+  })
+
   test('skips the trending fetch when the last update is still fresh', async () => {
     const { mainCtrl } = await prepareTest()
     await waitForContinuousUpdatesCtrlReady(mainCtrl)
