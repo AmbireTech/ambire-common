@@ -621,7 +621,9 @@ describe('ActivityController — Safe ops stored with the bundler nonce deleted'
     await awaitLoadOnly(controller)
 
     expectOnlyBundlerNonceOpsDeleted(idsOf((await storage.get('accountsOps', {}))[ACC]?.['1']))
-    expectOnlyBundlerNonceOpsDeleted(idsOf(controller.getAccountOpsForAccount({ accountAddr: ACC })))
+    expectOnlyBundlerNonceOpsDeleted(
+      idsOf(controller.getAccountOpsForAccount({ accountAddr: ACC }))
+    )
     expect(await storage.get('safeOpsWithBundlerNonceDeleted', false)).toBe(true)
   })
 

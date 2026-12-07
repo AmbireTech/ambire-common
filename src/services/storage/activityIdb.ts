@@ -701,7 +701,8 @@ export class ActivityKeyValueStorage implements IActivityOpsBackend {
     await this.#storage.set('accountsOps', this.#getOps())
   }
 
-  async deleteOps(_ops: StoredAccountOpKey[]): Promise<void> {
+  // Takes no ops: the caller already removed them from the cache, which is what gets written
+  async deleteOps(): Promise<void> {
     await this.#storage.set('accountsOps', this.#getOps())
   }
 
