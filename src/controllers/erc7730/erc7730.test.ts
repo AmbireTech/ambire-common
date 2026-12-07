@@ -135,7 +135,13 @@ describe('Erc7730Controller', () => {
     const descriptor = await controller.getDescriptorForMessage({
       content: {
         kind: 'typedMessage',
-        types: { Order: [{ name: 'amount', type: 'uint256' }] },
+        types: {
+          EIP712Domain: [
+            { name: 'chainId', type: 'uint256' },
+            { name: 'verifyingContract', type: 'address' }
+          ],
+          Order: [{ name: 'amount', type: 'uint256' }]
+        },
         domain: { chainId: 1, verifyingContract: VERIFYING_CONTRACT },
         message: { amount: '1' },
         primaryType: 'Order'
@@ -347,7 +353,13 @@ describe('Erc7730Controller', () => {
     const message = {
       content: {
         kind: 'typedMessage',
-        types: { Order: [{ name: 'amount', type: 'uint256' }] },
+        types: {
+          EIP712Domain: [
+            { name: 'chainId', type: 'uint256' },
+            { name: 'verifyingContract', type: 'address' }
+          ],
+          Order: [{ name: 'amount', type: 'uint256' }]
+        },
         domain: { chainId: 1, verifyingContract: VERIFYING_CONTRACT },
         message: { amount: '1' },
         primaryType: 'Order'
@@ -385,7 +397,13 @@ describe('Erc7730Controller', () => {
       ({
         content: {
           kind: 'typedMessage',
-          types: { Order: [{ name: 'amount', type: 'uint256' }] },
+          types: {
+            EIP712Domain: [
+              { name: 'chainId', type: 'uint256' },
+              { name: 'verifyingContract', type: 'address' }
+            ],
+            Order: [{ name: 'amount', type: 'uint256' }]
+          },
           domain: { chainId: 1, verifyingContract },
           message: { amount: '1' },
           primaryType: 'Order'
@@ -405,7 +423,13 @@ describe('Erc7730Controller', () => {
     const message = {
       content: {
         kind: 'typedMessage',
-        types: { Order: [{ name: 'amount', type: 'uint256' }] },
+        types: {
+          EIP712Domain: [
+            { name: 'chainId', type: 'uint256' },
+            { name: 'verifyingContract', type: 'address' }
+          ],
+          Order: [{ name: 'amount', type: 'uint256' }]
+        },
         domain: { chainId: 1, verifyingContract: VERIFYING_CONTRACT },
         message: { amount: '1' },
         primaryType: 'Order'
