@@ -23,8 +23,7 @@ const account = {
 
 const network = {
   chainId: 1n,
-  nativeAssetSymbol: 'ETH',
-  hasRelayer: true
+  nativeAssetSymbol: 'ETH'
 } as Network
 
 const switchedOverAccountState = {
@@ -177,6 +176,22 @@ describe('V2 fee options', () => {
       expect(v2.getAvailableFeeOptions(estimation, allFeeOptions, accountOp)).toEqual(
         expect.arrayContaining([ownNativeFeeOption, otherWalletNativeFeeOption])
       )
+    })
+
+    test('the account cannot pay the fee in tokens other than native without a paymaster', () => {
+      expect(v2.getAvailableFeeOptions(estimation, allFeeOptions, accountOp)).not.toContainEqual(
+        ownTokenFeeOption
+      )
+    })
+
+    test('the account can pay the fee in tokens other than native with a paymaster', () => {
+      const estimationWithPaymaster = {
+        bundlerEstimation: { paymaster: { isUsable: () => true } }
+      } as unknown as FullEstimationSummary
+
+      expect(
+        v2.getAvailableFeeOptions(estimationWithPaymaster, allFeeOptions, accountOp)
+      ).toContainEqual(ownTokenFeeOption)
     })
 
     test('the account itself broadcasts the ERC-4337 way', () => {

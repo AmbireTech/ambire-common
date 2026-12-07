@@ -2328,11 +2328,6 @@ describe('Portfolio Controller ', () => {
       // 3. check if the token is persisted in learnedTokens with timestamp.
       // in learnedTokens as a new token, when found with balance from toBeLearned list.
 
-      // This will work on networks without relayer support so we mock one,
-      // otherwise the token will be fetched from the relayer and won't be available for learnedTokens,
-      // but will be stored in fromExternalAPI.
-      clonedEthereum.hasRelayer = false
-
       await controller.addTokensToBeLearned(['0xA0b73E1Ff0B80914AB6fe0444E65848C4C34450b'], 1n)
 
       await controller.updateSelectedAccount(

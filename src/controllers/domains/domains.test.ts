@@ -36,7 +36,6 @@ const citrea = {
   },
   isSAEnabled: true,
   areContractsDeployed: true,
-  hasRelayer: false,
   erc4337: {
     enabled: true,
     hasPaymaster: true,

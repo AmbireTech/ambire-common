@@ -84,11 +84,7 @@ import {
 import { SigningAuthRequirement } from '../../interfaces/signingAuth'
 import { UserRequest } from '../../interfaces/userRequest'
 import { getContractImplementation, getUserOpDelegator } from '../../libs/7702/7702'
-import {
-  canBecomeSmarter,
-  isAmbireV1LinkedAccount,
-  isSmartAccount
-} from '../../libs/account/account'
+import { canBecomeSmarter, isSmartAccount } from '../../libs/account/account'
 import { BaseAccount } from '../../libs/account/BaseAccount'
 import { canFeeOptionCoverAmount, isTransferredTokenFeeOption } from '../../libs/account/feeOptions'
 import { getBaseAccount } from '../../libs/account/getBaseAccount'
@@ -138,7 +134,6 @@ import {
   UNLIMITED_APPROVAL_WARNING_CODE
 } from '../../libs/humanizer/utils'
 import { waitForMevProtectedTxnToBeConfirmed } from '../../libs/mevProtection/mevProtection'
-import { hasRelayerSupport } from '../../libs/networks/networks'
 import { AbstractPaymaster } from '../../libs/paymaster/abstractPaymaster'
 import { GetOptions, TokenResult } from '../../libs/portfolio'
 import { getSafeFeePayerRank, isUnlinkedSafeFeePayer } from '../../libs/safe/feePayerLinks'
@@ -2288,23 +2283,9 @@ export class SignAccountOpController
     const estimationErrors = this.estimation.errors
     if (estimationErrors.length) return estimationErrors
 
-    const isAmbireV1 = isAmbireV1LinkedAccount(this.account?.creation?.factoryAddr)
-    const isAmbireV1AndNetworkNotSupported = isAmbireV1 && !hasRelayerSupport(this.#network)
-
-    // This must be the first error check!
-    if (isAmbireV1AndNetworkNotSupported) {
-      errors.push({
-        title:
-          'Ambire v1 accounts are not supported on this network. To interact with this network, please use an Ambire Smart Account or an EOA account. You can still use v1 accounts on any network that is natively integrated with the Ambire web and mobile wallets.'
-      })
-
-      // Don't show any other errors
-      return errors
-    }
-
     /**
      * A big block for logic separation
-     * The above errors (estimation & ambireV1) are okay to be shown
+     * The above errors (estimation) are okay to be shown
      * even if isInitialized hasn't completed. Otherwise, do not load
      * any errors
      */

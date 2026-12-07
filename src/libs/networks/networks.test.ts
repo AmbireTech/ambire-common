@@ -342,7 +342,6 @@ describe('Networks lib', () => {
 
       relayerNetwork2.predefinedConfigVersion = 1
       relayerNetwork2.disabledByDefault = false
-      relayerNetwork2.smartAccounts!.hasRelayer = true
 
       const { mergedNetworks: result1 } = getNetworksUpdatedWithRelayerNetworks(
         networksObj,
@@ -352,7 +351,6 @@ describe('Networks lib', () => {
 
       expect(result1).toHaveProperty('2')
       expect(network2BeforeUpdate.predefined).toBe(true)
-      expect(network2BeforeUpdate.hasRelayer).toBe(true)
 
       delete relayerNetworksClone['2']
 
@@ -364,7 +362,6 @@ describe('Networks lib', () => {
 
       expect(result2).toHaveProperty('2')
       expect(network2AfterUpdate.predefined).toBe(false)
-      expect(network2AfterUpdate.hasRelayer).toBe(false)
     })
     it('Disabled networks remain disabled despite updates from the relayer', () => {
       const { mergedNetworks: result1 } = getNetworksUpdatedWithRelayerNetworks(
@@ -765,7 +762,6 @@ const network: Network = {
   erc4337: { enabled: false, hasPaymaster: true, hasBundlerSupport: true },
   isSAEnabled: true,
   areContractsDeployed: true,
-  hasRelayer: true,
   platformId: 'ethereum',
   nativeAssetId: 'ethereum',
   hasSingleton: true,
@@ -892,7 +888,6 @@ const mockRelayerNetworks = () => {
     iconUrls: ['1', '2'],
     chainId: 1,
     smartAccounts: {
-      hasRelayer: ethereumNetwork.hasRelayer,
       erc4337: ethereumNetwork.erc4337
     }
   } as RelayerNetwork
@@ -906,7 +901,6 @@ const mockRelayerNetworks = () => {
     iconUrls: ['1', '2'],
     chainId: 2,
     smartAccounts: {
-      hasRelayer: ethereumNetwork.hasRelayer,
       erc4337: ethereumNetwork.erc4337
     }
   } as RelayerNetwork

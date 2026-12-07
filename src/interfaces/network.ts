@@ -92,7 +92,6 @@ export interface Network {
   isSAEnabled: NetworkInfo['isSAEnabled']
   areContractsDeployed: NetworkInfo['areContractsDeployed']
   features: NetworkFeature[]
-  hasRelayer: boolean
   hasSingleton: NetworkInfo['hasSingleton']
   /**
    * The coingecko id of the network
@@ -227,7 +226,6 @@ export type RelayerNetwork = {
   }
   has7702?: boolean
   smartAccounts?: {
-    hasRelayer: boolean
     erc4337: {
       enabled: boolean
       hasPaymaster: boolean
