@@ -17,7 +17,7 @@ const describeError = (error: unknown): string => {
 
 /**
  * Returns the on-chain state of the account on the given chain, or throws why it is missing
- * (the errors `AccountsController` reported while loading it).
+ * (the errors `AccountsController` reported, on any network).
  */
 const assertAccountStateLoaded = (
   accountsCtrl: Pick<AccountsController, 'accountStates' | 'emittedErrors'>,
@@ -31,9 +31,12 @@ const assertAccountStateLoaded = (
     ({ message, error }) => `${message} (${describeError(error)})`
   )
 
+  // The controller does not tell which network an error is for, so all of them are listed
   throw new Error(
     `Test setup failed: the on-chain state of account ${addr} on chain ${chainId} did not load. ${
-      reasons.length ? `Reported errors: ${reasons.join('; ')}` : 'No error was reported.'
+      reasons.length
+        ? `Errors reported on any network: ${reasons.join('; ')}`
+        : 'No error was reported.'
     }`
   )
 }

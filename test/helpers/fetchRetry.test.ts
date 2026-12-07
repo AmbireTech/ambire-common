@@ -6,9 +6,9 @@ import {
   createFetchWithRpcRetry,
   getRetryDelayMs,
   isJsonRpcBody
-} from './rpcRetry'
+} from './fetchRetry'
 
-import type { RpcRetryOptions } from './rpcRetry'
+import type { FetchRetryOptions } from './fetchRetry'
 
 const RPC_URL = 'https://rpc.example.com/ethereum'
 const RPC_BODY = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_chainId', params: [] })
@@ -57,9 +57,9 @@ const sequenceFetch = (...answers: unknown[]) => {
 
 const makeFetch = (
   baseFetch: ReturnType<typeof sequenceFetch>,
-  overrides: Partial<RpcRetryOptions> = {}
+  overrides: Partial<FetchRetryOptions> = {}
 ) => {
-  const wait = jest.fn<RpcRetryOptions['wait']>(async () => {})
+  const wait = jest.fn<FetchRetryOptions['wait']>(async () => {})
   const fetchWithRetry = createFetchWithRpcRetry(baseFetch, {
     wait,
     random: () => 0.5,
@@ -203,6 +203,16 @@ describe('createFetchWithRpcRetry', () => {
     expect(baseFetch).toHaveBeenCalledTimes(1)
   })
 
+  it('does not retry a TypeError that is not a connection error, e.g. for an invalid URL', async () => {
+    // What the platform's fetch throws for a URL it can not parse
+    const error = new TypeError('Failed to parse URL from not-a-url')
+    const baseFetch = sequenceFetch(error, respond(200))
+    const { fetchWithRetry } = makeFetch(baseFetch)
+
+    await expect(fetchWithRetry('not-a-url', post())).rejects.toBe(error)
+    expect(baseFetch).toHaveBeenCalledTimes(1)
+  })
+
   it.each([
     ['without a body', undefined],
     ['with a body that is not JSON-RPC', post(JSON.stringify({ method: 'eth_call' }))],
@@ -296,7 +306,8 @@ describe('createFetchWithRpcRetry', () => {
             answer = resolve
           })
       )
-      const fetchWithRetry = createFetchWithRpcRetry(baseFetch, { attemptTimeoutMs: 1000 })
+      // Long enough in real time that even a slow machine stays well within it
+      const fetchWithRetry = createFetchWithRpcRetry(baseFetch, { attemptTimeoutMs: 10_000 })
 
       const promise = fetchWithRetry(RPC_URL, post())
       // Far past the time limit in fake time, while the RPC is still answering in real time
@@ -332,7 +343,7 @@ describe('createFetchWithGetRetry', () => {
 
   const makeGetFetch = (
     baseFetch: ReturnType<typeof sequenceFetch>,
-    overrides: Partial<RpcRetryOptions> = {}
+    overrides: Partial<FetchRetryOptions> = {}
   ) =>
     createFetchWithGetRetry(baseFetch, {
       wait: async () => {},

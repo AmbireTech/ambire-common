@@ -93,11 +93,11 @@ import { PERMIT2_ADDRESS_LOWERCASED } from '../../libs/simulation/detectPermit2I
 import * as accessListCallLib from '../../libs/tracer/accessListCall'
 import * as debugTraceCallLib from '../../libs/tracer/debugTraceCall'
 import * as ethSimulateV1Lib from '../../libs/tracer/ethSimulatev1'
-import * as fetchUtils from '../../utils/fetch'
 import { BundlerSwitcher } from '../../services/bundlers/bundlerSwitcher'
 import { GasSpeeds } from '../../services/bundlers/types'
 import { paymasterFactory } from '../../services/paymaster'
 import { getRpcProvider } from '../../services/provider'
+import * as fetchUtils from '../../utils/fetch'
 import { getSubmittedAccountOpNonces } from '../../utils/nonce'
 import { generateUuid } from '../../utils/uuid'
 import wait from '../../utils/wait'
@@ -718,8 +718,8 @@ const init = async (
   await portfolio.updateSelectedAccount(account.addr, updateWholePortfolio ? undefined : [network])
   const provider = getRpcProvider(network.rpcUrls, network.chainId)
 
-  // Both come from live RPCs. Stops here with the reason if either failed to load,
-  // instead of failing later with an unrelated error
+  // Both are loaded live, from RPCs and the relayer. Stops here with the reason if either
+  // failed to load, instead of failing later with an unrelated error
   const accountState = assertAccountStateLoaded(accountsCtrl, account.addr, network.chainId)
   const portfolioResult = assertPortfolioLoaded(portfolio, account.addr, op.chainId)
 

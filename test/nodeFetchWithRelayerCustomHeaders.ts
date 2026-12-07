@@ -2,7 +2,7 @@ import {
   createFetchWithRelayerCustomHeaders,
   parseRelayerCustomHeaders
 } from './helpers/relayerCustomHeaders'
-import { createFetchWithGetRetry } from './helpers/rpcRetry'
+import { createFetchWithGetRetry } from './helpers/fetchRetry'
 import { cenaUrl, relayerUrl } from './relayerUrls'
 
 // Stands in for `node-fetch` (see jest.config.js), because many tests pass it straight to
@@ -18,7 +18,7 @@ const fetchWithHeaders = Object.keys(headers).length
 
 // The relayer, velcro and cena are live services, which now and then answer that they are
 // rate limited or briefly unavailable. Their GET requests only read data, so they are sent
-// again instead of failing tests that have nothing to do with it.
+// again, instead of failing a test even though the code under test works.
 const fetchForTests = Object.assign(createFetchWithGetRetry(fetchWithHeaders), nodeFetch)
 
 fetchForTests.default = fetchForTests

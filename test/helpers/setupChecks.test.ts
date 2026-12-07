@@ -28,7 +28,7 @@ describe('assertAccountStateLoaded', () => {
     ])
 
     expect(() => assertAccountStateLoaded(accountsCtrl, ADDR, 1n)).toThrow(
-      `Test setup failed: the on-chain state of account ${ADDR} on chain 1 did not load. Reported errors: Failed to update account state for Ethereum (429 Too Many)`
+      `Test setup failed: the on-chain state of account ${ADDR} on chain 1 did not load. Errors reported on any network: Failed to update account state for Ethereum (429 Too Many)`
     )
   })
 
