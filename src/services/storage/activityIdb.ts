@@ -1,4 +1,8 @@
-import { IActivityOpsBackend, InternalAccountsOps } from '../../interfaces/activity'
+import {
+  IActivityOpsBackend,
+  InternalAccountsOps,
+  StoredAccountOpKey
+} from '../../interfaces/activity'
 import { IStorageController as IStorageControllerType } from '../../interfaces/storage'
 import { SubmittedAccountOp, SubmittedAccountOpLike } from '../../libs/accountOp/submittedAccountOp'
 import { AccountOpStatus } from '../../libs/accountOp/types'
@@ -445,6 +449,29 @@ export class ActivityIdbStorage implements IActivityOpsBackend {
     await tx.done
   }
 
+  /** Delete single ops, in one transaction. */
+  async deleteOps(ops: StoredAccountOpKey[]): Promise<void> {
+    if (ops.length === 0) return
+
+    const tx = await this.#openTx('readwrite')
+    const store = tx.objectStore(this.#storeName)
+
+    try {
+      // .catch(() => {}) suppresses unhandled-rejection warnings; tx.done still rejects on failure
+      ops.forEach(({ accountAddr, chainId, id }) => {
+        store.delete([accountAddr, chainId.toString(), id]).catch(() => {})
+      })
+    } catch (error) {
+      // A malformed key throws synchronously. Without an abort the deletes already queued would
+      // still commit, leaving the batch half done
+      tx.abort()
+      tx.done.catch(() => {})
+      throw error
+    }
+
+    await tx.done
+  }
+
   /**
    * The newest `limit` ops for an account, newest first — across all chains, or one chain.
    *
@@ -671,6 +698,10 @@ export class ActivityKeyValueStorage implements IActivityOpsBackend {
   }
 
   async deleteAccount(_accountAddr: string): Promise<void> {
+    await this.#storage.set('accountsOps', this.#getOps())
+  }
+
+  async deleteOps(_ops: StoredAccountOpKey[]): Promise<void> {
     await this.#storage.set('accountsOps', this.#getOps())
   }
 

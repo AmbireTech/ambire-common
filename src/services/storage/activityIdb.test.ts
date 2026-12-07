@@ -537,6 +537,79 @@ describe('ActivityIdbStorage', () => {
     })
   })
 
+  describe('deleteOps', () => {
+    test('removes only the given ops, across accounts and chains', async () => {
+      const store = new ActivityIdbStorage(db)
+      await store.putMultiple([
+        {
+          accountAddr: ACC_A,
+          chainId: CHAIN_1,
+          ops: [
+            makeOp('a1-keep', ACC_A, CHAIN_1, AccountOpStatus.Success, 1),
+            makeOp('a1-delete', ACC_A, CHAIN_1, AccountOpStatus.Success, 2)
+          ]
+        },
+        {
+          accountAddr: ACC_A,
+          chainId: CHAIN_137,
+          ops: [makeOp('a137-delete', ACC_A, CHAIN_137, AccountOpStatus.Success, 3)]
+        },
+        {
+          accountAddr: ACC_B,
+          chainId: CHAIN_1,
+          ops: [makeOp('b1-keep', ACC_B, CHAIN_1, AccountOpStatus.Success, 4)]
+        }
+      ])
+
+      await store.deleteOps([
+        { accountAddr: ACC_A, chainId: CHAIN_1, id: 'a1-delete' },
+        { accountAddr: ACC_A, chainId: CHAIN_137, id: 'a137-delete' }
+      ])
+
+      expect((await storedGroup(ACC_A, CHAIN_1))?.map((op) => op.id)).toEqual(['a1-keep'])
+      expect(await storedGroup(ACC_A, CHAIN_137)).toBeUndefined()
+      expect((await storedGroup(ACC_B, CHAIN_1))?.map((op) => op.id)).toEqual(['b1-keep'])
+    })
+
+    // The key is [account, chain, id], so the same id on another chain is another op
+    test('does not delete an op with the same id on another chain', async () => {
+      const store = new ActivityIdbStorage(db)
+      await store.putMultiple([
+        {
+          accountAddr: ACC_A,
+          chainId: CHAIN_1,
+          ops: [makeOp('same', ACC_A, CHAIN_1, AccountOpStatus.Success, 1)]
+        },
+        {
+          accountAddr: ACC_A,
+          chainId: CHAIN_137,
+          ops: [makeOp('same', ACC_A, CHAIN_137, AccountOpStatus.Success, 2)]
+        }
+      ])
+
+      await store.deleteOps([{ accountAddr: ACC_A, chainId: CHAIN_1, id: 'same' }])
+
+      expect(await storedGroup(ACC_A, CHAIN_1)).toBeUndefined()
+      expect(await storedGroup(ACC_A, CHAIN_137)).toHaveLength(1)
+    })
+
+    test('ignores ops that are not stored, and an empty list', async () => {
+      const store = new ActivityIdbStorage(db)
+      await store.putMultiple([
+        {
+          accountAddr: ACC_A,
+          chainId: CHAIN_1,
+          ops: [makeOp('a', ACC_A, CHAIN_1, AccountOpStatus.Success, 1)]
+        }
+      ])
+
+      await store.deleteOps([{ accountAddr: ACC_A, chainId: CHAIN_1, id: 'missing' }])
+      await store.deleteOps([])
+
+      expect(await storedGroup(ACC_A, CHAIN_1)).toHaveLength(1)
+    })
+  })
+
   describe('migrateFromStorage', () => {
     test('imports all ops from InternalAccountsOps format', async () => {
       const store = new ActivityIdbStorage(db)
