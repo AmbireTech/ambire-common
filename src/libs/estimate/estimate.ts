@@ -28,9 +28,9 @@ export const V1_FACTORY_CODE_TIMEOUT_MS = 8000
 
 /**
  * Ambire v1 accounts are deployed by the v1 factory along with their first transaction.
- * On a network where the factory has no code, the call to it would succeed without
- * deploying the account or running the transaction, so the user would pay the fee for nothing.
- * Returns an error only in that case and only for v1 accounts.
+ * On a network where the factory has no code, the account can never be deployed, so the
+ * estimation fails with an error that doesn't explain why. This check gives the user a clear
+ * reason instead. Returns an error only in that case and only for v1 accounts.
  * If the factory code can't be read in time or at all, the failure is logged and no error
  * is returned, so the user can still proceed.
  */
@@ -78,20 +78,12 @@ export async function getEstimation(
   switcher: BundlerSwitcher,
   pendingUserOp?: SubmittedAccountOp
 ): Promise<FullEstimation> {
-  const v1AccountCannotBeSetUpError = await getV1AccountCannotBeSetUpError(
+  // Runs alongside the estimations so it doesn't delay them. It never rejects
+  const v1AccountCannotBeSetUpErrorPromise = getV1AccountCannotBeSetUpError(
     baseAcc.getAccount(),
     accountState,
     provider
   )
-  if (v1AccountCannotBeSetUpError) {
-    return {
-      provider: null,
-      ambire: v1AccountCannotBeSetUpError,
-      bundler: null,
-      flags: {},
-      criticalError: v1AccountCannotBeSetUpError
-    }
-  }
 
   const ambireEstimation = ambireEstimateGas(
     baseAcc,
@@ -141,7 +133,23 @@ export async function getEstimation(
     feeTokens
   )
 
-  const estimations = await Promise.all([ambireEstimation, bundlerEstimation(), providerEstimation])
+  const [v1AccountCannotBeSetUpError, ...estimations] = await Promise.all([
+    v1AccountCannotBeSetUpErrorPromise,
+    ambireEstimation,
+    bundlerEstimation(),
+    providerEstimation
+  ])
+  // The estimations fail too in this case, but with an error that doesn't explain why
+  if (v1AccountCannotBeSetUpError) {
+    return {
+      provider: null,
+      ambire: v1AccountCannotBeSetUpError,
+      bundler: null,
+      flags: {},
+      criticalError: v1AccountCannotBeSetUpError
+    }
+  }
+
   const ambireGas = estimations[0]
   const bundlerGas = estimations[1]
   const providerGas = estimations[2]
