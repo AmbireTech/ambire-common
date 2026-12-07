@@ -2407,6 +2407,9 @@ export class MainController extends EventEmitter implements IMainController {
    * if the selected account is a safe
    */
   async fetchSafeTxns(chainIds: bigint[] = [], forceRefetch = false) {
+    // A forced fetch waits for the running one instead of taking its result, as that one may
+    // have skipped the Safe API because the last fetch was recent
+    if (this.#fetchSafeTxnsPromise && forceRefetch) await this.#fetchSafeTxnsPromise
     if (this.#fetchSafeTxnsPromise) return this.#fetchSafeTxnsPromise
 
     this.#fetchSafeTxnsPromise = this.#fetchSafeTxns(chainIds, forceRefetch).finally(() => {

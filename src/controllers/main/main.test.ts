@@ -302,6 +302,43 @@ describe('Main Controller ', () => {
     fetchSafeTxnsSpy.mockRestore()
   })
 
+  test('a forced Safe fetch waits for the running one instead of taking its result', async () => {
+    // Each fetch starts by reading the flags' initialLoadPromise, so the reads count the fetches
+    let finishFirstFetch = () => {}
+    const firstFetchLoading = new Promise<void>((resolve) => {
+      finishFirstFetch = resolve
+    })
+    let fetchesStarted = 0
+    const { featureFlags } = controller
+    const originalDescriptor = Object.getOwnPropertyDescriptor(featureFlags, 'initialLoadPromise')
+    Object.defineProperty(featureFlags, 'initialLoadPromise', {
+      configurable: true,
+      get: () => {
+        fetchesStarted++
+        return fetchesStarted === 1 ? firstFetchLoading : Promise.resolve()
+      }
+    })
+
+    try {
+      const regularFetch = controller.fetchSafeTxns()
+      const forcedFetch = controller.fetchSafeTxns([], true)
+      await Promise.resolve()
+      expect(fetchesStarted).toBe(1)
+
+      finishFirstFetch()
+      await Promise.all([regularFetch, forcedFetch])
+      expect(fetchesStarted).toBe(2)
+
+      // a regular fetch still takes the result of the running one
+      await Promise.all([controller.fetchSafeTxns(), controller.fetchSafeTxns()])
+      expect(fetchesStarted).toBe(3)
+    } finally {
+      if (originalDescriptor)
+        Object.defineProperty(featureFlags, 'initialLoadPromise', originalDescriptor)
+      else delete (featureFlags as { initialLoadPromise?: Promise<void> }).initialLoadPromise
+    }
+  })
+
   test('refetches the Safe transactions only on the chains a reload is filtered by', async () => {
     const fetchSafeTxnsSpy = jest.spyOn(controller, 'fetchSafeTxns').mockResolvedValue()
     const updateAccountStateSpy = jest

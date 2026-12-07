@@ -115,6 +115,13 @@ export class SafeController extends EventEmitter implements ISafeController {
    */
   pendingCountBySafe: Record<string, Record<string, number>> = {}
 
+  /**
+   * How many of the pending txns and messages no owner key on this device has signed yet, per
+   * Safe and chain id. Unlike `pendingCountBySafe`, it leaves out a txn proposed from this
+   * device, as the proposal carries this device's signature.
+   */
+  unsignedCountBySafe: Record<string, Record<string, number>> = {}
+
   constructor({
     eventEmitterRegistry,
     networks,
@@ -146,6 +153,7 @@ export class SafeController extends EventEmitter implements ISafeController {
       (isEnabled) => {
         if (isEnabled) return
         this.pendingCountBySafe = {}
+        this.unsignedCountBySafe = {}
         this.#pendingFetchedAt = {}
         this.emitUpdate()
       }
@@ -641,14 +649,30 @@ export class SafeController extends EventEmitter implements ISafeController {
   }
 
   #setPendingCounts(safeAddr: string, pending: SafeResults) {
+    const ownerKeyAddrs = this.#getOwnerKeyAddrs(safeAddr)
+    const isUnsigned = ({ confirmations = [] }: { confirmations?: readonly { owner: string }[] }) =>
+      !confirmations.some(({ owner }) => ownerKeyAddrs.has(owner.toLowerCase()))
+
     const countByChainId = { ...this.pendingCountBySafe[safeAddr] }
+    const unsignedCountByChainId = { ...this.unsignedCountBySafe[safeAddr] }
     Object.entries(pending).forEach(([chainId, { txns, messages }]) => {
       countByChainId[chainId] = txns.length + messages.length
+      unsignedCountByChainId[chainId] =
+        txns.filter(isUnsigned).length + messages.filter(isUnsigned).length
     })
 
     // A new object per Safe, so the UI can tell which Safe's counts changed
     this.pendingCountBySafe = { ...this.pendingCountBySafe, [safeAddr]: countByChainId }
+    this.unsignedCountBySafe = { ...this.unsignedCountBySafe, [safeAddr]: unsignedCountByChainId }
     this.emitUpdate()
+  }
+
+  /** The lowercased addresses of the Safe's owners whose keys are on this device */
+  #getOwnerKeyAddrs(safeAddr: string) {
+    const account = this.#accounts.accounts.find(({ addr }) => addr === safeAddr)
+    if (!account) return new Set<string>()
+
+    return new Set(this.#keystore.getAccountKeys(account).map(({ addr }) => addr.toLowerCase()))
   }
 
   /**
@@ -702,11 +726,14 @@ export class SafeController extends EventEmitter implements ISafeController {
     if (!safesWithoutOwner.length) return
 
     const pendingCountBySafe = { ...this.pendingCountBySafe }
+    const unsignedCountBySafe = { ...this.unsignedCountBySafe }
     safesWithoutOwner.forEach(({ addr }) => {
       delete pendingCountBySafe[addr]
+      delete unsignedCountBySafe[addr]
       delete this.#pendingFetchedAt[addr]
     })
     this.pendingCountBySafe = pendingCountBySafe
+    this.unsignedCountBySafe = unsignedCountBySafe
     this.emitUpdate()
   }
 

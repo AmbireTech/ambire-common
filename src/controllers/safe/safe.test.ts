@@ -644,6 +644,24 @@ describe('SafeController pending counts', () => {
     expect(controller.pendingCountBySafe[SAFE_A]).toEqual({ '1': 3 })
   })
 
+  it('leaves out of the unsigned count what an owner key on this device signed, like its own proposal', async () => {
+    const { controller, accounts, importedKeyAddrs } = createPendingCountsController({
+      accountStates: { [SAFE_A]: { '1': { isDeployed: true, threshold: 3, nonce: 0n } } }
+    })
+    // The second message signer's key is on this device, in another case than the signature's
+    const deviceOwner = messageSigners[1]!.address.toLowerCase()
+    accounts.accounts.find(({ addr }) => addr === SAFE_A)!.associatedKeys.push(deviceOwner)
+    importedKeyAddrs.push(deviceOwner)
+    await controller.initialLoadPromise
+    // a txn without signatures, a message signed by another owner and one signed by this device
+    jest.mocked(fetchAllPending).mockResolvedValueOnce(pendingResponse(1n, 1, [1, 2]) as any)
+
+    await controller.fetchPending(SAFE_A as Hex, [{ chainId: 1n, threshold: 3, nonce: 0n }])
+
+    expect(controller.pendingCountBySafe[SAFE_A]).toEqual({ '1': 3 })
+    expect(controller.unsignedCountBySafe[SAFE_A]).toEqual({ '1': 2 })
+  })
+
   it('updates only the chain that was fetched and keeps the counts of the others', async () => {
     const { controller } = createPendingCountsController({
       accountStates: {
@@ -712,6 +730,7 @@ describe('SafeController pending counts', () => {
     importedKeyAddrs.splice(0)
     await controller.updateOtherSafesPendingCounts(SAFE_A)
     expect(controller.pendingCountBySafe).toEqual({})
+    expect(controller.unsignedCountBySafe).toEqual({})
     expect(fetchAllPending).toHaveBeenCalledTimes(1)
 
     // Well within the 15 minutes, as the count was cleared rather than refreshed
