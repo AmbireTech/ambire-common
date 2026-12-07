@@ -159,6 +159,8 @@ export type StorageProps = {
   // don't need to be re-resolved after a service worker restart.
   domainsCache: Domains
   flags: Partial<FeatureFlags>
+  // Whether the user turned on max privacy (see `FeatureFlagsController.maxPrivacy`)
+  maxPrivacy: boolean
   isDefaultWallet: boolean
   shouldSkipTransactionQueuedModal: boolean
   isBatchingEnabled: boolean

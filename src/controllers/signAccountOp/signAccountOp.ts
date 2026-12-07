@@ -137,6 +137,7 @@ import {
   hasErc7730Humanization,
   UNLIMITED_APPROVAL_WARNING_CODE
 } from '../../libs/humanizer/utils'
+import { waitForMevProtectedTxnToBeConfirmed } from '../../libs/mevProtection/mevProtection'
 import { hasRelayerSupport } from '../../libs/networks/networks'
 import { AbstractPaymaster } from '../../libs/paymaster/abstractPaymaster'
 import { GetOptions, TokenResult } from '../../libs/portfolio'
@@ -191,6 +192,7 @@ import {
 import { BundlerSwitcher } from '../../services/bundlers/bundlerSwitcher'
 import { GasSpeeds } from '../../services/bundlers/types'
 import { failedPaymasters } from '../../services/paymaster/FailedPaymasters'
+import { MevProtectionClient, sendRawTransactionWithMevProtection } from '../../services/provider'
 import { ZERO_ADDRESS } from '../../services/socket/constants'
 import { getPendingBlockTagIfSupported } from '../../utils/getBlockTag'
 import isSameAddr from '../../utils/isSameAddr'
@@ -218,7 +220,8 @@ import {
   isReplacementRefused,
   isTxnAlreadyKnown,
   isUnderpriced,
-  SignAccountOpType
+  SignAccountOpType,
+  toMevProtectionError
 } from './helper'
 import {
   getSafeOwnerApprovalAccountOp,
@@ -387,6 +390,8 @@ export class SignAccountOpController
 
   #networks: INetworksController
 
+  #getMevProtectionClient?: () => MevProtectionClient | undefined
+
   #isRegistrable: boolean
 
   #privacyPools: IPrivacyPoolsController
@@ -510,6 +515,12 @@ export class SignAccountOpController
   bundlerSwitcher: BundlerSwitcher
 
   signedTransactionsCount: number | null = null
+
+  /**
+   * True while a batch sent through an MEV protection service waits for its previous
+   * transaction to be confirmed, before the next one can be prepared and signed
+   */
+  isWaitingForPreviousTxn = false
 
   hardwareWalletSigningRequest: HardwareWalletSigningRequest | null = null
 
@@ -697,7 +708,8 @@ export class SignAccountOpController
     onBroadcastFailed,
     onPartialBroadcast,
     replacement,
-    privacyPools
+    privacyPools,
+    getMevProtectionClient
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
     type?: SignAccountOpType
@@ -729,10 +741,16 @@ export class SignAccountOpController
     replacement?: TxnReplacement
     /** Names the Privacy Pools account each deposit in the batch goes to */
     privacyPools: IPrivacyPoolsController
+    /**
+     * The client of the MEV protection service set up for the network, if any. Read when
+     * sending, so a service set up or turned off while signing is respected
+     */
+    getMevProtectionClient?: () => MevProtectionClient | undefined
   }) {
     super(eventEmitterRegistry, false)
     this.#isRegistrable = !!eventEmitterRegistry
     this.#privacyPools = privacyPools
+    this.#getMevProtectionClient = getMevProtectionClient
     this.#networks = networks
     this.#type = type || 'default'
     this.#callRelayer = callRelayer
@@ -3241,6 +3259,7 @@ export class SignAccountOpController
     this.pendingFeeTokenPreference = null
     this.status = null
     this.signedTransactionsCount = null
+    this.isWaitingForPreviousTxn = false
     this.hardwareWalletSigningRequest = null
   }
 
@@ -4108,6 +4127,7 @@ export class SignAccountOpController
       erc7730: this.#erc7730,
       contractInfo: this.#contractInfo,
       privacyPools: this.#privacyPools,
+      getMevProtectionClient: this.#getMevProtectionClient,
       // not a request of its own, so broadcasting it doesn't resolve any request
       fromRequestId: `${this.fromRequestId}-safe-owner-approval-${owner.addr}`,
       accountOp: getSafeOwnerApprovalAccountOp({
@@ -5592,8 +5612,26 @@ export class SignAccountOpController
           : 1
         this.#updateAccountOp({ eoaNonce: firstSentNonce })
         if (txnLength > 1) this.update({ signedTransactionsCount: 0 })
+        // With an MEV protection service set up, the signed txns go only through it. Never
+        // through the public RPC as a fallback, as that would expose what the user wants hidden
+        const mevProtectionClient = this.#getMevProtectionClient?.()
+        // This run's own promise, set by signAndBroadcast before the awaits above. A cancel
+        // clears it and a new Sign replaces it, which is how a run knows it was cancelled
+        const broadcastRun = this.broadcastPromise
         for (let i = 0; i < txnLength; i++) {
           const currentNonce = senderNonce + i
+          // The next txn of the batch is estimated on top of the previous one, which the public
+          // RPC only sees once it's confirmed, as the MEV protection service keeps it private
+          if (mevProtectionClient && i > 0) {
+            await waitForMevProtectedTxnToBeConfirmed({
+              provider: this.provider,
+              txnHash: multipleTxnsBroadcastRes[i - 1]!.hash,
+              // Also when a new Sign started after the cancel, or the screen was closed, so
+              // the rest of this batch is never signed and sent after all
+              isCancelled: () => this.#isDestroyed || this.broadcastPromise !== broadcastRun,
+              onWaitingChange: (isWaiting) => this.#setIsWaitingForPreviousTxn(isWaiting)
+            })
+          }
           const isDelegationBroadcast =
             gasFeePayment.broadcastOption === BROADCAST_OPTIONS.delegation
           const rawTxn = await buildRawTransaction(
@@ -5619,7 +5657,14 @@ export class SignAccountOpController
           )
 
           try {
-            if (isDelegationBroadcast) {
+            if (mevProtectionClient) {
+              multipleTxnsBroadcastRes.push({
+                hash: await sendRawTransactionWithMevProtection(
+                  mevProtectionClient,
+                  signedTxn as Hex
+                )
+              })
+            } else if (isDelegationBroadcast) {
               multipleTxnsBroadcastRes.push({
                 hash: await this.provider.send('eth_sendRawTransaction', [signedTxn])
               })
@@ -5630,7 +5675,9 @@ export class SignAccountOpController
             }
           } catch (sendError: unknown) {
             // The node already has this exact txn, so it went out
-            if (!isTxnAlreadyKnown(sendError)) throw sendError
+            if (!isTxnAlreadyKnown(sendError)) {
+              throw mevProtectionClient ? toMevProtectionError(sendError) : sendError
+            }
             multipleTxnsBroadcastRes.push({ hash: keccak256(signedTxn) })
           }
           if (txnLength > 1) this.update({ signedTransactionsCount: i + 1 })
@@ -6157,6 +6204,11 @@ export class SignAccountOpController
     this.signAndBroadcastPromise = undefined
     this.status = { type: SigningStatus.ReadyToSign }
     this.#hwCleanup()
+  }
+
+  #setIsWaitingForPreviousTxn(isWaiting: boolean) {
+    this.isWaitingForPreviousTxn = isWaiting
+    this.emitUpdate()
   }
 
   cancelSignReq() {

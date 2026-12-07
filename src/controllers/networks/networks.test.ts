@@ -1,3 +1,5 @@
+import { toBeHex } from 'ethers'
+
 import { beforeEach, describe, expect, jest, test } from '@jest/globals'
 
 import { relayerUrl } from '../../../test/config'
@@ -7,7 +9,7 @@ import { makeFeatureFlagsWithSavedFlags } from '../../../test/helpers/featureFla
 import { makeMainController } from '../../../test/helpers/mainController'
 import { mockBundlerRequests } from '../../../test/mocks/bundler'
 import { SINGLETON } from '../../consts/deploy'
-import { networks as predefinedNetworks } from '../../consts/networks'
+import { ETHEREUM_CHAIN_ID, networks as predefinedNetworks } from '../../consts/networks'
 import { Fetch } from '../../interfaces/fetch'
 import {
   AddNetworkRequestParams,
@@ -268,7 +270,7 @@ describe('Networks Controller - background relayer refresh', () => {
   // Spy on the relayer merge so the background refresh is deterministic and never
   // hits the network. Its return value drives whether a network "changed".
   let mergeRelayerNetworks: jest.SpiedFunction<NetworksController['mergeRelayerNetworks']>
-  // Stands in for MainController's real callback (setProvider + reloadSelectedAccount).
+  // Stands in for MainController's real callback (syncProvider + reloadSelectedAccount).
   let onAddOrUpdateNetworks: jest.Mock<(networks: Network[]) => Promise<void>>
 
   const buildController = (
@@ -444,7 +446,7 @@ describe('Networks Controller - add or update network info', () => {
     }
 
     const useTempProvider = async (
-      { rpcUrl }: { rpcUrl: string; chainId: bigint },
+      { rpcUrl, chainId }: { rpcUrl: string; chainId: bigint },
       callback: (provider: RPCProvider) => Promise<void>
     ) => {
       const provider = {
@@ -462,9 +464,10 @@ describe('Networks Controller - add or update network info', () => {
           await gateFor(rpcUrl).promise
           return { baseFeePerGas: 1n }
         },
-        send: async () => {
+        send: async (method: string) => {
           await gateFor(rpcUrl).promise
-          return '0x'
+          // The RPC serves the chain it's checked for
+          return method === 'eth_chainId' ? toBeHex(chainId) : '0x'
         },
         call: async () => '0x',
         destroy: () => {}
@@ -631,6 +634,29 @@ describe('Networks Controller - add or update network info', () => {
     expect(controller.allNetworks.find((n) => n.chainId === 1n)?.nativeAssetId).toBe(
       NATIVE_ASSET_ID_B
     )
+  })
+
+  test('an RPC change does not take the network info fetched through another RPC of the same network', async () => {
+    const { controller, harness, useTempProvider } = await buildForNetworkInfo()
+    const infoRun = controller.setNetworkToAddOrUpdate({ chainId: 1n, rpcUrl: RPC_URL_A })
+    harness.release(RPC_URL_A)
+    await infoRun
+    const nativeAssetIdBefore = controller.allNetworks.find((n) => n.chainId === 1n)?.nativeAssetId
+    const tempProviderCallsBefore = useTempProvider.mock.calls.length
+
+    // RPC_URL_B is never released, so the fresh info for it stays pending
+    await controller.updateNetwork({ selectedRpcUrl: RPC_URL_B }, 1n)
+
+    // The selected RPC is checked on its own, instead of taking what RPC_URL_A returned
+    expect(useTempProvider).toHaveBeenCalledTimes(tempProviderCallsBefore + 1)
+    expect(useTempProvider.mock.calls[tempProviderCallsBefore]![0]).toMatchObject({
+      chainId: 1n,
+      rpcUrl: RPC_URL_B
+    })
+    // Taking it would have set the B ids the fetch stub returns for any chain other than A
+    const nativeAssetIdAfter = controller.allNetworks.find((n) => n.chainId === 1n)?.nativeAssetId
+    expect(nativeAssetIdAfter).not.toBe(NATIVE_ASSET_ID_B)
+    expect(nativeAssetIdAfter).toBe(nativeAssetIdBefore)
   })
 
   describe('addNetwork before the network info resolved', () => {
@@ -826,6 +852,140 @@ describe('Networks Controller - merge networks from another device', () => {
   })
 })
 
+describe('Networks Controller - disable all networks except Ethereum', () => {
+  beforeEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  const buildLoadedController = async (defaultNetworksMode: 'mainnet' | 'testnet' = 'mainnet') => {
+    const built = buildNetworksController({ defaultNetworksMode })
+    await built.controller.initialLoadPromise
+    await settleBackgroundSync(built.controller)
+
+    return built
+  }
+
+  test('turns off every other network and keeps Ethereum on', async () => {
+    const { controller } = await buildLoadedController()
+    const others = controller.networks.filter(({ chainId }) => chainId !== ETHEREUM_CHAIN_ID)
+    expect(others.length).toBeGreaterThan(0)
+
+    await controller.disableAllNetworksExceptEthereum()
+
+    expect(controller.networks.map(({ chainId }) => chainId)).toEqual([ETHEREUM_CHAIN_ID])
+    // Persisted, so a restart keeps them off
+    const stored = await controller.getNetworksInStorage()
+    others.forEach(({ chainId }) => expect(stored[chainId.toString()]?.disabled).toBe(true))
+  })
+
+  test('turns Ethereum back on when it is off', async () => {
+    const { controller } = await buildLoadedController()
+    await controller.updateNetwork({ disabled: true }, ETHEREUM_CHAIN_ID)
+
+    await controller.disableAllNetworksExceptEthereum()
+
+    expect(controller.networks.map(({ chainId }) => chainId)).toEqual([ETHEREUM_CHAIN_ID])
+  })
+
+  test('leaves the networks as they are when there is no Ethereum', async () => {
+    const { controller } = await buildLoadedController('testnet')
+    const enabledChainIdsBefore = controller.networks.map(({ chainId }) => chainId)
+    expect(enabledChainIdsBefore).not.toContain(ETHEREUM_CHAIN_ID)
+
+    // The wallet must never end up with no network on
+    await controller.disableAllNetworksExceptEthereum()
+
+    expect(controller.networks.map(({ chainId }) => chainId)).toEqual(enabledChainIdsBefore)
+  })
+
+  test('runs while another change of the networks is running', async () => {
+    const { controller } = await buildLoadedController()
+    // Like while the user saves an RPC: an action wrapped in `withStatus` would be skipped now
+    controller.statuses.updateNetwork = 'LOADING'
+
+    await controller.disableAllNetworksExceptEthereum()
+
+    expect(controller.networks.map(({ chainId }) => chainId)).toEqual([ETHEREUM_CHAIN_ID])
+    controller.statuses.updateNetwork = 'INITIAL'
+  })
+
+  test('keeps the RPCs of the networks it turns off', async () => {
+    const { controller } = await buildLoadedController()
+    const other = controller.networks.find(({ chainId }) => chainId !== ETHEREUM_CHAIN_ID)!
+    const customRpcUrl = 'https://rpc.example.test'
+    await controller.updateNetwork(
+      { rpcUrls: [...other.rpcUrls, customRpcUrl], selectedRpcUrl: customRpcUrl },
+      other.chainId
+    )
+
+    await controller.disableAllNetworksExceptEthereum()
+
+    const otherAfter = controller.allNetworks.find(({ chainId }) => chainId === other.chainId)
+    expect(otherAfter).toMatchObject({ disabled: true, selectedRpcUrl: customRpcUrl })
+  })
+})
+
+describe('Networks Controller - RPCs the user added', () => {
+  beforeEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  test('keeps the RPCs the user added', async () => {
+    const { controller } = buildNetworksController()
+    await controller.initialLoadPromise
+    await settleBackgroundSync(controller)
+    const [network] = controller.networks
+    const userRpcUrl = 'https://rpc.example.test'
+
+    await controller.updateNetwork(
+      { rpcUrls: [userRpcUrl, ...network!.rpcUrls], userRpcUrls: [userRpcUrl] },
+      network!.chainId
+    )
+
+    const updated = controller.allNetworks.find(({ chainId }) => chainId === network!.chainId)
+    expect(updated?.userRpcUrls).toEqual([userRpcUrl])
+  })
+
+  test('forgets the RPCs the user added once they are removed', async () => {
+    const { controller } = buildNetworksController()
+    await controller.initialLoadPromise
+    await settleBackgroundSync(controller)
+    const [network] = controller.networks
+    const removedRpcUrl = 'https://removed.example.test'
+    const keptRpcUrl = 'https://kept.example.test'
+    await controller.updateNetwork(
+      {
+        rpcUrls: [removedRpcUrl, keptRpcUrl, ...network!.rpcUrls],
+        userRpcUrls: [removedRpcUrl, keptRpcUrl]
+      },
+      network!.chainId
+    )
+
+    await controller.updateNetwork({ rpcUrls: [keptRpcUrl, ...network!.rpcUrls] }, network!.chainId)
+
+    const updated = controller.allNetworks.find(({ chainId }) => chainId === network!.chainId)
+    expect(updated?.userRpcUrls).toEqual([keptRpcUrl])
+  })
+})
+
+describe('Networks Controller - RPCs the user added, malformed', () => {
+  test('drops them when they are not a list, so the network can still be updated', async () => {
+    const { controller } = buildNetworksController()
+    await controller.initialLoadPromise
+    await settleBackgroundSync(controller)
+    const [network] = controller.networks
+    // Like a value from another device's data
+    const malformed = 'https://rpc.example.test' as unknown as string[]
+
+    await controller.updateNetwork({ userRpcUrls: malformed }, network!.chainId)
+    await controller.updateNetwork({ name: 'Renamed' }, network!.chainId)
+
+    const updated = controller.allNetworks.find(({ chainId }) => chainId === network!.chainId)
+    expect(updated?.name).toBe('Renamed')
+    expect(updated?.userRpcUrls).toBeUndefined()
+  })
+})
+
 describe('Networks Controller - token prices opt-out', () => {
   const PRICE_API_PLATFORM_PATH = 'cena.ambire.com/api/v3/platform/'
   const CUSTOM_PLATFORM_ID = 'custom-platform'
@@ -902,11 +1062,11 @@ describe('Networks Controller - token prices opt-out', () => {
     const { controller } = buildNetworksController({
       fetch,
       featureFlags,
-      useTempProvider: async (_, callback) => {
+      useTempProvider: async ({ chainId }, callback) => {
         await callback({
           getCode: async () => '0x1234',
           getBlock: async () => ({ baseFeePerGas: 1n }),
-          send: async () => '0x',
+          send: async (method: string) => (method === 'eth_chainId' ? toBeHex(chainId) : '0x'),
           call: async () => '0x'
         } as unknown as RPCProvider)
       }
