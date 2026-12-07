@@ -77,7 +77,7 @@ import { getMinReplacementFees } from '../../libs/gasPrice/speedUp'
 import { ERC7730_DESCRIPTOR_WAIT_MS } from '../../libs/humanizer/erc7730/consts'
 import { Erc7730Registry } from '../../libs/humanizer/erc7730/types'
 import { HumanizerWarning } from '../../libs/humanizer/interfaces'
-import { hasErc7730Humanization, UNLIMITED_APPROVAL_WARNING_CODE } from '../../libs/humanizer/utils'
+import { UNLIMITED_APPROVAL_WARNING_CODE } from '../../libs/humanizer/utils'
 import { KeystoreSigner } from '../../libs/keystoreSigner/keystoreSigner'
 import { AbstractPaymaster } from '../../libs/paymaster/abstractPaymaster'
 import { TokenResult } from '../../libs/portfolio'
@@ -3845,19 +3845,27 @@ describe('ERC-7730 humanization', () => {
       expect(controller.isHumanizing).toBe(false)
       expect(controller.humanization).toHaveLength(10)
       controller.humanization.forEach((humanizedCall, index) => {
-        expect(humanizedCall.fullVisualization?.[0]).toMatchObject({
-          type: 'erc7730',
+        expect(humanizedCall.fullVisualization).toMatchObject({
           intent: [expect.objectContaining({ content: 'Approve with ERC-7730' })],
           fields: [
             {
-              type: 'single-value',
-              label: 'Spender',
-              value: { type: 'address', address: spender }
+              content: {
+                type: 'single',
+                label: 'Spender',
+                value: { type: 'address', address: spender }
+              }
             },
             {
-              type: 'single-value',
-              label: 'Amount',
-              value: { type: 'token', address: tokenAddress, value: BigInt(index + 1), chainId: 1n }
+              content: {
+                type: 'single',
+                label: 'Amount',
+                value: {
+                  type: 'token',
+                  address: tokenAddress,
+                  value: BigInt(index + 1),
+                  chainId: 1n
+                }
+              }
             }
           ]
         })
@@ -3869,8 +3877,7 @@ describe('ERC-7730 humanization', () => {
       expect(controller.humanization).toBe(previousHumanization)
       await wait(0)
 
-      expect(controller.humanization[0]?.fullVisualization?.[0]).toMatchObject({
-        type: 'erc7730',
+      expect(controller.humanization[0]?.fullVisualization).toMatchObject({
         intent: [expect.objectContaining({ content: 'Approve with ERC-7730' })]
       })
     } finally {
@@ -3893,9 +3900,9 @@ describe('ERC-7730 humanization', () => {
         value: 1n,
         data: '0x'
       })
-      expect(controller.humanization[0]?.fullVisualization).not.toEqual(
-        expect.arrayContaining([expect.objectContaining({ type: 'erc7730' })])
-      )
+      // The humanizer modules give a line of parts with no rows
+      expect(controller.humanization[0]?.fullVisualization?.fields).toEqual([])
+      expect(controller.humanization[0]?.fullVisualization?.intent.length).toBeGreaterThan(0)
     } finally {
       controller.destroy()
     }
@@ -5947,7 +5954,8 @@ describe('Call data decoding', () => {
     await waitForHumanization(controller)
     const erc7730Humanization = controller.humanization
     expect(api.heldResponses).toHaveLength(1)
-    expect(hasErc7730Humanization(erc7730Humanization)).toBe(true)
+    // The descriptor's intent, not the one the humanizer modules give the call
+    expect(erc7730Humanization[0]!.fullVisualization?.intent[0]?.content).toBe('Stake in the pool')
     expect(erc7730Humanization[0]!.decodedCall).toBeUndefined()
 
     api.heldResponses[0]!.resolve()

@@ -388,7 +388,7 @@ let messageTemplate: Message
 
 /** Humanizes the message through the real entry point, so the primary type routing is tested too */
 const humanize = (message: Message) => {
-  const { fullVisualization = [], warnings } = humanizeMessage(message)
+  const { fullVisualization, warnings } = humanizeMessage(message)
   return { fullVisualization, warnings }
 }
 describe('typed message tests', () => {
@@ -551,7 +551,7 @@ describe('typed message tests', () => {
       tokenId: 1n,
       deadline: 968187600n
     }
-    expect(humanize(messageTemplate).fullVisualization).toHaveLength(0)
+    expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
   })
 
   test('permit2 single module', () => {
@@ -680,7 +680,7 @@ describe('typed message tests', () => {
     expect(fullVisualization).toBeTruthy()
     compareVisualizations(fullVisualization!, expectedVisualization)
     expect(
-      fullVisualization!.some(
+      fullVisualization!.intent.some(
         (v) => v.type === 'address' && v.address === '0x0000000000000000000000000000000000000000'
       )
     ).toBe(false)
@@ -785,7 +785,7 @@ describe('typed message tests', () => {
       deadline: 968187600n,
       witness: { recipient: address3, orderId: 1n }
     })
-    expect(humanize(messageTemplate).fullVisualization).toHaveLength(0)
+    expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
   })
 
   test('permit2 single with a type that it does not use is humanized, because that type is not signed', () => {
@@ -939,7 +939,7 @@ describe('typed message tests', () => {
         ...getSeaportOrder('3')
       }
     )
-    expect(humanize(messageTemplate).fullVisualization).toHaveLength(0)
+    expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
   })
 
   const setSnapshotMessage = (
@@ -1021,7 +1021,7 @@ describe('typed message tests', () => {
       getSnapshotVoteFields(fromType, proposalType, choiceType),
       snapshotVoteMessage
     )
-    expect(humanize(messageTemplate).fullVisualization).toHaveLength(0)
+    expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
   })
 
   const ALIAS_WARNING_CODE = 'SNAPSHOT_ALIAS'
@@ -1067,7 +1067,7 @@ describe('typed message tests', () => {
       alias: address2,
       timestamp: 1n
     })
-    expect(humanize(messageTemplate).fullVisualization).toHaveLength(0)
+    expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
   })
 
   test.each([
@@ -1094,7 +1094,7 @@ describe('typed message tests', () => {
       name: domainName,
       version: '0.1.4'
     }
-    expect(humanize(messageTemplate).fullVisualization).toHaveLength(0)
+    expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
   })
 
   test.each([
@@ -1122,7 +1122,7 @@ describe('typed message tests', () => {
       alias: address2,
       timestamp: 1n
     })
-    expect(humanize(messageTemplate).fullVisualization).toHaveLength(0)
+    expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
   })
 
   test('snapshot module does not use the alias humanizer for a RevokeAlias message', () => {
@@ -1137,7 +1137,7 @@ describe('typed message tests', () => {
 
   test('snapshot module alias with a declared field missing from the message is not humanized', () => {
     setSnapshotMessage('Alias', SNAPSHOT_ALIAS_FIELDS, { from: address1, timestamp: 1n })
-    expect(humanize(messageTemplate).fullVisualization).toHaveLength(0)
+    expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
   })
 
   const setEnsUploadMessage = (
@@ -1210,7 +1210,7 @@ describe('typed message tests', () => {
     content.types = { Permit: ERC2612_PERMIT_FIELDS }
     if (domainFields) content.types.EIP712Domain = domainFields
     messageTemplate.content.message = typedMessages.erc20[0]!
-    expect(humanize(messageTemplate).fullVisualization).toHaveLength(0)
+    expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
   })
 
   test('a Permit2 PermitSingle whose verifyingContract is not declared is not humanized', () => {
@@ -1226,7 +1226,7 @@ describe('typed message tests', () => {
       spender: address2,
       sigDeadline: 968187600n
     }
-    expect(humanize(messageTemplate).fullVisualization).toHaveLength(0)
+    expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
   })
 
   test('a Snapshot vote whose domain name is not declared is not humanized', () => {
@@ -1242,7 +1242,7 @@ describe('typed message tests', () => {
     })
     const content = messageTemplate.content as TypedMessageUserRequest['meta']['params']
     content.types.EIP712Domain = withoutDomainField('name')
-    expect(humanize(messageTemplate).fullVisualization).toHaveLength(0)
+    expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
   })
 
   test('an ENS upload whose domain name is not declared is not humanized', () => {
@@ -1254,7 +1254,7 @@ describe('typed message tests', () => {
     })
     const content = messageTemplate.content as TypedMessageUserRequest['meta']['params']
     content.types.EIP712Domain = withoutDomainField('name')
-    expect(humanize(messageTemplate).fullVisualization).toHaveLength(0)
+    expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
   })
 
   test('cowswap module sell order', () => {
@@ -1393,7 +1393,7 @@ describe('typed message tests', () => {
       messageTemplate.content as TypedMessageUserRequest['meta']['params']
     ).domain.verifyingContract = '0x000000000022d473030f116ddee9f6b43ac78ba3'
     messageTemplate.content.message = { contents: 'hello', ...typedMessages.permit2[0]! }
-    expect(humanize(messageTemplate).fullVisualization).toHaveLength(0)
+    expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
   })
 
   test.each([
@@ -1441,7 +1441,7 @@ describe('typed message tests', () => {
       ;(messageTemplate.content as TypedMessageUserRequest['meta']['params']).primaryType =
         primaryType
       messageTemplate.content.message = typedMessages.erc20[0]!
-      expect(humanize(messageTemplate).fullVisualization).toHaveLength(0)
+      expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
     }
   )
 
@@ -1631,7 +1631,7 @@ describe('plain text and authorization messages', () => {
         nonce: 1n
       }
     })
-    expect(fullVisualization[0]).toMatchObject({
+    expect(fullVisualization?.intent[0]).toMatchObject({
       type: 'action',
       content: 'EIP-7702 Authorization'
     })

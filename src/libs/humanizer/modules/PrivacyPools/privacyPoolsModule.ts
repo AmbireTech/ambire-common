@@ -10,17 +10,12 @@ import { readPrivacyPoolsDeposit } from '../../../privacyPools/deposit'
 import { PrivacyPoolsPaymasterWithdrawal } from '../../../privacyPools/paymasterWithdrawal'
 import { readPrivacyPoolsRagequit } from '../../../privacyPools/ragequit'
 import { PrivacyPoolsRelayedWithdrawal } from '../../../privacyPools/relayedWithdrawal'
-import {
-  HumanizerCallModule,
-  HumanizerErc7730Row,
-  HumanizerVisualization,
-  IrCall
-} from '../../interfaces'
+import { HumanizerCallModule, HumanizerRow, HumanizerVisualization, IrCall } from '../../interfaces'
 import {
   getAction,
   getAddressVisualization,
-  getErc7730Visualization,
   getLabel,
+  getStructuredVisualization,
   getText,
   getToken
 } from '../../utils'
@@ -58,11 +53,11 @@ export const privacyPoolsModule: HumanizerCallModule = (
 
     return {
       ...call,
-      fullVisualization: [
+      fullVisualization: getStructuredVisualization([
         getAction('Take back'),
         getToken(poolAsset, ragequit.amount),
         getLabel('from Privacy Pools to this account')
-      ]
+      ])
     }
   }
 
@@ -79,11 +74,11 @@ export const privacyPoolsModule: HumanizerCallModule = (
     // has is still shown on its own, as is any value that differs from the amount shown (e.g. a
     // token deposit with the address that stands for ETH)
     showsCallValue: isPrivacyPoolsNativeAsset(tokenAddress) && call.value === deposit.amount,
-    fullVisualization: [
+    fullVisualization: getStructuredVisualization([
       getAction('Send'),
       getToken(tokenAddress, deposit.amount),
       ...getDepositRecipient(context?.privacyPoolsAccountName)
-    ]
+    ])
   }
 }
 
@@ -164,37 +159,45 @@ export const humanizePrivacyPoolsWithdrawal = ({
     ...getAssetToken(value),
     ...(usdPrice !== null && { usdPrice })
   })
-  const rows: HumanizerErc7730Row[] = [
-    { type: 'single-value', label: 'Amount to Send', value: getAssetToken(amount) },
+  const rows: HumanizerRow[] = [
+    { content: { type: 'single', label: 'Amount to Send', value: getAssetToken(amount) } },
     {
-      type: 'single-value',
-      label: 'Recipient Receives',
-      value: getAssetToken(amount - shownFee),
-      ...(recipientReceivesPrefix && { valuePrefix: recipientReceivesPrefix })
+      content: {
+        type: 'single',
+        label: 'Recipient Receives',
+        value: getAssetToken(amount - shownFee),
+        ...(recipientReceivesPrefix && { valuePrefix: recipientReceivesPrefix })
+      }
     },
     {
-      type: 'single-value',
-      label: 'Recipient',
-      // A name lookup would send the recipient to our services, where it could be linked to the
-      // account that deposited
-      value: { ...getAddressVisualization(recipient), isLocalLabelOnly: true },
+      content: {
+        type: 'single',
+        label: 'Recipient',
+        // A name lookup would send the recipient to our services, where it could be linked to the
+        // account that deposited
+        value: { ...getAddressVisualization(recipient), isLocalLabelOnly: true }
+      },
       hasSeparatorBefore: true
     },
     ...(serviceFee !== null
       ? [
           {
-            type: 'single-value' as const,
-            label: 'Service fee',
-            value: getFeeToken(serviceFee),
+            content: {
+              type: 'single' as const,
+              label: 'Service fee',
+              value: getFeeToken(serviceFee)
+            },
             hasSeparatorBefore: true
           }
         ]
       : []),
     {
-      type: 'single-value',
-      label: 'Network fee',
-      value: getFeeToken(shownFee - (serviceFee ?? 0n)),
-      ...(feePrefix && { valuePrefix: feePrefix }),
+      content: {
+        type: 'single',
+        label: 'Network fee',
+        value: getFeeToken(shownFee - (serviceFee ?? 0n)),
+        ...(feePrefix && { valuePrefix: feePrefix })
+      },
       // Below the service fee, as one group of fees
       hasSeparatorBefore: serviceFee === null
     }
@@ -204,6 +207,6 @@ export const humanizePrivacyPoolsWithdrawal = ({
     // No raw call: nothing in the withdrawal is a call the user's account makes
     value: 0n,
     data: '0x',
-    fullVisualization: [getErc7730Visualization('Send', rows)]
+    fullVisualization: getStructuredVisualization([getAction('Send')], rows)
   }
 }

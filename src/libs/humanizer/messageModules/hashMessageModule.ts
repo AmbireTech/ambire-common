@@ -1,7 +1,7 @@
 import { isHexString } from 'ethers'
 
 import { HumanizerPlainTextMessageModule } from '../interfaces'
-import { getAction, getText, getWarning } from '../utils'
+import { getStructuredVisualization, getAction, getText, getWarning } from '../utils'
 
 /** The size of a hash in bytes, e.g. of a Safe{WALLET} transaction */
 const HASH_BYTE_LENGTH = 32
@@ -31,7 +31,10 @@ export const hashMessageModule: HumanizerPlainTextMessageModule = (message) => {
   if (typeof messageHex !== 'string' || !isHexString(messageHex, HASH_BYTE_LENGTH)) return null
 
   return {
-    fullVisualization: [getAction(HASH_MESSAGE_TITLE), getText(messageHex)],
+    fullVisualization: getStructuredVisualization([
+      getAction(HASH_MESSAGE_TITLE),
+      getText(messageHex)
+    ]),
     warnings: [
       getWarning(
         "This signature could authorize hidden transactions, including moving funds or changing control of a shared account. If an app asked you to sign this to log in, reject it. Only proceed if you know exactly what you're authorizing.",
