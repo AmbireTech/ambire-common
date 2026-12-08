@@ -17,7 +17,11 @@ import { AmbireIdbDatabase } from '@/services/storage/idbDatabase'
 
 import { ACCOUNT_OP_PENDING_TIMEOUT_MINS } from '../../consts/activity'
 import { Account, AccountId, IAccountsController } from '../../interfaces/account'
-import { IActivityController, InternalAccountsOps } from '../../interfaces/activity'
+import {
+  IActivityController,
+  InternalAccountsOps,
+  StoredAccountOpKey
+} from '../../interfaces/activity'
 import { Banner } from '../../interfaces/banner'
 import { IEventEmitterRegistryController } from '../../interfaces/eventEmitter'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
@@ -41,6 +45,7 @@ import {
   fetchTxnId,
   getAccountOpRecipients,
   getMultipleBroadcastUnconfirmedCallOrLast,
+  hasBundlerNonceAsSafeNonce,
   hasTimePassedSinceBroadcast,
   isIdentifiedByMultipleTxn,
   isIdentifiedByRelayer,
@@ -446,7 +451,58 @@ export class ActivityController extends EventEmitter implements IActivityControl
 
     // After the update on purpose — nothing here is rendered.
     await this.#persistence.finalizeInit(accountsOps)
+    await this.#deleteSafeOpsWithBundlerNonce()
     await this.#backfillFeePayersHistory()
+  }
+
+  /**
+   * Deletes, once, the finalized Safe ops that were sent through a bundler and stored with the
+   * bundler's nonce instead of the Safe nonce, before `getSubmittedAccountOpNonce` existed. That
+   * nonce is far above any real Safe nonce, so `RequestsController` read every new Safe nonce as
+   * used and hid the account's pending Safe transactions. Pending ops are left alone, as a status
+   * update would write them back. Runs here rather than as a storage migration because those
+   * cannot read IDB, where the history lives on the extension.
+   *
+   * The flag is set only after a successful read and delete, so a failed pass is retried on the
+   * next start. Never rejects: it runs inside #load, and a throw there would break the
+   * controller for the whole session.
+   */
+  async #deleteSafeOpsWithBundlerNonce() {
+    try {
+      if (await this.#storage.get('safeOpsWithBundlerNonceDeleted', false)) return
+
+      const opsToDelete: StoredAccountOpKey[] = []
+      const hasReadEveryOp = await this.#persistence.forEachStoredOp((accountAddr, op) => {
+        if (op.status === AccountOpStatus.BroadcastedButNotConfirmed) return
+        if (op.status === AccountOpStatus.Pending) return
+        // A Safe deploy has no Safe nonce, so it is still stored with the bundler's. It doesn't
+        // hide anything, as RequestsController skips deploys when it checks the used nonces
+        if (op.meta?.isSafeDeploy) return
+        if (!hasBundlerNonceAsSafeNonce(op)) return
+
+        // Other smart accounts store the bundler nonce on purpose
+        const account = this.#accounts.accounts.find((acc) => isSameAddr(acc.addr, accountAddr))
+        if (!account?.safeCreation) return
+
+        opsToDelete.push({ accountAddr, chainId: op.chainId, id: op.id })
+      })
+      if (!hasReadEveryOp) return
+
+      if (opsToDelete.length) {
+        const hasDeleted = await this.#persistence.deleteOps(opsToDelete)
+        await this.syncFilteredAccountsOps()
+        this.emitUpdate()
+        if (!hasDeleted) return
+      }
+
+      await this.#storage.set('safeOpsWithBundlerNonceDeleted', true)
+    } catch (error: any) {
+      this.emitError({
+        level: 'silent',
+        message: 'Some old Safe transactions could not be removed from your history.',
+        error
+      })
+    }
   }
 
   /**

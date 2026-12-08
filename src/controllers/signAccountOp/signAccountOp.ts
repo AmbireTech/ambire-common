@@ -2903,7 +2903,9 @@ export class SignAccountOpController
       } else if (accountOpData && !isSpeedUpTransaction) {
         const { calls, signature, ...rest } = accountOpData
 
-        if (signature) this.#mergeSafeSignatures(signature)
+        // The owners are read from the Safe txn that came with the signatures, if one did, as it
+        // has the confirmations of the owners who signed since the request was built
+        if (signature) this.#mergeSafeSignatures(signature, rest.safeTx ?? this.accountOp.safeTx)
 
         // update all properties except calls
         // calls are handled separately below

@@ -574,14 +574,7 @@ URI: https://docs.fileverse.io
       OTHER_DOMAIN_POLICY
     ])
 
-    await controller.revokeAllPoliciesForDomain(
-      'docs.fileverse.io',
-      'https://docs.fileverse.io/login'
-    )
-    await controller.revokeAllPoliciesForDomain(
-      'docs.fileverse.io',
-      'https://docs.fileverse.io/admin'
-    )
+    await controller.revokeAllPoliciesForDomain('https://docs.fileverse.io')
 
     expect(controller.getAccountPolicies(EOA_ACC.addr)).toEqual([OTHER_DOMAIN_POLICY])
   })
@@ -629,14 +622,230 @@ URI: https://docs.fileverse.io
     expect(controller.getAccountPolicies(HW_ACC.addr)).toEqual([SHARED_POLICY, HW_POLICY])
 
     // Remove the shared policy from all accounts
-    await controller.revokeAllPoliciesForDomain(
-      'docs.fileverse.io',
-      'https://docs.fileverse.io/login'
-    )
+    await controller.revokeAllPoliciesForDomain('https://docs.fileverse.io')
 
     // Verify the shared policy is removed from both accounts, but other policies remain
     expect(controller.getAccountPolicies(EOA_ACC.addr)).toEqual([EOA_POLICY])
     expect(controller.getAccountPolicies(HW_ACC.addr)).toEqual([HW_POLICY])
+  })
+
+  it('revokeAllPoliciesForDomain removes every policy of the host and keeps other hosts', async () => {
+    const buildPolicy = (domain: string, uriPrefix: string): AutoLoginPolicy => ({
+      domain,
+      uriPrefix,
+      allowedChains: [1],
+      allowedResources: [],
+      supportsEIP6492: false,
+      expiresAt: Date.now() + 60000,
+      lastAuthenticated: Date.now()
+    })
+    const ROOT_SLASH_POLICY = buildPolicy('app.example.com', 'https://app.example.com/')
+    const PATH_POLICY = buildPolicy('app.example.com', 'https://app.example.com/login')
+    const WWW_DOMAIN_POLICY = buildPolicy('www.app.example.com', 'https://www.app.example.com/')
+    const PORT_POLICY = buildPolicy('app.example.com:8443', 'https://app.example.com:8443/')
+    const OTHER_HOST_POLICY = buildPolicy(
+      'app.example.com.other.tld',
+      'https://app.example.com.other.tld/'
+    )
+    const SIBLING_POLICY = buildPolicy('sub.app.example.com', 'https://sub.app.example.com/')
+
+    const { controller } = await prepareTest((s) =>
+      s.set('autoLoginPolicies', {
+        [EOA_ACC.addr]: [ROOT_SLASH_POLICY, PATH_POLICY, OTHER_HOST_POLICY],
+        [HW_ACC.addr]: [WWW_DOMAIN_POLICY, PORT_POLICY, SIBLING_POLICY]
+      })
+    )
+
+    await controller.revokeAllPoliciesForDomain('https://app.example.com')
+
+    expect(controller.getAccountPolicies(EOA_ACC.addr)).toEqual([OTHER_HOST_POLICY])
+    expect(controller.getAccountPolicies(HW_ACC.addr)).toEqual([SIBLING_POLICY])
+  })
+
+  it('revokeAllPoliciesForDomain removes nothing when the url is invalid', async () => {
+    const POLICY: AutoLoginPolicy = {
+      domain: 'docs.fileverse.io',
+      uriPrefix: 'https://docs.fileverse.io/login',
+      allowedChains: [1],
+      allowedResources: [],
+      supportsEIP6492: false,
+      expiresAt: Date.now() + 60000,
+      lastAuthenticated: Date.now()
+    }
+    const { controller } = await prepareTest((s) =>
+      s.set('autoLoginPolicies', { [EOA_ACC.addr]: [POLICY] })
+    )
+
+    await controller.revokeAllPoliciesForDomain('docs.fileverse.io')
+
+    expect(controller.getAccountPolicies(EOA_ACC.addr)).toEqual([POLICY])
+  })
+
+  it('onSiweMessageSigned does not create a policy for an http uri', async () => {
+    const { controller } = await prepareTest()
+    const { parsedSiwe } = AutoLoginController.getParsedSiweMessage(
+      generateSiweMessage({ uri: 'http://docs.fileverse.io/login' }),
+      'http://docs.fileverse.io'
+    )!
+
+    const policy = await controller.onSiweMessageSigned(
+      parsedSiwe,
+      true,
+      controller.settings.duration
+    )
+
+    expect(policy).toBeNull()
+    expect(controller.getAccountPolicies(EOA_ACC.addr)).toEqual([])
+  })
+
+  it('onSiweMessageSigned creates a policy for an http localhost uri', async () => {
+    const { controller } = await prepareTest()
+    const { parsedSiwe } = AutoLoginController.getParsedSiweMessage(
+      generateSiweMessage({ domain: 'localhost:3000', uri: 'http://localhost:3000/login' }),
+      'http://localhost:3000'
+    )!
+
+    const policy = await controller.onSiweMessageSigned(
+      parsedSiwe,
+      true,
+      controller.settings.duration
+    )
+
+    expect(policy?.uriPrefix).toBe('http://localhost:3000/login')
+  })
+
+  describe('isAutoLoginAllowedForOrigin', () => {
+    const parse = (overrides: Partial<CreateSiweMessageParameters>, origin: string) =>
+      AutoLoginController.getParsedSiweMessage(generateSiweMessage(overrides), origin)!.parsedSiwe
+
+    it('allows an https origin with a uri on the same origin', () => {
+      const origin = 'https://docs.fileverse.io'
+
+      expect(AutoLoginController.isAutoLoginAllowedForOrigin(parse({}, origin), origin)).toBe(true)
+    })
+    it('allows a uri that differs from the origin only by www.', () => {
+      const origin = 'https://docs.fileverse.io'
+      const parsedSiwe = parse({ uri: 'https://www.docs.fileverse.io/login' }, origin)
+
+      expect(AutoLoginController.isAutoLoginAllowedForOrigin(parsedSiwe, origin)).toBe(true)
+    })
+    it('refuses an http origin that is not localhost', () => {
+      const origin = 'http://docs.fileverse.io'
+      const parsedSiwe = parse({ uri: 'http://docs.fileverse.io/login' }, origin)
+
+      expect(AutoLoginController.isAutoLoginAllowedForOrigin(parsedSiwe, origin)).toBe(false)
+    })
+    it('refuses an http origin even when the message uri is https', () => {
+      const origin = 'http://docs.fileverse.io'
+      const parsedSiwe = parse({ uri: 'https://docs.fileverse.io/login' }, origin)
+
+      expect(AutoLoginController.isAutoLoginAllowedForOrigin(parsedSiwe, origin)).toBe(false)
+    })
+    it('allows an http localhost origin', () => {
+      const origin = 'http://localhost:3000'
+      const parsedSiwe = parse(
+        { domain: 'localhost:3000', uri: 'http://localhost:3000/login' },
+        origin
+      )
+
+      expect(AutoLoginController.isAutoLoginAllowedForOrigin(parsedSiwe, origin)).toBe(true)
+    })
+    it('refuses a uri with a different protocol than the origin', () => {
+      const origin = 'https://docs.fileverse.io'
+      const parsedSiwe = parse({ uri: 'http://docs.fileverse.io/login' }, origin)
+
+      expect(AutoLoginController.isAutoLoginAllowedForOrigin(parsedSiwe, origin)).toBe(false)
+    })
+    it('refuses a uri on a different host than the origin', () => {
+      const origin = 'https://docs.fileverse.io'
+      const parsedSiwe = parse({ uri: 'https://other-site.com/login' }, origin)
+
+      expect(AutoLoginController.isAutoLoginAllowedForOrigin(parsedSiwe, origin)).toBe(false)
+    })
+    it('refuses a uri on a different port than the origin', () => {
+      const origin = 'https://docs.fileverse.io'
+      const parsedSiwe = parse({ uri: 'https://docs.fileverse.io:8443/login' }, origin)
+
+      expect(AutoLoginController.isAutoLoginAllowedForOrigin(parsedSiwe, origin)).toBe(false)
+    })
+    it('refuses a uri that does not parse', () => {
+      const origin = 'https://docs.fileverse.io'
+      const parsedSiwe = parse({}, origin)
+
+      expect(
+        AutoLoginController.isAutoLoginAllowedForOrigin({ ...parsedSiwe, uri: 'not a url' }, origin)
+      ).toBe(false)
+    })
+    it('refuses a scheme in the message that differs from the origin protocol', () => {
+      const origin = 'https://docs.fileverse.io'
+      const parsedSiwe = parse({ scheme: 'http' }, origin)
+
+      expect(AutoLoginController.isAutoLoginAllowedForOrigin(parsedSiwe, origin)).toBe(false)
+    })
+  })
+
+  describe('isPolicyMatchingDomainAndUri', () => {
+    const POLICY = { domain: 'app.example.com', uriPrefix: 'https://app.example.com/login' }
+    const buildSiwe = (uri: string) =>
+      AutoLoginController.getParsedSiweMessage(
+        generateSiweMessage({ domain: 'app.example.com', uri }),
+        'https://app.example.com'
+      )!.parsedSiwe
+
+    it('matches the policy path and the paths below it', () => {
+      expect(
+        AutoLoginController.isPolicyMatchingDomainAndUri(
+          buildSiwe('https://app.example.com/login'),
+          POLICY
+        )
+      ).toBe(true)
+      expect(
+        AutoLoginController.isPolicyMatchingDomainAndUri(
+          buildSiwe('https://app.example.com/login/x'),
+          POLICY
+        )
+      ).toBe(true)
+    })
+    it('does not match a path that only shares the policy path as a text prefix', () => {
+      expect(
+        AutoLoginController.isPolicyMatchingDomainAndUri(
+          buildSiwe('https://app.example.com/loginx'),
+          POLICY
+        )
+      ).toBe(false)
+    })
+    it('matches every path on the origin when the policy path is the root', () => {
+      expect(
+        AutoLoginController.isPolicyMatchingDomainAndUri(
+          buildSiwe('https://app.example.com/any/path'),
+          { ...POLICY, uriPrefix: 'https://app.example.com/' }
+        )
+      ).toBe(true)
+    })
+    it('does not match a host that only starts with the policy host', () => {
+      expect(
+        AutoLoginController.isPolicyMatchingDomainAndUri(
+          buildSiwe('https://app.example.com.other.tld/login'),
+          { ...POLICY, uriPrefix: 'https://app.example.com' }
+        )
+      ).toBe(false)
+    })
+    it('does not match an http uri against an https policy', () => {
+      expect(
+        AutoLoginController.isPolicyMatchingDomainAndUri(
+          buildSiwe('http://app.example.com/login'),
+          POLICY
+        )
+      ).toBe(false)
+    })
+    it('does not match when the policy uri does not parse', () => {
+      expect(
+        AutoLoginController.isPolicyMatchingDomainAndUri(
+          buildSiwe('https://app.example.com/login'),
+          { ...POLICY, uriPrefix: 'app.example.com/login' }
+        )
+      ).toBe(false)
+    })
   })
 
   it('handles messages with different address casing correctly', async () => {

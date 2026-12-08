@@ -4,6 +4,7 @@ import {
   getAccountOpRecipients,
   getCallsWithTxnIds,
   getSubmittedAccountOpNonce,
+  hasBundlerNonceAsSafeNonce,
   SubmittedAccountOp,
   updateOpStatus
 } from './submittedAccountOp'
@@ -177,6 +178,76 @@ describe('SubmittedAccountOp', () => {
 
     test('falls back to the broadcast nonce when a Safe transaction nonce is unavailable', () => {
       expect(getSubmittedAccountOpNonce(null, 7, true)).toBe(7n)
+    })
+  })
+
+  describe('hasBundlerNonceAsSafeNonce', () => {
+    // What a Safe bundler operation uses: a random 24-byte key and a zero 8-byte sequence
+    const bundlerNonceHex = `0x${'ab'.repeat(24)}${'00'.repeat(8)}`
+    const userOperation = { nonce: bundlerNonceHex } as SubmittedAccountOp['asUserOperation']
+    const sentByBundler = { type: 'UserOperation' as const, identifier: '0xuserophash' }
+
+    test('matches the bundler nonce stored rounded, as a broadcast stored it before the fix', () => {
+      const roundedNonce = BigInt(Number(bundlerNonceHex))
+      expect(roundedNonce).not.toBe(BigInt(bundlerNonceHex))
+
+      expect(
+        hasBundlerNonceAsSafeNonce({
+          nonce: roundedNonce,
+          identifiedBy: sentByBundler,
+          asUserOperation: userOperation
+        })
+      ).toBe(true)
+    })
+
+    test('matches the exact bundler nonce', () => {
+      expect(
+        hasBundlerNonceAsSafeNonce({
+          nonce: BigInt(bundlerNonceHex),
+          identifiedBy: sentByBundler,
+          asUserOperation: userOperation
+        })
+      ).toBe(true)
+    })
+
+    test('does not match a bundler op stored with its Safe nonce', () => {
+      expect(
+        hasBundlerNonceAsSafeNonce({
+          nonce: 268n,
+          identifiedBy: sentByBundler,
+          asUserOperation: userOperation
+        })
+      ).toBe(false)
+    })
+
+    test('does not match an op that was not sent through a bundler', () => {
+      expect(
+        hasBundlerNonceAsSafeNonce({
+          nonce: BigInt(bundlerNonceHex),
+          identifiedBy: { type: 'Transaction', identifier: '0xtxnhash' },
+          asUserOperation: userOperation
+        })
+      ).toBe(false)
+      expect(
+        hasBundlerNonceAsSafeNonce({ nonce: BigInt(bundlerNonceHex), identifiedBy: sentByBundler })
+      ).toBe(false)
+    })
+
+    test('does not match, nor throw, on a missing or malformed nonce', () => {
+      expect(
+        hasBundlerNonceAsSafeNonce({
+          nonce: undefined,
+          identifiedBy: sentByBundler,
+          asUserOperation: userOperation
+        })
+      ).toBe(false)
+      expect(
+        hasBundlerNonceAsSafeNonce({
+          nonce: 268n,
+          identifiedBy: sentByBundler,
+          asUserOperation: { nonce: 'not hex' } as SubmittedAccountOp['asUserOperation']
+        })
+      ).toBe(false)
     })
   })
 

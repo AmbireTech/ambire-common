@@ -1038,14 +1038,101 @@ describe('getVerifiedSafeConfirmations', () => {
   test('keeps the ECDSA signatures of the owners they are attributed to', async () => {
     const ethSign = Signature.from(owner.signingKey.sign(hashMessage(getBytes(SAFE_TX_HASH))))
     const ethSignSignature = concat([ethSign.r, ethSign.s, `0x${(ethSign.v + 4).toString(16)}`])
+    const eip712Confirmations = [confirmation(owner.address, ecdsaSignature)]
+    const ethSignConfirmations = [confirmation(owner.address, ethSignSignature)]
+
+    await expect(
+      getVerifiedSafeConfirmations(SAFE_ADDRESS, SAFE_TX_HASH, eip712Confirmations, getProvider(0n))
+    ).resolves.toEqual(eip712Confirmations)
+    await expect(
+      getVerifiedSafeConfirmations(
+        SAFE_ADDRESS,
+        SAFE_TX_HASH,
+        ethSignConfirmations,
+        getProvider(0n)
+      )
+    ).resolves.toEqual(ethSignConfirmations)
+  })
+
+  test('keeps the confirmations of different owners', async () => {
     const confirmations = [
       confirmation(owner.address, ecdsaSignature),
-      confirmation(owner.address, ethSignSignature)
+      confirmation(otherOwner.address, otherOwner.signingKey.sign(SAFE_TX_HASH).serialized)
     ]
 
     await expect(
       getVerifiedSafeConfirmations(SAFE_ADDRESS, SAFE_TX_HASH, confirmations, getProvider(0n))
     ).resolves.toEqual(confirmations)
+  })
+
+  describe('several confirmations of one owner', () => {
+    test('keeps only the first one', async () => {
+      const first = confirmation(owner.address, ecdsaSignature)
+
+      await expect(
+        getVerifiedSafeConfirmations(
+          SAFE_ADDRESS,
+          SAFE_TX_HASH,
+          [first, confirmation(owner.address, ecdsaSignature)],
+          getProvider(0n)
+        )
+      ).resolves.toEqual([first])
+    })
+
+    test('keeps only one when the owner address is written in different letter cases', async () => {
+      const first = confirmation(owner.address, ecdsaSignature)
+
+      await expect(
+        getVerifiedSafeConfirmations(
+          SAFE_ADDRESS,
+          SAFE_TX_HASH,
+          [first, confirmation(owner.address.toLowerCase(), ecdsaSignature)],
+          getProvider(0n)
+        )
+      ).resolves.toEqual([first])
+    })
+
+    test('keeps only one when they are of different kinds', async () => {
+      const first = confirmation(owner.address, ecdsaSignature)
+      const approval = confirmation(owner.address, getSafeApprovedHashSignature(owner.address))
+
+      await expect(
+        getVerifiedSafeConfirmations(SAFE_ADDRESS, SAFE_TX_HASH, [first, approval], getProvider(1n))
+      ).resolves.toEqual([first])
+    })
+
+    test('keeps a verified one that comes after one that is left out', async () => {
+      const forged = confirmation(
+        owner.address,
+        otherOwner.signingKey.sign(SAFE_TX_HASH).serialized
+      )
+      const verified = confirmation(owner.address, ecdsaSignature)
+
+      await expect(
+        getVerifiedSafeConfirmations(
+          SAFE_ADDRESS,
+          SAFE_TX_HASH,
+          [forged, verified],
+          getProvider(0n)
+        )
+      ).resolves.toEqual([verified])
+    })
+
+    test('counts the owner once towards the threshold', async () => {
+      const confirmations = Array.from({ length: 3 }, () =>
+        confirmation(owner.address, ecdsaSignature)
+      )
+
+      const verified = await getVerifiedSafeConfirmations(
+        SAFE_ADDRESS,
+        SAFE_TX_HASH,
+        confirmations,
+        getProvider(0n),
+        { owners: [owner.address, otherOwner.address] }
+      )
+
+      expect(verified).toHaveLength(1)
+    })
   })
 
   test('leaves out an ECDSA signature attributed to another owner', async () => {
@@ -1210,6 +1297,65 @@ describe('getVerifiedSafeConfirmations', () => {
           { acceptContractSignatures: true, owners: [owner.address] }
         )
       ).resolves.toEqual([])
+    })
+
+    describe('of just 65 bytes, without the signature the owner contract checks', () => {
+      const staticContractSignature = (ownerAddr: string) =>
+        dataSlice(contractSignature(ownerAddr), 0, 65)
+
+      test('leaves out one of an owner without code', async () => {
+        const provider = getContractProvider('0x')
+        const shortConfirmation = confirmation(
+          owner.address,
+          staticContractSignature(owner.address)
+        )
+
+        await expect(
+          getVerifiedSafeConfirmations(SAFE_ADDRESS, SAFE_TX_HASH, [shortConfirmation], provider, {
+            owners: [owner.address]
+          })
+        ).resolves.toEqual([])
+        await expect(
+          getVerifiedSafeConfirmations(SAFE_ADDRESS, SAFE_TX_HASH, [shortConfirmation], provider, {
+            owners: [owner.address],
+            acceptContractSignatures: true
+          })
+        ).resolves.toEqual([])
+      })
+
+      test('leaves out one of a contract owner', async () => {
+        const provider = getContractProvider('0x6080')
+        const shortConfirmation = confirmation(
+          contractOwner,
+          staticContractSignature(contractOwner)
+        )
+
+        await expect(
+          getVerifiedSafeConfirmations(SAFE_ADDRESS, SAFE_TX_HASH, [shortConfirmation], provider)
+        ).resolves.toEqual([])
+        await expect(
+          getVerifiedSafeConfirmations(SAFE_ADDRESS, SAFE_TX_HASH, [shortConfirmation], provider, {
+            acceptContractSignatures: true
+          })
+        ).resolves.toEqual([])
+      })
+
+      test('does not add to the confirmations of the other owners', async () => {
+        const verified = confirmation(
+          otherOwner.address,
+          otherOwner.signingKey.sign(SAFE_TX_HASH).serialized
+        )
+
+        await expect(
+          getVerifiedSafeConfirmations(
+            SAFE_ADDRESS,
+            SAFE_TX_HASH,
+            [verified, confirmation(owner.address, staticContractSignature(owner.address))],
+            getContractProvider('0x'),
+            { owners: [owner.address, otherOwner.address] }
+          )
+        ).resolves.toEqual([verified])
+      })
     })
   })
 
@@ -1633,6 +1779,70 @@ describe('Safe owner approvals (approveHash)', () => {
     await expect(
       isSafeHashApproved(SAFE_ADDRESS, SMART_ACCOUNT_OWNER, SAFE_TX_HASH, notApproved.provider)
     ).resolves.toBe(false)
+  })
+})
+
+describe('eth_sign signatures of other Safe owners', () => {
+  const SAFE_TX_HASH = keccak256(toUtf8Bytes('safe transaction signed with eth_sign'))
+  const ethSignOwner = new Wallet(keccak256(toUtf8Bytes('eth_sign owner key')))
+  const eip712Owner = new Wallet(keccak256(toUtf8Bytes('eip712 owner key')))
+  const eip712Signature = eip712Owner.signingKey.sign(SAFE_TX_HASH).serialized as Hex
+  // The Safe app signs the Safe tx hash as a message and adds 4 to v (31 or 32)
+  const toEthSignSafeSignature = (owner: Wallet, hash: string, vOffset = 4) => {
+    const sig = Signature.from(owner.signingKey.sign(hashMessage(getBytes(hash))))
+    return concat([sig.r, sig.s, toBeHex(sig.v + vOffset, 1)]) as Hex
+  }
+  const ethSignSignature = toEthSignSafeSignature(ethSignOwner, SAFE_TX_HASH)
+
+  test('the eth_sign signature used in these tests has a v of 31 or 32', () => {
+    expect([31, 32]).toContain(getBytes(ethSignSignature)[64])
+  })
+
+  test('recovers the owner of an eth_sign signature without its confirmation', () => {
+    expect(getAlreadySignedOwners(ethSignSignature, SAFE_TX_HASH)).toEqual([ethSignOwner.address])
+  })
+
+  test('recovers the owner of an eth_sign signature that the passed confirmations do not have yet', () => {
+    // The confirmations the request was built with, before the eth_sign owner signed
+    const staleConfirmations = [{ owner: eip712Owner.address, signature: eip712Signature }]
+    const combined = sortSigs([eip712Signature, ethSignSignature], SAFE_TX_HASH, staleConfirmations)
+
+    expect(getAlreadySignedOwners(combined, SAFE_TX_HASH)).toEqual(
+      sortByAddress([{ addr: ethSignOwner.address }, { addr: eip712Owner.address }]).map(
+        ({ addr }) => addr
+      )
+    )
+  })
+
+  test('sorts an eth_sign signature by its owner next to EIP-712 ones, unchanged', () => {
+    const combined = sortSigs([ethSignSignature, eip712Signature], SAFE_TX_HASH)
+    const expected = sortByAddress([
+      { addr: ethSignOwner.address, sig: ethSignSignature },
+      { addr: eip712Owner.address, sig: eip712Signature }
+    ]).map(({ sig }) => sig)
+
+    expect(combined).toBe(concat(expected))
+  })
+
+  test('does not take an eth_sign signature as an EIP-712 one of another signer', () => {
+    // Read as an EIP-712 signature of the hash (v - 4), it recovers an address that never signed
+    const sig = getBytes(ethSignSignature)
+    const misreadSigner = recoverAddress(
+      SAFE_TX_HASH,
+      concat([sig.slice(0, 64), toBeHex(sig[64]! - 4, 1)])
+    )
+
+    expect(misreadSigner).not.toBe(ethSignOwner.address)
+    expect(getAlreadySignedOwners(ethSignSignature, SAFE_TX_HASH)).not.toContain(misreadSigner)
+  })
+
+  test('rejects a signature whose v is neither EIP-712 nor eth_sign', () => {
+    // v of 29 / 30 and 33 / 34 are none of the Safe signature types
+    const offByTwo = toEthSignSafeSignature(ethSignOwner, SAFE_TX_HASH, 2)
+    const offBySix = toEthSignSafeSignature(ethSignOwner, SAFE_TX_HASH, 6)
+
+    expect(() => getAlreadySignedOwners(offByTwo, SAFE_TX_HASH)).toThrow('invalid v')
+    expect(() => getAlreadySignedOwners(offBySix, SAFE_TX_HASH)).toThrow('invalid v')
   })
 })
 
