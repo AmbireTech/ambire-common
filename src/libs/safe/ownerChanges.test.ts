@@ -16,11 +16,13 @@ const OWNER_A = getAddress('0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
 const OWNER_B = getAddress('0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
 const OWNER_C = getAddress('0xcccccccccccccccccccccccccccccccccccccccc')
 const OWNER_D = getAddress('0xdddddddddddddddddddddddddddddddddddddddd')
+const OWNER_E = getAddress('0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee')
 
 const safeInterface = new Interface([
   'function addOwnerWithThreshold(address owner, uint256 _threshold)',
   'function removeOwner(address prevOwner, address owner, uint256 _threshold)',
-  'function changeThreshold(uint256 _threshold)'
+  'function changeThreshold(uint256 _threshold)',
+  'function swapOwner(address prevOwner, address oldOwner, address newOwner)'
 ])
 
 /** The calls as `[name, ...args]`, with addresses checksummed and numbers as numbers */
@@ -63,13 +65,19 @@ const applyLikeSafe = (start: SafeOwnerSetup, calls: Call[]): SafeOwnerSetup => 
       owners = owners.filter((candidate) => candidate !== owner)
       if (threshold !== next) changeThreshold(next)
     }
+    if (name === 'swapOwner') {
+      const [prevOwner, oldOwner, newOwner] = args as [string, string, string]
+      if (owners.includes(newOwner)) throw new Error('GS204')
+      const index = owners.indexOf(oldOwner)
+      const expectedPrev = index === 0 ? getAddress(SAFE_SENTINEL_OWNER) : owners[index - 1]
+      if (index === -1 || prevOwner !== expectedPrev) throw new Error('GS205')
+      owners = owners.map((owner) => (owner === oldOwner ? newOwner : owner))
+    }
     if (name === 'changeThreshold') changeThreshold(args[0] as number)
   })
 
   return { owners, threshold }
 }
-
-const sorted = (owners: string[]) => [...owners].sort()
 
 describe('getSafeOwnerChangeCalls', () => {
   test('returns no calls when nothing changes', () => {
@@ -146,19 +154,46 @@ describe('getSafeOwnerChangeCalls', () => {
     expect(applyLikeSafe(current, calls).threshold).toBe(1)
   })
 
-  test('replaces an owner and raises the approvals needed with the removal', () => {
+  test('replaces an owner and raises the approvals needed, which a swap keeps', () => {
     const current = { owners: [OWNER_A, OWNER_B, OWNER_C], threshold: 1 }
     const next = { owners: [OWNER_B, OWNER_C, OWNER_D], threshold: 3 }
     const calls = getSafeOwnerChangeCalls({ safeAddr: SAFE_ADDR, current, next })
 
     expect(decode(calls)).toEqual([
-      ['addOwnerWithThreshold', OWNER_D, 1],
-      ['removeOwner', OWNER_D, OWNER_A, 3]
+      ['swapOwner', getAddress(SAFE_SENTINEL_OWNER), OWNER_A, OWNER_D],
+      ['changeThreshold', 3]
     ])
     expect(applyLikeSafe(current, calls)).toEqual({
       owners: [OWNER_D, OWNER_B, OWNER_C],
       threshold: 3
     })
+  })
+
+  test('replaces an owner and adds one more, which sets the new approvals needed', () => {
+    const current = { owners: [OWNER_A, OWNER_B], threshold: 1 }
+    const next = { owners: [OWNER_B, OWNER_C, OWNER_D], threshold: 3 }
+    const calls = getSafeOwnerChangeCalls({ safeAddr: SAFE_ADDR, current, next })
+
+    expect(decode(calls)).toEqual([
+      ['swapOwner', getAddress(SAFE_SENTINEL_OWNER), OWNER_A, OWNER_C],
+      ['addOwnerWithThreshold', OWNER_D, 3]
+    ])
+    expect(applyLikeSafe(current, calls)).toEqual({
+      owners: [OWNER_D, OWNER_C, OWNER_B],
+      threshold: 3
+    })
+  })
+
+  test('replaces an owner and removes one more, which sets the new approvals needed', () => {
+    const current = { owners: [OWNER_A, OWNER_B, OWNER_C], threshold: 3 }
+    const next = { owners: [OWNER_B, OWNER_D], threshold: 1 }
+    const calls = getSafeOwnerChangeCalls({ safeAddr: SAFE_ADDR, current, next })
+
+    expect(decode(calls)).toEqual([
+      ['swapOwner', getAddress(SAFE_SENTINEL_OWNER), OWNER_A, OWNER_D],
+      ['removeOwner', OWNER_B, OWNER_C, 1]
+    ])
+    expect(applyLikeSafe(current, calls)).toEqual({ owners: [OWNER_D, OWNER_B], threshold: 1 })
   })
 
   test('removes the first owner of the list with the list start as the owner before it', () => {
@@ -188,27 +223,51 @@ describe('getSafeOwnerChangeCalls', () => {
     expect(applyLikeSafe(current, calls)).toEqual(next)
   })
 
-  test('replaces an owner, with the owner before it taken after the new owner is added', () => {
+  test('replaces an owner with a single swap, keeping the approvals needed', () => {
     const current = { owners: [OWNER_A, OWNER_B], threshold: 2 }
     const next = { owners: [OWNER_B, OWNER_C], threshold: 2 }
     const calls = getSafeOwnerChangeCalls({ safeAddr: SAFE_ADDR, current, next })
 
-    // OWNER_C goes to the start of the list, so it's the owner before OWNER_A
+    // OWNER_C takes the place of OWNER_A, the first owner, so the list start is before it
     expect(decode(calls)).toEqual([
-      ['addOwnerWithThreshold', OWNER_C, 2],
-      ['removeOwner', OWNER_C, OWNER_A, 2]
+      ['swapOwner', getAddress(SAFE_SENTINEL_OWNER), OWNER_A, OWNER_C]
     ])
     expect(applyLikeSafe(current, calls)).toEqual({ owners: [OWNER_C, OWNER_B], threshold: 2 })
   })
 
-  test('replaces every owner without the Safe ever having fewer owners than approvals', () => {
+  test('replaces an owner from the middle of the list using the owner before it', () => {
+    const current = { owners: [OWNER_A, OWNER_B, OWNER_C], threshold: 2 }
+    const next = { owners: [OWNER_A, OWNER_D, OWNER_C], threshold: 2 }
+    const calls = getSafeOwnerChangeCalls({ safeAddr: SAFE_ADDR, current, next })
+
+    expect(decode(calls)).toEqual([['swapOwner', OWNER_A, OWNER_B, OWNER_D]])
+    expect(applyLikeSafe(current, calls)).toEqual(next)
+  })
+
+  test('replaces every owner with one swap each, the next one after the one before', () => {
     const current = { owners: [OWNER_A, OWNER_B], threshold: 2 }
     const next = { owners: [OWNER_C, OWNER_D], threshold: 2 }
     const calls = getSafeOwnerChangeCalls({ safeAddr: SAFE_ADDR, current, next })
-    const result = applyLikeSafe(current, calls)
 
-    expect(sorted(result.owners)).toEqual(sorted(next.owners))
-    expect(result.threshold).toBe(2)
+    // OWNER_B comes after OWNER_C once the first swap put OWNER_C in place of OWNER_A
+    expect(decode(calls)).toEqual([
+      ['swapOwner', getAddress(SAFE_SENTINEL_OWNER), OWNER_A, OWNER_C],
+      ['swapOwner', OWNER_C, OWNER_B, OWNER_D]
+    ])
+    expect(applyLikeSafe(current, calls)).toEqual(next)
+  })
+
+  test('replaces some owners and lowers the approvals needed with one call less', () => {
+    const current = { owners: [OWNER_A, OWNER_B, OWNER_C], threshold: 3 }
+    const next = { owners: [OWNER_D, OWNER_E, OWNER_C], threshold: 2 }
+    const calls = getSafeOwnerChangeCalls({ safeAddr: SAFE_ADDR, current, next })
+
+    expect(decode(calls).map(([name]) => name)).toEqual([
+      'swapOwner',
+      'swapOwner',
+      'changeThreshold'
+    ])
+    expect(applyLikeSafe(current, calls)).toEqual(next)
   })
 
   test('removes several owners and lowers the approvals needed in steps', () => {

@@ -7,7 +7,8 @@ import { isAllowedSafeOwner } from './safe'
 const safeOwnerManagerInterface = new Interface([
   'function addOwnerWithThreshold(address owner, uint256 _threshold)',
   'function removeOwner(address prevOwner, address owner, uint256 _threshold)',
-  'function changeThreshold(uint256 _threshold)'
+  'function changeThreshold(uint256 _threshold)',
+  'function swapOwner(address prevOwner, address oldOwner, address newOwner)'
 ])
 
 /** The owners and the approvals needed of a Safe on one network, as read from it */
@@ -81,18 +82,24 @@ export function validateSafeOwnerSetup(safeAddr: string, { owners, threshold }: 
 
 /** One owner change, with the arguments of the Safe function that makes it */
 type SafeOwnerStep =
+  | { method: 'swapOwner'; args: [prevOwner: string, oldOwner: string, newOwner: string] }
   | { method: 'addOwnerWithThreshold'; args: [owner: string]; threshold: number }
   | { method: 'removeOwner'; args: [prevOwner: string, owner: string]; threshold: number }
+
+/** The owner before the given one in the Safe's list, which Safe needs to take one out of it */
+const getPrevOwner = (owners: string[], ownerIndex: number) =>
+  ownerIndex === 0 ? SAFE_SENTINEL_OWNER : owners[ownerIndex - 1]!
 
 /**
  * The calls a Safe makes to itself to change its owners and approvals needed on one network,
  * to be sent together in one transaction. Empty when nothing changes.
  *
- * New owners are added first, keeping the approvals needed, so the Safe never has fewer owners
- * than approvals needed. Then the owners that go are removed, lowering the approvals needed
- * only as far as the remaining owners require. As adding and removing an owner both set the
- * approvals needed, the last of them sets the new ones, so the user signs one change less.
- * Only when no owner changes are the approvals needed set on their own.
+ * An owner that goes is replaced by a new one in a single swap, while there are both. The new
+ * owners left after that are added, keeping the approvals needed, so the Safe never has fewer
+ * owners than approvals needed. Or the owners that go left after that are removed, lowering the
+ * approvals needed only as far as the remaining owners require. As adding and removing an owner
+ * both set the approvals needed, the last of them sets the new ones, so the user signs one
+ * change less. Only when no owner is added or removed are the approvals needed set on their own.
  */
 export function getSafeOwnerChangeCalls({
   safeAddr,
@@ -112,45 +119,57 @@ export function getSafeOwnerChangeCalls({
   const ownersToRemove = current.owners.filter(
     (currentOwner) => !next.owners.some((owner) => isSameAddress(owner, currentOwner))
   )
+  const swapsCount = Math.min(ownersToAdd.length, ownersToRemove.length)
   const toSafeCall = (data: string): Call => ({ to: getAddress(safeAddr), value: 0n, data })
 
   const steps: SafeOwnerStep[] = []
-  // Kept as the Safe will have it after each call, as removing an owner needs the owner before
-  // it in the Safe's list
+  // Kept as the Safe will have it after each call, as taking an owner out needs the owner
+  // before it in the Safe's list
   let owners = [...current.owners]
   let { threshold } = current
 
-  ownersToAdd.forEach((owner) => {
+  // A swap keeps the number of owners, so it never needs to change the approvals needed
+  ownersToRemove.slice(0, swapsCount).forEach((oldOwner, index) => {
+    const newOwner = ownersToAdd[index]!
+    const ownerIndex = owners.findIndex((candidate) => isSameAddress(candidate, oldOwner))
+    steps.push({
+      method: 'swapOwner',
+      args: [getPrevOwner(owners, ownerIndex), oldOwner, newOwner]
+    })
+    // Safe puts the new owner in the place of the old one
+    owners = owners.map((owner, ownerAt) => (ownerAt === ownerIndex ? newOwner : owner))
+  })
+
+  ownersToAdd.slice(swapsCount).forEach((owner) => {
     steps.push({ method: 'addOwnerWithThreshold', args: [owner], threshold })
     // Safe puts a new owner at the start of its list
     owners = [owner, ...owners]
   })
 
-  ownersToRemove.forEach((owner) => {
+  ownersToRemove.slice(swapsCount).forEach((owner) => {
     const ownerIndex = owners.findIndex((candidate) => isSameAddress(candidate, owner))
-    const prevOwner = ownerIndex === 0 ? SAFE_SENTINEL_OWNER : owners[ownerIndex - 1]!
+    const prevOwner = getPrevOwner(owners, ownerIndex)
     owners = owners.filter((_, index) => index !== ownerIndex)
     threshold = Math.min(threshold, owners.length)
     steps.push({ method: 'removeOwner', args: [prevOwner, owner], threshold })
   })
 
-  if (!steps.length) {
-    if (threshold === next.threshold) return []
+  // After the last add or remove the Safe has the new owners, so the new approvals needed
+  // always fit. Swaps come first, so a last step that is a swap means there is none
+  const lastStep = steps[steps.length - 1]
+  if (lastStep && lastStep.method !== 'swapOwner') lastStep.threshold = next.threshold
 
-    return [
-      toSafeCall(safeOwnerManagerInterface.encodeFunctionData('changeThreshold', [next.threshold]))
-    ]
-  }
+  const ownerCalls = steps.map((step) => {
+    const addresses = step.args.map((address) => getAddress(address))
+    const args = step.method === 'swapOwner' ? addresses : [...addresses, step.threshold]
 
-  // After the last step the Safe has the new owners, so the new approvals needed always fit
-  steps[steps.length - 1]!.threshold = next.threshold
+    return toSafeCall(safeOwnerManagerInterface.encodeFunctionData(step.method, args))
+  })
+  const isThresholdSetByOwnerCalls = !!lastStep && lastStep.method !== 'swapOwner'
+  if (isThresholdSetByOwnerCalls || threshold === next.threshold) return ownerCalls
 
-  return steps.map(({ method, args, threshold: stepThreshold }) =>
-    toSafeCall(
-      safeOwnerManagerInterface.encodeFunctionData(method, [
-        ...args.map((address) => getAddress(address)),
-        stepThreshold
-      ])
-    )
-  )
+  return [
+    ...ownerCalls,
+    toSafeCall(safeOwnerManagerInterface.encodeFunctionData('changeThreshold', [next.threshold]))
+  ]
 }
