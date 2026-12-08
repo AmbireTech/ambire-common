@@ -1,3 +1,5 @@
+import { AccountOpStatus } from '../libs/accountOp/types'
+
 /**
  * A non-exclusive list of networks that Safe accounts are supported on.
  * We will use this list to know where to search for Safe accounts
@@ -135,3 +137,18 @@ export const SAFE_V1_4_1 = {
   proxyCreationCode:
     '0x608060405234801561001057600080fd5b506040516101e63803806101e68339818101604052602081101561003357600080fd5b8101908080519060200190929190505050600073ffffffffffffffffffffffffffffffffffffffff168173ffffffffffffffffffffffffffffffffffffffff1614156100ca576040517f08c379a00000000000000000000000000000000000000000000000000000000081526004018080602001828103825260228152602001806101c46022913960400191505060405180910390fd5b806000806101000a81548173ffffffffffffffffffffffffffffffffffffffff021916908373ffffffffffffffffffffffffffffffffffffffff1602179055505060ab806101196000396000f3fe608060405273ffffffffffffffffffffffffffffffffffffffff600054167fa619486e0000000000000000000000000000000000000000000000000000000060003514156050578060005260206000f35b3660008037600080366000845af43d6000803e60008114156070573d6000fd5b3d6000f3fea264697066735822122003d1488ee65e08fa41e58e888a9865554c535f2c77126a82cb4c0f917f31441364736f6c63430007060033496e76616c69642073696e676c65746f6e20616464726573732070726f7669646564'
 } as const
+
+/** How often to check the Safe for the onchain approval of a smart account owner */
+export const SAFE_OWNER_APPROVAL_CHECK_INTERVAL_MS = 3000
+
+/** Time limit for one check of the Safe, so a stuck RPC can't hold up the next one */
+export const SAFE_OWNER_APPROVAL_CHECK_TIMEOUT_MS = 15000
+
+/** How long to wait for a sent approval of a smart account owner to be onchain */
+export const SAFE_OWNER_APPROVAL_CONFIRMATION_TIMEOUT_MS = 3 * 60 * 1000
+
+/** Statuses of a sent approval after which it will never be onchain */
+export const FAILED_SAFE_OWNER_APPROVAL_STATUSES = [
+  AccountOpStatus.Failure,
+  AccountOpStatus.Rejected
+]

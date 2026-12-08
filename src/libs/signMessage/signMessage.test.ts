@@ -64,7 +64,6 @@ const contractSuccess = '0x1626ba7e'
 //   erc4337: { enabled: false, hasPaymaster: false, hasBundlerSupport: false },
 //   isSAEnabled: false,
 //   areContractsDeployed: false,
-//   hasRelayer: false,
 //   platformId: 'zircuit',
 //   nativeAssetId: 'weth',
 //   hasSingleton: false,

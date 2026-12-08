@@ -348,4 +348,108 @@ describe('BannerController', () => {
 
     expect(controller.bannersData.banners).toHaveLength(0) // Should not be added again
   })
+
+  describe('setHidden', () => {
+    const makeBanner = (id: Banner['id']): Banner => ({
+      id,
+      title: `Banner ${id}`,
+      type: 'updates',
+      actions: []
+    })
+
+    it('should hide only the banners with the given ids', async () => {
+      const { bannersCtrl: controller } = await prepareTest()
+      controller.maxBannerCount = 10
+      controller.addBanner(makeBanner('a'))
+      controller.addBanner(makeBanner('b'))
+      controller.addBanner(makeBanner('c'))
+
+      controller.setHidden(['a', 'c'])
+
+      expect(controller.bannersData.banners.map((b) => b.id)).toEqual(['b'])
+    })
+
+    it('should show the next banner when the shown one is hidden', async () => {
+      const { bannersCtrl: controller } = await prepareTest()
+      controller.addBanner(makeBanner('a'))
+      controller.addBanner(makeBanner('b'))
+      expect(controller.bannersData.banners.map((b) => b.id)).toEqual(['a'])
+
+      controller.setHidden(['a'])
+
+      expect(controller.bannersData.banners.map((b) => b.id)).toEqual(['b'])
+    })
+
+    it('should match numeric banner ids with their string form', async () => {
+      const { bannersCtrl: controller } = await prepareTest()
+      controller.addBanner(makeBanner(42))
+
+      controller.setHidden(['42'])
+
+      expect(controller.bannersData.banners).toHaveLength(0)
+    })
+
+    it('should not match ids that differ only in case or by a prefix', async () => {
+      const { bannersCtrl: controller } = await prepareTest()
+      controller.maxBannerCount = 10
+      controller.addBanner(makeBanner('674d8f0c1a2b3c4d5e6f7a8b'))
+      controller.addBanner(makeBanner('674d8f0c1a2b3c4d5e6f7a8bff'))
+
+      controller.setHidden(['674D8F0C1A2B3C4D5E6F7A8B', '674d8f0c1a2b3c4d5e6f7a8'])
+
+      expect(controller.bannersData.banners).toHaveLength(2)
+    })
+
+    it('should emit an update only when a banner gets hidden', async () => {
+      const { bannersCtrl: controller } = await prepareTest()
+      controller.addBanner(makeBanner('a'))
+      const onUpdate = jest.fn()
+      const unsubscribe = controller.onUpdate(onUpdate)
+
+      controller.setHidden([])
+      controller.setHidden(['unknown'])
+      expect(onUpdate).not.toHaveBeenCalled()
+
+      controller.setHidden(['a'])
+      expect(onUpdate).toHaveBeenCalledTimes(1)
+
+      controller.setHidden(['a']) // already hidden
+      expect(onUpdate).toHaveBeenCalledTimes(1)
+
+      unsubscribe()
+    })
+
+    it('should keep a hidden banner hidden when other banners are added', async () => {
+      const { bannersCtrl: controller } = await prepareTest()
+      controller.maxBannerCount = 10
+      controller.addBanner(makeBanner('a'))
+      controller.setHidden(['a'])
+
+      controller.addBanner(makeBanner('b'))
+
+      expect(controller.bannersData.banners.map((b) => b.id)).toEqual(['b'])
+    })
+
+    it('should not hide a banner that is added after setHidden', async () => {
+      const { bannersCtrl: controller } = await prepareTest()
+
+      controller.setHidden(['a'])
+      controller.addBanner(makeBanner('a'))
+
+      expect(controller.bannersData.banners.map((b) => b.id)).toEqual(['a'])
+    })
+
+    it('should show a hidden banner again when it is added again (unhidden on the relayer)', async () => {
+      const { bannersCtrl: controller, storage } = await prepareTest()
+      controller.addBanner(makeBanner('a'))
+      controller.setHidden(['a'])
+      expect(controller.bannersData.banners).toHaveLength(0)
+
+      controller.addBanner(makeBanner('a'))
+
+      expect(controller.bannersData.banners.map((b) => b.id)).toEqual(['a'])
+      // Hiding is not a dismissal, so nothing is written to storage
+      expect(await storage.get('dismissedBanners', [])).toEqual([])
+    })
+  })
 })

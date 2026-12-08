@@ -13,6 +13,7 @@ import wait from '../../utils/wait'
 import type { Account, AccountOnchainState, AccountStates } from '../../interfaces/account'
 import {
   fetchNetworkPriceIds,
+  getAccountNetworks,
   getFeaturesByNetworkProperties,
   getLoadingNetworkInfo,
   getNetworkInfo,
@@ -97,6 +98,46 @@ describe('Networks lib', () => {
       expect(saSupport2?.msg).toBe(
         "Unfortunately, this network doesn't support Smart Accounts. It can be used only with EOA accounts."
       )
+    })
+
+    describe('Smart account support depends on bundler support', () => {
+      const getSaSupport = (erc4337: NetworkInfo['erc4337']) =>
+        getFeaturesByNetworkProperties(
+          {
+            chainId: 1n,
+            isSAEnabled: true,
+            hasSingleton: true,
+            isOptimistic: false,
+            rpcNoStateOverride: false,
+            erc4337,
+            areContractsDeployed: true,
+            feeOptions: { is1559: true },
+            platformId: 'ethereum',
+            nativeAssetId: 'ethereum',
+            flagged: false
+          },
+          network
+        ).find((feature) => feature.id === 'saSupport')
+
+      test('is supported with a bundler even when the ERC-4337 flag is off', () => {
+        expect(
+          getSaSupport({ enabled: false, hasPaymaster: true, hasBundlerSupport: true })?.level
+        ).toBe('success')
+      })
+
+      test('is not supported without a bundler even when the ERC-4337 flag is on', () => {
+        expect(
+          getSaSupport({ enabled: true, hasPaymaster: true, hasBundlerSupport: false })
+        ).toMatchObject({
+          level: 'danger',
+          title: 'Smart contract wallets are not supported'
+        })
+      })
+
+      test('falls back to the ERC-4337 flag for networks saved without bundler support', () => {
+        expect(getSaSupport({ enabled: true, hasPaymaster: true })?.level).toBe('success')
+        expect(getSaSupport({ enabled: false, hasPaymaster: true })?.level).toBe('danger')
+      })
     })
 
     describe('Token prices', () => {
@@ -342,7 +383,6 @@ describe('Networks lib', () => {
 
       relayerNetwork2.predefinedConfigVersion = 1
       relayerNetwork2.disabledByDefault = false
-      relayerNetwork2.smartAccounts!.hasRelayer = true
 
       const { mergedNetworks: result1 } = getNetworksUpdatedWithRelayerNetworks(
         networksObj,
@@ -352,7 +392,6 @@ describe('Networks lib', () => {
 
       expect(result1).toHaveProperty('2')
       expect(network2BeforeUpdate.predefined).toBe(true)
-      expect(network2BeforeUpdate.hasRelayer).toBe(true)
 
       delete relayerNetworksClone['2']
 
@@ -364,7 +403,6 @@ describe('Networks lib', () => {
 
       expect(result2).toHaveProperty('2')
       expect(network2AfterUpdate.predefined).toBe(false)
-      expect(network2AfterUpdate.hasRelayer).toBe(false)
     })
     it('Disabled networks remain disabled despite updates from the relayer', () => {
       const { mergedNetworks: result1 } = getNetworksUpdatedWithRelayerNetworks(
@@ -765,7 +803,6 @@ const network: Network = {
   erc4337: { enabled: false, hasPaymaster: true, hasBundlerSupport: true },
   isSAEnabled: true,
   areContractsDeployed: true,
-  hasRelayer: true,
   platformId: 'ethereum',
   nativeAssetId: 'ethereum',
   hasSingleton: true,
@@ -817,6 +854,72 @@ describe('getSupportedNetworks', () => {
       '2': { ...undeployedAccountState }
     }
   }
+
+  describe('Ambire v2 smart accounts', () => {
+    const v2Account: Account = {
+      addr: '0x4444444444444444444444444444444444444444',
+      associatedKeys: [],
+      initialPrivileges: [],
+      creation: { factoryAddr: AMBIRE_ACCOUNT_FACTORY, bytecode: '0x', salt: '0x' },
+      preferences: { label: 'v2', pfp: '' }
+    }
+    const notSupportedReason = 'Ambire smart accounts are not supported on this network'
+
+    test('are supported where the contracts are deployed and a bundler is available, even with the ERC-4337 flag off', () => {
+      const [supportedNetwork] = getSupportedNetworks(
+        [{ ...network, erc4337: { enabled: false, hasPaymaster: true, hasBundlerSupport: true } }],
+        {},
+        v2Account
+      )
+
+      expect(supportedNetwork?.isNotSupported).toBeUndefined()
+      expect(
+        getAccountNetworks(
+          [
+            { ...network, erc4337: { enabled: false, hasPaymaster: true, hasBundlerSupport: true } }
+          ],
+          {},
+          v2Account
+        )
+      ).toHaveLength(1)
+    })
+
+    test('are not supported without a bundler, even with the ERC-4337 flag on', () => {
+      const networkWithoutBundler = {
+        ...network,
+        erc4337: { enabled: true, hasPaymaster: true, hasBundlerSupport: false }
+      }
+
+      expect(getSupportedNetworks([networkWithoutBundler], {}, v2Account)[0]).toMatchObject({
+        isNotSupported: true,
+        notSupportedReason
+      })
+      expect(getAccountNetworks([networkWithoutBundler], {}, v2Account)).toHaveLength(0)
+    })
+
+    test('are not supported where the contracts are not deployed', () => {
+      expect(
+        getSupportedNetworks([{ ...network, areContractsDeployed: false }], {}, v2Account)[0]
+      ).toMatchObject({ isNotSupported: true, notSupportedReason })
+    })
+
+    test('stay supported on a network saved without bundler support when the ERC-4337 flag is on', () => {
+      const savedNetwork = { ...network, erc4337: { enabled: true, hasPaymaster: false } }
+
+      expect(getSupportedNetworks([savedNetwork], {}, v2Account)[0]?.isNotSupported).toBeUndefined()
+      expect(getAccountNetworks([savedNetwork], {}, v2Account)).toHaveLength(1)
+    })
+
+    test('are not supported on a network saved without bundler support when the ERC-4337 flag is off', () => {
+      const savedNetwork = { ...network, erc4337: { enabled: false, hasPaymaster: false } }
+
+      expect(getSupportedNetworks([savedNetwork], {}, v2Account)[0]).toMatchObject({
+        isNotSupported: true,
+        notSupportedReason
+      })
+      expect(getAccountNetworks([savedNetwork], {}, v2Account)).toHaveLength(0)
+    })
+  })
 
   test('allows an undeployed Safe on the explicitly allowed chain only', () => {
     const otherNetwork = { ...network, chainId: 2n, name: 'Other network' }
@@ -892,7 +995,6 @@ const mockRelayerNetworks = () => {
     iconUrls: ['1', '2'],
     chainId: 1,
     smartAccounts: {
-      hasRelayer: ethereumNetwork.hasRelayer,
       erc4337: ethereumNetwork.erc4337
     }
   } as RelayerNetwork
@@ -906,7 +1008,6 @@ const mockRelayerNetworks = () => {
     iconUrls: ['1', '2'],
     chainId: 2,
     smartAccounts: {
-      hasRelayer: ethereumNetwork.hasRelayer,
       erc4337: ethereumNetwork.erc4337
     }
   } as RelayerNetwork
