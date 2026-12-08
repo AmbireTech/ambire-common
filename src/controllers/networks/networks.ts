@@ -596,7 +596,6 @@ export class NetworksController extends EventEmitter implements INetworksControl
       ...info,
       feeOptions,
       features: getFeaturesByNetworkProperties(info, undefined, this.#isTokenPricesEnabled()),
-      hasRelayer: false,
       predefined: false,
       has7702: false
     })

@@ -135,7 +135,6 @@ describe('Networks Controller', () => {
       isSAEnabled: false,
       areContractsDeployed: false,
       features: [],
-      hasRelayer: false,
       hasSingleton: false,
       platformId: 'unichain',
       nativeAssetId: '1234',
