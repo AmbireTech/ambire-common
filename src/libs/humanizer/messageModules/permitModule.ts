@@ -6,6 +6,7 @@ import {
   HumanizerVisualization
 } from '../interfaces'
 import {
+  getStructuredVisualization,
   ExpectedTypedData,
   getAction,
   getAddressVisualization,
@@ -45,14 +46,14 @@ const ERC4494_PERMIT_FIELDS: TypedDataField[] = [
 type PermitHumanizer = (token: string, permit: Record<string, any>) => HumanizerMessageResult | null
 
 const humanizeErc2612Permit: PermitHumanizer = (token, permit) => ({
-  fullVisualization: [
+  fullVisualization: getStructuredVisualization([
     getAction('Grant approval'),
     getLabel('for'),
     getToken(token, permit.value),
     getLabel('to'),
     getAddressVisualization(permit.spender),
     ...(permit.deadline ? [getDeadline(permit.deadline)] : [])
-  ]
+  ])
 })
 
 // DAI-style permit (pre EIP-2612): no `value`, only a boolean `allowed` that
@@ -62,22 +63,22 @@ const humanizeDaiPermit: PermitHumanizer = (token, permit) => {
   const isGranting = Boolean(permit.allowed)
   if (!isGranting)
     return {
-      fullVisualization: [
+      fullVisualization: getStructuredVisualization([
         getAction('Revoke approval'),
         getToken(token, 0n),
         getLabel('for'),
         getAddressVisualization(permit.spender)
-      ]
+      ])
     }
   return {
-    fullVisualization: [
+    fullVisualization: getStructuredVisualization([
       getAction('Grant approval'),
       getLabel('for'),
       getToken(token, MaxUint256),
       getLabel('to'),
       getAddressVisualization(permit.spender),
       ...(permit.expiry ? [getDeadline(permit.expiry)] : [])
-    ]
+    ])
   }
 }
 
@@ -89,7 +90,7 @@ const humanizeNftPermit: PermitHumanizer = (contract, permit) => {
     getAddressVisualization(permit.spender),
     getDeadline(permit.deadline)
   ]
-  return { fullVisualization }
+  return { fullVisualization: getStructuredVisualization(fullVisualization) }
 }
 
 const getPermitTypedData = (fields: TypedDataField[]): ExpectedTypedData => ({

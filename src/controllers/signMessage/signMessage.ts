@@ -1,7 +1,11 @@
 import { toUtf8String } from 'ethers'
 
 import EmittableError from '../../classes/EmittableError'
-import ExternalSignerError from '../../classes/ExternalSignerError'
+import ExternalSignerError, { isRejectedOnDevice } from '../../classes/ExternalSignerError'
+import {
+  ACCOUNT_DATA_REFRESH_AGE,
+  ACCOUNT_STATE_FETCH_FALLBACK_TIMEOUT_MS
+} from '../../consts/account'
 import { Account, IAccountsController } from '../../interfaces/account'
 import {
   DAPP_VERIFICATION_BANNER_IDS,
@@ -281,7 +285,11 @@ export class SignMessageController
 
       const accountState = await this.#accounts.getOrFetchAccountOnChainState(
         this.#account.addr,
-        this.network.chainId
+        this.network.chainId,
+        {
+          maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE,
+          fallbackAfterMs: ACCOUNT_STATE_FETCH_FALLBACK_TIMEOUT_MS
+        }
       )
       if (this.#signingGeneration !== initializationGeneration) return
 
@@ -609,7 +617,11 @@ export class SignMessageController
 
       const accountState = await this.#accounts.getOrFetchAccountOnChainState(
         this.#account.addr,
-        this.network.chainId
+        this.network.chainId,
+        {
+          maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE,
+          fallbackAfterMs: ACCOUNT_STATE_FETCH_FALLBACK_TIMEOUT_MS
+        }
       )
       if (!this.#isSigningOperationValidAfterAsyncOperation(signingGeneration)) return
       if (!accountState) {
@@ -728,7 +740,8 @@ export class SignMessageController
           error?.message ||
             'Something went wrong while signing the message. Please try again later or contact support if the problem persists.',
           {
-            sendCrashReport: error?.sendCrashReport
+            sendCrashReport: error?.sendCrashReport,
+            isRejectedOnDevice: isRejectedOnDevice(error)
           }
         )
       }
@@ -821,7 +834,8 @@ export class SignMessageController
 
       return Promise.reject(
         new EmittableError({
-          level: 'major',
+          // A rejection on the device is shown, but as the user's choice, not as a failure
+          level: isRejectedOnDevice(e) ? 'expected' : 'major',
           message,
           error,
           sendCrashReport: e?.sendCrashReport

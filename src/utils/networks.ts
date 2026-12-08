@@ -95,8 +95,6 @@ const convertToAmbireNetworkFormat = async (network: ChainlistNetwork): Promise<
     nativeAssetId,
     nativeAssetSymbol: network.nativeCurrency.symbol,
     nativeAssetName: network.nativeCurrency.name,
-    // Not needed for benzin
-    hasRelayer: false,
     rpcNoStateOverride: false, // TODO
     areContractsDeployed: false, // TODO
     features: [],
@@ -149,7 +147,6 @@ export const mapRelayerNetworkConfigToAmbireNetwork = (
   } = relayerNetwork
 
   const is7702Enabled = has7702 || false
-  const hasRelayer = smartAccounts?.hasRelayer ?? false
   const incomingErc4337 = smartAccounts?.erc4337 ?? { enabled: false, hasPaymaster: false }
 
   const feeOptions = {
@@ -208,7 +205,6 @@ export const mapRelayerNetworkConfigToAmbireNetwork = (
     nativeAssetSymbol,
     nativeAssetName,
     nativeAssetId,
-    hasRelayer,
     suggestedRpcUrl: relayerNetwork.selectedRpcUrl,
     suggestedRpcBatchCount: relayerNetwork.selectedRpcBatchCount,
     refreshInterval:

@@ -9,11 +9,12 @@ import {
   IrCall
 } from '../../interfaces'
 import {
-  HexIrCall,
   getAction,
   getAddressVisualization,
   getKnownName,
   getLabel,
+  getStructuredVisualization,
+  HexIrCall,
   isHexCall
 } from '../../utils'
 
@@ -55,7 +56,7 @@ export const privilegeHumanizer: HumanizerCallModule = (
   if (isHexCall(call) && call.data.slice(0, 10) === setAddrPrivilegeSelector) {
     return {
       ...call,
-      fullVisualization: parsePrivilegeCall(humanizerMeta, call)
+      fullVisualization: getStructuredVisualization(parsePrivilegeCall(humanizerMeta, call))
     }
   }
   return call

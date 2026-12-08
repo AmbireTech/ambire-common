@@ -1,5 +1,12 @@
 import { HumanizerTypedMessageFunction } from '../interfaces'
-import { ExpectedTypedData, getAction, getDeadline, getLabel, isExactTypedData } from '../utils'
+import {
+  getStructuredVisualization,
+  ExpectedTypedData,
+  getAction,
+  getDeadline,
+  getLabel,
+  isExactTypedData
+} from '../utils'
 
 /** ENS profile picture or header upload, as the ENS app signs it */
 const ENS_UPLOAD_TYPED_DATA: ExpectedTypedData = {
@@ -26,12 +33,12 @@ export const humanizeEnsUpload: HumanizerTypedMessageFunction = (message) => {
       message.content.message.expiry
     )
       return {
-        fullVisualization: [
+        fullVisualization: getStructuredVisualization([
           getAction('Update'),
           getLabel('ENS profile pic of'),
           getLabel(message.content.message.name),
           getDeadline(BigInt(message.content.message.expiry) / 1000n)
-        ]
+        ])
       }
   }
   return null

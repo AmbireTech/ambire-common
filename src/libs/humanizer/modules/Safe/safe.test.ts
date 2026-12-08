@@ -3,6 +3,7 @@ import { encodeFunctionData, parseAbi, zeroAddress } from 'viem'
 import { SafeMultisigTransactionResponse } from '@safe-global/types-kit'
 
 import humanizerInfo from '../../../../consts/humanizer/humanizerInfo.json'
+import { multiSendAddr } from '../../../../consts/safe'
 import { Message } from '../../../../interfaces/userRequest'
 import { AccountOp } from '../../../accountOp/accountOp'
 import { BROADCAST_OPTIONS } from '../../../broadcast/broadcast'
@@ -386,7 +387,7 @@ describe('cancel queued transaction', () => {
     }
     const irCall = SafeModule(batchAccountOp, emptySelfCall, humanizerInfo as HumanizerMeta)
 
-    expect(irCall.fullVisualization?.[0]?.content).not.toBe('Cancel')
+    expect(irCall.fullVisualization?.intent[0]?.content).not.toBe('Cancel')
   })
 
   test('a call to the zero address is labeled with its nonce', () => {
@@ -635,7 +636,8 @@ describe('upper-case calldata', () => {
       args: [`0x${packedTransaction}`]
     })
 
-    const result = getSafeHumanization(safeAddr, safeAddr, 0n, toUpperCaseHex(multiSendData))
+    // Only a batch run through one of Safe's own batch contracts has its calls listed
+    const result = getSafeHumanization(safeAddr, multiSendAddr, 0n, toUpperCaseHex(multiSendData))
 
     expect(hasConfigChangeWarning(result?.warnings)).toBe(true)
   })
@@ -656,7 +658,7 @@ describe('upper-case calldata', () => {
       ...accountOp,
       accountAddr: safeAddr,
       calls: [{ to: safeAddr, value: 0n, data: toUpperCaseHex(swapOwnerData) }]
-    })
+    }).calls
 
     expect(hasConfigChangeWarning(humanizedCall?.warnings)).toBe(true)
   })
@@ -681,7 +683,7 @@ describe('upper-case calldata', () => {
       buildSafeTxMessage(toUpperCaseHex(transferData), 0, tokenAddr)
     )
 
-    expect(lowerCase.fullVisualization?.some((item) => item.type === 'token')).toBe(true)
+    expect(lowerCase.fullVisualization?.intent.some((item) => item.type === 'token')).toBe(true)
     compareVisualizations(upperCase.fullVisualization || [], lowerCase.fullVisualization || [])
   })
 

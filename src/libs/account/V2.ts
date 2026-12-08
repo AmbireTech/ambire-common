@@ -23,6 +23,8 @@ import { UserOperation } from '../userOperation/types'
 import { getSpoof } from './account'
 import { BaseAccount } from './BaseAccount'
 import { isTransferredTokenFeeOption } from './feeOptions'
+import { UserOpSigningData, UserOpSigningDataParams } from './types'
+import { getStandardUserOpSigningData } from './userOpSigning'
 
 // this class describes a plain EOA that cannot transition
 // to 7702 either because the network or the hardware wallet doesnt' support it
@@ -77,8 +79,7 @@ export class V2 extends BaseAccount {
         (isNative(opt.token) && opt.paidBy === this.account.addr) ||
         // show EOA native only if it has amount to pay the fee
         (isNative(opt.token) && opt.availableAmount > 0n) ||
-        ((opt.availableAmount > 0n || isTransferredTokenFeeOption(opt, op)) &&
-          (this.network.hasRelayer || hasPaymaster))
+        ((opt.availableAmount > 0n || isTransferredTokenFeeOption(opt, op)) && hasPaymaster)
     )
   }
 
@@ -137,6 +138,11 @@ export class V2 extends BaseAccount {
       return true
 
     return this.#isTransitioningTo4337()
+  }
+
+  /** Signs the userOp hash as the standard AmbireOperation of the account */
+  getUserOpSigningData(params: UserOpSigningDataParams): UserOpSigningData {
+    return getStandardUserOpSigningData(this.network.chainId, params)
   }
 
   canUseReceivingNativeForFee(): boolean {

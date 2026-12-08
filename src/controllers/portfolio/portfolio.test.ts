@@ -415,7 +415,8 @@ const prepareTest = async (opts?: {
     providersCtrl: mainCtrl.providers,
     verificationCtrl: mainCtrl.verification,
     featureFlagsCtrl: mainCtrl.featureFlags,
-    uiCtrl: mainCtrl.ui
+    uiCtrl: mainCtrl.ui,
+    bannerCtrl: mainCtrl.banner
   }
 }
 
@@ -679,7 +680,7 @@ describe('Portfolio Controller ', () => {
 
     // 6) Gnosis is also Colibri-supported: changed balances warn.
     const colibriGnosis = { ...gnosis, isColibriEnabled: true }
-    await providersCtrl.setProvider(colibriGnosis)
+    await providersCtrl.syncProvider(colibriGnosis)
     verifiedProvider.getBlockNumber.mockResolvedValue(222)
     rpcResultBlockNumber = 222
     verifiedAmount = 99n
@@ -1933,6 +1934,84 @@ describe('Portfolio Controller ', () => {
     })
   })
 
+  describe('Relayer banners', () => {
+    const bannerId = '674d8f0c1a2b3c4d5e6f7a8b'
+
+    const prepareRelayerBannersTest = async (getData: () => object) => {
+      const fetchOverride = jest.fn(() =>
+        Promise.resolve({
+          status: 200,
+          text: () =>
+            Promise.resolve(
+              JSON.stringify({
+                success: true,
+                data: {
+                  rewards: { stkWalletClaimableBalance: [], walletClaimableBalance: [] },
+                  gasTank: { balance: [] },
+                  ...getData()
+                }
+              })
+            )
+        })
+      ) as unknown as typeof fetch
+      const { controller, bannerCtrl } = await prepareTest({
+        fetchOverride,
+        featureFlags: { tokenAndDefiAutoDiscovery: false }
+      })
+      const addBannerSpy = jest.spyOn(bannerCtrl, 'addBanner')
+      const setHiddenSpy = jest.spyOn(bannerCtrl, 'setHidden')
+
+      return { controller, addBannerSpy, setHiddenSpy }
+    }
+
+    test('passes the hidden banner ids from the relayer to the banner controller', async () => {
+      const { controller, addBannerSpy, setHiddenSpy } = await prepareRelayerBannersTest(() => ({
+        banner: {
+          _id: 'another-banner',
+          title: 'Another banner',
+          type: 'updates',
+          startTime: Date.now() - 1000,
+          endTime: Date.now() + 60000
+        },
+        hiddenBanners: [bannerId]
+      }))
+
+      await controller.updateSelectedAccount(account.addr, [])
+
+      expect(addBannerSpy).toHaveBeenCalledWith(expect.objectContaining({ id: 'another-banner' }))
+      expect(setHiddenSpy).toHaveBeenCalledWith([bannerId])
+      // Hide after adding, so a banner from the same response can be hidden too
+      expect(setHiddenSpy.mock.invocationCallOrder[0]).toBeGreaterThan(
+        addBannerSpy.mock.invocationCallOrder[0]!
+      )
+    })
+
+    test('hides banners even when the relayer returns no banner', async () => {
+      const { controller, addBannerSpy, setHiddenSpy } = await prepareRelayerBannersTest(() => ({
+        banner: undefined,
+        hiddenBanners: [bannerId]
+      }))
+
+      await controller.updateSelectedAccount(account.addr, [])
+
+      expect(addBannerSpy).not.toHaveBeenCalled()
+      expect(setHiddenSpy).toHaveBeenCalledWith([bannerId])
+    })
+
+    test('ignores a missing or malformed hiddenBanners field (older relayer)', async () => {
+      let data: object = {}
+      const { controller, setHiddenSpy } = await prepareRelayerBannersTest(() => data)
+
+      await controller.updateSelectedAccount(account.addr, [])
+      data = { hiddenBanners: bannerId }
+      await controller.updateSelectedAccount(account.addr, [])
+      data = { hiddenBanners: null }
+      await controller.updateSelectedAccount(account.addr, [])
+
+      expect(setHiddenSpy).not.toHaveBeenCalled()
+    })
+  })
+
   describe('Hints- token/nft learning, external api hints and temporary tokens', () => {
     afterEach(() => {
       jest.restoreAllMocks()
@@ -2327,11 +2406,6 @@ describe('Portfolio Controller ', () => {
       // 2. retrieve the token from portfolio and check if it is found.
       // 3. check if the token is persisted in learnedTokens with timestamp.
       // in learnedTokens as a new token, when found with balance from toBeLearned list.
-
-      // This will work on networks without relayer support so we mock one,
-      // otherwise the token will be fetched from the relayer and won't be available for learnedTokens,
-      // but will be stored in fromExternalAPI.
-      clonedEthereum.hasRelayer = false
 
       await controller.addTokensToBeLearned(['0xA0b73E1Ff0B80914AB6fe0444E65848C4C34450b'], 1n)
 

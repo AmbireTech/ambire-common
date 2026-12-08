@@ -63,6 +63,8 @@ export type StorageProps = {
   feePayersHistory: FeePayersHistory
   // Set once feePayersHistory was backfilled from every stored op, so the pass runs only once
   feePayersHistoryBackfilled: boolean
+  // Set once the Safe ops stored with the bundler's nonce instead of the Safe nonce were deleted
+  safeOpsWithBundlerNonceDeleted: boolean
   /**
    * Which backend the transaction history was last written to. Recorded rather than a
    * "migrated" boolean because it says what is true rather than what happened: a session that
@@ -159,6 +161,8 @@ export type StorageProps = {
   // don't need to be re-resolved after a service worker restart.
   domainsCache: Domains
   flags: Partial<FeatureFlags>
+  // Whether the user turned on max privacy (see `FeatureFlagsController.maxPrivacy`)
+  maxPrivacy: boolean
   isDefaultWallet: boolean
   shouldSkipTransactionQueuedModal: boolean
   isBatchingEnabled: boolean

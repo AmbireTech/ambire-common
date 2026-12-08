@@ -604,25 +604,26 @@ describe('Defi positions helper and portfolio functions', () => {
 
       restore()
     })
-    it('Invalid positions are passed to onInvalidPosition, valid ones are not', () => {
+    it('Invalid positions are reported as silent errors, valid ones are not', () => {
       const { restore } = suppressConsole()
       const clonedDebankUniV3 = structuredClone(DEBANK_UNI_V3)
       const provider = clonedDebankUniV3[0]!
       const validPositionsCount = provider.positions.length - 1
-      const onInvalidPosition = jest.fn()
+      const emitError = jest.fn()
 
       // @ts-expect-error test
       provider.positions[0]!.assets[0]!.amount = 'not an amount'
 
-      const formattedPositions = getFormattedApiPositions(clonedDebankUniV3, onInvalidPosition)
+      const formattedPositions = getFormattedApiPositions(clonedDebankUniV3, emitError)
 
       expect(formattedPositions[0]!.positions).toHaveLength(validPositionsCount)
-      expect(onInvalidPosition).toHaveBeenCalledTimes(1)
-      expect(onInvalidPosition).toHaveBeenCalledWith(
-        expect.any(Error),
-        'Uniswap V3',
-        'Liquidity Pool'
-      )
+      expect(emitError).toHaveBeenCalledTimes(1)
+      expect(emitError).toHaveBeenCalledWith({
+        level: 'silent',
+        message:
+          'A DeFi position from Uniswap V3 (Liquidity Pool) could not be read and is hidden.',
+        error: expect.any(Error)
+      })
 
       restore()
     })
@@ -666,6 +667,27 @@ describe('Defi positions helper and portfolio functions', () => {
       expect(formattedPosition).toBeDefined()
       expect(formattedPosition!.assets[0]!.amount).toBe(530_000_000_000n)
       expect(formattedPosition!.assets[1]!.amount).toBe(1_500_000n)
+    })
+    it('Apps without a name are hidden and reported', () => {
+      const unnamedProvider = structuredClone(DEBANK_UNI_V3[0]!)
+      const namedProvider = structuredClone(DEBANK_UNI_V3[0]!)
+      const emitError = jest.fn()
+
+      // @ts-expect-error the API sends null for some apps
+      unnamedProvider.providerName = null
+
+      const formattedPositions = getFormattedApiPositions(
+        [unnamedProvider, namedProvider],
+        emitError
+      )
+
+      expect(formattedPositions.map((p) => p.providerName)).toEqual([namedProvider.providerName])
+      expect(emitError).toHaveBeenCalledTimes(1)
+      expect(emitError).toHaveBeenCalledWith({
+        level: 'silent',
+        message: `A DeFi app on chain ${unnamedProvider.chainId} (${unnamedProvider.siteUrl}) came without a name and is hidden.`,
+        error: expect.any(Error)
+      })
     })
   })
 })

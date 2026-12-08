@@ -1997,9 +1997,9 @@ describe('PrivacyPoolsController', () => {
       expect(getHeldAmounts(controller)).toEqual([20n + ONE_ETH])
     })
 
-    it('reads once after a deposit lands, and stops counting it even when its note is not there yet', async () => {
+    it('keeps counting a deposit until a sync includes its note', async () => {
       const { controller, selectedAccount } = await prepareTest()
-      selectedAccount.select('seed-b')
+      selectedAccount.select('seed-a')
       const calls = await buildAndBroadcastDeposit(controller)
       const syncCount = getSyncCount()
 
@@ -2008,7 +2008,18 @@ describe('PrivacyPoolsController', () => {
 
       expect(getSyncCount()).toBe(syncCount + 1)
       expect(runningSyncs).toHaveLength(0)
-      expect(getBalance(controller)).toMatchObject({ totalAmount: 20n, simulationAmount: 0n })
+      selectedAccount.select('seed-b')
+      expect(getBalance(controller)).toMatchObject({ totalAmount: 20n, simulationAmount: ONE_ETH })
+
+      landDeposit()
+      const reading = controller.syncChain('1')
+      await releaseSync('seed-b')
+      await reading
+
+      expect(getBalance(controller)).toMatchObject({
+        totalAmount: 20n + ONE_ETH,
+        simulationAmount: 0n
+      })
     })
 
     it('holds back the next deposit until the sent one is in the notes', async () => {
@@ -2039,7 +2050,7 @@ describe('PrivacyPoolsController', () => {
       const finalizing = finalize(controller, calls, AccountOpStatus.PartiallyComplete)
       await releaseSync('seed-b')
       await finalizing
-      expect(getBalance(controller)).toMatchObject({ simulationAmount: 0n })
+      expect(getBalance(controller)).toMatchObject({ simulationAmount: ONE_ETH })
     })
 
     it('ignores a transaction it did not build, and one it already finalized', async () => {
@@ -2085,7 +2096,7 @@ describe('PrivacyPoolsController', () => {
       expect(test.controller.emittedErrors).toHaveLength(errorCount)
     })
 
-    it('stops counting a deposit when the read after it failed, as it is not read again', async () => {
+    it('keeps counting a deposit when the read after it failed', async () => {
       const { controller, selectedAccount } = await prepareTest()
       selectedAccount.select('seed-b')
       const calls = await buildAndBroadcastDeposit(controller)
@@ -2097,7 +2108,7 @@ describe('PrivacyPoolsController', () => {
       await finalizing
       restore()
 
-      expect(getBalance(controller)).toMatchObject({ simulationAmount: 0n })
+      expect(getBalance(controller)).toMatchObject({ simulationAmount: ONE_ETH })
       expect(runningSyncs).toHaveLength(0)
     })
 
@@ -3895,15 +3906,15 @@ describe('PrivacyPoolsController', () => {
 
     /** The proved transfer's clear-signing card, without the ids the humanizer draws at random. */
     const describeHumanization = (humanization: IrCall | null | undefined) => {
-      const card = humanization?.fullVisualization?.[0]
-      if (card?.type !== 'erc7730') return card
+      const card = humanization?.fullVisualization
+      if (!card) return card
 
       return {
         intent: card.intent.map(({ type, content }) => ({ type, content })),
-        rows: card.fields.map((row) =>
-          row.type === 'single-value'
-            ? { label: row.label, address: row.value.address, value: row.value.value }
-            : row
+        rows: card.fields.map(({ content }) =>
+          content.type === 'single'
+            ? { label: content.label, address: content.value.address, value: content.value.value }
+            : content
         )
       }
     }

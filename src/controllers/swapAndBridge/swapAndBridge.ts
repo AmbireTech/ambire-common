@@ -122,11 +122,8 @@ import wait from '../../utils/wait'
 import { withTimeout } from '../../utils/with-timeout'
 import { EstimationStatus } from '../estimation/types'
 import EventEmitter from '../eventEmitter/eventEmitter'
-import {
-  OnBroadcastFailed,
-  OnBroadcastSuccess,
-  SignAccountOpController
-} from '../signAccountOp/signAccountOp'
+import { SignAccountOpController } from '../signAccountOp/signAccountOp'
+import { OnBroadcastFailed, OnBroadcastSuccess } from '../signAccountOp/types'
 import { SignAccountOpPreferenceController } from '../signAccountOp/signAccountOpPreference'
 
 import type { FeeExemptionReason } from '@/libs/swapAndBridge/fee'
@@ -370,6 +367,14 @@ type SignAccountOpControllerMethods = {
   [K in keyof SignAccountOpController as SignAccountOpController[K] extends (...args: any) => any
     ? K
     : never]: SignAccountOpController[K]
+}
+
+type SwapProviderSettingsOptions = {
+  /**
+   * Whether to wait for the chains, tokens and quote to be refetched for the providers that are
+   * on now. Without it, the change is saved and the refetch runs in the background.
+   */
+  shouldWaitForRefresh?: boolean
 }
 
 /**
@@ -1225,6 +1230,11 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     return this.#serviceProviderAPI.isHealthy
   }
 
+  /** Resolves once the swap providers the user switched off are loaded */
+  get initialLoadPromise() {
+    return this.#initialLoadPromise
+  }
+
   /** Returns serializable metadata for all available swap providers. */
   get swapProviders(): SwapProviderInfo[] {
     return this.#serviceProviderAPI.getProvidersInfo()
@@ -1273,15 +1283,22 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
    * Replaces the providers the user has switched off (used by app data sync). Ids of
    * providers this product does not offer are dropped.
    */
-  async setDisabledSwapProviderIds(disabledSwapProviderIds: string[]) {
+  async setDisabledSwapProviderIds(
+    disabledSwapProviderIds: string[],
+    options: SwapProviderSettingsOptions = {}
+  ) {
     const availableProviderIds = new Set(this.swapProviders.map(({ id }) => id))
 
     await this.#setDisabledSwapProviderIds(
-      [...new Set(disabledSwapProviderIds)].filter((id) => availableProviderIds.has(id))
+      [...new Set(disabledSwapProviderIds)].filter((id) => availableProviderIds.has(id)),
+      options
     )
   }
 
-  async #setDisabledSwapProviderIds(disabledSwapProviderIds: string[]) {
+  async #setDisabledSwapProviderIds(
+    disabledSwapProviderIds: string[],
+    { shouldWaitForRefresh = true }: SwapProviderSettingsOptions = {}
+  ) {
     const hasSameDisabledProviders =
       disabledSwapProviderIds.length === this.disabledSwapProviderIds.length &&
       disabledSwapProviderIds.every((id) => this.disabledSwapProviderIds.includes(id))
@@ -1313,6 +1330,12 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
 
     if (providerSettingsUpdateId !== this.#swapProviderSettingsUpdateId) return
 
+    const refresh = this.#refreshAfterProviderSettingsUpdate(providerSettingsUpdateId)
+    if (shouldWaitForRefresh) await refresh
+  }
+
+  /** Refetches the chains, tokens and quote for the providers that are on now */
+  async #refreshAfterProviderSettingsUpdate(providerSettingsUpdateId: number) {
     try {
       await Promise.all([
         this.#fetchSupportedChainsIfNeeded(),
@@ -2996,6 +3019,13 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       return
     }
 
+    // A disabled network has no provider, as its RPC must not be called, so its receipt
+    // can't be read. Expected, so it isn't reported as an error
+    const isNetworkDisabled = this.#networks.disabledNetworks.some(
+      (n) => n.chainId === BigInt(chainId)
+    )
+    if (isNetworkDisabled) return
+
     const provider = this.#providers.providers[chainId.toString()]
     if (!provider) {
       const message = 'recordIntentActivity: no provider found'
@@ -3879,6 +3909,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       erc7730: this.#erc7730,
       contractInfo: this.#contractInfo,
       privacyPools: this.#privacyPools,
+      getMevProtectionClient: () => this.#providers.getMevProtectionClient(network.chainId),
       fromRequestId: randomId(), // the account op and the request are fabricated,
       accountOp,
       shouldSimulate: false,

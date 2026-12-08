@@ -1418,6 +1418,8 @@ export class PortfolioController
       this.#banner.addBanner(formattedBanner)
     }
 
+    if (Array.isArray(res.data.hiddenBanners)) this.#banner.setHidden(res.data.hiddenBanners)
+
     if (!res) throw new Error('portfolio controller: no res, should never happen')
 
     const rewardsTokens = [
@@ -1573,14 +1575,6 @@ export class PortfolioController
     const isWithinMinUpdateInterval = !!updateStarted && Date.now() - updateStarted < maxDataAgeMs
 
     return isWithinMinUpdateInterval || networkState.isLoading
-  }
-
-  #reportInvalidDefiPosition(error: unknown, providerName: string, positionName?: string) {
-    const message = `A DeFi position from ${providerName}${
-      positionName ? ` (${positionName})` : ''
-    } could not be read and is hidden.`
-
-    this.emitError({ level: 'silent', message, error: new Error(message, { cause: error }) })
   }
 
   /**
@@ -1744,7 +1738,7 @@ export class PortfolioController
                 updatedAt: response.defi.updatedAt,
                 positions: getFormattedApiPositions(
                   response.defi.positions,
-                  this.#reportInvalidDefiPosition.bind(this)
+                  this.emitError.bind(this)
                 ),
                 isForceUpdate: defiUpdateMode === DefiUpdateMode.Force
               }
@@ -2239,7 +2233,7 @@ export class PortfolioController
 
       // Used only to sort assets and positions
       const positionsByProvider = getUniqueMergedPositions(
-        getFormattedApiPositions(positions, this.#reportInvalidDefiPosition.bind(this)),
+        getFormattedApiPositions(positions, this.emitError.bind(this)),
         [],
         null
       )

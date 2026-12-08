@@ -1,6 +1,7 @@
 import { ENTRY_POINT_AUTHORIZATION_REQUEST_ID } from '../../userOperation/userOperation'
 import { HumanizerTypedMessageFunction } from '../interfaces'
 import {
+  getStructuredVisualization,
   ExpectedTypedData,
   getAction,
   getAddressVisualization,
@@ -29,11 +30,11 @@ export const humanizeEntryPointAuthorization: HumanizerTypedMessageFunction = (m
     isExactTypedData(message.content, AMBIRE_OPERATION_TYPED_DATA)
   )
     return {
-      fullVisualization: [
+      fullVisualization: getStructuredVisualization([
         getAction('Authorize entry point'),
         getLabel('for'),
         getAddressVisualization(message.accountAddr)
-      ]
+      ])
     }
   return null
 }

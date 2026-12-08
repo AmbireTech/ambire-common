@@ -115,7 +115,8 @@ export function encodeCalls(op: AccountOp): {
 const isSameData = (one?: string | null, two?: string | null) =>
   (one || '0x').toLowerCase() === (two || '0x').toLowerCase()
 
-const isMultiSendContract = (addr: string) =>
+/** Whether the address is one of Safe's own batch contracts (see allowedMulticallContracts) */
+export const isMultiSendContract = (addr: string) =>
   allowedMulticallContracts.some((multiSend) => isSameAddr(multiSend, addr))
 
 /**
