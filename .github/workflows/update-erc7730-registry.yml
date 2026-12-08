@@ -124,7 +124,7 @@ jobs:
 
       - name: Upload the registry 📦
         if: steps.changes.outputs.changed == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ env.ARTIFACT_NAME }}
           # A single directory, so that the files are at the root of the artifact
@@ -134,7 +134,7 @@ jobs:
 
       - name: Upload the output of the script 📦
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ env.OUTPUT_ARTIFACT_NAME }}
           path: ${{ runner.temp }}/erc7730-registry-output.log
@@ -168,7 +168,7 @@ jobs:
 
       - name: Download the registry 📦
         if: needs.generate.outputs.changed == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: ${{ env.ARTIFACT_NAME }}
           path: ${{ runner.temp }}/erc7730-registry
@@ -330,7 +330,7 @@ jobs:
     steps:
       - name: Download the output of the script 📦
         if: needs.generate.result == 'failure'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: ${{ env.OUTPUT_ARTIFACT_NAME }}
           path: ${{ runner.temp }}/erc7730-registry-output
