@@ -1,6 +1,7 @@
 import type { TypedDataDomain } from 'ethers'
 import { getAddress, Hex, isAddress, isHex, zeroAddress } from 'viem'
 
+import { Message } from '../../interfaces/userRequest'
 import { CALLDATA_SELECTOR_HEX_LENGTH } from '../decodeCall'
 import {
   HumanizerErc7730Row,
@@ -179,6 +180,17 @@ export function getDeclaredDomain(typedData: {
     if (Object.hasOwn(domain, name)) Object.assign(declaredDomain, { [name]: domain[name] })
   })
   return declaredDomain
+}
+
+/**
+ * Returns a copy of a typed message whose domain has only the fields that `EIP712Domain`
+ * declares (see `getDeclaredDomain`). Other message kinds are returned as they are.
+ */
+export function getMessageWithDeclaredDomain(message: Message): Message {
+  const { content } = message
+  if (content.kind !== 'typedMessage') return message
+
+  return { ...message, content: { ...content, domain: getDeclaredDomain(content) } }
 }
 
 /** Returns the declared EIP-712 type of a field, or undefined when the field is not declared (not signed) */

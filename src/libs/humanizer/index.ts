@@ -15,7 +15,7 @@ import {
   getTypedMessageHumanizer,
   plainTextMessageModules
 } from './messageModules'
-import { dedupeWarnings, getDeclaredDomain } from './utils'
+import { dedupeWarnings, getMessageWithDeclaredDomain } from './utils'
 
 /**
  * Humanizes a message with the message modules. A typed message uses only the
@@ -31,10 +31,7 @@ const humanizeMessageWithModules = (message: Message): HumanizerMessageResult | 
     if (content.kind === 'typedMessage') {
       const humanizeTypedMessage = getTypedMessageHumanizer(content.primaryType)
       if (!humanizeTypedMessage) return null
-      // Domain fields that `EIP712Domain` does not declare are not signed, so no typed
-      // humanizer gets them (e.g. an undeclared `verifyingContract` must not be shown as the token)
-      const contentWithDeclaredDomain = { ...content, domain: getDeclaredDomain(content) }
-      return humanizeTypedMessage({ ...message, content: contentWithDeclaredDomain })
+      return humanizeTypedMessage({ ...message, content })
     }
     if (content.kind === 'message')
       return getFirstHumanization(plainTextMessageModules, { ...message, content })
@@ -109,18 +106,26 @@ const humanizeMessage = (_message: Message, options?: HumanizeMessageOptions): I
   const message = parse(stringify(_message))
 
   try {
+    // Domain fields that `EIP712Domain` does not declare are not signed, so no humanizer
+    // gets them (e.g. an undeclared `verifyingContract` must not be shown as the token).
+    // The returned message keeps the original content
+    const messageWithDeclaredDomain = getMessageWithDeclaredDomain(message)
     // Null means no module could humanize the message, so it has no visualization
     // and the UI shows the raw message
     const { fullVisualization, warnings, canHideDropdownArrow } =
-      humanizeMessageWithModules(message) ?? {}
+      humanizeMessageWithModules(messageWithDeclaredDomain) ?? {}
 
     if (options?.erc7730Descriptor) {
-      const erc7730Message = humanizeMessageWithErc7730(message, options.erc7730Descriptor)
+      const erc7730Message = humanizeMessageWithErc7730(
+        messageWithDeclaredDomain,
+        options.erc7730Descriptor
+      )
       if (erc7730Message) {
         // The descriptor builds its result from the raw message, so it starts with no warnings.
         // The warnings the message modules found are still about the same message, so keep both.
         return {
           ...erc7730Message,
+          content: message.content,
           warnings: dedupeWarnings([...(warnings || []), ...(erc7730Message.warnings || [])])
         }
       }
