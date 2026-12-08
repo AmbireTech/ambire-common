@@ -90,6 +90,7 @@ import {
   getFeeTokenForSponsorship,
   getIsActiveRouteAccountOp,
   getIsIntentRoute,
+  getIsRestorableActiveRoute,
   getIsTokenEligibleForSwapAndBridge,
   getRouteOutputValuesForSorting,
   getSentPartOfSwap,
@@ -138,7 +139,7 @@ const isSwapAndBridge = (route: string | undefined) => route === 'swap-and-bridg
 const COW_SWAP_PROVIDER_ID = 'cowswap'
 
 /** The statuses of an active route that has finished, whether it went through or not */
-const FINISHED_ROUTE_STATUSES: SwapAndBridgeActiveRoute['routeStatus'][] = [
+export const FINISHED_ROUTE_STATUSES: SwapAndBridgeActiveRoute['routeStatus'][] = [
   'completed',
   'refunded',
   'failed'
@@ -863,19 +864,25 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       })
     }
 
-    // FIXME: Temporarily omit getting prev activeRoutes from storage, because of
-    // old records with different (unexpected) structure causing crashes.
-    // this.activeRoutes = await this.#storage.get('swapAndBridgeActiveRoutes', [])
-
-    // FIXME: Figure out a mechanism to clean up these routes in storage,
-    // otherwise this is a potential storage leak (although we have unlimited storage permission).
-    // also, just in case protection: filter out ready routes as we don't have
-    // retry mechanism or follow up transaction handling anymore. Which means
-    // ready routes in the storage are just leftover routes.
-    // Same is true for completed, failed and refunded routes - they are just
-    // leftover routes in storage
-    // const filterOutStatuses = ['ready', 'completed', 'failed', 'refunded']
-    // this.activeRoutes = this.activeRoutes.filter((r) => !filterOutStatuses.includes(r.routeStatus))
+    // Brings back the routes still in progress, so a restart doesn't lose a running swap or bridge.
+    // Old records with a different (unexpected) structure crashed the controller, so only the
+    // routes in the shape it reads come back. Ready, completed, failed and refunded routes are
+    // leftovers, as there is no retry or follow-up transaction handling anymore. Setting the
+    // result also saves it, which cleans the leftovers out of storage.
+    try {
+      const storedActiveRoutes: unknown[] = await this.#storage.get('swapAndBridgeActiveRoutes', [])
+      const restoredActiveRoutes = storedActiveRoutes.filter(getIsRestorableActiveRoute)
+      this.activeRoutes = restoredActiveRoutes
+      // Not awaited, as the activity may take a while to load and the form doesn't need it
+      // eslint-disable-next-line @typescript-eslint/no-floating-promises
+      this.#removeUntrackableRoutes(restoredActiveRoutes)
+    } catch (error) {
+      this.emitError({
+        error: error instanceof Error ? error : new Error('Unable to restore swaps and bridges'),
+        level: 'silent',
+        message: 'Unable to restore the swaps and bridges in progress.'
+      })
+    }
 
     this.#selectedAccount.onUpdate(() => {
       this.#checkActiveRoutesAfterPortfolioRefresh()
@@ -3588,6 +3595,34 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
    * replaced that transaction and was mined, it's the account op that replaced it, as only one
    * of them can go through.
    */
+  /**
+   * Removes the restored routes whose transaction is not in the activity (e.g. its account was
+   * removed), as their status is never checked and they would stay in progress for good.
+   * Only for restored routes, as a new route is in progress before its transaction is added.
+   */
+  async #removeUntrackableRoutes(restoredActiveRoutes: SwapAndBridgeActiveRoute[]) {
+    try {
+      await this.#activity.initialLoadPromise
+      const untrackableRouteIds = new Set(
+        restoredActiveRoutes
+          .filter((activeRoute) => !this.#findActiveRouteAccountOp(activeRoute))
+          .map(({ activeRouteId }) => activeRouteId)
+      )
+      if (!untrackableRouteIds.size) return
+
+      this.activeRoutes = this.activeRoutes.filter(
+        ({ activeRouteId }) => !untrackableRouteIds.has(activeRouteId)
+      )
+      this.emitUpdate()
+    } catch (error) {
+      this.emitError({
+        error: error instanceof Error ? error : new Error('Unable to clean up the restored routes'),
+        level: 'silent',
+        message: 'Unable to clean up the swaps and bridges restored after a restart.'
+      })
+    }
+  }
+
   #findActiveRouteAccountOp(activeRoute: SwapAndBridgeActiveRoute) {
     // All of the account's ops are searched, not only the latest ones, because the user
     // may send other transactions while the route is in progress
@@ -4107,6 +4142,8 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
   }
 
   async #continuouslyUpdateActiveRoutes() {
+    // The routes in progress are restored from storage, e.g. for a check right after a restart
+    await this.#initialLoadPromise
     this.#continuouslyUpdateActiveRoutesSessionId = this.#getActiveRoutesInProgressSessionId()
 
     if (!this.activeRoutesInProgress.length) {

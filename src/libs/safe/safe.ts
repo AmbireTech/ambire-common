@@ -28,7 +28,7 @@ import SafeAbi from '../../../contracts/compiled/Safe.json'
 import { SAFE_API_TIMEOUT_MS, SAFE_SENTINEL_OWNER, SAFE_V1_4_1 } from '../../consts/safe'
 import { Account, SafeAccountCreation } from '../../interfaces/account'
 import { Hex } from '../../interfaces/hex'
-import { Key } from '../../interfaces/keystore'
+import { IKeystoreController, Key } from '../../interfaces/keystore'
 import { RPCProvider } from '../../interfaces/provider'
 import { SafeAccountByOwner, SafeTx } from '../../interfaces/safe'
 import { CallsUserRequest, TypedMessageUserRequest } from '../../interfaces/userRequest'
@@ -219,6 +219,17 @@ const safeSetupInterface = new Interface([
  * Whether Safe accepts the address as an owner. Its `setup` reverts for the zero address and
  * the sentinel address, so a Safe with either one as an owner could never be activated.
  */
+/**
+ * Whether the account is a Safe with an owner key imported in the wallet, so the wallet signs
+ * for it and checks its pending requests
+ */
+export function isSafeWithImportedOwner(
+  account: Account,
+  keystore: Pick<IKeystoreController, 'getAccountKeys'>
+): boolean {
+  return !!account.safeCreation && !!keystore.getAccountKeys(account).length
+}
+
 export function isAllowedSafeOwner(owner: string): boolean {
   const normalizedOwner = owner.toLowerCase()
 
