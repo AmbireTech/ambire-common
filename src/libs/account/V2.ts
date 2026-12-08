@@ -79,8 +79,7 @@ export class V2 extends BaseAccount {
         (isNative(opt.token) && opt.paidBy === this.account.addr) ||
         // show EOA native only if it has amount to pay the fee
         (isNative(opt.token) && opt.availableAmount > 0n) ||
-        ((opt.availableAmount > 0n || isTransferredTokenFeeOption(opt, op)) &&
-          (this.network.hasRelayer || hasPaymaster))
+        ((opt.availableAmount > 0n || isTransferredTokenFeeOption(opt, op)) && hasPaymaster)
     )
   }
 

@@ -1,3 +1,9 @@
+import ExternalSignerError from '../../classes/ExternalSignerError'
+
+/** Whether the Ledger error is the user rejecting the request on the device */
+export const isLedgerRejection = (error?: string): boolean =>
+  !!error && (error.includes('6985') || error.includes('5501'))
+
 /**
  * Used to "translate" error codes (inside the messages) returned by the Ledger
  * device into a human-readable messages. Although alongside the raw error codes
@@ -42,7 +48,7 @@ export const normalizeLedgerMessage = (error?: string): string => {
   if (error.includes('6d00')) {
     return "Your Ledger doesn't recognize the command sent. Please update device firmware and Ethereum App and try again."
   }
-  if (error.includes('6985') || error.includes('5501')) {
+  if (isLedgerRejection(error)) {
     return 'Rejected by your Ledger device.'
   }
   if (error.toLowerCase().includes('please enable blind signing') || error.includes('6a80')) {
@@ -59,3 +65,9 @@ export const normalizeLedgerMessage = (error?: string): string => {
 
   return `Cannot connect to your Ledger device. Close all other apps that may be accessing it (including apps on your computer). Ensure device is responsive. Ensure Ledger firmware and Ethereum App are up to date. Device error: ${error}`
 }
+
+/** A failed Ledger request as a signer error, marked when the user rejected it on the device */
+export const getLedgerSignerError = (error?: string): ExternalSignerError =>
+  new ExternalSignerError(normalizeLedgerMessage(error), {
+    isRejectedOnDevice: isLedgerRejection(error)
+  })

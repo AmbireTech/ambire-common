@@ -141,8 +141,16 @@ export const RPC_TOKEN_PRICE_CONFIGS: { [chainId: string]: RpcTokenPriceConfig }
         curve('0x0c0e5f2fF0ff18a3be9b835635039256dC4B4963') // Curve tricrypto-ng
       ]
     },
-    // Staked WALLET: each stkWALLET is backed by exactly one WALLET in the staking pool
-    tokensPricedAs: [{ token: STK_WALLET, pricedAs: WALLET_TOKEN }]
+    tokensPricedAs: [
+      // Staked WALLET: each stkWALLET is backed by exactly one WALLET in the staking pool
+      { token: STK_WALLET, pricedAs: WALLET_TOKEN },
+      // EURe: its current address and its old one are the same token, sharing the balances and
+      // the total supply, but 1inch's aggregator finds its pools only under the old address
+      {
+        token: '0x39b8B6385416f4cA36a20319F70D28621895279D',
+        pricedAs: '0x3231Cb76718CDeF2155FC47b5286d82e6eDA273f'
+      }
+    ]
   },
   // Polygon, POL / USD
   '137': {

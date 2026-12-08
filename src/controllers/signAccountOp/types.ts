@@ -37,14 +37,14 @@ export type SignAccountOpUpdateProps = {
   accountOpData?: Partial<AccountOp>
 }
 
-export type OnboardingSuccessProps = {
+export type OnBroadcastSuccessProps = {
   submittedAccountOp: SubmittedAccountOp
   accountOp: AccountOp
   type: SignAccountOpType
   fromRequestId: string | number
 }
 
-export type OnBroadcastSuccess = (props: OnboardingSuccessProps) => Promise<void>
+export type OnBroadcastSuccess = (props: OnBroadcastSuccessProps) => Promise<void>
 
 export type OnBroadcastFailed = (accountOp: AccountOp) => void
 

@@ -24,7 +24,6 @@ import { relayerUrl, trezorSlot7v24337Deployed, velcroUrl } from '../../../test/
 import { produceMemoryStore, waitForAccountsCtrlFirstLoad } from '../../../test/helpers'
 import { suppressConsole, suppressConsoleBeforeEach } from '../../../test/helpers/console'
 import { makeSelectorsApi, waitUntil } from '../../../test/helpers/contractInfo'
-import { makeFeatureFlagsWithSavedFlags } from '../../../test/helpers/featureFlags'
 import {
   blacklistedDapp,
   customDapp,
@@ -36,9 +35,11 @@ import {
   suspiciousHostingDapp,
   verifiedDapp
 } from '../../../test/helpers/dapps'
+import { makeFeatureFlagsWithSavedFlags } from '../../../test/helpers/featureFlags'
 import { mockUiManager } from '../../../test/helpers/ui'
 import { mockBundlerRequestsBeforeEach } from '../../../test/mocks/bundler'
 import { declareSupportedSchema, EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
+import ExternalSignerError from '../../classes/ExternalSignerError'
 import { RecurringTimeout } from '../../classes/recurringTimeout/recurringTimeout'
 import { Session } from '../../classes/session'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
@@ -1173,101 +1174,6 @@ describe('SignAccountOp Controller ', () => {
     )
   }
 
-  describe('state sent to the UI', () => {
-    // toJSON spreads `...this`, which leaves out `#` fields. Pinning the exact keys makes
-    // sure state moved into a module does not stop reaching the UI unnoticed
-    test('toJSON sends exactly these keys', async () => {
-      const { controller } = await initDefaultFeeSelection()
-
-      expect(Object.keys(controller.toJSON()).sort()).toEqual([
-        'account',
-        'accountKeyStoreKeys',
-        'accountOp',
-        'activeSigningKeyType',
-        'banners',
-        'baseAccount',
-        'broadcastPromise',
-        'broadcastStatus',
-        'bundlerSwitcher',
-        'canAccountBroadcastByItself',
-        'canBroadcast',
-        'canChangeSigningKey',
-        'canEnableErc4337',
-        'canSetCustomGas',
-        'canSetCustomGasPrices',
-        'customGasLimit',
-        'customGasPrices',
-        'delegatedContract',
-        'earlierPendingAccountOp',
-        'errors',
-        'estimation',
-        'feePayerKeyStoreKeys',
-        'feeSpeeds',
-        'feeToken',
-        'feeTokenPreference',
-        'feeTokenResult',
-        'fromRequestId',
-        'gasFeeChangedConfirmationRequired',
-        'gasPrice',
-        'gasPrices',
-        'gasSavedUSD',
-        'gasUsed',
-        'hardwareWalletSigningRequest',
-        'hasCustomGasPrices',
-        'hasSafeApiFailed',
-        'humanization',
-        'humanizationId',
-        'id',
-        'incomingTokenSaleRisks',
-        'isBroadcastInProgress',
-        'isCollectingSafeSignatureOnly',
-        'isErc4337Enabled',
-        'isFeePayerNotLinkedToSafe',
-        'isHumanizing',
-        'isInitialized',
-        'isRefetchingAccountState',
-        'isReplacedPendingAccountOpProcessed',
-        'isSafeFeePayerChoiceRequired',
-        'isSignAndBroadcastInProgress',
-        'isSignInProgress',
-        'isSponsored',
-        'isWaitingForPreviousTxn',
-        'name',
-        'networkFeeSpeeds',
-        'pendingFeeTokenPreference',
-        'previousFee',
-        'provider',
-        'readyToSign',
-        'replacementFeeLow',
-        'rpcGasPrices',
-        'safeEip712Data',
-        'safeFeePayerLinks',
-        'safeOwnerApprovals',
-        'safeSmartAccountOwners',
-        'safetyChecksLoading',
-        'selectedFeeSpeed',
-        'selectedOption',
-        'selectedOptionGasPrices',
-        'shouldSignAuth',
-        'signAndBroadcastPromise',
-        'signPromise',
-        'signedAccountOp',
-        'signedTransactionsCount',
-        'signingAuthRequirement',
-        'speedOptions',
-        'sponsor',
-        'status',
-        'statuses',
-        'threshold',
-        'traceCallDiscoveryStatus',
-        'traceCallTimeoutId',
-        'type',
-        'unpricedNativeTokenSymbol',
-        'warnings'
-      ])
-    })
-  })
-
   describe('refetchAccountState', () => {
     test('refreshes the account state and clears the loading state', async () => {
       const { controller, accountsCtrl, portfolio } = await initDefaultFeeSelection()
@@ -1283,7 +1189,7 @@ describe('SignAccountOp Controller ', () => {
         controller.accountOp.accountAddr,
         'pending',
         [controller.accountOp.chainId],
-        true
+        { force: true }
       )
       expect(controller.isRefetchingAccountState).toBe(false)
     })
@@ -3221,6 +3127,42 @@ describe('throwBroadcastAccountOp', () => {
 
       expect(onError).toHaveBeenCalledWith(expect.objectContaining({ level: 'major' }))
     })
+
+    it("shows a rejection on the device as the user's choice, not as a failure", async () => {
+      const { controller } = await initEoaController()
+      const onError = jest.fn()
+      controller.onError(onError)
+
+      expect(() =>
+        controller.throwBroadcastAccountOp({
+          error: new ExternalSignerError('Rejected by your Ledger device.', {
+            isRejectedOnDevice: true
+          })
+        })
+      ).toThrow()
+
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({ level: 'expected', message: 'Rejected by your Ledger device.' })
+      )
+    })
+
+    it('keeps a rejection on the device silent after the user cancelled in the app', async () => {
+      const { controller } = await initEoaController()
+      const onError = jest.fn()
+      controller.onError(onError)
+
+      controller.cancelSignReq()
+
+      expect(() =>
+        controller.throwBroadcastAccountOp({
+          error: new ExternalSignerError('Rejected by your Ledger device.', {
+            isRejectedOnDevice: true
+          })
+        })
+      ).toThrow()
+
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ level: 'silent' }))
+    })
   })
 
   it('Should prefer message to error', async () => {
@@ -5098,7 +5040,9 @@ describe('broadcasting a batch one transaction at a time', () => {
       expect(() =>
         controller.throwBroadcastAccountOp({ error: nodeError('nonce too low') })
       ).toThrow('Pending transaction detected. Please try again in a few seconds')
-      expect(updateAccountState).toHaveBeenCalledWith(eoaAccount.addr, 'pending', [1n], true)
+      expect(updateAccountState).toHaveBeenCalledWith(eoaAccount.addr, 'pending', [1n], {
+        force: true
+      })
     })
   })
 

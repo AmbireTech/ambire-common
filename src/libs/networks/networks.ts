@@ -29,25 +29,14 @@ const STATE_OVERRIDE_TEST_RESULT = toBeHex(1, 32)
 /** How long to wait for our price API to return the price ids of a network. */
 export const NETWORK_PRICE_IDS_TIMEOUT_MS = 10000
 
-// bnb, gnosis, fantom, metis
-export const relayerAdditionalNetworks = [
-  {
-    chainId: 56n,
-    name: 'binance-smart-chain'
-  },
-  {
-    chainId: 100n,
-    name: 'gnosis'
-  },
-  {
-    chainId: 250n,
-    name: 'fantom'
-  },
-  {
-    chainId: 1088n,
-    name: 'andromeda'
-  }
-]
+/**
+ * Whether a bundler is available on the network, which is how smart accounts send.
+ * Custom networks saved before `hasBundlerSupport` existed don't have it, and the ones with
+ * smart account support never get it filled in (see `#updateNetworkFeatures`), so `enabled`
+ * decides for them, as it did before.
+ */
+export const isBundlerAvailable = (erc4337: Erc4337settings): boolean =>
+  erc4337.hasBundlerSupport ?? erc4337.enabled
 
 // 4337 network support
 // if it is supported on the network (hasBundlerSupport),
@@ -389,7 +378,8 @@ export function getFeaturesByNetworkProperties(
   }
 
   if ([isSAEnabled, areContractsDeployed, erc4337, hasSingleton].every((p) => p !== 'LOADING')) {
-    const canBroadcast = (erc4337 as Erc4337settings).enabled || network?.hasRelayer
+    // Smart Accounts send through a bundler
+    const canBroadcast = isBundlerAvailable(erc4337 as Erc4337settings)
 
     if (!isSAEnabled || !canBroadcast) {
       updateFeature('saSupport', {
@@ -402,7 +392,7 @@ export function getFeaturesByNetworkProperties(
     }
 
     const erc4337Settings = {
-      enabled: is4337Enabled((erc4337 as Erc4337settings).enabled, network),
+      enabled: is4337Enabled(canBroadcast, network),
       hasPaymaster: network
         ? network.erc4337.hasPaymaster
         : (erc4337 as Erc4337settings).hasPaymaster
@@ -484,12 +474,6 @@ export function getFeatures(
   isTokenPricesEnabled: boolean = true
 ): NetworkFeature[] {
   return getFeaturesByNetworkProperties(networkInfo, network, isTokenPricesEnabled)
-}
-
-export function hasRelayerSupport(network: Network) {
-  return (
-    network.hasRelayer || !!relayerAdditionalNetworks.find((net) => net.chainId === network.chainId)
-  )
 }
 
 /**
@@ -649,9 +633,8 @@ export const getNetworksUpdatedWithRelayerNetworks = (
 
     // If a predefined network is removed by the relayer, mark it as custom
     // and remove the predefined flag
-    // Update the hasRelayer flag to false just in case
     if (!predefinedChainIds.includes(network.chainId.toString()) && network.predefined) {
-      networks[chainId] = { ...network, predefined: false, hasRelayer: false }
+      networks[chainId] = { ...network, predefined: false }
     }
   })
 
@@ -672,6 +655,13 @@ export const networkChainIdToHex = (chainId: number | bigint) => {
   }
 }
 
+/**
+ * Ambire v2 smart accounts can be used on a network when their contracts are deployed there
+ * and a bundler is available (see `isBundlerAvailable`).
+ */
+export const isAmbireV2SupportedOnNetwork = (network: Network): boolean =>
+  network.areContractsDeployed && isBundlerAvailable(network.erc4337)
+
 export const getAccountNetworks = (
   networks: Network[],
   accountStates: AccountStates,
@@ -681,19 +671,11 @@ export const getAccountNetworks = (
 
   // NOT a [Gnosis] Safe account
   if (!acc.safeCreation) {
-    // EOA
-    if (!acc.creation) return networks
-
-    // v1 SA
-    if (isAmbireV1LinkedAccount(acc.creation.factoryAddr)) {
-      // v1s don't work without the relayer
-      return networks.filter((network) => !!network.hasRelayer)
-    }
+    // EOA or v1 SA. v1s work on any network as another wallet of the user pays the fee
+    if (!acc.creation || isAmbireV1LinkedAccount(acc.creation.factoryAddr)) return networks
 
     // v2 SA
-    return networks.filter(
-      (network) => network.areContractsDeployed && (network.hasRelayer || network.erc4337.enabled)
-    )
+    return networks.filter(isAmbireV2SupportedOnNetwork)
   }
   if (!accountStates[acc.addr]) return networks
 
@@ -707,10 +689,8 @@ export const getAccountNetworks = (
 export const getAccountNotSupportedReason = (acc?: Account | null) => {
   if (!acc?.addr) return ''
   if (!acc.safeCreation) {
-    if (!acc.creation) return '' // EOA
-    if (isAmbireV1LinkedAccount(acc.creation.factoryAddr)) {
-      return 'Ambire v1 accounts are not supported on this network'
-    }
+    // EOA or v1, both supported on every network
+    if (!acc.creation || isAmbireV1LinkedAccount(acc.creation.factoryAddr)) return ''
     // v2
     return 'Ambire smart accounts are not supported on this network'
   }
@@ -746,25 +726,12 @@ export const getSupportedNetworks = (
 
   // NOT a [Gnosis] Safe account
   if (!acc.safeCreation) {
-    // EOA
-    if (!acc.creation) return checkedNetworks
-
-    // v1 SA
-    if (isAmbireV1LinkedAccount(acc.creation.factoryAddr)) {
-      // v1s don't work without the relayer
-      return checkedNetworks.map((n) => {
-        if (!!n.hasRelayer) return { ...n }
-        return {
-          ...n,
-          isNotSupported: true,
-          notSupportedReason: 'Ambire v1 accounts are not supported on this network'
-        }
-      })
-    }
+    // EOA or v1 SA. v1s work on any network as another wallet of the user pays the fee
+    if (!acc.creation || isAmbireV1LinkedAccount(acc.creation.factoryAddr)) return checkedNetworks
 
     // v2 SA
     return checkedNetworks.map((n) => {
-      if (n.areContractsDeployed && (n.hasRelayer || n.erc4337.enabled)) return { ...n }
+      if (isAmbireV2SupportedOnNetwork(n)) return { ...n }
       return {
         ...n,
         isNotSupported: true,
