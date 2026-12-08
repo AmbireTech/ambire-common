@@ -1,8 +1,11 @@
+import { toBeHex } from 'ethers'
+
 import { beforeEach, describe, expect, jest, test } from '@jest/globals'
 
 import { relayerUrl } from '../../../test/config'
 import { produceMemoryStore } from '../../../test/helpers'
 import { suppressConsole, suppressConsoleBeforeEach } from '../../../test/helpers/console'
+import { makeFeatureFlagsWithSavedFlags } from '../../../test/helpers/featureFlags'
 import { makeMainController } from '../../../test/helpers/mainController'
 import { mockBundlerRequests } from '../../../test/mocks/bundler'
 import { SINGLETON } from '../../consts/deploy'
@@ -46,7 +49,8 @@ const buildNetworksController = ({
   useTempProvider = async () => {},
   // Never invoked by default: `mergeRelayerNetworks` (the only relayer caller) is spied.
   fetch = jest.fn() as unknown as Fetch,
-  featureFlags
+  featureFlags,
+  storage = new StorageController(produceMemoryStore())
 }: {
   defaultNetworksMode?: 'mainnet' | 'testnet'
   mergeImpl?: NetworksController['mergeRelayerNetworks']
@@ -56,9 +60,9 @@ const buildNetworksController = ({
   ) => Promise<void>
   fetch?: Fetch
   featureFlags?: FeatureFlagsController
+  storage?: StorageController
 } = {}) => {
   const onAddOrUpdateNetworks = jest.fn<(networks: Network[]) => Promise<void>>(async () => {})
-  const storage = new StorageController(produceMemoryStore())
   const controller = new NetworksController({
     defaultNetworksMode,
     storage,
@@ -177,7 +181,7 @@ describe('Networks Controller', () => {
     const { restore: restoreBundlerRequests } = mockBundlerRequests()
     try {
       const { mainCtrl } = await makeMainController(undefined, {
-        overrides: { featureFlags: { testnetMode: true } }
+        overrides: { options: { testnetMode: true } }
       })
 
       await mainCtrl.networks.initialLoadPromise
@@ -266,7 +270,7 @@ describe('Networks Controller - background relayer refresh', () => {
   // Spy on the relayer merge so the background refresh is deterministic and never
   // hits the network. Its return value drives whether a network "changed".
   let mergeRelayerNetworks: jest.SpiedFunction<NetworksController['mergeRelayerNetworks']>
-  // Stands in for MainController's real callback (setProvider + reloadSelectedAccount).
+  // Stands in for MainController's real callback (syncProvider + reloadSelectedAccount).
   let onAddOrUpdateNetworks: jest.Mock<(networks: Network[]) => Promise<void>>
 
   const buildController = (
@@ -442,7 +446,7 @@ describe('Networks Controller - add or update network info', () => {
     }
 
     const useTempProvider = async (
-      { rpcUrl }: { rpcUrl: string; chainId: bigint },
+      { rpcUrl, chainId }: { rpcUrl: string; chainId: bigint },
       callback: (provider: RPCProvider) => Promise<void>
     ) => {
       const provider = {
@@ -460,9 +464,10 @@ describe('Networks Controller - add or update network info', () => {
           await gateFor(rpcUrl).promise
           return { baseFeePerGas: 1n }
         },
-        send: async () => {
+        send: async (method: string) => {
           await gateFor(rpcUrl).promise
-          return '0x'
+          // The RPC serves the chain it's checked for
+          return method === 'eth_chainId' ? toBeHex(chainId) : '0x'
         },
         call: async () => '0x',
         destroy: () => {}
@@ -631,6 +636,29 @@ describe('Networks Controller - add or update network info', () => {
     )
   })
 
+  test('an RPC change does not take the network info fetched through another RPC of the same network', async () => {
+    const { controller, harness, useTempProvider } = await buildForNetworkInfo()
+    const infoRun = controller.setNetworkToAddOrUpdate({ chainId: 1n, rpcUrl: RPC_URL_A })
+    harness.release(RPC_URL_A)
+    await infoRun
+    const nativeAssetIdBefore = controller.allNetworks.find((n) => n.chainId === 1n)?.nativeAssetId
+    const tempProviderCallsBefore = useTempProvider.mock.calls.length
+
+    // RPC_URL_B is never released, so the fresh info for it stays pending
+    await controller.updateNetwork({ selectedRpcUrl: RPC_URL_B }, 1n)
+
+    // The selected RPC is checked on its own, instead of taking what RPC_URL_A returned
+    expect(useTempProvider).toHaveBeenCalledTimes(tempProviderCallsBefore + 1)
+    expect(useTempProvider.mock.calls[tempProviderCallsBefore]![0]).toMatchObject({
+      chainId: 1n,
+      rpcUrl: RPC_URL_B
+    })
+    // Taking it would have set the B ids the fetch stub returns for any chain other than A
+    const nativeAssetIdAfter = controller.allNetworks.find((n) => n.chainId === 1n)?.nativeAssetId
+    expect(nativeAssetIdAfter).not.toBe(NATIVE_ASSET_ID_B)
+    expect(nativeAssetIdAfter).toBe(nativeAssetIdBefore)
+  })
+
   describe('addNetwork before the network info resolved', () => {
     // `statuses.addNetwork` is reset to INITIAL by `withStatus` once it returns, so the
     // transitions have to be recorded as they are emitted.
@@ -681,6 +709,85 @@ describe('Networks Controller - add or update network info', () => {
       harness.release(RPC_URL_A)
       await pendingRun
       restore()
+    })
+  })
+
+  describe('a network without a block explorer', () => {
+    const addResolvedNetwork = async (explorerUrl: string | undefined) => {
+      const { controller, harness } = await buildForNetworkInfo()
+      const pendingRun = controller.setNetworkToAddOrUpdate({
+        chainId: CHAIN_ID_A,
+        rpcUrl: RPC_URL_A
+      })
+      harness.release(RPC_URL_A)
+      await pendingRun
+
+      await controller.addNetwork({ ...addNetworkParams(CHAIN_ID_A, RPC_URL_A), explorerUrl })
+
+      return controller
+    }
+
+    test.each([
+      ['an empty', ''],
+      ['an undefined', undefined],
+      ['an http', 'http://explorer.test'],
+      ['an ftp', 'ftp://explorer.test']
+    ])('is stored without the explorer URL key when added with %s one', async (_, explorerUrl) => {
+      const controller = await addResolvedNetwork(explorerUrl)
+
+      const addedNetwork = controller.allNetworks.find((n) => n.chainId === CHAIN_ID_A)
+      expect(addedNetwork).toBeDefined()
+      expect('explorerUrl' in addedNetwork!).toBe(false)
+
+      // Read back the way `#load` does, which drops networks that fail the sanity check
+      const reloadedNetworks = await controller.getNetworksInStorage()
+      const reloadedNetwork = reloadedNetworks[CHAIN_ID_A.toString()]
+      expect(reloadedNetwork).toBeDefined()
+      expect('explorerUrl' in reloadedNetwork!).toBe(false)
+    })
+
+    test('loses the explorer URL key when updated with an empty one', async () => {
+      const controller = await addResolvedNetwork('https://explorer.test')
+      const networkBefore = controller.allNetworks.find((n) => n.chainId === CHAIN_ID_A)!
+      const { explorerUrl, ...expectedNetwork } = networkBefore
+
+      await controller.updateNetwork({ explorerUrl: '' }, CHAIN_ID_A)
+
+      const networkAfter = controller.allNetworks.find((n) => n.chainId === CHAIN_ID_A)!
+      expect(explorerUrl).toBe('https://explorer.test')
+      expect(networkAfter).toEqual(expectedNetwork)
+    })
+
+    test('drops a non-https stored explorer URL on load and keeps a valid one', async () => {
+      const [httpNetwork, validNetwork] = predefinedNetworks
+      const storage = new StorageController(produceMemoryStore())
+      await storage.set('networks', {
+        [httpNetwork!.chainId.toString()]: { ...httpNetwork!, explorerUrl: 'http://explorer.test' },
+        [validNetwork!.chainId.toString()]: validNetwork!
+      })
+
+      const { controller } = buildNetworksController({ storage })
+      await controller.initialLoadPromise
+      await settleBackgroundSync(controller)
+
+      const getNetwork = (chainId: bigint) =>
+        controller.allNetworks.find((n) => n.chainId === chainId)!
+      expect('explorerUrl' in getNetwork(httpNetwork!.chainId)).toBe(false)
+      expect(getNetwork(validNetwork!.chainId).explorerUrl).toBe(validNetwork!.explorerUrl)
+      // Guards the fixture: the network must have had a valid explorer to begin with
+      expect(validNetwork!.explorerUrl?.startsWith('https://')).toBe(true)
+    })
+
+    test.each([
+      ['the empty one the sync sends for a network without an explorer', ''],
+      ['a non-https one', 'ftp://explorer.test']
+    ])('drops %s from a network merged from another device', async (_, explorerUrl) => {
+      const { controller } = await buildForNetworkInfo()
+      const ethereum = controller.allNetworks.find((n) => n.chainId === 1n)!
+
+      await controller.mergeNetworks([{ ...ethereum, explorerUrl }])
+
+      expect('explorerUrl' in controller.allNetworks.find((n) => n.chainId === 1n)!).toBe(false)
     })
   })
 })
@@ -767,7 +874,7 @@ describe('Networks Controller - token prices opt-out', () => {
   }
 
   const createFeatureFlags = (tokenPrices: boolean) =>
-    new FeatureFlagsController({ tokenPrices }, new StorageController(produceMemoryStore()))
+    makeFeatureFlagsWithSavedFlags({ tokenPrices }, new StorageController(produceMemoryStore()))
 
   const createPriceApiFetchStub = (gate?: Promise<void>) =>
     jest.fn(async () => {
@@ -792,7 +899,7 @@ describe('Networks Controller - token prices opt-out', () => {
 
   /** Builds an opted-out controller that already has custom networks without price ids. */
   const buildOptedOutWithCustomNetworks = async (fetch: Fetch) => {
-    const featureFlags = createFeatureFlags(false)
+    const featureFlags = await createFeatureFlags(false)
     await featureFlags.initialLoadPromise
     const built = buildNetworksController({ fetch, featureFlags })
     await built.controller.initialLoadPromise
@@ -815,17 +922,17 @@ describe('Networks Controller - token prices opt-out', () => {
   })
 
   test('adding a network while opted out does not call the price API', async () => {
-    const featureFlags = createFeatureFlags(false)
+    const featureFlags = await createFeatureFlags(false)
     await featureFlags.initialLoadPromise
     const fetch = createPriceApiFetchStub()
     const { controller } = buildNetworksController({
       fetch,
       featureFlags,
-      useTempProvider: async (_, callback) => {
+      useTempProvider: async ({ chainId }, callback) => {
         await callback({
           getCode: async () => '0x1234',
           getBlock: async () => ({ baseFeePerGas: 1n }),
-          send: async () => '0x',
+          send: async (method: string) => (method === 'eth_chainId' ? toBeHex(chainId) : '0x'),
           call: async () => '0x'
         } as unknown as RPCProvider)
       }

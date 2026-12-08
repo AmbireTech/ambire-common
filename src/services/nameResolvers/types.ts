@@ -1,4 +1,3 @@
-import { FeatureFlags } from '@/consts/featureFlags'
 import { RPCProvider } from '@/interfaces/provider'
 import { NameExpiry, ReverseLookupResult } from '@/services/ensDomains/ensDomains'
 
@@ -40,8 +39,6 @@ export interface NameResolver {
   readonly id: NameServiceId
   /** Human-readable service name shown to the user (e.g. 'ENS'). */
   readonly label: string
-  /** Omit to always enable; otherwise the service is gated by this feature flag. */
-  readonly featureFlag?: keyof FeatureFlags
   /**
    * Exactly one resolver is the fallback (ENS): it handles any name not claimed by a more specific
    * service. `matches` is consulted for specific services first, the fallback last.

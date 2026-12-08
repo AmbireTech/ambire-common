@@ -24,6 +24,7 @@ import { relayerUrl, trezorSlot7v24337Deployed, velcroUrl } from '../../../test/
 import { produceMemoryStore, waitForAccountsCtrlFirstLoad } from '../../../test/helpers'
 import { suppressConsole, suppressConsoleBeforeEach } from '../../../test/helpers/console'
 import { makeSelectorsApi, waitUntil } from '../../../test/helpers/contractInfo'
+import { makeFeatureFlagsWithSavedFlags } from '../../../test/helpers/featureFlags'
 import {
   blacklistedDapp,
   customDapp,
@@ -37,7 +38,7 @@ import {
 } from '../../../test/helpers/dapps'
 import { mockUiManager } from '../../../test/helpers/ui'
 import { mockBundlerRequestsBeforeEach } from '../../../test/mocks/bundler'
-import { EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
+import { declareSupportedSchema, EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
 import { RecurringTimeout } from '../../classes/recurringTimeout/recurringTimeout'
 import { Session } from '../../classes/session'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
@@ -638,7 +639,7 @@ const init = async (
     () => ({ status: 'no-selected-account' }),
     surveyCtrl,
     'test',
-    new FeatureFlagsController({}, storageCtrl)
+    new FeatureFlagsController(storageCtrl)
   )
   const selectedAccountCtrl = new SelectedAccountController({
     storage: storageCtrl,
@@ -654,7 +655,7 @@ const init = async (
   await providersCtrl.initialLoadPromise
 
   // Only the tests that pass a selectors API fetch selectors, so the rest never wait on the real one
-  const featureFlagsCtrl = new FeatureFlagsController(
+  const featureFlagsCtrl = await makeFeatureFlagsWithSavedFlags(
     { apiForFunctionSelectors: !!options?.contractInfoFetch, ...options?.featureFlags },
     storageCtrl
   )
@@ -851,7 +852,7 @@ const init = async (
   // the registry they pass
   const erc7730 = new Erc7730Controller({
     // Not the bundled registry, whose descriptors change with every refresh
-    registry: options?.erc7730Registry || EMPTY_ERC7730_REGISTRY,
+    registry: declareSupportedSchema(options?.erc7730Registry || EMPTY_ERC7730_REGISTRY),
     providers: options?.erc7730Providers,
     ui: ui
   })
@@ -5825,7 +5826,7 @@ describe('Call data decoding', () => {
     const sharedContractInfo = new ContractInfoController({
       fetch: api.fetch,
       storage: sharedStorage,
-      featureFlags: new FeatureFlagsController({}, sharedStorage),
+      featureFlags: new FeatureFlagsController(sharedStorage),
       ui: uiCtrl
     })
 

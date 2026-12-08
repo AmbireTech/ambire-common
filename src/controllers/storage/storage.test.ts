@@ -36,7 +36,8 @@ const ALL_MIGRATION_KEYS = [
   'sortPhishingLists',
   'removeTokenRecordsWithoutChainId',
   'removeErc7730RegistryCache',
-  'removeClearSigningFeatureFlag'
+  'removeClearSigningFeatureFlag',
+  'removeUnknownFeatureFlags'
 ]
 
 // Wraps a memory store and counts how many times each key is read and how many
@@ -561,6 +562,54 @@ describe('StorageController', () => {
     })
 
     test('writes only the migration marker when the flags have no clear signing flag', async () => {
+      const counting = produceCountingStore()
+      await counting.store.set(
+        'passedMigrations',
+        ALL_MIGRATION_KEYS.filter((key) => key !== MIGRATION_KEY)
+      )
+      await counting.store.set('flags', { tokenPrices: false })
+      counting.reset()
+
+      const storageCtrl = new StorageController(counting.store)
+      const passed = await storageCtrl.get('passedMigrations', [])
+
+      // The single write is the `passedMigrations` marker, `flags` is left as it was.
+      expect(counting.setCount()).toBe(1)
+      expect(passed).toContain(MIGRATION_KEY)
+      expect(await storageCtrl.get('flags', {})).toEqual({ tokenPrices: false })
+    })
+
+    test('stores no flags when none were saved', async () => {
+      const storageCtrl = await bootWithPendingMigrations([MIGRATION_KEY], {})
+
+      expect(await storageCtrl.get('flags')).toBeUndefined()
+      expect(await storageCtrl.get('passedMigrations', [])).toContain(MIGRATION_KEY)
+    })
+  })
+
+  describe('removeUnknownFeatureFlags', () => {
+    const MIGRATION_KEY = 'removeUnknownFeatureFlags'
+
+    test('removes the names that are not feature flags and keeps the flags as they are', async () => {
+      const storageCtrl = await bootWithPendingMigrations([MIGRATION_KEY], {
+        flags: {
+          withEmailVaultController: true,
+          withContinuousUpdatesController: true,
+          withTransactionManagerController: false,
+          testnetMode: false,
+          namoshiDomains: true,
+          gnsDomains: true,
+          defiPositions: false,
+          tokenPrices: false,
+          gasTank: true
+        }
+      })
+
+      expect(await storageCtrl.get('flags', {})).toEqual({ tokenPrices: false, gasTank: true })
+      expect(await storageCtrl.get('passedMigrations', [])).toContain(MIGRATION_KEY)
+    })
+
+    test('writes only the migration marker when the flags hold only feature flags', async () => {
       const counting = produceCountingStore()
       await counting.store.set(
         'passedMigrations',

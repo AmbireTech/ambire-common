@@ -427,6 +427,8 @@ export class PortfolioController
   }
 
   async updateExchangeList() {
+    await this.#featureFlags.initialLoadPromise
+
     if (
       !this.#featureFlags.isFeatureEnabled('tokenPrices') ||
       this.#exchangeState.isLoading ||
@@ -1573,14 +1575,6 @@ export class PortfolioController
     return isWithinMinUpdateInterval || networkState.isLoading
   }
 
-  #reportInvalidDefiPosition(error: unknown, providerName: string, positionName?: string) {
-    const message = `A DeFi position from ${providerName}${
-      positionName ? ` (${positionName})` : ''
-    } could not be read and is hidden.`
-
-    this.emitError({ level: 'silent', message, error: new Error(message, { cause: error }) })
-  }
-
   /**
    * Fetches portfolio asset hints and defi positions from the external API (Velcro)
    * and formats the response. If both hints and defi positions can be skipped, returns null data.
@@ -1742,7 +1736,7 @@ export class PortfolioController
                 updatedAt: response.defi.updatedAt,
                 positions: getFormattedApiPositions(
                   response.defi.positions,
-                  this.#reportInvalidDefiPosition.bind(this)
+                  this.emitError.bind(this)
                 ),
                 isForceUpdate: defiUpdateMode === DefiUpdateMode.Force
               }
@@ -2237,7 +2231,7 @@ export class PortfolioController
 
       // Used only to sort assets and positions
       const positionsByProvider = getUniqueMergedPositions(
-        getFormattedApiPositions(positions, this.#reportInvalidDefiPosition.bind(this)),
+        getFormattedApiPositions(positions, this.emitError.bind(this)),
         [],
         null
       )

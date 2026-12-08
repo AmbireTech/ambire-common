@@ -686,24 +686,35 @@ export class ContinuousUpdatesController extends EventEmitter {
 
       // we come here only if transactionHash is undefined. The confirmations are only the ones
       // whose owners were verified (see SafeController.fetchExecuted)
-      const signatures = (oneConfirmed.confirmations?.map((c) => c.signature) || []) as Hex[]
-      const safeGlobalSigs = callsUserR.signAccountOp.accountOp.txnId
-        ? sortSigs(
-            signatures,
-            callsUserR.signAccountOp.accountOp.txnId,
-            callsUserR.signAccountOp.accountOp.safeTx?.confirmations
-          )
-        : null
-      if (
-        safeGlobalSigs &&
-        callsUserR.signAccountOp.isInRegistry() && // update only if on foreground
-        callsUserR.signAccountOp.accountOp.signature !== safeGlobalSigs &&
-        (callsUserR.signAccountOp.accountOp.signature?.length || 0) < safeGlobalSigs.length
-      ) {
-        callsUserR.signAccountOp.update({
-          accountOpData: {
-            signature: safeGlobalSigs
-          }
+      try {
+        const signatures = (oneConfirmed.confirmations?.map((c) => c.signature) || []) as Hex[]
+        // The owners are read from the fetched confirmations, as the ones the request was built
+        // with don't have the signatures added since
+        const safeGlobalSigs = callsUserR.signAccountOp.accountOp.txnId
+          ? sortSigs(
+              signatures,
+              callsUserR.signAccountOp.accountOp.txnId,
+              oneConfirmed.confirmations
+            )
+          : null
+        if (
+          safeGlobalSigs &&
+          callsUserR.signAccountOp.isInRegistry() && // update only if on foreground
+          callsUserR.signAccountOp.accountOp.signature !== safeGlobalSigs &&
+          (callsUserR.signAccountOp.accountOp.signature?.length || 0) < safeGlobalSigs.length
+        ) {
+          callsUserR.signAccountOp.update({
+            accountOpData: {
+              signature: safeGlobalSigs
+            }
+          })
+        }
+      } catch (error) {
+        // One Safe txn whose signatures can't be read must not stop the others from updating
+        this.emitError({
+          level: 'silent',
+          message: 'Failed to add the signatures of other Safe owners to a transaction',
+          error: error instanceof Error ? error : new Error(String(error))
         })
       }
     }

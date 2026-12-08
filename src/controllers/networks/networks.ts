@@ -27,7 +27,8 @@ import {
   getNetworkInfo,
   getNetworksUpdatedWithRelayerNetworks,
   getValidNetworks,
-  isNetworkInfoPending
+  isNetworkInfoPending,
+  omitInvalidExplorerUrl
 } from '../../libs/networks/networks'
 import { relayerCall } from '../../libs/relayerCall/relayerCall'
 import EventEmitter from '../eventEmitter/eventEmitter'
@@ -342,8 +343,12 @@ export class NetworksController extends EventEmitter implements INetworksControl
       // Instantiate the RPC providers from the seeded networks before resolving.
       await this.#onReady()
     } else {
+      // Only https explorer URLs are kept, as links are built from them
       this.#networks = Object.fromEntries(
-        Object.values(networksInStorage).map((network) => [network.chainId.toString(), network])
+        Object.values(networksInStorage).map((network) => [
+          network.chainId.toString(),
+          omitInvalidExplorerUrl(network)
+        ])
       )
     }
 
@@ -464,6 +469,9 @@ export class NetworksController extends EventEmitter implements INetworksControl
    */
   async #updateNetworkFeatures(finalNetworks: { [key: string]: Network }) {
     const updatePromises = Object.values(finalNetworks).map(async (network) => {
+      // The RPC of a network the user turned off must not be called. Once it's enabled
+      // again, its info is refreshed on the next run (on load or after the Relayer sync)
+      if (network.disabled) return
       if (network.isSAEnabled) return
 
       if (
@@ -583,7 +591,7 @@ export class NetworksController extends EventEmitter implements INetworksControl
 
     // @ts-expect-error delete is ok
     delete info.feeOptions
-    this.#networks[network.chainId.toString()] = {
+    this.#networks[network.chainId.toString()] = omitInvalidExplorerUrl({
       ...network,
       ...info,
       feeOptions,
@@ -591,7 +599,7 @@ export class NetworksController extends EventEmitter implements INetworksControl
       hasRelayer: false,
       predefined: false,
       has7702: false
-    }
+    })
 
     void this.#onAddOrUpdateNetworks([this.#networks[network.chainId.toString()]!])
 
@@ -628,11 +636,11 @@ export class NetworksController extends EventEmitter implements INetworksControl
       return { ...acc, [key]: network[key as keyof Network] }
     }, {} as Network)
 
-    // Update the networks with the incoming new values
-    this.#networks[chainId.toString()] = {
+    // Update the networks with the incoming new values. An empty explorer URL removes the explorer.
+    this.#networks[chainId.toString()] = omitInvalidExplorerUrl({
       ...networkData,
       ...changedNetwork
-    }
+    })
 
     await this.#storage.set('networks', this.#networks)
 
@@ -649,9 +657,12 @@ export class NetworksController extends EventEmitter implements INetworksControl
         const stringChainId = chainId.toString()
         if (!this.#networks[stringChainId]) return
 
-        // The info may be left over from another network's update, so it's applied only to its own
+        // The info may be left over from another network's update, or from another RPC of this
+        // network (e.g. one entered in the network settings and not saved), so it's applied
+        // only when it was fetched through the RPC being selected
         if (
           networkToAddOrUpdate?.chainId === chainId &&
+          networkToAddOrUpdate.rpcUrl === changedNetwork.selectedRpcUrl &&
           networkToAddOrUpdate.info &&
           Object.values(networkToAddOrUpdate.info).every((prop) => prop !== 'LOADING')
         ) {
@@ -747,7 +758,7 @@ export class NetworksController extends EventEmitter implements INetworksControl
     if (!networks.length) return
 
     networks.forEach((network) => {
-      this.#networks[network.chainId.toString()] = network
+      this.#networks[network.chainId.toString()] = omitInvalidExplorerUrl(network)
     })
 
     await this.#storage.set('networks', this.#networks)

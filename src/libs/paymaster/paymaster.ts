@@ -14,6 +14,7 @@ import { Network } from '../../interfaces/network'
 import { RPCProvider } from '../../interfaces/provider'
 import { GasSpeeds } from '../../services/bundlers/types'
 import { failedPaymasters } from '../../services/paymaster/FailedPaymasters'
+import isSameAddr from '../../utils/isSameAddr'
 import { safeTokenAmountAndNumberMultiplication } from '../../utils/numbers/formatters'
 import { AccountOp } from '../accountOp/accountOp'
 import { Call } from '../accountOp/types'
@@ -63,6 +64,21 @@ export function getPaymasterDataForEstimate(): PaymasterEstimationData {
       [0, 0, getSigForCalculations()]
     ) as Hex
   }
+}
+
+/**
+ * Whether the final ERC-7677 paymaster data (pm_getPaymasterData) uses the
+ * same paymaster contract as the stub data (pm_getPaymasterStubData) shown
+ * to the user during preview.
+ */
+export function isSamePaymasterAsStub(
+  response: PaymasterSuccessReponse | PaymasterErrorReponse,
+  stub: PaymasterEstimationData
+): boolean {
+  if (!('paymaster' in response)) return false
+  if (typeof response.paymaster !== 'string' || typeof stub.paymaster !== 'string') return false
+
+  return isSameAddr(response.paymaster, stub.paymaster)
 }
 
 function getSwapSponsorshipEstimationData(): PaymasterEstimationData {
@@ -362,9 +378,21 @@ export class Paymaster extends AbstractPaymaster {
     const localUserOp = { ...userOp }
     localUserOp.paymaster = sponsorData.paymaster
     localUserOp.paymasterData = sponsorData.paymasterData
-    const response = await this.#retryPaymasterRequest(() => {
+    let response = await this.#retryPaymasterRequest(() => {
       return getPaymasterData(this.paymasterService as PaymasterService, localUserOp, network)
     })
+
+    // the user approved a sponsorship from the paymaster in the stub data,
+    // so a different paymaster in the final data is treated as a refusal
+    if (response.success && !isSamePaymasterAsStub(response, sponsorData)) {
+      response = {
+        success: false,
+        message: getHumanReadableBroadcastError(new SponsorshipPaymasterError()).message,
+        error: new Error(
+          'ERC7677: pm_getPaymasterData returned a different paymaster than the stub'
+        )
+      }
+    }
 
     if (!response.success && op.meta && op.meta.paymasterService) {
       failedPaymasters.addFailedSponsorship(op.meta.paymasterService.id)

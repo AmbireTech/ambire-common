@@ -1,5 +1,5 @@
 {
-  "updatedAt": "2026-11-19",
+  "updatedAt": "2026-11-30",
   "source": "https://api.morpho.org/graphql (markets, vaults and vaultV2s with listed: true)",
   "markets": {
     "1": [
@@ -10,6 +10,10 @@
       {
         "id": "0x008bed852cd124791f0c8f4ca81893d6ad06e0eed39143ea4cfb874a88f70bec",
         "name": "NGI+ / USDC"
+      },
+      {
+        "id": "0x00f01e6f516adca8e48311fcbb9e86417ea8b8067d2c584dabb9d10edb220c5d",
+        "name": "PT-sUSDE-25FEB2027 / USDC"
       },
       {
         "id": "0x016c61eba37bd0bca915bebc742af53677ad5d1174ba1b88cb2cab5c03217c22",
@@ -88,6 +92,10 @@
         "name": "LBTC / WBTC"
       },
       {
+        "id": "0x14a3542032467830835944d1b7c8c989f1560bace13c67d896ee06cc544bc403",
+        "name": "cbBTC / wARS"
+      },
+      {
         "id": "0x1590cb22d797e226df92ebc6e0153427e207299916e7e4e53461389ad68272fb",
         "name": "wsrUSD / USDC"
       },
@@ -160,10 +168,6 @@
         "name": "PT-sUSDS-26NOV2026 / USDC"
       },
       {
-        "id": "0x237dd7d99a2a8b7583d7f746f1a1b95ea62f727ed7601902e6fe1c1bcf1cf8ba",
-        "name": "oTFYe / EURCV"
-      },
-      {
         "id": "0x2412afc9614939a5d994397fe0b94a4f6fb8bc02bfc139e1a5956a865e2efe26",
         "name": "PT-USDG-24SEP2026 / USDC"
       },
@@ -174,10 +178,6 @@
       {
         "id": "0x24852d8d7464402ddcd717415e009d42bf7427d6a8893487f83c75ee0f4a0ea6",
         "name": "dCOMP / USDC"
-      },
-      {
-        "id": "0x251b7cbc2c33ba4eabe3b7163ad0fdd3cfb97de80d8377f0f48b8d31aee7606f",
-        "name": "rETH / WETH"
       },
       {
         "id": "0x25cc86b7d19547ada6cdef99039c5772d2a8c440308d736b5780900a84aef25c",
@@ -216,12 +216,20 @@
         "name": "cbBTC / WETH"
       },
       {
+        "id": "0x2f48b1139f096d8c352eca5b0ec832977af3a565ebfd9b45dc7f1ac1532c28d7",
+        "name": "WBTC / wARS"
+      },
+      {
         "id": "0x2f4ea313fb7df23a82c19d95e8b90acc8179bd053e0d9ef745cdf28d6a49499c",
         "name": "cbBTC / USDS"
       },
       {
         "id": "0x30d99308a5f2f4673b2cc5ad1718c731e6c790e20e26d23611f6e8d3422bda41",
         "name": "WETH / RLUSD"
+      },
+      {
+        "id": "0x317917c5684baebf016a4ce8b34834312db1eb218b61697a367094d9df91200a",
+        "name": "USDC / wARS"
       },
       {
         "id": "0x31a277fde40c1bd37dd00cb2167fe1d5831b450efecc63323679228a101e9979",
@@ -384,6 +392,10 @@
         "name": "mM1-USD / USDC"
       },
       {
+        "id": "0x4c958cf6158f5209d40da1eaf68957527b3b8ec08cfeaee3a20366dcd8734103",
+        "name": "PT-trUSD-25FEB2027 / USDC"
+      },
+      {
         "id": "0x4fa31e3f8ba345227d44e1cf48559eea53a90dd5311dc006984c060f2f311d96",
         "name": "FXRP / RLUSD"
       },
@@ -408,16 +420,8 @@
         "name": "SPYon / USDC"
       },
       {
-        "id": "0x52dadd1d227fea7bb0203094ecd6b654304522286c4af81331fd7d28eca2ddf0",
-        "name": "oTFYe / EURCV"
-      },
-      {
         "id": "0x54efdee08e272e929034a8f26f7ca34b1ebe364b275391169b28c6d7db24dbc8",
         "name": "USDC"
-      },
-      {
-        "id": "0x5613b170ded221c588b6e9637b910f49e5508680ceede207f44aa72e5c46cb05",
-        "name": "PT-sUSDE-26NOV2026 / USDC"
       },
       {
         "id": "0x57f4e42c0707d3ae0ae39c9343dcba78ff79fa663da040eca45717a9b0b0557f",
@@ -600,6 +604,10 @@
         "name": "srRoyUSDC / AUSD"
       },
       {
+        "id": "0x7927e12bce3393ad1e8d4fedd27b2c16a518f3bbf19a04d3b363e6c72a9f0796",
+        "name": "sUSDS / wARS"
+      },
+      {
         "id": "0x7a25fb17b8bd83a934ad87d9d1725188fc129992ca816f3145b4ab7f673c98c3",
         "name": "wstETH / EURCV"
       },
@@ -650,6 +658,10 @@
       {
         "id": "0x82053fe2fc3a3d6cb856458948e9c3589e76f20f3a2079606739b517587267ce",
         "name": "cbBTC / EURCV"
+      },
+      {
+        "id": "0x837ce7bf66ee4d88ff9731c33e5dc48c31a66d263f106a5389d0b9923c4b8fc2",
+        "name": "USDT / wARS"
       },
       {
         "id": "0x85252bb8485c99bba46fe149c7dd2aad83672640f53c630890673cf1848ba16e",
@@ -764,6 +776,10 @@
         "name": "mGLOeuro / EURCV"
       },
       {
+        "id": "0x98caecbaec1d775784c8da1100849f006dd97a12561c51af28f5db63c4fd5fbd",
+        "name": "PT-srUSDe-25JUN2026 / AUSD"
+      },
+      {
         "id": "0x9972be1fc530a3f5a34db25ee8ab4962cc4099cb65b2db22897c92cc9d22f59f",
         "name": "sDOLA / USDC"
       },
@@ -774,6 +790,10 @@
       {
         "id": "0x9a8dab6de1059e6dc66c34b358764b70effb289e514e237f3161ffb09eaaf24f",
         "name": "PT-sUSDS-26NOV2026 / USDS"
+      },
+      {
+        "id": "0x9b633062d057927fed4e8631409b82573128969d7c611a5d16c9323eed1b4d31",
+        "name": "WETH / wARS"
       },
       {
         "id": "0x9b966d26e14749cdf3be6fcf44ef404f1428b3c2f8c9e9a5172437e440597715",
@@ -912,6 +932,10 @@
         "name": "CASH+ / USDC"
       },
       {
+        "id": "0xaac3ffcdf8a75919657e789fa72ab742a7bbfdf5bb0b87e4bbeb3c29bbbbb05c",
+        "name": "PT-siUSD-26MAR2026 / USDC"
+      },
+      {
         "id": "0xab04bdfbeef6de62e3020d44710d6461eccfb901b9659f866844805fca115f2f",
         "name": "cbBTC / WBTC"
       },
@@ -932,8 +956,8 @@
         "name": "WOUSD / USDC"
       },
       {
-        "id": "0xad73d5e139a939a0c7dc7b821e5a103a3a9cf45c4352b373b1dabc421c7f3d59",
-        "name": "sUSDD / USDC"
+        "id": "0xae60b71b407e0517ead445b7113a7ffa07ea4a9379d526ade541a3e9ec777cb4",
+        "name": "sNUSD / USDC"
       },
       {
         "id": "0xae992849c5f544a32dfdfcc74c0695b73b8732f449727827af6ce3768e968382",
@@ -998,6 +1022,10 @@
       {
         "id": "0xb62aac664f81d19f21a158aa0373967ef60fd1ac8de4a9091bd225c007973ca6",
         "name": "PT-sNUSD-4JUN2026 / USDC"
+      },
+      {
+        "id": "0xb71e16105cf820ad25ace44882e9dd163f17134e965021eb1436f9dcdad87072",
+        "name": "wstETH / wARS"
       },
       {
         "id": "0xb7843fe78e7e7fd3106a1b939645367967d1f986c2e45edb8932ad1896450877",
@@ -1160,6 +1188,10 @@
         "name": "stakedao-frx-trUSD / frxUSD"
       },
       {
+        "id": "0xd10718e2454aab539f7b128f46fd4248347bf3da0b360f5e5496709b29d3a4b3",
+        "name": "USD3 / USDT"
+      },
+      {
         "id": "0xd21bbc238918855461d943753ac4c90d103888e5661fd78f3378294c45f7d8df",
         "name": "PT-trUSD-26NOV2026 / USDC"
       },
@@ -1286,6 +1318,10 @@
       {
         "id": "0xe5d0934660512b15411ebcbb6d03ab8eb5ffd761c4e95c4e7d26632003b4fbf6",
         "name": "edgeUSDx / USDC"
+      },
+      {
+        "id": "0xe5d3939fe34d4d504868f034a8104cb78d8863a2c5a02a060c21686f014976a8",
+        "name": "PT-strUSD-25FEB2027 / USDC"
       },
       {
         "id": "0xe6151adff6709c6cea3276cfc940f54da76bc04199b0ec583d6a1a9d6410f5b0",
@@ -1566,10 +1602,6 @@
         "name": "rETH / EURC"
       },
       {
-        "id": "0x05a8eb4a91e08c155c2e46120988bc4faf9a07e1fb77af78ea9be2359f856887",
-        "name": "PT-siUSD-7JAN2027-(ETH) / USDC"
-      },
-      {
         "id": "0x09276541cfecb6920a80679a1deced4dde3ae64bf5fc2c9c1f9c21e0c152e1a5",
         "name": "JitoSOL / USDC"
       },
@@ -1644,10 +1676,6 @@
       {
         "id": "0x2ea32f6f734f87db12a3b72cfe2b7381837f115411eb57171f672e2d03ed7cf7",
         "name": "JitoSOL / SOL"
-      },
-      {
-        "id": "0x30767836635facec1282e6ef4a5981406ed4e72727b3a63a3a72c74e8279a8d7",
-        "name": "LBTC / cbBTC"
       },
       {
         "id": "0x38c846197ac32a752a60c25d4536ebb0c3920c532e9a859c38c91efb7b8c2abb",
@@ -1768,6 +1796,10 @@
       {
         "id": "0x6ade8e4797a3e8fdf1faa832e8e524a3fbf4518465b96e08db0368ab95dfddb0",
         "name": "WETH / VCHF"
+      },
+      {
+        "id": "0x6b18063dad27c7493f47350f7c066f430e004feb78d00e9b1d46d6b5098fee92",
+        "name": "VVV / USDC"
       },
       {
         "id": "0x6b61d4738919b56fff396c9bb29c61af495aa24efc1aca80f2563c34a6556312",
@@ -1960,6 +1992,10 @@
       {
         "id": "0xfdfecf85a4dd90a7637ae2aaf28b35061166f0e62bfc714c565eed9f7e959783",
         "name": "cbXRP / USDC"
+      },
+      {
+        "id": "0xffa1365208775fa86454ce31209df66bbce0e00219657f80f7ce089bade3dfc9",
+        "name": "PT-siUSD-7JAN2027-(ETH) / USDC"
       },
       {
         "id": "0xffd35206a772174c04f599e4034a2f132fc3f7a462ca732affcea92136716573",
@@ -2222,6 +2258,10 @@
       {
         "address": "0x4881Ef0BF6d2365D3dd6499ccd7532bcdBCE0658",
         "name": "Gauntlet LRT Core"
+      },
+      {
+        "address": "0x4b7D98a652C4ca87B3EAE4A64F7FF852de2Ef9B7",
+        "name": "Stake DAO USDC Core"
       },
       {
         "address": "0x4Ef53d2cAa51C447fdFEEedee8F07FD1962C9ee6",
@@ -2510,10 +2550,6 @@
       {
         "address": "0xB885F6d448dA7E2C642Ec31190B629E40E87B069",
         "name": "Yearn OG USDC"
-      },
-      {
-        "address": "0xBb50A5341368751024ddf33385BA8cf61fE65FF9",
-        "name": "KPK ETH Prime"
       },
       {
         "address": "0xbeef003C68896c7D2c3c60d363e8d71a49Ab2bf9",
@@ -2886,6 +2922,10 @@
         "name": "Bitwise Liquid Prime USDC"
       },
       {
+        "address": "0x6068B0963890f117590c404378821347A96fA5F8",
+        "name": "Sentora OUSD Reserve"
+      },
+      {
         "address": "0x618495ccC4e751178C4914b1E939C0fe0FB07b9b",
         "name": "Re7 USDC"
       },
@@ -2908,6 +2948,10 @@
       {
         "address": "0x7BfA7C4f149E7415b73bdeDfe609237e29CBF34A",
         "name": "Spark USDC Vault"
+      },
+      {
+        "address": "0x7d2dcd67245eC2b2f214c962e14DeB32a6Ca27Fe",
+        "name": "Wintermute USDC Select"
       },
       {
         "address": "0x8B12106a70FE2F8bB255F691f1CF9a9ccfB278AF",
@@ -3016,6 +3060,10 @@
       {
         "address": "0xc1256Ae5FF1cf2719D4937adb3bbCCab2E00A2Ca",
         "name": "Moonwell Flagship USDC"
+      },
+      {
+        "address": "0xcC4e96a59599A121014CB3351eaAc44020ACeD29",
+        "name": "Re7 Venice ecosystem USDC"
       },
       {
         "address": "0xdbA76Bc542bb07538e046B40F2e8a215B409F7A8",

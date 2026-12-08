@@ -1,4 +1,17 @@
-import { getAddress, isAddress, ZeroAddress } from 'ethers'
+import { getAddress, isAddress, isHexString, ZeroAddress } from 'ethers'
+
+import { CALLDATA_SELECTOR_HEX_LENGTH } from '../../decodeCall'
+import { HumanizerVisualization, HumanizerWarning } from '../interfaces'
+import {
+  getAbiWordAsAddressHex,
+  getAbiWordAsBigInt,
+  getAddressVisualization,
+  getLabel,
+  getText,
+  getToken,
+  getWarning
+} from '../utils'
+import { SAFE_EXEC_TRANSACTION_SELECTOR } from './consts'
 
 /** Details of a Safe transaction's additional gas-refund payment. */
 export type SafeTxGasRefund = {
@@ -58,3 +71,59 @@ export const buildSafeTxGasRefund = (
     minAmount: bigintBaseGas * bigintGasPrice
   }
 }
+
+// Positions of the static `execTransaction` arguments a gas refund is made of
+const BASE_GAS_WORD = 5
+const GAS_PRICE_WORD = 6
+const GAS_TOKEN_WORD = 7
+const REFUND_RECEIVER_WORD = 8
+
+/**
+ * The gas refund a Safe `execTransaction` call pays, read from its calldata. Its arguments are
+ * static, so each one is read straight from its word instead of decoding the whole call: calldata
+ * Safe accepts but strict ABI decoding rejects (e.g. `signatures` without their padding, or other
+ * bytes in front of an address) still has its refund read. An address is read from the last 20
+ * bytes of its word, the way Safe reads it. Null if it isn't such a call or it pays no refund
+ */
+export const getExecTransactionGasRefund = (callData: string): SafeTxGasRefund | null => {
+  if (!isHexString(callData)) return null
+  const selector = callData.slice(0, CALLDATA_SELECTOR_HEX_LENGTH).toLowerCase()
+  if (selector !== SAFE_EXEC_TRANSACTION_SELECTOR) return null
+
+  // `callData` is hex, so each word is read as long as the calldata is long enough to hold it
+  const baseGas = getAbiWordAsBigInt(callData, BASE_GAS_WORD)
+  const gasPrice = getAbiWordAsBigInt(callData, GAS_PRICE_WORD)
+  const gasToken = getAbiWordAsAddressHex(callData, GAS_TOKEN_WORD)
+  const refundReceiver = getAbiWordAsAddressHex(callData, REFUND_RECEIVER_WORD)
+  if (baseGas === null || gasPrice === null || gasToken === null || refundReceiver === null) {
+    return null
+  }
+
+  return buildSafeTxGasRefund(baseGas, gasPrice, gasToken, refundReceiver)
+}
+
+/** The warning that a Safe transaction also pays a gas refund, or none if it pays no refund */
+export const getGasRefundWarning = (gasRefund: SafeTxGasRefund | null): HumanizerWarning[] =>
+  gasRefund
+    ? [
+        getWarning(
+          gasRefund.refundReceiver
+            ? 'This transaction also sends a separate payment to the address below as a "gas refund", on top of what is shown above. Only proceed if you expect this'
+            : 'This transaction also sends a separate payment to whoever broadcasts it, as a "gas refund", on top of what is shown above. Only proceed if you expect this',
+          'SAFE{WALLET}_GAS_REFUND',
+          undefined,
+          gasRefund.refundReceiver
+        )
+      ]
+    : []
+
+/** Who gets a Safe transaction's gas refund and how much, as one line */
+export const getGasRefundVisualization = (gasRefund: SafeTxGasRefund): HumanizerVisualization[] => [
+  getLabel('Gas refund to'),
+  gasRefund.refundReceiver
+    ? getAddressVisualization(gasRefund.refundReceiver)
+    : getText('whoever broadcasts this transaction'),
+  gasRefund.minAmount > 0n
+    ? getToken(gasRefund.gasToken, gasRefund.minAmount)
+    : getText('amount depends on gas used')
+]

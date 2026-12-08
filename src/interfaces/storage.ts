@@ -20,7 +20,13 @@ import { Selectors } from './contractInfo'
 import { ControllerInterface } from './controller'
 import { Dapp, RecentDappEntry, TrendingToken } from './dapp'
 import { Domains } from './domains'
-import { Key, MainKeyEncryptedWithSecret, StoredKey, StoredKeystoreSeed } from './keystore'
+import {
+  Key,
+  MainKeyEncryptedWithSecret,
+  StoredKey,
+  StoredKeystoreSeed,
+  StoredLatticeSession
+} from './keystore'
 import { Network } from './network'
 import { PrivacyPoolsAccount, PrivacyPoolsBroadcaster } from './privacyPools'
 import { SwapAndBridgeActiveRoute } from './swapAndBridge'
@@ -57,6 +63,8 @@ export type StorageProps = {
   feePayersHistory: FeePayersHistory
   // Set once feePayersHistory was backfilled from every stored op, so the pass runs only once
   feePayersHistoryBackfilled: boolean
+  // Set once the Safe ops stored with the bundler's nonce instead of the Safe nonce were deleted
+  safeOpsWithBundlerNonceDeleted: boolean
   /**
    * Which backend the transaction history was last written to. Recorded rather than a
    * "migrated" boolean because it says what is true rather than what happened: a session that
@@ -73,6 +81,7 @@ export type StorageProps = {
   keyPreferences: { addr: Key['addr']; type: Key['type']; label: string }[]
   keystoreKeys: StoredKey[]
   keystoreSeeds: StoredKeystoreSeed[]
+  keystoreLatticeSession: StoredLatticeSession | null
   // Dapps
   dappsV2: Dapp[]
   dapps: Dapp[]
