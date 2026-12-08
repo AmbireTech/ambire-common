@@ -3,12 +3,13 @@ import { decodeFunctionData, parseAbi, toFunctionSelector, zeroAddress } from 'v
 import { AccountOp } from '../../../accountOp/accountOp'
 import { HumanizerCallModule, IrCall } from '../../interfaces'
 import {
-  HexIrCall,
   getAction,
   getDeadline,
   getLabel,
   getRecipientText,
+  getStructuredVisualization,
   getToken,
+  HexIrCall,
   isHexCall
 } from '../../utils'
 
@@ -163,7 +164,7 @@ const traderJoeModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall) =>
   if (!isHexCall(call)) return call
   const selector = call.data.slice(0, 10)
   if (call.fullVisualization || !matcher[selector]) return call
-  return { ...call, fullVisualization: matcher[selector](call) }
+  return { ...call, fullVisualization: getStructuredVisualization(matcher[selector](call)) }
 }
 
 export default traderJoeModule

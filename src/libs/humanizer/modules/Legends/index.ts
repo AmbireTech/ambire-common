@@ -10,11 +10,12 @@ import {
 import { AccountOp } from '../../../accountOp/accountOp'
 import { HumanizerCallModule, IrCall } from '../../interfaces'
 import {
-  HexIrCall,
   getAction,
   getAddressVisualization,
   getImage,
   getLabel,
+  getStructuredVisualization,
+  HexIrCall,
   isHexCall
 } from '../../utils'
 
@@ -147,7 +148,7 @@ const legendsModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall) => {
     return call
   const match = matcher[call.data.slice(0, 10)]
   if (!match) return call
-  return { ...call, fullVisualization: match(call) }
+  return { ...call, fullVisualization: getStructuredVisualization(match(call)) }
 }
 
 export default legendsModule

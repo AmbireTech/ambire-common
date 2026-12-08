@@ -2,6 +2,7 @@ import { isAddress } from 'viem'
 
 import { HumanizerTypedMessageFunction } from '../interfaces'
 import {
+  getStructuredVisualization,
   ExpectedTypedData,
   getAction,
   getAddressVisualization,
@@ -53,12 +54,12 @@ export const humanizeSnapshotVote: HumanizerTypedMessageFunction = (message) => 
     message.content.message.space
   ) {
     return {
-      fullVisualization: [
+      fullVisualization: getStructuredVisualization([
         getAction('Vote'),
         getLabel('in'),
         getLabel('Snapshot:', true),
         getLabel(message.content.message.space, true)
-      ]
+      ])
     }
   }
   return null
@@ -110,12 +111,12 @@ export const humanizeSnapshotAlias: HumanizerTypedMessageFunction = (message) =>
   if (!alias) return null
 
   return {
-    fullVisualization: [
+    fullVisualization: getStructuredVisualization([
       getAction('Allow'),
       getAddressVisualization(alias),
       getLabel('to act for you on'),
       getLabel('Snapshot', true)
-    ],
+    ]),
     warnings: [
       getWarning(
         'This address will be able to vote and act for you on Snapshot. Sign it only if you control this address or you fully trust it.',
@@ -131,11 +132,11 @@ export const humanizeSnapshotRevokeAlias: HumanizerTypedMessageFunction = (messa
   if (!alias) return null
 
   return {
-    fullVisualization: [
+    fullVisualization: getStructuredVisualization([
       getAction('Stop'),
       getAddressVisualization(alias),
       getLabel('from acting for you on'),
       getLabel('Snapshot', true)
-    ]
+    ])
   }
 }

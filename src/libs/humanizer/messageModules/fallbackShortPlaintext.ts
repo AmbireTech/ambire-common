@@ -1,7 +1,7 @@
 import { isAddress, toUtf8String } from 'ethers'
 
 import { HumanizerPlainTextMessageModule } from '../interfaces'
-import { getAction, getAddressVisualization, getLabel } from '../utils'
+import { getStructuredVisualization, getAction, getAddressVisualization, getLabel } from '../utils'
 
 /** Shows a short, one-line plain text message as words and addresses. Used when no other module matches */
 export const fallbackShortPlaintext: HumanizerPlainTextMessageModule = (message) => {
@@ -15,12 +15,12 @@ export const fallbackShortPlaintext: HumanizerPlainTextMessageModule = (message)
   if (readableText.includes('\n')) return null
 
   return {
-    fullVisualization: [
+    fullVisualization: getStructuredVisualization([
       getAction('Message: '),
       ...readableText
         .split(' ')
         .map((w) => (isAddress(w) ? getAddressVisualization(w) : getLabel(w)))
-    ],
+    ]),
     canHideDropdownArrow: true
   }
 }

@@ -97,7 +97,7 @@ describe('Rewards nft', () => {
     )
     await expect(rewardsNftContract.mint(2, 2)).to.be.revertedWith('Mint: wrong season requested')
 
-    rewardsNftContract.setSeason(2)
+    await rewardsNftContract.setSeason(2)
     await rewardsNftContract.mint(2, 2)
   })
 })

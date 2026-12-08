@@ -3,12 +3,13 @@ import { decodeFunctionData, parseAbi, toFunctionSelector } from 'viem'
 import { AccountOp } from '../../../accountOp/accountOp'
 import { HumanizerCallModule, IrCall } from '../../interfaces'
 import {
-  HexIrCall,
   eToNative,
   getAction,
   getLabel,
   getRecipientText,
+  getStructuredVisualization,
   getToken,
+  HexIrCall,
   isHexCall
 } from '../../utils'
 
@@ -28,13 +29,13 @@ export const sushiSwapModule: HumanizerCallModule = (accountOp: AccountOp, call:
 
       return {
         ...call,
-        fullVisualization: [
+        fullVisualization: getStructuredVisualization([
           getAction('Swap'),
           getToken(tokenIn, amountIn),
           getLabel('for'),
           getToken(tokenOut, amountOutMin),
           ...getRecipientText(accountOp.accountAddr, to)
-        ]
+        ])
       }
     }
   }

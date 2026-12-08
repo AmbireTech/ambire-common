@@ -16,8 +16,8 @@ import { AccountOp } from '../../accountOp/accountOp'
 import { Call } from '../../accountOp/types'
 import { humanizeCallWithModules } from '../callModules'
 import {
-  HumanizerErc7730Row,
-  HumanizerErc7730Visualization,
+  HumanizerRow,
+  HumanizerStructuredVisualization,
   HumanizerVisualization,
   HumanizerWarning,
   IrCall,
@@ -32,10 +32,11 @@ import {
   getAction,
   getAddressVisualization,
   getChain,
-  getErc7730RowLabel,
-  getErc7730RowValues,
   getErc7730Visualization,
   getLabel,
+  getRowLabel,
+  getRowValues,
+  getStructuredVisualization,
   getText,
   getToken,
   getWarning,
@@ -729,7 +730,7 @@ const getGeneralAdapterCalldataValue = (
   calldata: unknown,
   callee: unknown,
   amount: unknown
-): HumanizerVisualization[] | null => {
+): HumanizerStructuredVisualization | null => {
   if (typeof calldata !== 'string' || !calldata.startsWith('0x')) return null
   if (typeof callee !== 'string' || !isAddress(callee)) return null
 
@@ -741,9 +742,9 @@ const getGeneralAdapterCalldataValue = (
     data: calldata,
     value: toBigIntOrNull(amount) || 0n
   })
-  const decodedValue = decodedCall.fullVisualization?.filter((item) => item.type !== 'break')
+  const decodedValue = decodedCall.fullVisualization?.intent.filter((item) => item.type !== 'break')
 
-  return decodedValue?.length ? decodedValue : null
+  return decodedValue?.length ? getStructuredVisualization(decodedValue) : null
 }
 
 const getNestedErc7730CalldataValue = (
@@ -751,7 +752,7 @@ const getNestedErc7730CalldataValue = (
   calldata: unknown,
   callee: unknown,
   amount: unknown
-): (HumanizerVisualization & HumanizerErc7730Visualization) | null => {
+): HumanizerStructuredVisualization | null => {
   // No depth limit here on purpose: every nested calldata is a part of its parent
   // calldata, so it is always shorter and the recursion always stops. A depth limit
   // in the library hides the warnings of the deeply embedded calls. The limit for how
@@ -795,14 +796,11 @@ const getNestedErc7730CalldataValue = (
     undefined,
     context.collectedNestedCalls
   )
-  const erc7730Visualization = humanizedCall?.fullVisualization?.find(
-    (visualization) => visualization.type === 'erc7730'
-  )
-  if (erc7730Visualization?.type !== 'erc7730') return null
+  if (!humanizedCall?.fullVisualization) return null
 
-  context.collectedWarnings.push(...(humanizedCall?.warnings || []))
+  context.collectedWarnings.push(...(humanizedCall.warnings || []))
 
-  return erc7730Visualization
+  return humanizedCall.fullVisualization
 }
 
 const resolveCalldataParam = (
@@ -823,14 +821,14 @@ const getCalldataRows = (
   value: unknown,
   context: FormatContext,
   base: unknown
-): HumanizerErc7730Row[] | null => {
+): HumanizerRow[] | null => {
   const values = Array.isArray(value) ? value : [value]
   const calleeValues = resolveCalldataParam(field, context, base, 'calleePath', 'callee')
   const selectorValues = resolveCalldataParam(field, context, base, 'selectorPath', 'selector')
   const amountValues = resolveCalldataParam(field, context, base, 'amountPath', 'amount')
   const accountAddr = resolvePath('#.@.accountAddr', context, context.root)
 
-  return values.reduce<HumanizerErc7730Row[] | null>((acc, calldata, index) => {
+  return values.reduce<HumanizerRow[] | null>((acc, calldata, index) => {
     if (!acc) return null
 
     const rowValue: HumanizerVisualization[] = []
@@ -840,14 +838,14 @@ const getCalldataRows = (
 
     const nestedVisualization = getNestedErc7730CalldataValue(context, calldata, callee, amount)
     if (nestedVisualization) {
-      acc.push({ type: 'call', value: [nestedVisualization] })
+      acc.push({ content: { type: 'call', call: nestedVisualization } })
 
       return acc
     }
 
     const generalAdapterValue = getGeneralAdapterCalldataValue(context, calldata, callee, amount)
     if (generalAdapterValue) {
-      acc.push({ type: 'call', value: generalAdapterValue })
+      acc.push({ content: { type: 'call', call: generalAdapterValue } })
 
       return acc
     }
@@ -868,7 +866,7 @@ const getCalldataRows = (
       )
 
       if (moduleFallbackValue) {
-        acc.push({ type: 'call', value: moduleFallbackValue })
+        acc.push({ content: { type: 'call', call: moduleFallbackValue } })
 
         return acc
       }
@@ -886,7 +884,7 @@ const getCalldataRows = (
       rowValue.push(getText(valueToText(calldata)))
     }
 
-    acc.push({ type: 'call', value: rowValue })
+    acc.push({ content: { type: 'call', call: getStructuredVisualization(rowValue) } })
 
     return acc
   }, [])
@@ -947,7 +945,7 @@ const fieldToRows = (
   field: Erc7730Field,
   context: FormatContext,
   base: unknown
-): HumanizerErc7730Row[] | null => {
+): HumanizerRow[] | null => {
   const resolvedField = resolveFieldReference(field, context)
 
   // A leaf field (no `fields` sub-array) whose own path iterates an array,
@@ -960,7 +958,7 @@ const fieldToRows = (
     const arrayValue = resolvePath(resolvedField.path.slice(0, arraySegmentEnd), context, base)
 
     if (Array.isArray(arrayValue)) {
-      return arrayValue.reduce<HumanizerErc7730Row[] | null>((acc, _, index) => {
+      return arrayValue.reduce<HumanizerRow[] | null>((acc, _, index) => {
         if (!acc) return null
 
         const indexedField: Erc7730Field = {
@@ -987,7 +985,7 @@ const fieldToRows = (
     const groupedValue = value ?? base
     const groupedValues = Array.isArray(groupedValue) ? groupedValue : [groupedValue]
 
-    return groupedValues.reduce<HumanizerErc7730Row[] | null>((acc, item) => {
+    return groupedValues.reduce<HumanizerRow[] | null>((acc, item) => {
       if (!acc) return null
 
       const nestedRows = fieldsToRows(resolvedField.fields || [], context, item)
@@ -1010,9 +1008,11 @@ const fieldToRows = (
 
   return [
     {
-      type: 'single-value',
-      label: resolvedField.label || resolvedField.path || '',
-      value: formattedValue,
+      content: {
+        type: 'single',
+        label: resolvedField.label || resolvedField.path || '',
+        value: formattedValue
+      },
       path: resolvedField.path ?? ''
     }
   ]
@@ -1022,8 +1022,8 @@ const fieldsToRows = (
   fields: Erc7730Field[],
   context: FormatContext,
   base: unknown
-): HumanizerErc7730Row[] | null => {
-  return fields.reduce<HumanizerErc7730Row[] | null>((acc, field) => {
+): HumanizerRow[] | null => {
+  return fields.reduce<HumanizerRow[] | null>((acc, field) => {
     if (!acc) return null
 
     const rows = fieldToRows(field, context, base)
@@ -1178,7 +1178,7 @@ const formatToVisualizations = (
   format: Erc7730DisplayFormat,
   context: FormatContext,
   dapp?: Call['dapp']
-): HumanizerVisualization[] | null => {
+): HumanizerStructuredVisualization | null => {
   const interpolation = format.interpolatedIntent
     ? interpolateIntentParts(format.interpolatedIntent, format.fields, context, context.root)
     : null
@@ -1189,16 +1189,14 @@ const formatToVisualizations = (
   const rows = fieldsToRows(format.fields || [], context, context.root)
   if (!rows) return null
 
-  return [
-    getErc7730Visualization(
-      format.intent,
-      rows,
-      dapp,
-      interpolation
-        ? { parts: interpolation.parts, usedFieldPaths: [...interpolation.usedFieldPaths] }
-        : undefined
-    )
-  ]
+  return getErc7730Visualization(
+    format.intent,
+    rows,
+    dapp,
+    interpolation
+      ? { parts: interpolation.parts, usedFieldPaths: [...interpolation.usedFieldPaths] }
+      : undefined
+  )
 }
 
 /**
@@ -1233,9 +1231,9 @@ const hasResolvableTokenReference = (field: Erc7730Field, context: FormatContext
 // stored row array. The displayed rows are derived from `fields` elsewhere, so they stay in sync
 // automatically.
 const updateErc7730Rows = (
-  visualization: HumanizerVisualization & HumanizerErc7730Visualization,
-  transform: (rows: HumanizerErc7730Row[]) => HumanizerErc7730Row[]
-): HumanizerVisualization & HumanizerErc7730Visualization => ({
+  visualization: HumanizerStructuredVisualization,
+  transform: (rows: HumanizerRow[]) => HumanizerRow[]
+): HumanizerStructuredVisualization => ({
   ...visualization,
   fields: transform(visualization.fields)
 })
@@ -1243,8 +1241,8 @@ const updateErc7730Rows = (
 const hideOneInchMinimumReceiveWithoutToken = (
   match: DescriptorFormatMatch,
   context: FormatContext,
-  fullVisualization: HumanizerVisualization[]
-): HumanizerVisualization[] => {
+  fullVisualization: HumanizerStructuredVisualization
+): HumanizerStructuredVisualization => {
   if (!isOneInchDescriptor(context.descriptorPath)) return fullVisualization
 
   const minimumReceiveField = match.format.fields
@@ -1259,14 +1257,8 @@ const hideOneInchMinimumReceiveWithoutToken = (
     return fullVisualization
   }
 
-  return fullVisualization.map((visualization) =>
-    visualization.type === 'erc7730'
-      ? updateErc7730Rows(visualization, (rows) =>
-          rows.filter(
-            (row) => getErc7730RowLabel(row).trim().toLowerCase() !== 'minimum to receive'
-          )
-        )
-      : visualization
+  return updateErc7730Rows(fullVisualization, (rows) =>
+    rows.filter((row) => getRowLabel(row).trim().toLowerCase() !== 'minimum to receive')
   )
 }
 
@@ -1280,9 +1272,9 @@ const getUintAddressValue = (value: unknown): string | null => {
 const getOneInchFillOrderSwapVisualization = (
   match: DescriptorFormatMatch,
   context: FormatContext,
-  fullVisualization: HumanizerVisualization[],
+  fullVisualization: HumanizerStructuredVisualization,
   dapp?: Call['dapp']
-): HumanizerVisualization[] | null => {
+): HumanizerStructuredVisualization => {
   if (!isOneInchFillOrderFormat(match.formatKey, context.descriptorPath)) return fullVisualization
 
   const order = match.values.order
@@ -1309,48 +1301,42 @@ const getOneInchFillOrderSwapVisualization = (
 
   if (outgoingAmount === null) return fullVisualization
 
-  const oneInchVisualization = fullVisualization.find(
-    (visualization): visualization is HumanizerVisualization & HumanizerErc7730Visualization =>
-      visualization.type === 'erc7730'
+  const additionalRows = fullVisualization.fields.filter(
+    (row) => !getRowValues(row).some((value) => value.type === 'token')
   )
-  const additionalRows =
-    oneInchVisualization?.fields.filter(
-      (row) => !getErc7730RowValues(row).some((value) => value.type === 'token')
-    ) || []
 
-  return [
-    getErc7730Visualization(
-      oneInchVisualization?.intent[0]?.content || 'Fill order',
-      [
-        {
-          type: 'single-value',
+  return getErc7730Visualization(
+    fullVisualization.intent[0]?.content || 'Fill order',
+    [
+      {
+        content: {
+          type: 'single',
           label: 'Amount to Send',
           value: getToken(outgoingToken, outgoingAmount, context.chainId)
-        },
-        {
-          type: 'single-value',
+        }
+      },
+      {
+        content: {
+          type: 'single',
           label: 'Minimum to Receive',
           value: getToken(incomingToken, incomingAmount, context.chainId)
-        },
-        ...additionalRows
-      ],
-      dapp
-    )
-  ]
+        }
+      },
+      ...additionalRows
+    ],
+    dapp
+  )
 }
 
-// A legacy module describes a call as one flat run of parts, starting with the action verb. That
-// run is what a `call` row renders, kept exactly as the module built it - `break`s included, since
-// they are where the module wanted the line to end.
-const getFlatCallValue = (
-  visualizations: HumanizerVisualization[] | undefined
-): HumanizerVisualization[] | null => {
-  if (!visualizations?.some((visualization) => visualization.type === 'action')) return null
+// A humanizer module describes a call with an `intent` that starts with the action verb. A `call`
+// row renders it as the module built it - `break`s included, since they are where the module wanted
+// the line to end.
+const hasActionIntent = (
+  visualization: HumanizerStructuredVisualization | undefined
+): visualization is HumanizerStructuredVisualization =>
+  !!visualization?.intent.some((part) => part.type === 'action')
 
-  return visualizations.length ? visualizations : null
-}
-
-// The flat parts a nested call gets when no ERC-7730 descriptor describes it: the legacy humanizer
+// The visualization a nested call gets when no ERC-7730 descriptor describes it: the humanizer
 // modules run over it and their own wording is handed back untouched, for a `call` row to render.
 const getModuleFallbackValue = (
   call: Call,
@@ -1360,7 +1346,7 @@ const getModuleFallbackValue = (
   // All calls of the transaction the call is part of, so the modules know it isn't the whole
   // transaction when there are others (e.g. an empty call to the Safe in a batch isn't a cancel)
   transactionCalls: Call[] = [call]
-): HumanizerVisualization[] | null => {
+): HumanizerStructuredVisualization | null => {
   const accountOp = {
     accountAddr,
     chainId,
@@ -1369,13 +1355,13 @@ const getModuleFallbackValue = (
 
   const humanizedCall = humanizeCallWithModules(accountOp, call as IrCall)
 
-  const value = getFlatCallValue(humanizedCall?.fullVisualization)
-  if (!value) return null
+  const value = humanizedCall?.fullVisualization
+  if (!hasActionIntent(value)) return null
 
   const resetText = getSetAllowanceResetText(call as IrCall)
   const valueWithReset =
-    resetText && value.some((item) => item.type === 'token')
-      ? [...value, getText(resetText, true)]
+    resetText && value.intent.some((item) => item.type === 'token')
+      ? { ...value, intent: [...value.intent, getText(resetText, true)] }
       : value
 
   // The modules above already found everything worth warning about in this nested call, but only
@@ -1386,7 +1372,7 @@ const getModuleFallbackValue = (
 }
 
 const hasDisplayedNativeTransactionValue = (
-  fullVisualization: HumanizerVisualization[],
+  fullVisualization: HumanizerStructuredVisualization,
   nativeValue: bigint
 ) =>
   flattenHumanizerVisualizations(fullVisualization).some(
@@ -1397,34 +1383,27 @@ const hasDisplayedNativeTransactionValue = (
   )
 
 const appendNativeValueRow = (
-  fullVisualization: HumanizerVisualization[],
+  fullVisualization: HumanizerStructuredVisualization,
   nativeValue: bigint,
   chainId: bigint
-): { fullVisualization: HumanizerVisualization[]; didAppendNativeValueRow: boolean } => {
+): { fullVisualization: HumanizerStructuredVisualization; didAppendNativeValueRow: boolean } => {
   if (nativeValue === 0n) return { fullVisualization, didAppendNativeValueRow: false }
   if (hasDisplayedNativeTransactionValue(fullVisualization, nativeValue)) {
     return { fullVisualization, didAppendNativeValueRow: false }
   }
 
-  let didFindErc7730Visualization = false
-
-  const visualizationWithNativeValue = fullVisualization.map((visualization) => {
-    if (didFindErc7730Visualization || visualization.type !== 'erc7730') return visualization
-
-    didFindErc7730Visualization = true
-    return updateErc7730Rows(visualization, (rows) => [
+  return {
+    fullVisualization: updateErc7730Rows(fullVisualization, (rows) => [
       ...rows,
       {
-        type: 'single-value',
-        label: 'Send',
-        value: getToken(ZeroAddress, nativeValue, chainId)
+        content: {
+          type: 'single',
+          label: 'Send',
+          value: getToken(ZeroAddress, nativeValue, chainId)
+        }
       }
-    ])
-  })
-
-  return {
-    fullVisualization: visualizationWithNativeValue,
-    didAppendNativeValueRow: didFindErc7730Visualization
+    ]),
+    didAppendNativeValueRow: true
   }
 }
 
@@ -1445,31 +1424,23 @@ const getNativeValueWarnings = (
 
 // The humanizer decodes all the levels of calls embedded in other calls, but only the
 // first MAX_DISPLAYED_NESTED_CALLDATA_DEPTH levels are shown in the UI. A transaction
-// nested that deep is unusual, so the user is warned about it.
-const getNestedErc7730Depth = (visualization: HumanizerErc7730Visualization): number => {
+// nested that deep is unusual, so the user is warned about it. Only the nested calls with rows of
+// their own count, the same ones the UI shows as a nested level (a call that is only a line of
+// parts is shown inline).
+const getNestedCallDepth = (visualization: HumanizerStructuredVisualization): number => {
   const nestedDepths = visualization.fields.flatMap((row) =>
-    getErc7730RowValues(row)
-      .filter(
-        (value): value is HumanizerVisualization & HumanizerErc7730Visualization =>
-          value.type === 'erc7730'
-      )
-      .map((nestedVisualization) => 1 + getNestedErc7730Depth(nestedVisualization))
+    row.content.type === 'call' && row.content.call.fields.length
+      ? [1 + getNestedCallDepth(row.content.call)]
+      : []
   )
 
   return nestedDepths.length ? Math.max(...nestedDepths) : 0
 }
 
 const getNestedCalldataDepthWarnings = (
-  fullVisualization: HumanizerVisualization[]
+  fullVisualization: HumanizerStructuredVisualization
 ): HumanizerWarning[] => {
-  const depths = fullVisualization
-    .filter(
-      (visualization): visualization is HumanizerVisualization & HumanizerErc7730Visualization =>
-        visualization.type === 'erc7730'
-    )
-    .map((visualization) => getNestedErc7730Depth(visualization))
-
-  if (!depths.length || Math.max(...depths) < MAX_DISPLAYED_NESTED_CALLDATA_DEPTH) return []
+  if (getNestedCallDepth(fullVisualization) < MAX_DISPLAYED_NESTED_CALLDATA_DEPTH) return []
 
   return [
     getWarning(
@@ -1524,32 +1495,30 @@ const getGasRefundWarning = (gasRefund: SafeTxGasRefund | null): HumanizerWarnin
 // `gasPrice` - this is what actually renders, so it must not depend on what an external
 // descriptor declares.
 const appendGasRefundRow = (
-  fullVisualization: HumanizerVisualization[],
+  fullVisualization: HumanizerStructuredVisualization,
   gasRefund: SafeTxGasRefund | null
-): HumanizerVisualization[] => {
+): HumanizerStructuredVisualization => {
   if (!gasRefund) return fullVisualization
 
-  // `single-value` rows only ever hold one visualization - this row needs two (who gets it, how
+  // `single` rows only ever hold one visualization - this row needs two (who gets it, how
   // much) - so, like every other multi-part row in this file (e.g. SetPreSignature), it's a `call`
   // row with the label folded into its own content instead.
-  const refundRow: HumanizerErc7730Row = {
-    type: 'call',
-    value: [
-      getLabel('Gas refund to'),
-      gasRefund.refundReceiver
-        ? getAddressVisualization(gasRefund.refundReceiver)
-        : getText('whoever broadcasts this transaction'),
-      gasRefund.minAmount > 0n
-        ? getToken(gasRefund.gasToken, gasRefund.minAmount)
-        : getText('amount depends on gas used')
-    ]
+  const refundRow: HumanizerRow = {
+    content: {
+      type: 'call',
+      call: getStructuredVisualization([
+        getLabel('Gas refund to'),
+        gasRefund.refundReceiver
+          ? getAddressVisualization(gasRefund.refundReceiver)
+          : getText('whoever broadcasts this transaction'),
+        gasRefund.minAmount > 0n
+          ? getToken(gasRefund.gasToken, gasRefund.minAmount)
+          : getText('amount depends on gas used')
+      ])
+    }
   }
 
-  return fullVisualization.map((visualization) =>
-    visualization.type === 'erc7730'
-      ? updateErc7730Rows(visualization, (rows) => [...rows, refundRow])
-      : visualization
-  )
+  return updateErc7730Rows(fullVisualization, (rows) => [...rows, refundRow])
 }
 
 const getSafeTxMessageWarnings = (message: Message): HumanizerWarning[] => {
@@ -1572,8 +1541,8 @@ const getSafeTxMessageWarnings = (message: Message): HumanizerWarning[] => {
   return dedupeWarnings(warnings)
 }
 
-// One `call` row per call a Safe transaction authorises: the nested visualization when that call
-// has an ERC-7730 descriptor of its own, otherwise the flat parts a legacy module produced for it.
+// One `call` row per call a Safe transaction authorises: the visualization of its ERC-7730
+// descriptor when that call has one, otherwise the one the humanizer modules produced for it.
 //
 // `safeAddr` is the Safe executing these inner calls (not necessarily the accountOp/message's own
 // `accountAddr` - e.g. an execTransaction can be called on a Safe by an unrelated account). Every
@@ -1587,9 +1556,9 @@ const getInnerCallRows = (
   safeAddr: string,
   resolvedDescriptor: Erc7730ResolvedDescriptor,
   collectedWarnings?: HumanizerWarning[]
-): HumanizerErc7730Row[] => {
+): HumanizerRow[] => {
   return innerCalls
-    .map((innerCall, index): HumanizerVisualization[] | null => {
+    .map((innerCall, index): HumanizerStructuredVisualization | null => {
       const innerCallDescriptor = resolvedDescriptor.innerCallDescriptors?.[index]
 
       if (innerCallDescriptor) {
@@ -1599,13 +1568,10 @@ const getInnerCallRows = (
           safeAddr,
           innerCallDescriptor
         )
-        const erc7730Visualization = humanizedCall?.fullVisualization?.find(
-          (visualization) => visualization.type === 'erc7730'
-        )
-        if (erc7730Visualization) {
-          collectedWarnings?.push(...(humanizedCall?.warnings || []))
+        if (humanizedCall?.fullVisualization) {
+          collectedWarnings?.push(...(humanizedCall.warnings || []))
 
-          return [erc7730Visualization]
+          return humanizedCall.fullVisualization
         }
       }
 
@@ -1614,15 +1580,15 @@ const getInnerCallRows = (
       // already reads the known-selector names. Nothing is left for a further fallback to add.
       return getModuleFallbackValue(innerCall, chainId, safeAddr, collectedWarnings, innerCalls)
     })
-    .filter((value): value is HumanizerVisualization[] => !!value)
-    .map((value) => ({ type: 'call', value }))
+    .filter((value): value is HumanizerStructuredVisualization => !!value)
+    .map((call) => ({ content: { type: 'call', call } }))
 }
 
 const getSafeTxCallRows = (
   message: Message,
   chainId: bigint,
   resolvedDescriptor: Erc7730ResolvedDescriptor
-): HumanizerErc7730Row[] | null => {
+): HumanizerRow[] | null => {
   // Covers a plain `call` too - it reads as a batch of exactly one - so there is no separate
   // single-call path to keep in step with this one.
   const safeTxCalls = getSafeTxCallsFromMessage(message)
@@ -1643,22 +1609,22 @@ const getSafeTxCallRows = (
 }
 
 const replaceSafeTxTransactionRow = (
-  fullVisualization: HumanizerVisualization[],
+  fullVisualization: HumanizerStructuredVisualization,
   message: Message,
   chainId: bigint,
   resolvedDescriptor: Erc7730ResolvedDescriptor
-): HumanizerVisualization[] => {
+): HumanizerStructuredVisualization => {
   const safeTxCallRows = getSafeTxCallRows(message, chainId, resolvedDescriptor)
   if (!safeTxCallRows) return fullVisualization
 
   // Computed independently per row list below (not shared), since the placeholder row could in
   // principle be present in one list but not the other.
-  const replaceTransactionRow = (rows: HumanizerErc7730Row[]) => {
+  const replaceTransactionRow = (rows: HumanizerRow[]) => {
     let didReplaceTransactionRow = false
     const nextRows = rows.flatMap((row) => {
       // `data` is the only `calldata` field a SafeTx format has, so its row is the placeholder the
       // decoded inner calls replace - and any further one is that same undecoded blob again.
-      if (row.type !== 'call') return [row]
+      if (row.content.type !== 'call') return [row]
       if (didReplaceTransactionRow) return []
 
       didReplaceTransactionRow = true
@@ -1668,11 +1634,7 @@ const replaceSafeTxTransactionRow = (
     return didReplaceTransactionRow ? nextRows : [...nextRows, ...safeTxCallRows]
   }
 
-  return fullVisualization.map((visualization) =>
-    visualization.type === 'erc7730'
-      ? updateErc7730Rows(visualization, replaceTransactionRow)
-      : visualization
-  )
+  return updateErc7730Rows(fullVisualization, replaceTransactionRow)
 }
 
 export const humanizeCallWithErc7730 = (
@@ -1708,16 +1670,16 @@ export const humanizeCallWithErc7730 = (
     return {
       ...call,
       fullVisualization: appendGasRefundRow(
-        [
-          getErc7730Visualization('Execute a Safe{Wallet} Transaction', [
-            {
-              type: 'single-value',
+        getErc7730Visualization('Execute a Safe{Wallet} Transaction', [
+          {
+            content: {
+              type: 'single',
               label: 'Safe',
               value: getAddressVisualization(call.to)
-            },
-            ...innerCallRows
-          ])
-        ],
+            }
+          },
+          ...innerCallRows
+        ]),
         gasRefund
       ),
       warnings: dedupeWarnings([
@@ -1760,7 +1722,7 @@ export const humanizeCallWithErc7730 = (
   const visualizationWithNativeValue = oneInchVisualization
     ? appendNativeValueRow(oneInchVisualization, call.value, chainId)
     : null
-  if (!visualizationWithNativeValue?.fullVisualization.length) return null
+  if (!visualizationWithNativeValue) return null
 
   const gasRefund = getSafeExecTransactionGasRefund(match)
 
@@ -1819,7 +1781,7 @@ export const humanizeMessageWithErc7730 = (
         )
       : fullVisualization
 
-  return safeTxVisualization?.length
+  return safeTxVisualization
     ? {
         ...message,
         fullVisualization: safeTxVisualization,

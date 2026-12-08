@@ -128,7 +128,6 @@ import { Erc7730CallDescriptors } from '../../libs/humanizer/erc7730/types'
 import { HumanizerWarning, IrCall } from '../../libs/humanizer/interfaces'
 import {
   flattenHumanizerVisualizations,
-  hasErc7730Humanization,
   UNLIMITED_APPROVAL_WARNING_CODE
 } from '../../libs/humanizer/utils'
 import { waitForMevProtectedTxnToBeConfirmed } from '../../libs/mevProtection/mevProtection'
@@ -1754,7 +1753,7 @@ export class SignAccountOpController
     this.#setHumanization(
       humanizeAccountOp(this.accountOp, {
         privacyPoolsAccountNames: this.#getPrivacyPoolsAccountNames()
-      }),
+      }).calls,
       humanizationId
     )
     this.learnTokens()
@@ -1777,14 +1776,14 @@ export class SignAccountOpController
       privacyPoolsAccountNames: this.#getPrivacyPoolsAccountNames()
     })
     if (
-      !hasErc7730Humanization(erc7730Humanization) ||
+      !erc7730Humanization.usedErc7730 ||
       !this.isCurrentHumanization(humanizationId) ||
       this.humanizationId !== humanizationId
     ) {
       return false
     }
 
-    this.#setHumanization(erc7730Humanization, humanizationId)
+    this.#setHumanization(erc7730Humanization.calls, humanizationId)
     this.learnTokens()
 
     return true

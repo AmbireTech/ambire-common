@@ -6,6 +6,7 @@ import {
   HumanizerVisualization
 } from '../interfaces'
 import {
+  getStructuredVisualization,
   ExpectedTypedData,
   getAction,
   getAddressVisualization,
@@ -87,13 +88,13 @@ export const humanizeCowSwapOrderCancellations: HumanizerTypedMessageFunction = 
   if (!Array.isArray(orderUids) || !orderUids.length) return null
 
   return {
-    fullVisualization: [
+    fullVisualization: getStructuredVisualization([
       getAction(orderUids.length === 1 ? 'Cancel CowSwap order' : 'Cancel CowSwap orders'),
       ...orderUids.flatMap((orderUid, index) => [
         ...(index ? [getLabel('and')] : []),
         ...getOrderUidVisualization(orderUid, message.accountAddr)
       ])
-    ]
+    ])
   }
 }
 
@@ -159,5 +160,5 @@ export const humanizeCowSwapOrder: HumanizerTypedMessageFunction = (message) => 
 
   fullVisualization.push(getDeadline(validTo))
 
-  return { fullVisualization }
+  return { fullVisualization: getStructuredVisualization(fullVisualization) }
 }

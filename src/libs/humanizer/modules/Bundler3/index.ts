@@ -12,6 +12,7 @@ import {
   getAddressVisualization,
   getBreak,
   getLabel,
+  getStructuredVisualization,
   getToken,
   isHexCall,
   padCallData
@@ -73,7 +74,7 @@ const erc4626RedeemSelector = toFunctionSelector(erc4626RedeemAbi[0])
 const multicallSelector = toFunctionSelector(multicallAbi[0])
 
 const decodeGeneralAdapter = (accAddr: string, bundle: readonly BundleCall[]) => {
-  const matcher: { [sighash: string]: (call: BundleCall) => IrCall | undefined } = {
+  const matcher: { [sighash: string]: (call: BundleCall) => BundleCall | undefined } = {
     // the below commented out humanizations are legit multicall humanizations
     // but they don't bring any value to the user other than confusion
     //
@@ -221,7 +222,9 @@ const Bundler3Module: HumanizerCallModule = (accOp: AccountOp, call: IrCall): Ir
       if (bundleVisualization.length) bundleVisualization.shift()
       return {
         ...call,
-        fullVisualization: bundleVisualization.length ? bundleVisualization : undefined
+        fullVisualization: bundleVisualization.length
+          ? getStructuredVisualization(bundleVisualization)
+          : undefined
       }
     }
   }
