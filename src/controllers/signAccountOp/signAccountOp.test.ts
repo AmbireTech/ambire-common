@@ -36,6 +36,7 @@ import {
   verifiedDapp
 } from '../../../test/helpers/dapps'
 import { makeFeatureFlagsWithSavedFlags } from '../../../test/helpers/featureFlags'
+import { assertAccountStateLoaded, assertPortfolioLoaded } from '../../../test/helpers/setupChecks'
 import { mockUiManager } from '../../../test/helpers/ui'
 import { mockBundlerRequestsBeforeEach } from '../../../test/mocks/bundler'
 import { declareSupportedSchema, EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
@@ -97,6 +98,7 @@ import { BundlerSwitcher } from '../../services/bundlers/bundlerSwitcher'
 import { GasSpeeds } from '../../services/bundlers/types'
 import { paymasterFactory } from '../../services/paymaster'
 import { getRpcProvider } from '../../services/provider'
+import * as fetchUtils from '../../utils/fetch'
 import { getSubmittedAccountOpNonces } from '../../utils/nonce'
 import { generateUuid } from '../../utils/uuid'
 import wait from '../../utils/wait'
@@ -718,49 +720,52 @@ const init = async (
   await portfolio.updateSelectedAccount(account.addr, updateWholePortfolio ? undefined : [network])
   const provider = getRpcProvider(network.rpcUrls, network.chainId)
 
-  if (portfolio.getAccountPortfolioState(account.addr)[op.chainId.toString()]!.result) {
-    portfolio!.getAccountPortfolioState(account.addr)[op.chainId.toString()]!.result!.tokens = [
-      {
-        amount: 1n,
-        chainId: op.chainId,
-        decimals: Number(18),
-        symbol: 'ETH',
-        name: 'Ether',
-        address: '0x0000000000000000000000000000000000000000',
-        flags: {
-          onGasTank: false,
-          rewardsType: null,
-          canTopUpGasTank: true,
-          isFeeToken: true
-        },
-        marketDataIn: [],
-        priceIn: [{ baseCurrency: 'usd', price: 1000.0 }] //  For the sake of simplicity we mocked 1 ETH = 1000 USD
+  // Both are loaded live, from RPCs and the relayer. Stops here with the reason if either
+  // failed to load, instead of failing later with an unrelated error
+  const accountState = assertAccountStateLoaded(accountsCtrl, account.addr, network.chainId)
+  const portfolioResult = assertPortfolioLoaded(portfolio, account.addr, op.chainId)
+
+  portfolioResult.tokens = [
+    {
+      amount: 1n,
+      chainId: op.chainId,
+      decimals: Number(18),
+      symbol: 'ETH',
+      name: 'Ether',
+      address: '0x0000000000000000000000000000000000000000',
+      flags: {
+        onGasTank: false,
+        rewardsType: null,
+        canTopUpGasTank: true,
+        isFeeToken: true
       },
-      {
-        amount: 54409383n,
-        chainId: op.chainId,
-        decimals: Number(6),
-        symbol: 'USDC',
-        name: 'USD Coin',
-        address: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
-        flags: {
-          onGasTank: false,
-          rewardsType: null,
-          canTopUpGasTank: true,
-          isFeeToken: true
-        },
-        marketDataIn: [],
-        priceIn: [{ baseCurrency: 'usd', price: 1.0 }]
-      }
-    ]
-  }
+      marketDataIn: [],
+      priceIn: [{ baseCurrency: 'usd', price: 1000.0 }] //  For the sake of simplicity we mocked 1 ETH = 1000 USD
+    },
+    {
+      amount: 54409383n,
+      chainId: op.chainId,
+      decimals: Number(6),
+      symbol: 'USDC',
+      name: 'USD Coin',
+      address: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
+      flags: {
+        onGasTank: false,
+        rewardsType: null,
+        canTopUpGasTank: true,
+        isFeeToken: true
+      },
+      marketDataIn: [],
+      priceIn: [{ baseCurrency: 'usd', price: 1.0 }]
+    }
+  ]
 
   const bundlerSwitcher = new BundlerSwitcher(network, () => {
     return false
   })
   const baseAccount = getBaseAccount(
     account,
-    accountsCtrl.accountStates[account.addr]![network.chainId.toString()]!,
+    accountState,
     network,
     featureFlagsCtrl.isFeatureEnabled('erc4337'),
     featureFlagsCtrl.isFeatureEnabled('eip7702')
@@ -5587,9 +5592,16 @@ describe('Call data decoding', () => {
   const FAKE_CLOCK_STEP_MS = 10
   const FAKE_CLOCK_LIMIT_MS = 30 * 1000
   const LATE_RESULT_SETTLE_MS = 1000
+  // Longer than any test runs, so a held selector answer is never given up on
+  const HELD_SELECTORS_TIMEOUT_MS = 60 * 1000
+
+  // Set by a test that holds selector answers for longer than the selector fetch waits
+  let fetchWithTimeoutSpy: { mockRestore: () => void } | undefined
 
   afterEach(() => {
     jest.useRealTimers()
+    fetchWithTimeoutSpy?.mockRestore()
+    fetchWithTimeoutSpy = undefined
   })
 
   /**
@@ -5865,6 +5877,16 @@ describe('Call data decoding', () => {
 
   test('a request switched away from keeps decoding in the background, and shows it once switched back to', async () => {
     const { restore } = suppressConsole()
+    // The answers are held on purpose while the second request is set up, which loads live
+    // data and can take seconds. The selector fetch asks again for an answer it has waited on
+    // for SELECTOR_FIRST_FETCH_TIMEOUT_MS, which would add requests this test does not expect,
+    // so here it waits as long as the test needs
+    const { fetchWithTimeout } = fetchUtils
+    fetchWithTimeoutSpy = jest
+      .spyOn(fetchUtils, 'fetchWithTimeout')
+      .mockImplementation((fetch, url, options) =>
+        fetchWithTimeout(fetch, url, options, HELD_SELECTORS_TIMEOUT_MS)
+      )
     const api = makeSelectorsApi(API_SIGNATURES, { holdResponses: true })
     const sharedStorage = new StorageController(produceMemoryStore())
     const sharedContractInfo = new ContractInfoController({
