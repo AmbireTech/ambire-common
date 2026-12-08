@@ -8,6 +8,7 @@ import {
   getAddressVisualization,
   getKnownFunctionName,
   getLabel,
+  getStructuredVisualization,
   getToken
 } from '../../utils'
 
@@ -22,18 +23,21 @@ export const fallbackHumanizer: HumanizerCallModule = (
   switch (`${toKey}:${valueKey}:${dataKey}`) {
     case 'no-to:no-value:no-data':
     case 'no-to:no-value:has-data':
-      return { ...call, fullVisualization: [getAction('Deploy'), getLabel('contract')] }
+      return {
+        ...call,
+        fullVisualization: getStructuredVisualization([getAction('Deploy'), getLabel('contract')])
+      }
     case 'no-to:has-value:no-data':
     case 'no-to:has-value:has-data':
       return {
         ...call,
-        fullVisualization: [
+        fullVisualization: getStructuredVisualization([
           getAction('Deploy'),
           getLabel('contract'),
           getLabel('and'),
           getAction('Burn', { warning: true }),
           getToken(ZeroAddress, call.value)
-        ]
+        ])
       }
     case 'has-to:no-value:no-data':
       // preserve a visualization already set by an earlier, more specific module (e.g. a
@@ -42,17 +46,20 @@ export const fallbackHumanizer: HumanizerCallModule = (
       if (call.fullVisualization) return call
       return {
         ...call,
-        fullVisualization: [getAction('Empty call to'), getAddressVisualization(call.to!)]
+        fullVisualization: getStructuredVisualization([
+          getAction('Empty call to'),
+          getAddressVisualization(call.to!)
+        ])
       }
     case 'has-to:has-value:no-data':
       return {
         ...call,
-        fullVisualization: [
+        fullVisualization: getStructuredVisualization([
           getAction('Send'),
           getToken(ZeroAddress, call.value),
           getLabel('to'),
           getAddressVisualization(call.to!)
-        ]
+        ])
       }
     case 'has-to:no-value:has-data':
     case 'has-to:has-value:has-data':
@@ -65,22 +72,31 @@ export const fallbackHumanizer: HumanizerCallModule = (
         : undefined
       let fullVisualization =
         call.fullVisualization ||
-        (capitalizedFunctionName
-          ? [getAction(capitalizedFunctionName), getLabel('on'), getAddressVisualization(call.to!)]
-          : [getAction('Interacting'), getLabel('with'), getAddressVisualization(call.to!)])
+        getStructuredVisualization(
+          capitalizedFunctionName
+            ? [
+                getAction(capitalizedFunctionName),
+                getLabel('on'),
+                getAddressVisualization(call.to!)
+              ]
+            : [getAction('Interacting'), getLabel('with'), getAddressVisualization(call.to!)]
+        )
       if (
         call.value &&
         !call.showsCallValue &&
         !['Swap', 'Bridge', 'Swap/Bridge', 'Supply', 'Deposit', 'Supply to vault', 'Wrap'].includes(
-          fullVisualization[0]?.content || ''
+          fullVisualization.intent[0]?.content || ''
         )
       ) {
-        fullVisualization = [
-          getAction('Send'),
-          getToken(ZeroAddress, call.value),
-          getLabel('and'),
-          ...fullVisualization
-        ]
+        fullVisualization = {
+          ...fullVisualization,
+          intent: [
+            getAction('Send'),
+            getToken(ZeroAddress, call.value),
+            getLabel('and'),
+            ...fullVisualization.intent
+          ]
+        }
       }
       return {
         ...call,
@@ -88,6 +104,6 @@ export const fallbackHumanizer: HumanizerCallModule = (
         fullVisualization
       }
     default:
-      return { ...call, fullVisualization: [getAction('Empty call')] }
+      return { ...call, fullVisualization: getStructuredVisualization([getAction('Empty call')]) }
   }
 }

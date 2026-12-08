@@ -1,19 +1,19 @@
 import { RecurringTimeout } from '../../classes/recurringTimeout/recurringTimeout'
-import { Account } from '../../interfaces/account'
-import { RPCProvider } from '../../interfaces/provider'
-import { isSmartAccount } from '../../libs/account/account'
-import { AccountOp } from '../../libs/accountOp/accountOp'
-import { AccountOpStatus } from '../../libs/accountOp/types'
-import { getSafeApproveHashCall, isSafeHashApproved } from '../../libs/safe/safe'
-import { generateUuid } from '../../utils/uuid'
-import { withTimeout } from '../../utils/with-timeout'
 import {
   FAILED_SAFE_OWNER_APPROVAL_STATUSES,
   SAFE_OWNER_APPROVAL_CHECK_INTERVAL_MS,
   SAFE_OWNER_APPROVAL_CHECK_TIMEOUT_MS,
   SAFE_OWNER_APPROVAL_CONFIRMATION_TIMEOUT_MS
-} from './consts'
-import { SafeOwnerApprovalResult } from './types'
+} from '../../consts/safe'
+import { Account } from '../../interfaces/account'
+import { RPCProvider } from '../../interfaces/provider'
+import { SafeOwnerApprovalResult } from '../../interfaces/safe'
+import { generateUuid } from '../../utils/uuid'
+import { withTimeout } from '../../utils/with-timeout'
+import { isSmartAccount } from '../account/account'
+import { AccountOp } from '../accountOp/accountOp'
+import { AccountOpStatus } from '../accountOp/types'
+import { getSafeApproveHashCall, isSafeHashApproved } from './safe'
 
 /**
  * The owners of a Safe that are smart accounts imported in the wallet. They can't sign a Safe

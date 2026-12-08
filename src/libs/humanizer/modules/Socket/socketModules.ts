@@ -12,7 +12,6 @@ import {
 import { AccountOp } from '../../../accountOp/accountOp'
 import { HumanizerCallModule, HumanizerVisualization, IrCall } from '../../interfaces'
 import {
-  HexIrCall,
   eToNative,
   getAction,
   getAddressVisualization,
@@ -20,8 +19,10 @@ import {
   getDeadline,
   getLabel,
   getRecipientText,
+  getStructuredVisualization,
   getToken,
   getTokenWithChain,
+  HexIrCall,
   isHexCall
 } from '../../utils'
 
@@ -860,7 +861,11 @@ export const SocketModule: HumanizerCallModule = (accountOp: AccountOp, call: Ir
       }
       return {
         ...call,
-        fullVisualization: [...humanizationOfSwap, getLabel('and'), ...humanizationOfBridge]
+        fullVisualization: getStructuredVisualization([
+          ...humanizationOfSwap,
+          getLabel('and'),
+          ...humanizationOfBridge
+        ])
       }
     }
     if (dataToUse.startsWith(takeFeesAndSwapSelector)) {
@@ -879,7 +884,12 @@ export const SocketModule: HumanizerCallModule = (accountOp: AccountOp, call: Ir
   }
   const callMatcher = matcher[dataToUse.slice(0, 10)]
   if (callMatcher) {
-    return { ...call, fullVisualization: callMatcher(accountOp, { ...call, data: dataToUse }) }
+    return {
+      ...call,
+      fullVisualization: getStructuredVisualization(
+        callMatcher(accountOp, { ...call, data: dataToUse })
+      )
+    }
   }
   return call
 }

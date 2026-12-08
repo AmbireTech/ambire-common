@@ -22,6 +22,7 @@ module.exports = {
   setupFiles: [
     'dotenv/config',
     `${__dirname}/test/setupRelayerCustomHeaders.ts`,
+    `${__dirname}/test/setupRpcRetry.ts`,
     `${__dirname}/test/silenceConsoleWarn.ts`
   ]
 }

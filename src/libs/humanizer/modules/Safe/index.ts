@@ -23,6 +23,7 @@ import {
   getAddressVisualization,
   getBreak,
   getLabel,
+  getStructuredVisualization,
   getText,
   getToken,
   getWarning,
@@ -581,7 +582,11 @@ const SafeModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall): IrCall
       const delegateCallWarnings = getDelegateCallWarning(bigintOperation, to)
       if (delegateCallWarnings.length) warnings.push(...delegateCallWarnings)
 
-      return { ...matchedCall, fullVisualization, warnings }
+      return {
+        ...matchedCall,
+        fullVisualization: getStructuredVisualization(fullVisualization),
+        warnings
+      }
     }
   }
   let newCall = call
@@ -602,7 +607,9 @@ const SafeModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall): IrCall
   if (safeSpecificHumanization) {
     newCall = {
       ...call,
-      fullVisualization: safeSpecificHumanization.visuals,
+      fullVisualization: safeSpecificHumanization.visuals
+        ? getStructuredVisualization(safeSpecificHumanization.visuals)
+        : undefined,
       warnings: safeSpecificHumanization.warnings,
       ...(safeSpecificHumanization.preferredOverErc7730 && { preferredOverErc7730: true })
     }

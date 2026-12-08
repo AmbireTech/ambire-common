@@ -123,11 +123,8 @@ import wait from '../../utils/wait'
 import { withTimeout } from '../../utils/with-timeout'
 import { EstimationStatus } from '../estimation/types'
 import EventEmitter from '../eventEmitter/eventEmitter'
-import {
-  OnBroadcastFailed,
-  OnBroadcastSuccess,
-  SignAccountOpController
-} from '../signAccountOp/signAccountOp'
+import { SignAccountOpController } from '../signAccountOp/signAccountOp'
+import { OnBroadcastFailed, OnBroadcastSuccess } from '../signAccountOp/types'
 import { SignAccountOpPreferenceController } from '../signAccountOp/signAccountOpPreference'
 
 import type { FeeExemptionReason } from '@/libs/swapAndBridge/fee'
