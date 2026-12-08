@@ -51,6 +51,16 @@ const SAFE_OWNER_SEARCH_DEBOUNCE = 3 * 1000
 /** The pause between two requests for pending Safe txns, to stay under the Safe API's rate limit */
 const SAFE_PENDING_REQUEST_PAUSE = 600
 
+/** Waits `SAFE_PENDING_REQUEST_PAUSE` before each request but the first */
+const createRequestPacer = () => {
+  let isFirstRequest = true
+
+  return async () => {
+    if (!isFirstRequest) await wait(SAFE_PENDING_REQUEST_PAUSE)
+    isFirstRequest = false
+  }
+}
+
 export const STATUS_WRAPPED_METHODS = {
   findSafe: 'INITIAL'
 } as const
@@ -117,9 +127,10 @@ export class SafeController extends EventEmitter implements ISafeController {
   pendingCountBySafe: Record<string, Record<string, number>> = {}
 
   /**
-   * How many of the pending txns and messages no owner key on this device has signed yet, per
-   * Safe and chain id. Unlike `pendingCountBySafe`, it leaves out a txn proposed from this
-   * device, as the proposal carries this device's signature.
+   * How many of the pending txns and messages an owner key on this device can still sign, per
+   * Safe and chain id: one of its keys has not signed yet and they need more signatures.
+   * Unlike `pendingCountBySafe`, it leaves out a txn proposed from this device when its only
+   * owner key signed the proposal.
    */
   unsignedCountBySafe: Record<string, Record<string, number>> = {}
 
@@ -645,21 +656,32 @@ export class SafeController extends EventEmitter implements ISafeController {
     // Checked again, as verifying them waits for the network too
     if (!this.#isSafeApiEnabled) return null
     const visiblePending = this.#filterOutHidden(verifiedPending, safeAddr)
-    this.#setPendingCounts(safeAddr, visiblePending)
+    this.#setPendingCounts(safeAddr, visiblePending, networks)
     return visiblePending
   }
 
-  #setPendingCounts(safeAddr: string, pending: SafeResults) {
+  #setPendingCounts(safeAddr: string, pending: SafeResults, networks: SafePendingFetchNetwork[]) {
     const ownerKeyAddrs = this.#getOwnerKeyAddrs(safeAddr)
-    const isUnsigned = ({ confirmations = [] }: { confirmations?: readonly { owner: string }[] }) =>
-      !confirmations.some(({ owner }) => ownerKeyAddrs.has(owner.toLowerCase()))
 
     const countByChainId = { ...this.pendingCountBySafe[safeAddr] }
     const unsignedCountByChainId = { ...this.unsignedCountBySafe[safeAddr] }
     Object.entries(pending).forEach(([chainId, { txns, messages }]) => {
+      // A threshold of 0 means the Safe's details aren't loaded, never that it needs no signatures
+      const threshold = networks.find((n) => n.chainId.toString() === chainId)?.threshold ?? 0
+      const canStillSign = ({
+        confirmations = []
+      }: {
+        confirmations?: readonly { owner: string }[]
+      }) => {
+        if (threshold > 0 && confirmations.length >= threshold) return false
+
+        const signedOwners = new Set(confirmations.map(({ owner }) => owner.toLowerCase()))
+        return [...ownerKeyAddrs].some((ownerKeyAddr) => !signedOwners.has(ownerKeyAddr))
+      }
+
       countByChainId[chainId] = txns.length + messages.length
       unsignedCountByChainId[chainId] =
-        txns.filter(isUnsigned).length + messages.filter(isUnsigned).length
+        txns.filter(canStillSign).length + messages.filter(canStillSign).length
     })
 
     // A new object per Safe, so the UI can tell which Safe's counts changed
@@ -780,37 +802,69 @@ export class SafeController extends EventEmitter implements ISafeController {
           countBackgroundChecks: true
         })
     )
-    let isFirstRequest = true
+    const pauseBetweenRequests = createRequestPacer()
 
     // One chain of one Safe at a time, to stay under the Safe API's rate limit
     for (const safe of safesToUpdate) {
-      const accountState = await this.#getFreshOtherSafeStates(safe.addr)
-      const deployedChains = this.#networks.networks.filter(
-        ({ chainId }) => accountState?.[chainId.toString()]?.isDeployed
-      )
+      // the wallet may get locked (or opted out) while the Safes are updated one by one
+      if (!this.#canSyncWithSafeApiFor(isBackgroundCheck)) return
 
-      for (const { chainId } of deployedChains) {
-        const chainAccountState = accountState?.[chainId.toString()]
-        if (!chainAccountState) continue
-
-        if (!isFirstRequest) await wait(SAFE_PENDING_REQUEST_PAUSE)
-        isFirstRequest = false
-
-        // the wallet may get locked (or opted out) while the Safes are updated one by one
-        if (!this.#canSyncWithSafeApiFor(isBackgroundCheck)) return
-
-        const { threshold, nonce } = chainAccountState
-        await this.fetchPending(safe.addr as Hex, [{ chainId, threshold, nonce }], {
-          isBackgroundCheck
-        }).catch((error) => {
-          this.emitError({
-            level: 'silent',
-            message: 'Failed to fetch the pending transactions of a Safe account',
-            error
-          })
-        })
-      }
+      await this.#fetchOtherSafePending(safe.addr, isBackgroundCheck, pauseBetweenRequests)
     }
+  }
+
+  /**
+   * Fetches the pending txns of a Safe on each chain it's deployed on, one chain at a time,
+   * from its fresh on-chain nonce, and updates its pending counts
+   */
+  async #fetchOtherSafePending(
+    safeAddr: string,
+    isBackgroundCheck: boolean,
+    pauseBeforeRequest: () => Promise<void>
+  ) {
+    const accountState = await this.#getFreshOtherSafeStates(safeAddr)
+    const deployedChains = this.#networks.networks.filter(
+      ({ chainId }) => accountState?.[chainId.toString()]?.isDeployed
+    )
+
+    for (const { chainId } of deployedChains) {
+      const chainAccountState = accountState?.[chainId.toString()]
+      if (!chainAccountState) continue
+
+      await pauseBeforeRequest()
+
+      // the wallet may get locked (or opted out) while the chains are fetched one by one
+      if (!this.#canSyncWithSafeApiFor(isBackgroundCheck)) return
+
+      const { threshold, nonce } = chainAccountState
+      await this.fetchPending(safeAddr as Hex, [{ chainId, threshold, nonce }], {
+        isBackgroundCheck
+      }).catch((error) => {
+        this.emitError({
+          level: 'silent',
+          message: 'Failed to fetch the pending transactions of a Safe account',
+          error
+        })
+      })
+    }
+  }
+
+  /**
+   * Refreshes the pending counts of one of the user's Safes right away, even when they are
+   * fresh, as when a push tells that the Safe has a new request. Updates the counts only, like
+   * a background check, so it runs while the wallet is locked too. Skips a Safe without an
+   * imported owner, as the user cannot sign what is pending.
+   */
+  async refreshSafePendingCounts(safeAddr: string) {
+    await this.#featureFlags.initialLoadPromise
+    await this.initialLoadPromise
+    await this.#keystore.initialLoadPromise
+    if (!this.#canSyncWithSafeApiFor(true)) return
+
+    const safe = this.#accounts.accounts.find(({ addr }) => addr === safeAddr)
+    if (!safe || !isSafeWithImportedOwner(safe, this.#keystore)) return
+
+    await this.#fetchOtherSafePending(safe.addr, true, createRequestPacer())
   }
 
   /**
