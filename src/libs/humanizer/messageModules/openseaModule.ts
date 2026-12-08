@@ -2,6 +2,7 @@ import { isHexString, toUtf8String } from 'ethers'
 
 import { HumanizerPlainTextMessageModule, HumanizerTypedMessageFunction } from '../interfaces'
 import {
+  getStructuredVisualization,
   ExpectedTypedData,
   getAction,
   getLabel,
@@ -73,7 +74,10 @@ export const openseaLoginMessageModule: HumanizerPlainTextMessageModule = (messa
       messageAsText.toLowerCase().includes(message.accountAddr.toLowerCase())
     ) {
       return {
-        fullVisualization: [getAction('Log in'), getLabel('OpenSea', true)]
+        fullVisualization: getStructuredVisualization([
+          getAction('Log in'),
+          getLabel('OpenSea', true)
+        ])
       }
     }
     const OPENSEA_PRO_LOGIN_MESSAGE_PREFIX = 'Sign in to OpenSea Pro'
@@ -82,7 +86,10 @@ export const openseaLoginMessageModule: HumanizerPlainTextMessageModule = (messa
       messageAsText.toLowerCase().includes(message.accountAddr.toLowerCase())
     ) {
       return {
-        fullVisualization: [getAction('Log in'), getLabel('OpenSea Pro', true)]
+        fullVisualization: getStructuredVisualization([
+          getAction('Log in'),
+          getLabel('OpenSea Pro', true)
+        ])
       }
     }
     const OPENSEA_TOS = 'OpenSea Terms of Service'
@@ -92,7 +99,10 @@ export const openseaLoginMessageModule: HumanizerPlainTextMessageModule = (messa
       messageAsText.toLowerCase().includes(message.accountAddr.toLowerCase())
     ) {
       return {
-        fullVisualization: [getAction('Accept'), getLabel('OpenSea Terms Terms of Service', true)]
+        fullVisualization: getStructuredVisualization([
+          getAction('Accept'),
+          getLabel('OpenSea Terms Terms of Service', true)
+        ])
       }
     }
   }
@@ -129,11 +139,11 @@ export const humanizeSeaportOrder: HumanizerTypedMessageFunction = (message) => 
     .filter((x: any) => x)
 
   return {
-    fullVisualization: [
+    fullVisualization: getStructuredVisualization([
       getAction('Make offer to swap'),
       ...itemsToList.map(({ address, amountOrId }: any) => getToken(address, amountOrId)),
       getLabel('for'),
       ...itemsToGet.map(({ address, amountOrId }: any) => getToken(address, amountOrId))
-    ]
+    ])
   }
 }

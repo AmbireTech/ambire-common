@@ -86,7 +86,7 @@ describe('privileges', () => {
     expectedHumanization.forEach(
       (callHumanization: Partial<HumanizerVisualization>[], i: number) => {
         callHumanization.forEach((h: Partial<HumanizerVisualization>, j: number) =>
-          expect(irCalls[i]?.fullVisualization?.[j]).toMatchObject(h)
+          expect(irCalls[i]?.fullVisualization?.intent[j]).toMatchObject(h)
         )
       }
     )

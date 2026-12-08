@@ -2,7 +2,7 @@ import { isHexString, toUtf8Bytes, toUtf8String } from 'ethers'
 
 import { Hex } from '../../../interfaces/hex'
 import { HumanizerPlainTextMessageModule } from '../interfaces'
-import { getAction, getAddressVisualization, getLabel } from '../utils'
+import { getStructuredVisualization, getAction, getAddressVisualization, getLabel } from '../utils'
 
 /** Humanizes the message that links an account to Ambire Rewards */
 export const legendsMessageModule: HumanizerPlainTextMessageModule = (message) => {
@@ -18,13 +18,13 @@ export const legendsMessageModule: HumanizerPlainTextMessageModule = (message) =
   const secondAddr = addresses?.[1]
   if (messageAsText.match(messageRegex) && firstAddr === message.accountAddr && secondAddr)
     return {
-      fullVisualization: [
+      fullVisualization: getStructuredVisualization([
         getAction('Link'),
         getAddressVisualization(firstAddr),
         getLabel('to'),
         getAddressVisualization(secondAddr),
         getLabel('for Ambire Rewards', true)
-      ]
+      ])
     }
   return null
 }
