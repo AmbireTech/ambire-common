@@ -32,6 +32,7 @@ import { FEE_COLLECTOR } from '../../consts/addresses'
 import { PIMLICO } from '../../consts/bundlers'
 import { EIP_7702_AMBIRE_ACCOUNT, SINGLETON } from '../../consts/deploy'
 import gasTankFeeTokens from '../../consts/gasTankFeeTokens'
+import { ACCOUNT_DATA_REFRESH_AGE } from '../../consts/account'
 import { ESTIMATE_UPDATE_INTERVAL, GAS_PRICE_UPDATE_INTERVAL } from '../../consts/intervals'
 import { SAFE_API_TIMEOUT_MS } from '../../consts/safe'
 import {
@@ -84,11 +85,7 @@ import {
 import { SigningAuthRequirement } from '../../interfaces/signingAuth'
 import { UserRequest } from '../../interfaces/userRequest'
 import { getContractImplementation, getUserOpDelegator } from '../../libs/7702/7702'
-import {
-  canBecomeSmarter,
-  isAmbireV1LinkedAccount,
-  isSmartAccount
-} from '../../libs/account/account'
+import { canBecomeSmarter, isSmartAccount } from '../../libs/account/account'
 import { BaseAccount } from '../../libs/account/BaseAccount'
 import { canFeeOptionCoverAmount, isTransferredTokenFeeOption } from '../../libs/account/feeOptions'
 import { getBaseAccount } from '../../libs/account/getBaseAccount'
@@ -138,7 +135,6 @@ import {
   UNLIMITED_APPROVAL_WARNING_CODE
 } from '../../libs/humanizer/utils'
 import { waitForMevProtectedTxnToBeConfirmed } from '../../libs/mevProtection/mevProtection'
-import { hasRelayerSupport } from '../../libs/networks/networks'
 import { AbstractPaymaster } from '../../libs/paymaster/abstractPaymaster'
 import { GetOptions, TokenResult } from '../../libs/portfolio'
 import { getSafeFeePayerRank, isUnlinkedSafeFeePayer } from '../../libs/safe/feePayerLinks'
@@ -1241,7 +1237,7 @@ export class SignAccountOpController
         this.accountOp.accountAddr,
         'pending',
         [this.accountOp.chainId],
-        true
+        { force: true }
       )
       await this.#simulateAndEstimate()
     } catch (error) {
@@ -2288,23 +2284,9 @@ export class SignAccountOpController
     const estimationErrors = this.estimation.errors
     if (estimationErrors.length) return estimationErrors
 
-    const isAmbireV1 = isAmbireV1LinkedAccount(this.account?.creation?.factoryAddr)
-    const isAmbireV1AndNetworkNotSupported = isAmbireV1 && !hasRelayerSupport(this.#network)
-
-    // This must be the first error check!
-    if (isAmbireV1AndNetworkNotSupported) {
-      errors.push({
-        title:
-          'Ambire v1 accounts are not supported on this network. To interact with this network, please use an Ambire Smart Account or an EOA account. You can still use v1 accounts on any network that is natively integrated with the Ambire web and mobile wallets.'
-      })
-
-      // Don't show any other errors
-      return errors
-    }
-
     /**
      * A big block for logic separation
-     * The above errors (estimation & ambireV1) are okay to be shown
+     * The above errors (estimation) are okay to be shown
      * even if isInitialized hasn't completed. Otherwise, do not load
      * any errors
      */
@@ -2626,6 +2608,14 @@ export class SignAccountOpController
     this.emitUpdate()
   }
 
+  #isNetworkPortfolioOutdated() {
+    const lastSuccessfulUpdate = this.#portfolio.getAccountPortfolioState(
+      this.accountOp.accountAddr
+    )?.[this.accountOp.chainId.toString()]?.lastSuccessfulUpdate
+
+    return !lastSuccessfulUpdate || Date.now() - lastSuccessfulUpdate > ACCOUNT_DATA_REFRESH_AGE
+  }
+
   /**
    * Updates the estimation and the portfolio simulation
    * for the current accountOp
@@ -2638,10 +2628,17 @@ export class SignAccountOpController
 
     if (shouldTraceCall) this.traceCall()
 
-    await Promise.all([
-      this.#portfolio.simulateAccountOp(this.accountOp),
-      this.estimation.estimate(this.accountOp).catch((e) => e)
-    ])
+    // The first estimate reads the fee tokens from the portfolio, so it waits for the simulation
+    // to refresh an outdated one. The fee options stay loading instead of changing later.
+    if (this.estimation.status === EstimationStatus.Initial && this.#isNetworkPortfolioOutdated()) {
+      await this.#portfolio.simulateAccountOp(this.accountOp)
+      await this.estimation.estimate(this.accountOp).catch((e) => e)
+    } else {
+      await Promise.all([
+        this.#portfolio.simulateAccountOp(this.accountOp),
+        this.estimation.estimate(this.accountOp).catch((e) => e)
+      ])
+    }
 
     // calculate the warnings after the portfolio is fetched
     this.calculateWarnings()
@@ -2678,7 +2675,7 @@ export class SignAccountOpController
         this.accountOp.accountAddr,
         'pending',
         [this.accountOp.chainId],
-        true
+        { force: true }
       )
       const pendingAccountState =
         this.#accounts.accountStates[this.accountOp.accountAddr]?.[
@@ -3805,7 +3802,7 @@ export class SignAccountOpController
           // the paying EOA must hold gasLimit * maxFeePerGas upfront
           amountGasPrice = gasPrice
         } else {
-          // Relayer
+          // EOA delegation (txn type 4); the broadcast doesn't estimate its gas again
           simulatedGasLimit = gasUsed + option.gasUsed
           amountGasPrice = BigInt(increasedPrices.maxFeePerGas)
           gasPrice = BigInt(increasedPrices.maxFeePerGas)
@@ -3922,7 +3919,6 @@ export class SignAccountOpController
     // the nativeRatio could not be calculated. In that case, we do not
     // emit an error here but proceed and show an explanation to the user
     // in get errors()
-    // check test: Signing [Relayer]: ... priceIn | native/Ratio
     const identifier = getFeeSpeedIdentifier(this.selectedOption, this.accountOp.accountAddr)
     if (!this.feeSpeeds[identifier] || !this.feeSpeeds[identifier].length) {
       return null
@@ -4690,12 +4686,9 @@ export class SignAccountOpController
       if (newEstimate instanceof Error) {
         if (counter === 0) {
           await this.#accounts
-            .updateAccountState(
-              this.accountOp.accountAddr,
-              'pending',
-              [this.accountOp.chainId],
-              true
-            )
+            .updateAccountState(this.accountOp.accountAddr, 'pending', [this.accountOp.chainId], {
+              force: true
+            })
 
             .catch((e) => console.error(e))
           return this.#getInitialUserOp(true, eip7702Auth, 1)
@@ -4828,7 +4821,9 @@ export class SignAccountOpController
     if (errorResponse.message.indexOf('invalid account nonce') !== -1) {
       // continue on error as this is an attempt for an UX improvement
       await this.#accounts
-        .updateAccountState(this.accountOp.accountAddr, 'pending', [this.accountOp.chainId], true)
+        .updateAccountState(this.accountOp.accountAddr, 'pending', [this.accountOp.chainId], {
+          force: true
+        })
 
         .catch((e) => console.error(e))
     }
@@ -4939,9 +4934,9 @@ export class SignAccountOpController
     // just in-case: before signing begins, we delete the feeCall;
     // if there's a need for it, it will be added later on in the code.
     // We need this precaution because this could happen:
-    // - try to broadcast with the relayer
-    // - the feel call gets added
-    // - the relayer broadcast fails
+    // - try to broadcast with the bundler
+    // - the fee call gets added
+    // - the bundler broadcast fails
     // - the user does another broadcast, this time with EOA pays for SA
     // - the fee call stays, causing a low gas limit revert
     delete this.#accountOp.feeCall
@@ -6076,7 +6071,9 @@ export class SignAccountOpController
           ? 'Broadcast failed because of a pending transaction. Please try again'
           : 'Signer key not supported on this network'
         this.#accounts
-          .updateAccountState(this.accountOp.accountAddr, 'pending', [this.accountOp.chainId], true)
+          .updateAccountState(this.accountOp.accountAddr, 'pending', [this.accountOp.chainId], {
+            force: true
+          })
           .then(() => this.#simulateAndEstimateOrSimulateInterval.restart({ runImmediately: true }))
           .catch((e) => e)
       } else if (isUnderpriced(getBroadcastServiceErrorMessage(_err))) {
@@ -6105,7 +6102,9 @@ export class SignAccountOpController
       ) {
         message = 'Pending transaction detected. Please try again in a few seconds'
         this.#accounts
-          .updateAccountState(this.accountOp.accountAddr, 'pending', [this.accountOp.chainId], true)
+          .updateAccountState(this.accountOp.accountAddr, 'pending', [this.accountOp.chainId], {
+            force: true
+          })
           .then(() => this.#simulateAndEstimateOrSimulateInterval.restart({ runImmediately: true }))
           .catch((e) => e)
       }

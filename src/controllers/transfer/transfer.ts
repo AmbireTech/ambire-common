@@ -562,7 +562,7 @@ export class TransferController extends EventEmitter implements ITransferControl
         return (
           hasAmount &&
           isVisible &&
-          tokenNetwork?.hasRelayer &&
+          tokenNetwork?.erc4337.hasPaymaster &&
           token.flags.canTopUpGasTank &&
           !token.flags.onGasTank
         )

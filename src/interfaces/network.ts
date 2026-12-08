@@ -8,8 +8,13 @@ export type INetworksController = ControllerInterface<
 export type ChainId = bigint
 
 export interface Erc4337settings {
+  /**
+   * Not used to decide anything anymore, except as a fallback for networks saved without
+   * `hasBundlerSupport` (see `isBundlerAvailable`). Use `hasBundlerSupport` instead.
+   */
   enabled: boolean
   hasPaymaster: boolean
+  /** Whether a bundler is available on the network, which is how smart accounts send. */
   hasBundlerSupport?: boolean
   bundlers?: BUNDLER[]
   defaultBundler?: BUNDLER
@@ -92,7 +97,6 @@ export interface Network {
   isSAEnabled: NetworkInfo['isSAEnabled']
   areContractsDeployed: NetworkInfo['areContractsDeployed']
   features: NetworkFeature[]
-  hasRelayer: boolean
   hasSingleton: NetworkInfo['hasSingleton']
   /**
    * The coingecko id of the network
@@ -227,7 +231,6 @@ export type RelayerNetwork = {
   }
   has7702?: boolean
   smartAccounts?: {
-    hasRelayer: boolean
     erc4337: {
       enabled: boolean
       hasPaymaster: boolean

@@ -184,12 +184,8 @@ export async function ambireEstimateGas(
         availableAmount,
         // gasUsed for the gas tank tokens is smaller because of the commitment:
         // ['gasTank', amount, symbol]
-        // and this commitment costs onchain:
-        // - 1535, if the broadcasting addr is the relayer
-        // - 4035, if the broadcasting addr is different
-        // currently, there are more than 1 relayer addresses and we cannot
-        // be sure which is the one that will broadcast this txn; also, ERC-4337
-        // broadcasts will always consume at least 4035.
+        // and this commitment costs at least 4035 onchain, as gas tank fees
+        // are paid with ERC-4337 broadcasts.
         // setting it to 5000n just be sure
         gasUsed: token.flags.onGasTank ? 5000n : feeTokenOutcomes[key].gasUsed,
         addedNative:

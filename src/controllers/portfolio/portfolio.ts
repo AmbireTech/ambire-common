@@ -1418,6 +1418,8 @@ export class PortfolioController
       this.#banner.addBanner(formattedBanner)
     }
 
+    if (Array.isArray(res.data.hiddenBanners)) this.#banner.setHidden(res.data.hiddenBanners)
+
     if (!res) throw new Error('portfolio controller: no res, should never happen')
 
     const rewardsTokens = [
