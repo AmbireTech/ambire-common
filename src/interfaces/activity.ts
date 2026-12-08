@@ -10,6 +10,16 @@ export interface InternalAccountsOps {
   [key: string]: { [key: string]: SubmittedAccountOp[] }
 }
 
+/**
+ * Where one op is stored. `accountAddr` is the account key the op is stored under, as
+ * `forEachOp` reports it.
+ */
+export interface StoredAccountOpKey {
+  accountAddr: string
+  chainId: bigint | string
+  id: string
+}
+
 /** One per storage service. ActivityController always holds one, whichever is available. */
 export interface IActivityOpsBackend {
   /**
@@ -48,6 +58,12 @@ export interface IActivityOpsBackend {
   updateOps(ops: SubmittedAccountOp[]): Promise<void>
 
   deleteAccount(accountAddr: string): Promise<void>
+
+  /**
+   * Delete single ops. Key-value writes the cache, so the caller removes them from it first.
+   * Ops that are not stored are ignored.
+   */
+  deleteOps(ops: StoredAccountOpKey[]): Promise<void>
 
   /**
    * Exact stored count, for the whole account or one of its chains. Needed because the IDB
