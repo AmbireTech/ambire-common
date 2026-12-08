@@ -1636,7 +1636,7 @@ describe('Main Controller ', () => {
     expect(saSupport).not.toBe(null)
     expect(saSupport).not.toBe(undefined)
     expect(saSupport!.level).toBe('success')
-    expect(saSupport!.title).toBe('Ambire Smart Accounts')
+    expect(saSupport!.title).toBe('Ambire Smart Accounts via ERC-4337 (Account Abstraction)')
 
     const simulation = eth?.features.find((feat) => feat.id === 'simulation')
     expect(simulation).not.toBe(null)

@@ -21,6 +21,8 @@ import { getBroadcastGas } from '../gasPrice/gasPrice'
 import { TokenResult } from '../portfolio'
 import { isNative } from '../portfolio/helpers'
 import { BaseAccount } from './BaseAccount'
+import { USER_OP_SIGNING_NOT_SUPPORTED_MESSAGE } from './consts'
+import { UserOpSigningData } from './types'
 
 // this class describes a plain EOA that cannot transition
 // to 7702 either because the network or the hardware wallet doesnt' support it
@@ -143,6 +145,14 @@ export class Safe extends BaseAccount {
     if (feeOption.paidBy === this.getAccount().addr) return BROADCAST_OPTIONS.byBundler
 
     return BROADCAST_OPTIONS.byOtherEOA
+  }
+
+  /**
+   * The userOp of a Safe carries the owners' signatures of the Safe transaction,
+   * so no key signs the userOp itself
+   */
+  getUserOpSigningData(): UserOpSigningData {
+    throw new Error(USER_OP_SIGNING_NOT_SUPPORTED_MESSAGE)
   }
 
   canUseReceivingNativeForFee(): boolean {
