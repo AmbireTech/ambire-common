@@ -1162,3 +1162,291 @@ describe('Domains - ENS expiry', () => {
     expect(controller.domains[ADDR]!.expiry).toBeUndefined()
   })
 })
+
+describe('Domains - name service opt-out', () => {
+  const ADDRESS = getAddress('0x1C0Aa8cCD568d90d61659F060D1bFb1e6f855A20')
+  const OTHER_ADDRESS = getAddress('0x1234567890123456789012345678901234567890')
+
+  const makeResolver = (
+    id: NameServiceId,
+    overrides: Partial<NameResolver> = {}
+  ): NameResolver & {
+    resolve: jest.Mock<NameResolver['resolve']>
+    reverse: jest.Mock<NameResolver['reverse']>
+  } =>
+    ({
+      id,
+      label: id.toUpperCase(),
+      isFallback: id === 'ens',
+      capabilities: { reverse: true, avatar: false, expiry: false },
+      matches: (domain: string) => id === 'ens' || domain.endsWith('.wei'),
+      normalize: (domain: string) => domain,
+      requiredChainId: () => '1',
+      resolve: jest.fn(async () => ({ address: ADDRESS, avatar: null, expiry: null })),
+      reverse: jest.fn(async (addresses: string[]) =>
+        Object.fromEntries(
+          addresses.map((a) => [a, { name: id === 'ens' ? 'ross.eth' : 'ross.wei', failed: false }])
+        )
+      ),
+      getAvatar: async () => null,
+      ...overrides
+    }) as any
+
+  const makeController = (storage = makeStorage()) => {
+    const ens = makeResolver('ens')
+    const wns = makeResolver('wns')
+    const controller = new DomainsController({
+      providers: { ['1']: {} as any },
+      storage,
+      featureFlags: makeFeatureFlags(true),
+      resolvers: [ens, wns],
+      getNetwork: allNetworksEnabled
+    })
+    return { controller, ens, wns, storage }
+  }
+
+  it('fails a .wei resolution with a plain message and never falls back to ENS when WNS is off', async () => {
+    const { controller, ens, wns } = makeController()
+    await controller.setNameServiceEnabled('wns', false)
+
+    await controller.resolveDomain({ domain: 'ross.wei' })
+
+    expect(controller.resolveDomainsErrors['ross.wei']).toBe(
+      'WNS names are turned off. You can turn them on in Settings > Opt-outs.'
+    )
+    expect(ens.resolve).not.toHaveBeenCalled()
+    expect(wns.resolve).not.toHaveBeenCalled()
+    expect(controller.domainToAddresses['ross.wei']).toBeUndefined()
+  })
+
+  const returnNoNames = async (addresses: string[]) =>
+    Object.fromEntries(addresses.map((a) => [a, { name: null, failed: false }]))
+
+  it('skips a turned-off service in reverse lookups, and saves no name when every service is off', async () => {
+    const { controller, ens, wns } = makeController()
+    await controller.setNameServiceEnabled('wns', false)
+
+    await controller.reverseLookup(ADDRESS)
+    expect(wns.reverse).not.toHaveBeenCalled()
+    expect(controller.domains[ADDRESS]?.names).toEqual({ ens: 'ross.eth' })
+
+    await controller.setNameServiceEnabled('ens', false)
+    await controller.reverseLookup(OTHER_ADDRESS)
+    expect(ens.reverse).toHaveBeenCalledTimes(1)
+    // Without an entry the UI would show the address as loading forever. Not a failure, so no retry
+    expect(controller.domains[OTHER_ADDRESS]).toEqual({
+      names: {},
+      createdAt: expect.any(Number),
+      updatedAt: expect.any(Number)
+    })
+  })
+
+  it('skips a service turned off in storage for a lookup that starts before init', async () => {
+    const storage = makeStorage()
+    await storage.set('disabledNameServiceIds', ['wns'])
+    const { controller, wns } = makeController(storage)
+
+    await controller.reverseLookup(ADDRESS)
+
+    expect(wns.reverse).not.toHaveBeenCalled()
+    expect(controller.domains[ADDRESS]?.names).toEqual({ ens: 'ross.eth' })
+  })
+
+  it('does not save the names of a service turned off while its avatar was loading', async () => {
+    const { controller, ens, wns } = makeController()
+    ens.reverse.mockImplementation(returnNoNames)
+    let finishAvatar: () => void = () => {}
+    const avatarStarted = new Promise<void>((resolveStarted) => {
+      Object.assign(wns, {
+        capabilities: { reverse: true, avatar: true, expiry: false },
+        getAvatar: () =>
+          new Promise<string>((resolveAvatar) => {
+            finishAvatar = () => resolveAvatar('ross.png')
+            resolveStarted()
+          })
+      })
+    })
+
+    const lookup = controller.reverseLookup(ADDRESS)
+    await avatarStarted
+    await controller.setNameServiceEnabled('wns', false)
+    finishAvatar()
+    await lookup
+
+    expect(controller.domains[ADDRESS]?.names).toEqual({ ens: null })
+    expect(controller.domains[ADDRESS]?.avatar).toBeUndefined()
+    expect(controller.domainToAddresses['ross.wei']).toBeUndefined()
+  })
+
+  it('fails a .wei resolution when WNS is turned off while it resolves', async () => {
+    const { controller, wns } = makeController()
+    let finishResolve: () => void = () => {}
+    const resolveStarted = new Promise<void>((resolveStartedFn) => {
+      // Only the first call waits; the check against Colibri resolves at once
+      wns.resolve.mockImplementationOnce(
+        () =>
+          new Promise((resolveLookup) => {
+            finishResolve = () => resolveLookup({ address: ADDRESS, avatar: null, expiry: null })
+            resolveStartedFn()
+          })
+      )
+    })
+
+    const resolution = controller.resolveDomain({ domain: 'ross.wei' })
+    await resolveStarted
+    await controller.setNameServiceEnabled('wns', false)
+    finishResolve()
+    await resolution
+
+    expect(controller.domainToAddresses['ross.wei']).toBeUndefined()
+    expect(controller.domains[ADDRESS]).toBeUndefined()
+    expect(controller.resolveDomainsErrors['ross.wei']).toBe(
+      'WNS names are turned off. You can turn them on in Settings > Opt-outs.'
+    )
+  })
+
+  it('keeps an expired primary name the service no longer returns until its grace period ends', async () => {
+    const { controller, ens, wns } = makeController()
+    ens.reverse.mockImplementation(returnNoNames)
+    wns.reverse.mockImplementation(returnNoNames)
+    const now = Date.now()
+    const inGracePeriod = { expiresAt: now - 1000, gracePeriodEndsAt: now + 1000, updatedAt: 1 }
+    controller.domains = {
+      [ADDRESS]: { names: { ens: null, wns: 'ross.wei' }, expiry: inGracePeriod, updatedAt: 0 }
+    }
+
+    await controller.reverseLookup(ADDRESS)
+
+    expect(controller.domains[ADDRESS]).toEqual(
+      expect.objectContaining({ names: { ens: null, wns: 'ross.wei' }, expiry: inGracePeriod })
+    )
+    // It no longer resolves, so it must not be offered as a name to send to
+    expect(controller.domainToAddresses['ross.wei']).toBeUndefined()
+
+    const afterGracePeriod = { expiresAt: now - 2000, gracePeriodEndsAt: now - 1000, updatedAt: 1 }
+    controller.domains[ADDRESS] = {
+      names: { ens: null, wns: 'ross.wei' },
+      expiry: afterGracePeriod,
+      updatedAt: 0
+    }
+
+    await controller.reverseLookup(ADDRESS)
+
+    expect(controller.domains[ADDRESS]?.names).toEqual({ ens: null, wns: null })
+  })
+
+  it('does not save the names of a service turned off while its reverse lookup was running', async () => {
+    const { controller, wns } = makeController()
+    let finishWnsLookup: () => void = () => {}
+    const wnsLookupStarted = new Promise<void>((resolveStarted) => {
+      wns.reverse.mockImplementation(
+        (addresses: string[]) =>
+          new Promise((resolveLookup) => {
+            finishWnsLookup = () =>
+              resolveLookup(
+                Object.fromEntries(addresses.map((a) => [a, { name: 'ross.wei', failed: false }]))
+              )
+            resolveStarted()
+          })
+      )
+    })
+
+    const lookup = controller.reverseLookup(ADDRESS)
+    await wnsLookupStarted
+    await controller.setNameServiceEnabled('wns', false)
+    finishWnsLookup()
+    await lookup
+
+    expect(controller.domains[ADDRESS]?.names).toEqual({ ens: 'ross.eth' })
+  })
+
+  it('hides the cached names of a turned-off service, with the avatar and expiry of a primary name', async () => {
+    const expiry = {
+      expiresAt: Date.now() + 1000,
+      gracePeriodEndsAt: Date.now() + 2000,
+      updatedAt: 1
+    }
+    const { controller, storage } = makeController()
+    controller.domains = {
+      [ADDRESS]: { names: { wns: 'ross.wei' }, avatar: 'a.png', expiry, updatedAt: Date.now() },
+      [OTHER_ADDRESS]: {
+        names: { ens: 'other.eth', wns: 'other.wei' },
+        avatar: 'b.png',
+        updatedAt: Date.now()
+      }
+    }
+    controller.domainToAddresses = {
+      'ross.wei': { address: ADDRESS, type: 'wns' },
+      'other.eth': { address: OTHER_ADDRESS, type: 'ens' }
+    }
+
+    await controller.setNameServiceEnabled('wns', false)
+
+    expect(controller.domains[ADDRESS]).toEqual({ names: {}, updatedAt: expect.any(Number) })
+    // ENS stays primary, so its avatar stays
+    expect(controller.domains[OTHER_ADDRESS]).toEqual(
+      expect.objectContaining({ names: { ens: 'other.eth' }, avatar: 'b.png' })
+    )
+    expect(Object.keys(controller.domainToAddresses)).toEqual(['other.eth'])
+    expect(storage.set).toHaveBeenCalledWith('disabledNameServiceIds', ['wns'])
+  })
+
+  it('marks cached entries stale when a service is turned back on, without fetching right away', async () => {
+    const { controller, ens, wns } = makeController()
+    await controller.setNameServiceEnabled('wns', false)
+    await controller.reverseLookup(ADDRESS)
+    expect(ens.reverse).toHaveBeenCalledTimes(1)
+
+    await controller.setNameServiceEnabled('wns', true)
+    expect(wns.reverse).not.toHaveBeenCalled()
+    expect(controller.domains[ADDRESS]?.updatedAt).toBeUndefined()
+
+    await controller.reverseLookup(ADDRESS)
+    expect(wns.reverse).toHaveBeenCalledTimes(1)
+    expect(controller.domains[ADDRESS]?.names).toEqual({ ens: 'ross.eth', wns: 'ross.wei' })
+  })
+
+  it('persists the setting, reloads it and strips the turned-off names from the loaded cache', async () => {
+    const storage = makeStorage({
+      [ADDRESS]: { names: { ens: 'ross.eth', wns: 'ross.wei' }, updatedAt: Date.now() }
+    })
+    const contacts = [{ name: 'ross', address: ADDRESS, isWalletAccount: true }]
+    const { controller: first } = makeController(storage)
+    await first.init(contacts)
+    await first.setNameServiceEnabled('wns', false)
+
+    const { controller: second } = makeController(storage)
+    await second.init(contacts)
+
+    expect(second.disabledNameServiceIds).toEqual(['wns'])
+    expect(second.domains[ADDRESS]?.names).toEqual({ ens: 'ross.eth' })
+  })
+
+  it('drops unknown and duplicate ids, from storage and from app data sync', async () => {
+    const storage = makeStorage()
+    await storage.set('disabledNameServiceIds', ['wns', 'unknown', 'wns'])
+    const { controller } = makeController(storage)
+    await controller.init([])
+    expect(controller.disabledNameServiceIds).toEqual(['wns'])
+
+    await controller.setDisabledNameServiceIds(['ens', 'not-a-service'])
+    expect(controller.disabledNameServiceIds).toEqual(['ens'])
+
+    await controller.setNameServiceEnabled('not-a-service' as NameServiceId, false)
+    expect(controller.disabledNameServiceIds).toEqual(['ens'])
+  })
+
+  it('drops the expired primary name on load, whichever service owns it', async () => {
+    const storage = makeStorage({
+      [ADDRESS]: {
+        names: { wns: 'ross.wei' },
+        updatedAt: Date.now(),
+        expiry: { expiresAt: 1, gracePeriodEndsAt: 2, updatedAt: 1 }
+      }
+    })
+    const { controller } = makeController(storage)
+    await controller.init([{ name: 'ross', address: ADDRESS, isWalletAccount: true }])
+
+    expect(controller.domains[ADDRESS]).toEqual({ names: { wns: null } })
+  })
+})

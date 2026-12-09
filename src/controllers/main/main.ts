@@ -119,7 +119,6 @@ import { AccountOpStatus } from '@/libs/accountOp/types'
 import { HumanizerMeta } from '@/libs/humanizer/interfaces'
 import { KeyIterator, MAX_BULK_PRIVATE_KEYS } from '@/libs/keyIterator/keyIterator'
 import { getAccountKeysCount } from '@/libs/keys/keys'
-import { getEnabledResolvers } from '@/libs/main/main'
 import { PrivacyPoolsProverFactory } from '@/libs/privacyPools/prover'
 import { BindedRelayerCall, relayerCall } from '@/libs/relayerCall/relayerCall'
 import { SafeResults, toCallsUserRequest, toSigMessageUserRequests } from '@/libs/safe/safe'
@@ -748,6 +747,15 @@ export class MainController extends EventEmitter implements IMainController {
       onBroadcastFailed: this.#handleBroadcastFailed.bind(this),
       ui: this.ui
     })
+    this.domains = new DomainsController({
+      eventEmitterRegistry,
+      providers: this.providers.providers,
+      verification: this.verification,
+      defaultNetworksMode: this.networks.defaultNetworksMode,
+      storage: this.storage,
+      featureFlags: this.featureFlags,
+      getNetwork: (chainId: bigint) => this.networks.allNetworks.find((n) => n.chainId === chainId)
+    })
     this.appDataSync = new AppDataSyncController({
       eventEmitterRegistry,
       keystore: this.keystore,
@@ -757,6 +765,7 @@ export class MainController extends EventEmitter implements IMainController {
       addressBook: this.addressBook,
       featureFlags: this.featureFlags,
       swapAndBridge: this.swapAndBridge,
+      domains: this.domains,
       ui: this.ui
     })
     this.transfer = new TransferController(
@@ -787,16 +796,6 @@ export class MainController extends EventEmitter implements IMainController {
       this.privacyPools,
       eventEmitterRegistry
     )
-    this.domains = new DomainsController({
-      eventEmitterRegistry,
-      providers: this.providers.providers,
-      verification: this.verification,
-      defaultNetworksMode: this.networks.defaultNetworksMode,
-      storage: this.storage,
-      featureFlags: this.featureFlags,
-      resolvers: getEnabledResolvers(mainOptions),
-      getNetwork: (chainId: bigint) => this.networks.allNetworks.find((n) => n.chainId === chainId)
-    })
 
     this.contractNames = new ContractNamesController({
       eventEmitterRegistry,

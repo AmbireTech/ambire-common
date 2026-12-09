@@ -8,6 +8,7 @@ import { SubmittedAccountOp, SubmittedAccountOpLike } from '../libs/accountOp/su
 import { NetworksWithPositionsByAccounts } from '../libs/defiPositions/types'
 import { CustomToken, TokenPreference } from '../libs/portfolio/customToken'
 import { WalletStakingRelayerLog } from '../libs/walletStaking/pendingWithdrawal'
+import { NameServiceId } from '../services/nameResolvers/types'
 import {
   AccountAssetsState as PortfolioAccountAssetsState,
   LearnedAssets,
@@ -157,6 +158,8 @@ export type StorageProps = {
   }
   swapAndBridgeActiveRoutes: SwapAndBridgeActiveRoute[]
   disabledSwapProviderIds: string[]
+  // Name services the user turned off (see `DomainsController.disabledNameServiceIds`)
+  disabledNameServiceIds: NameServiceId[]
   // Persisted reverse ENS/Namoshi lookup cache, kept indefinitely so accounts
   // don't need to be re-resolved after a service worker restart.
   domainsCache: Domains

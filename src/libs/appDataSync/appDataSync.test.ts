@@ -405,6 +405,7 @@ describe('appDataSync payload', () => {
       settings: {
         featureFlags: { tokenPrices: false, ledgerSigningReports: true },
         disabledSwapProviderIds: ['lifi'],
+        disabledNameServiceIds: ['wns'],
         app: { themeType: 'dark', crashAnalyticsEnabled: false }
       },
       networks: predefinedNetworks.slice(0, 2),
@@ -469,6 +470,20 @@ describe('appDataSync payload', () => {
       payload.settings.featureFlags.tokenPrices = 'no'
 
       expect(() => serializeAndParse(payload)).toThrow('invalid feature flags')
+    })
+
+    it('accepts settings from an older app without disabled name services', () => {
+      const payload: any = buildFullPayload()
+      delete payload.settings.disabledNameServiceIds
+
+      expect(serializeAndParse(payload).settings).toEqual(payload.settings)
+    })
+
+    it('rejects disabled name services that are not a list of strings', () => {
+      const payload: any = buildFullPayload()
+      payload.settings.disabledNameServiceIds = [1]
+
+      expect(() => serializeAndParse(payload)).toThrow('invalid disabled name services')
     })
 
     it('rejects a max privacy that is not a boolean', () => {
