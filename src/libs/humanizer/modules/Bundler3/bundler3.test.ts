@@ -482,11 +482,7 @@ describe('Bundler3 generalAdapter steps for the loan token, native ETH, Lido and
     const irCall = Bundler3Module(accountOp, call)
 
     expect(stripVisualizationIds(irCall.fullVisualization?.intent)).toEqual(
-      stripVisualizationIds([
-        getAction('Run Morpho actions'),
-        getLabel('and send'),
-        getToken(zeroAddress, amount)
-      ])
+      stripVisualizationIds([getAction('Run Morpho actions')])
     )
     const stepIntents = (irCall.fullVisualization?.fields || []).map((row) =>
       row.content.type === 'call' ? row.content.call.intent : null
