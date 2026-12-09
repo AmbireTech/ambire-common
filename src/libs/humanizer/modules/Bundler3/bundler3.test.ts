@@ -292,13 +292,22 @@ describe('Bundler3Module (multicall) shows every step and its warnings', () => {
     expect(irCall.warnings?.map((warning) => warning.code)).toEqual(['Morpho_diff_addr'])
   })
 
-  test('leaves the bundle to the generic humanization when a step is unknown', () => {
+  test('shows a step it cannot decode by its selector and target, with a warning', () => {
     const unknownStepData = '0xdeadbeef' as `0x${string}`
     const call = toMulticallCall([borrowTo(accountOp.accountAddr), unknownStepData])
 
     const irCall = Bundler3Module(accountOp, call)
 
-    expect(irCall).toEqual(call)
+    expectBundleSteps(irCall, [
+      [getAction('Borrow'), getToken(LOAN_TOKEN, 10n ** 18n)],
+      [
+        getAction('Call'),
+        getLabel('0xdeadbeef'),
+        getLabel('on'),
+        getAddressVisualization(GENERAL_ADAPTER)
+      ]
+    ])
+    expect(irCall.warnings?.map((warning) => warning.code)).toEqual(['Morpho_unknown_step'])
   })
 
   test('leaves a call to a contract that is not the Bundler3 of the network unchanged', () => {
@@ -324,10 +333,21 @@ describe('Bundler3Module (multicall) shows every step and its warnings', () => {
     expect(Bundler3Module({ ...accountOp, chainId: 1337n }, call)).toEqual(call)
   })
 
-  test('leaves the bundle unchanged when a step calls a contract that is not a known adapter', () => {
-    const call = toMulticallCall([borrowTo(accountOp.accountAddr)], VAULT as `0x${string}`)
+  test('does not decode a step that calls a contract that is not a known adapter', () => {
+    const borrowData = borrowTo(accountOp.accountAddr)
+    const call = toMulticallCall([borrowData], VAULT as `0x${string}`)
 
-    expect(Bundler3Module(accountOp, call)).toEqual(call)
+    const irCall = Bundler3Module(accountOp, call)
+
+    expectBundleSteps(irCall, [
+      [
+        getAction('Call'),
+        getLabel(borrowData.slice(0, 10)),
+        getLabel('on'),
+        getAddressVisualization(VAULT)
+      ]
+    ])
+    expect(irCall.warnings?.map((warning) => warning.code)).toEqual(['Morpho_unknown_step'])
   })
 })
 
@@ -627,6 +647,31 @@ describe('Bundler3Module shows the steps of Morpho callbacks under the step that
       ])
     )
     expect(callIntent(swapRow)).toEqual(unknownStepIntent('0x24856bc3', PARASWAP_ADAPTER))
+    expect(irCall.warnings?.map((warning) => warning.code)).toEqual(['Morpho_unknown_step'])
+  })
+
+  test('shows a step to an unknown contract that can run a hidden bundle, next to the known steps', () => {
+    const unknownContractStep: Step = {
+      to: ATTACKER,
+      data: '0x12345678',
+      // the contract can run any bundle with this hash, and that bundle is not in the calldata
+      callbackData: encodeCallback([borrowStep(ATTACKER)])
+    }
+    const call = toMulticall([borrowStep(GENERAL_ADAPTER), unknownContractStep])
+
+    const irCall = Bundler3Module(accountOp, call)
+
+    const [borrowRow, unknownRow] = irCall.fullVisualization?.fields || []
+    expect(callIntent(borrowRow)).toEqual(
+      stripVisualizationIds([
+        getAction('Borrow'),
+        getToken(LOAN_TOKEN, 5n),
+        getLabel('To'),
+        getAddressVisualization(GENERAL_ADAPTER)
+      ])
+    )
+    expect(callIntent(unknownRow)).toEqual(unknownStepIntent('0x12345678', ATTACKER))
+    expect(callFields(unknownRow)).toEqual([])
     expect(irCall.warnings?.map((warning) => warning.code)).toEqual(['Morpho_unknown_step'])
   })
 

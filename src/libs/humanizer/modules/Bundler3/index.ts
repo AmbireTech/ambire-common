@@ -57,7 +57,7 @@ const toCallRow = (
   content: { type: 'call', call: getStructuredVisualization(intent, fields) }
 })
 
-/** A step of a callback that this module can't read: shows its function selector and target */
+/** A step that this module can't read: shows its function selector and target */
 const getUnknownStepIntent = (step: BundleStep): HumanizerVisualization[] => [
   getAction('Call'),
   getLabel(step.data === '0x' ? 'with no data' : step.data.slice(0, 10)),
@@ -74,16 +74,14 @@ const getUnknownStepWarning = () =>
 
 /**
  * Decodes the steps of a Bundler3 bundle with the GeneralAdapter1 decoder, and the steps of their
- * Morpho callbacks as rows under them, at any depth. Returns null when a step of the bundle itself
- * can't be decoded: a bundle preview that leaves out a step would hide what that step does, so the
- * bundle is then left to the generic humanization instead. A callback step that can't be decoded
- * is shown by its function selector and target, with a warning.
+ * Morpho callbacks as rows under them, at any depth. A step that can't be decoded, at any depth, is
+ * shown by its function selector and target, with a warning: a bundle preview that leaves out a step
+ * would hide what that step does. Returns null when the callback data of a step can't be decoded.
  */
 const decodeSteps = (
   accAddr: string,
   bundle: readonly BundleStep[],
-  isKnownStepTarget: (to: string) => boolean,
-  isCallback: boolean
+  isKnownStepTarget: (to: string) => boolean
 ): DecodedStep[] | null => {
   const decodedSteps: DecodedStep[] = []
 
@@ -98,7 +96,6 @@ const decodeSteps = (
     )
 
     if (!decodedStep || !intent.length) {
-      if (!isCallback) return null
       decodedSteps.push({
         row: toCallRow(getUnknownStepIntent(step)),
         warnings: [getUnknownStepWarning()]
@@ -113,7 +110,7 @@ const decodeSteps = (
       console.error('Failed to decode the callback of a Bundler3 step', error)
       return null
     }
-    const callbackSteps = decodeSteps(accAddr, callbackBundle, isKnownStepTarget, true)
+    const callbackSteps = decodeSteps(accAddr, callbackBundle, isKnownStepTarget)
     if (!callbackSteps) return null
 
     decodedSteps.push({
@@ -146,7 +143,7 @@ const Bundler3Module: HumanizerCallModule = (accOp: AccountOp, call: IrCall): Ir
       const isKnownStepTarget = (to: string) =>
         isSameAddr(to, deployment.generalAdapter1) ||
         (!!deployment.publicAllocator && isSameAddr(to, deployment.publicAllocator))
-      const decodedSteps = decodeSteps(accOp.accountAddr, bundle, isKnownStepTarget, false)
+      const decodedSteps = decodeSteps(accOp.accountAddr, bundle, isKnownStepTarget)
       if (!decodedSteps) return
 
       // one row per step, the same layout the ERC-7730 Bundler3 descriptor gives its steps
