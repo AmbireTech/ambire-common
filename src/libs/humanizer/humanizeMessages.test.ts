@@ -1,4 +1,4 @@
-import { hexlify, MaxUint256, parseEther, toUtf8Bytes } from 'ethers'
+import { hexlify, MaxUint256, parseEther, toUtf8Bytes, ZeroAddress } from 'ethers'
 
 import { beforeEach, describe, expect } from '@jest/globals'
 
@@ -6,9 +6,10 @@ import { Message, TypedMessageUserRequest } from '../../interfaces/userRequest'
 import { ENTRY_POINT_AUTHORIZATION_REQUEST_ID } from '../userOperation/userOperation'
 import { suppressConsole } from '../../../test/helpers/console'
 import { humanizeMessage } from './index'
-import { HumanizerTypedMessage } from './interfaces'
+import { HumanizerRow, HumanizerTypedMessage, HumanizerVisualization } from './interfaces'
 import { getTypedMessageHumanizer } from './messageModules'
-import { compareVisualizations } from './testHelpers'
+import { SEAPORT_CHANGING_AMOUNTS_WARNING_CODE } from './messageModules/openseaModule'
+import { compareVisualizations, stripVisualizationIds } from './testHelpers'
 import {
   APP_DEFINED_STRUCT_TYPE,
   getAction,
@@ -16,6 +17,7 @@ import {
   getDeadline,
   getLabel,
   getDeclaredDomain,
+  getText,
   getToken,
   isExactTypedData
 } from './utils'
@@ -917,16 +919,245 @@ describe('typed message tests', () => {
     messageTemplate.content.message = message
   }
 
+  const getSeaportRow = (label: string, value: HumanizerVisualization): HumanizerRow => ({
+    content: { type: 'single', label, value }
+  })
+  // `getSeaportOrder` is valid from second 1 until 968187600
+  const SEAPORT_ORDER_TIME_ROWS = [
+    getSeaportRow('Valid from', getText(new Date(1000).toLocaleString())),
+    getSeaportRow('Expires', getDeadline(968187600n))
+  ]
+  /** Humanizes a single Seaport order (`OrderComponents`) with the given changes */
+  const humanizeSeaportOrder = (changes: Record<string, any> = {}) => {
+    setSeaportMessage('OrderComponents', SEAPORT_ORDER_TYPES, {
+      ...getSeaportOrder('1'),
+      ...changes
+    })
+    return humanize(messageTemplate)
+  }
+  const expectSeaportRows = (
+    { fullVisualization }: ReturnType<typeof humanize>,
+    expectedRows: HumanizerRow[]
+  ) => {
+    expect(stripVisualizationIds(fullVisualization?.intent)).toEqual(
+      stripVisualizationIds([getAction('Make offer to swap')])
+    )
+    expect(stripVisualizationIds(fullVisualization?.fields)).toEqual(
+      stripVisualizationIds(expectedRows)
+    )
+  }
+
   test('opensea module single Seaport order', () => {
-    const expectedVisualization = [
-      getAction('Make offer to swap'),
-      getToken(NFT_ADDRESS, 1n),
-      getLabel('for'),
-      getToken(WETH_ADDRESS, 1000n)
-    ]
-    setSeaportMessage('OrderComponents', SEAPORT_ORDER_TYPES, getSeaportOrder('1'))
-    const { fullVisualization } = humanize(messageTemplate)
-    compareVisualizations(fullVisualization!, expectedVisualization)
+    const humanization = humanizeSeaportOrder()
+    expectSeaportRows(humanization, [
+      getSeaportRow('You give', getToken(NFT_ADDRESS, 1n)),
+      getSeaportRow('You receive', getToken(WETH_ADDRESS, 1000n)),
+      ...SEAPORT_ORDER_TIME_ROWS
+    ])
+    expect(humanization.warnings).toEqual([])
+  })
+
+  test('opensea module reads Seaport item values written as numbers, hex strings or bigints', () => {
+    const [nftItem] = getSeaportOrder('1').offer
+    const [wethItem] = getSeaportOrder('1').consideration
+    ;[
+      { itemType: 2, identifierOrCriteria: 1, startAmount: 1, endAmount: 1 },
+      { itemType: '0x02', identifierOrCriteria: '0x01', startAmount: '0x01', endAmount: '0x01' },
+      { itemType: 2n, identifierOrCriteria: 1n, startAmount: 1n, endAmount: 1n }
+    ].forEach((nftValues) => {
+      const humanization = humanizeSeaportOrder({
+        offer: [{ ...nftItem, ...nftValues }],
+        consideration: [{ ...wethItem, itemType: 1, startAmount: 1000, endAmount: 1000 }]
+      })
+      expectSeaportRows(humanization, [
+        getSeaportRow('You give', getToken(NFT_ADDRESS, 1n)),
+        getSeaportRow('You receive', getToken(WETH_ADDRESS, 1000n)),
+        ...SEAPORT_ORDER_TIME_ROWS
+      ])
+    })
+  })
+
+  test('opensea module shows every Seaport consideration item that goes to another address', () => {
+    const humanization = humanizeSeaportOrder({
+      consideration: [
+        // The native coin of the network, whatever the token address is
+        { ...getSeaportOrder('1').consideration[0], itemType: '0', token: WETH_ADDRESS },
+        {
+          ...getSeaportOrder('1').consideration[0],
+          startAmount: '25',
+          endAmount: '25',
+          recipient: address2
+        },
+        {
+          ...getSeaportOrder('1').consideration[0],
+          startAmount: '50',
+          endAmount: '50',
+          recipient: address3
+        }
+      ]
+    })
+    expectSeaportRows(humanization, [
+      getSeaportRow('You give', getToken(NFT_ADDRESS, 1n)),
+      getSeaportRow('You receive', getToken(ZeroAddress, 1000n)),
+      getSeaportRow('Others receive', getToken(WETH_ADDRESS, 25n)),
+      getSeaportRow('Recipient', getAddressVisualization(address2)),
+      getSeaportRow('Others receive', getToken(WETH_ADDRESS, 50n)),
+      getSeaportRow('Recipient', getAddressVisualization(address3)),
+      ...SEAPORT_ORDER_TIME_ROWS
+    ])
+  })
+
+  test('opensea module shows a Seaport order where the account gets nothing', () => {
+    const humanization = humanizeSeaportOrder({
+      consideration: [{ ...getSeaportOrder('1').consideration[0], recipient: address2 }]
+    })
+    expectSeaportRows(humanization, [
+      getSeaportRow('You give', getToken(NFT_ADDRESS, 1n)),
+      getSeaportRow('Others receive', getToken(WETH_ADDRESS, 1000n)),
+      getSeaportRow('Recipient', getAddressVisualization(address2)),
+      ...SEAPORT_ORDER_TIME_ROWS
+    ])
+  })
+
+  test('opensea module compares Seaport addresses in any letter case', () => {
+    messageTemplate.accountAddr = `0x${address2.slice(2).toUpperCase()}`
+    setSeaportMessage('OrderComponents', SEAPORT_ORDER_TYPES, {
+      ...getSeaportOrder('1'),
+      consideration: [{ ...getSeaportOrder('1').consideration[0], recipient: address2 }]
+    })
+    const content = messageTemplate.content as TypedMessageUserRequest['meta']['params']
+    content.domain.verifyingContract = SEAPORT_ADDRESS.toLowerCase()
+    expectSeaportRows(humanize(messageTemplate), [
+      getSeaportRow('You give', getToken(NFT_ADDRESS, 1n)),
+      getSeaportRow('You receive', getToken(WETH_ADDRESS, 1000n)),
+      ...SEAPORT_ORDER_TIME_ROWS
+    ])
+  })
+
+  test('opensea module shows Seaport items that the other party chooses from a collection', () => {
+    const [nftItem] = getSeaportOrder('1').offer
+    const [wethItem] = getSeaportOrder('1').consideration
+    // A collection offer: WETH for any NFT of the collection, as the other party chooses
+    expectSeaportRows(
+      humanizeSeaportOrder({
+        offer: [{ ...wethItem, recipient: undefined }],
+        consideration: [
+          { ...nftItem, itemType: '4', identifierOrCriteria: '0', recipient: address1 },
+          { ...wethItem, startAmount: '25', endAmount: '25', recipient: address2 }
+        ]
+      }),
+      [
+        getSeaportRow('You give', getToken(WETH_ADDRESS, 1000n)),
+        getSeaportRow('You receive any NFT from', getAddressVisualization(NFT_ADDRESS)),
+        getSeaportRow('Others receive', getToken(WETH_ADDRESS, 25n)),
+        getSeaportRow('Recipient', getAddressVisualization(address2)),
+        ...SEAPORT_ORDER_TIME_ROWS
+      ]
+    )
+    // The other party chooses which NFTs of the collection the account gives
+    expectSeaportRows(
+      humanizeSeaportOrder({
+        offer: [
+          { ...nftItem, itemType: '4', identifierOrCriteria: `0x${'ab'.repeat(32)}` },
+          { ...nftItem, itemType: '5', identifierOrCriteria: '0', startAmount: '3', endAmount: '3' }
+        ]
+      }),
+      [
+        getSeaportRow('You give any NFT from', getAddressVisualization(NFT_ADDRESS)),
+        getSeaportRow('You give any NFT from', getAddressVisualization(NFT_ADDRESS)),
+        getSeaportRow('Quantity', getText('3')),
+        getSeaportRow('You receive', getToken(WETH_ADDRESS, 1000n)),
+        ...SEAPORT_ORDER_TIME_ROWS
+      ]
+    )
+  })
+
+  test('opensea module shows the quantity of a Seaport ERC-1155 item', () => {
+    const humanization = humanizeSeaportOrder({
+      offer: [
+        {
+          ...getSeaportOrder('1').offer[0],
+          itemType: '3',
+          identifierOrCriteria: '7',
+          startAmount: '5',
+          endAmount: '5'
+        }
+      ]
+    })
+    expectSeaportRows(humanization, [
+      getSeaportRow('You give', getToken(NFT_ADDRESS, 7n)),
+      getSeaportRow('Quantity', getText('5')),
+      getSeaportRow('You receive', getToken(WETH_ADDRESS, 1000n)),
+      ...SEAPORT_ORDER_TIME_ROWS
+    ])
+  })
+
+  test('opensea module shows the worst Seaport amounts and warns when they change over time', () => {
+    const [nftItem] = getSeaportOrder('1').offer
+    const [wethItem] = getSeaportOrder('1').consideration
+    const humanization = humanizeSeaportOrder({
+      offer: [
+        { ...nftItem, itemType: '3', startAmount: '2', endAmount: '9' },
+        { ...wethItem, recipient: undefined, startAmount: '300', endAmount: '100' }
+      ],
+      consideration: [
+        { ...wethItem, startAmount: '1000', endAmount: '0' },
+        { ...wethItem, startAmount: '10', endAmount: '40', recipient: address2 }
+      ]
+    })
+    expectSeaportRows(humanization, [
+      getSeaportRow('You give', getToken(NFT_ADDRESS, 1n)),
+      getSeaportRow('Quantity', getText('9')),
+      getSeaportRow('You give', getToken(WETH_ADDRESS, 300n)),
+      getSeaportRow('You receive', getToken(WETH_ADDRESS, 0n)),
+      getSeaportRow('Others receive', getToken(WETH_ADDRESS, 10n)),
+      getSeaportRow('Recipient', getAddressVisualization(address2)),
+      ...SEAPORT_ORDER_TIME_ROWS
+    ])
+    expect(humanization.warnings?.map(({ code }) => code)).toEqual([
+      SEAPORT_CHANGING_AMOUNTS_WARNING_CODE
+    ])
+  })
+
+  test('opensea module shows a Seaport order that does not expire', () => {
+    const humanization = humanizeSeaportOrder({ endTime: MaxUint256.toString() })
+    expect(humanization.fullVisualization?.fields.at(-1)).toMatchObject({
+      content: { label: 'Expires', value: { type: 'deadline', value: MaxUint256 * 1000n } }
+    })
+  })
+
+  test('opensea module humanizes a Seaport order only for the version of its contract', () => {
+    const humanizeForContract = (verifyingContract: string, version: string) => {
+      setSeaportMessage('OrderComponents', SEAPORT_ORDER_TYPES, getSeaportOrder('1'))
+      const content = messageTemplate.content as TypedMessageUserRequest['meta']['params']
+      content.domain = { ...content.domain, verifyingContract, version }
+      return humanize(messageTemplate).fullVisualization
+    }
+
+    expect(humanizeForContract(SEAPORT_ADDRESS, '1.6')).toBeDefined()
+    expect(humanizeForContract('0x00000000000000ADc04C56Bf30aC9d3c0aAF14dC', '1.5')).toBeDefined()
+    expect(humanizeForContract('0x00000000006c3852cbEf3e08E8dF289169EdE581', '1.1')).toBeDefined()
+    expect(humanizeForContract(SEAPORT_ADDRESS, '1.5')).toBeUndefined()
+    expect(humanizeForContract('0x00000000000000ADc04C56Bf30aC9d3c0aAF14dC', '1.6')).toBeUndefined()
+    // The Seaport conduit controller is not a Seaport contract
+    expect(humanizeForContract('0x00000000F9490004C11Cef243f5400493c00Ad63', '1.6')).toBeUndefined()
+  })
+
+  test('opensea module does not humanize a Seaport order with an item it cannot read', () => {
+    const [nftItem] = getSeaportOrder('1').offer
+    const [wethItem] = getSeaportOrder('1').consideration
+    ;[
+      { offer: [{ ...nftItem, itemType: '6' }] },
+      { offer: [{ ...nftItem, itemType: 2.5 }] },
+      { offer: [{ ...nftItem, startAmount: 'one' }] },
+      { offer: [{ ...nftItem, token: 'not an address' }] },
+      { consideration: [{ ...wethItem, endAmount: '-1' }] },
+      { consideration: [{ ...wethItem, itemType: true }] },
+      { consideration: [{ ...wethItem, recipient: 'not an address' }] },
+      { endTime: 'soon' }
+    ].forEach((changes) => {
+      expect(humanizeSeaportOrder(changes).fullVisualization).toBeUndefined()
+    })
   })
 
   test('opensea module ignores unsigned top-level order keys in a Seaport bulk order', () => {

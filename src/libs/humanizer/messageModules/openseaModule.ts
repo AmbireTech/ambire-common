@@ -1,12 +1,22 @@
 import { isHexString, toUtf8String } from 'ethers'
+import { isAddress, zeroAddress } from 'viem'
 
-import { HumanizerPlainTextMessageModule, HumanizerTypedMessageFunction } from '../interfaces'
+import {
+  HumanizerPlainTextMessageModule,
+  HumanizerRow,
+  HumanizerTypedMessageFunction,
+  HumanizerVisualization
+} from '../interfaces'
 import {
   getStructuredVisualization,
   ExpectedTypedData,
   getAction,
+  getAddressVisualization,
+  getDeadline,
   getLabel,
+  getText,
   getToken,
+  getWarning,
   isExactTypedData,
   TypedDataField
 } from '../utils'
@@ -42,19 +52,147 @@ const SEAPORT_ORDER_TYPED_DATA: ExpectedTypedData = {
   }
 }
 
-const SEAPORT_ADDRESS = [
-  '0x0000000000000068F116a894984e2DB1123eB395',
+/**
+ * The Seaport contracts, each with the EIP-712 domain version that it signs with (read on-chain with
+ * `information()`). The addresses are the same on every network. Keys are lower case.
+ */
+const SEAPORT_VERSION_BY_ADDRESS: Readonly<Record<string, string>> = {
+  '0x0000000000000068f116a894984e2db1123eb395': '1.6',
+  '0x00000000000000adc04c56bf30ac9d3c0aaf14dc': '1.5',
+  '0x00000000006c3852cbef3e08e8df289169ede581': '1.1'
+}
 
-  '0x00000000000000ADc04C56Bf30aC9d3c0aAF14dC',
+/** Seaport `ItemType` values, from `ConsiderationEnums.sol` */
+const ITEM_TYPE = {
+  native: 0n,
+  erc20: 1n,
+  erc721: 2n,
+  erc1155: 3n,
+  erc721WithCriteria: 4n,
+  erc1155WithCriteria: 5n
+} as const
 
-  '0x00000000006c3852cbEf3e08E8dF289169EdE581',
+/** The code of the warning shown when the amounts of a Seaport order change over time */
+export const SEAPORT_CHANGING_AMOUNTS_WARNING_CODE = 'SEAPORT_CHANGING_AMOUNTS'
 
-  '0x00000000F9490004C11Cef243f5400493c00Ad63',
+/** A Seaport offer or consideration item, read from the signed message */
+type SeaportItem = {
+  itemType: bigint
+  token: string
+  identifierOrCriteria: bigint
+  /**
+   * The amount that is worst for the account: the highest it can give for an offer item, the
+   * lowest the other party must pay for a consideration item
+   */
+  amount: bigint
+  /** `startAmount` and `endAmount` differ, so the amount changes from `startTime` to `endTime` */
+  hasChangingAmount: boolean
+}
 
-  '0x00e5F120f500006757E984F1DED400fc00370000',
+type SeaportConsiderationItem = SeaportItem & { recipient: string }
 
-  '0x0000f00000627D293Ab4Dfb40082001724dB006F'
-]
+/**
+ * Reads an unsigned integer of the message. Signers accept a number, a decimal or hex string and
+ * a bigint for the same value, so all of them are read. Null for any other value.
+ */
+const toUintOrNull = (value: unknown): bigint | null => {
+  if (typeof value !== 'bigint' && typeof value !== 'number' && typeof value !== 'string')
+    return null
+
+  try {
+    const uint = BigInt(value)
+    return uint >= 0n ? uint : null
+  } catch {
+    return null
+  }
+}
+
+const getHigher = (first: bigint, second: bigint): bigint => (first > second ? first : second)
+const getLower = (first: bigint, second: bigint): bigint => (first < second ? first : second)
+
+const isAnyCaseAddress = (value: unknown): value is string =>
+  typeof value === 'string' && isAddress(value, { strict: false })
+
+/**
+ * Reads an offer or consideration item. Returns null when a value cannot be read or the item type
+ * is not a Seaport one, so that the whole order is not humanized instead of the item being left out.
+ */
+const parseSeaportItem = (
+  item: Record<string, unknown>,
+  getWorstAmount: (startAmount: bigint, endAmount: bigint) => bigint
+): SeaportItem | null => {
+  const itemType = toUintOrNull(item.itemType)
+  const identifierOrCriteria = toUintOrNull(item.identifierOrCriteria)
+  const startAmount = toUintOrNull(item.startAmount)
+  const endAmount = toUintOrNull(item.endAmount)
+  if (itemType === null || itemType > ITEM_TYPE.erc1155WithCriteria) return null
+  if (identifierOrCriteria === null || startAmount === null || endAmount === null) return null
+  if (!isAnyCaseAddress(item.token)) return null
+
+  return {
+    itemType,
+    token: item.token,
+    identifierOrCriteria,
+    amount: getWorstAmount(startAmount, endAmount),
+    hasChangingAmount: startAmount !== endAmount
+  }
+}
+
+const parseConsiderationItem = (item: Record<string, unknown>): SeaportConsiderationItem | null => {
+  const parsedItem = parseSeaportItem(item, getLower)
+  if (!parsedItem || !isAnyCaseAddress(item.recipient)) return null
+
+  return { ...parsedItem, recipient: item.recipient }
+}
+
+const isParsedItem = <T>(item: T | null): item is T => item !== null
+
+const isCriteriaItem = ({ itemType }: SeaportItem): boolean =>
+  itemType === ITEM_TYPE.erc721WithCriteria || itemType === ITEM_TYPE.erc1155WithCriteria
+
+const isErc1155Item = ({ itemType }: SeaportItem): boolean =>
+  itemType === ITEM_TYPE.erc1155 || itemType === ITEM_TYPE.erc1155WithCriteria
+
+/** What an item moves: an amount of a coin or token, one NFT, or an NFT of a collection */
+const getItemValue = (item: SeaportItem): HumanizerVisualization => {
+  // Seaport pays this item type in the native coin of the network and does not use the token address
+  if (item.itemType === ITEM_TYPE.native) return getToken(zeroAddress, item.amount)
+  if (item.itemType === ITEM_TYPE.erc20) return getToken(item.token, item.amount)
+  // The other party chooses the NFT of the collection, so only the collection is known
+  if (isCriteriaItem(item)) return getAddressVisualization(item.token)
+
+  return getToken(item.token, item.identifierOrCriteria)
+}
+
+/** The rows of one item: what moves, the quantity of an ERC-1155 token and who gets it */
+const getItemRows = (label: string, item: SeaportItem, recipient?: string): HumanizerRow[] => {
+  const rows: HumanizerRow[] = [
+    {
+      content: {
+        type: 'single',
+        label: isCriteriaItem(item) ? `${label} any NFT from` : label,
+        value: getItemValue(item)
+      }
+    }
+  ]
+  if (isErc1155Item(item))
+    rows.push({
+      content: { type: 'single', label: 'Quantity', value: getText(item.amount.toString()) }
+    })
+  if (recipient)
+    rows.push({
+      content: { type: 'single', label: 'Recipient', value: getAddressVisualization(recipient) }
+    })
+
+  return rows
+}
+
+/** The date and time of a Unix timestamp in seconds, or the number when it is not a valid date */
+const getDateText = (seconds: bigint): string => {
+  const date = new Date(Number(seconds) * 1000)
+
+  return Number.isNaN(date.getTime()) ? seconds.toString() : date.toLocaleString()
+}
 
 /** Humanizes the OpenSea and OpenSea Pro log in and terms of service messages */
 export const openseaLoginMessageModule: HumanizerPlainTextMessageModule = (message) => {
@@ -112,38 +250,67 @@ export const openseaLoginMessageModule: HumanizerPlainTextMessageModule = (messa
 /**
  * Humanizes a single Seaport order (primary type `OrderComponents`). Other Seaport
  * primary types (e.g. `BulkOrder`) sign different fields, so they are not shown here.
+ *
+ * Every item is shown: what the account gives, what it gets and what other recipients get. When
+ * an item cannot be read, the order is not humanized at all, so that no item is left out.
  */
 export const humanizeSeaportOrder: HumanizerTypedMessageFunction = (message) => {
+  const { domain, message: order } = message.content
+  const verifyingContract = domain.verifyingContract?.toLowerCase() ?? ''
   if (
-    message.content.domain.name !== 'Seaport' ||
-    message.content.domain.version !== '1.6' ||
-    !SEAPORT_ADDRESS.includes(message.content.domain.verifyingContract || '') ||
+    domain.name !== 'Seaport' ||
+    !Object.hasOwn(SEAPORT_VERSION_BY_ADDRESS, verifyingContract) ||
+    domain.version !== SEAPORT_VERSION_BY_ADDRESS[verifyingContract] ||
     !isExactTypedData(message.content, SEAPORT_ORDER_TYPED_DATA)
   )
     return null
 
-  const considerations = message.content.message.consideration
-  const offer = message.content.message.offer
-
-  const extractItems = ({ itemType, token, identifierOrCriteria, startAmount }: any) => {
-    if (itemType === '0') return { address: token, amountOrId: BigInt(startAmount) }
-    if (itemType === '1') return { address: token, amountOrId: BigInt(startAmount) }
-    if (itemType === '2') return { address: token, amountOrId: BigInt(identifierOrCriteria) }
-    if (itemType === '3') return { address: token, amountOrId: BigInt(identifierOrCriteria) }
+  const offerItems: (SeaportItem | null)[] = order.offer.map((item: Record<string, unknown>) =>
+    parseSeaportItem(item, getHigher)
+  )
+  const considerationItems: (SeaportConsiderationItem | null)[] =
+    order.consideration.map(parseConsiderationItem)
+  const startTime = toUintOrNull(order.startTime)
+  const endTime = toUintOrNull(order.endTime)
+  if (
+    !offerItems.every(isParsedItem) ||
+    !considerationItems.every(isParsedItem) ||
+    startTime === null ||
+    endTime === null
+  )
     return null
-  }
-  const itemsToList = offer.map(extractItems).filter((x: any) => x)
-  const itemsToGet = considerations
-    .filter(({ recipient }: any) => recipient === message.accountAddr)
-    .map(extractItems)
-    .filter((x: any) => x)
+
+  const accountAddress = message.accountAddr.toLowerCase()
+  const itemsToAccount = considerationItems.filter(
+    ({ recipient }) => recipient.toLowerCase() === accountAddress
+  )
+  const itemsToOthers = considerationItems.filter(
+    ({ recipient }) => recipient.toLowerCase() !== accountAddress
+  )
+  const hasChangingAmount = [...offerItems, ...considerationItems].some(
+    (item) => item.hasChangingAmount
+  )
 
   return {
-    fullVisualization: getStructuredVisualization([
-      getAction('Make offer to swap'),
-      ...itemsToList.map(({ address, amountOrId }: any) => getToken(address, amountOrId)),
-      getLabel('for'),
-      ...itemsToGet.map(({ address, amountOrId }: any) => getToken(address, amountOrId))
-    ])
+    fullVisualization: getStructuredVisualization(
+      [getAction('Make offer to swap')],
+      [
+        ...offerItems.flatMap((item) => getItemRows('You give', item)),
+        ...itemsToAccount.flatMap((item) => getItemRows('You receive', item)),
+        ...itemsToOthers.flatMap((item) => getItemRows('Others receive', item, item.recipient)),
+        {
+          content: { type: 'single', label: 'Valid from', value: getText(getDateText(startTime)) }
+        },
+        { content: { type: 'single', label: 'Expires', value: getDeadline(endTime) } }
+      ]
+    ),
+    warnings: hasChangingAmount
+      ? [
+          getWarning(
+            'The amounts in this order change over time. You see the most that you can give and the least that the other party must pay.',
+            SEAPORT_CHANGING_AMOUNTS_WARNING_CODE
+          )
+        ]
+      : []
   }
 }
