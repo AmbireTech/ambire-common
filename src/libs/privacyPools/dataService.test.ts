@@ -32,6 +32,7 @@ const createService = (getProviderLogs = jest.fn(async () => [RPC_LOG])) => {
   const onSagaUnavailable = jest.fn()
   const servicePromise = createPrivacyPoolsDataService({
     provider,
+    chainId: 1n,
     saga: { sourceUrl: 'https://saga.example/v2', chainId: 1n },
     onSagaUnavailable
   })

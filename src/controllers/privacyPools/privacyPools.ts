@@ -47,6 +47,7 @@ import { IUiController, View } from '../../interfaces/ui'
 import { SubmittedAccountOp } from '../../libs/accountOp/submittedAccountOp'
 import { AccountOpStatus, Call } from '../../libs/accountOp/types'
 import { createKohakuStorage } from '../../libs/kohaku/host'
+import { traceKohakuStorage, tracePrivacyPools } from '../../libs/privacyPools/trace'
 import {
   checkKohakuFingerprints,
   getUncheckedDepositors
@@ -257,19 +258,23 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
       networks,
       providers,
       fetch,
-      chainStorage: createKohakuStorage({
-        storage,
-        storageKey: 'privacyPoolsState',
-        // States of older SDKs and dropped chains, a few MB each that each sync would otherwise rewrite
-        isObsoleteKey: isPrivacyPoolsObsoleteStoreKey,
-        onError: (error, message) =>
-          this.emitError({
-            message:
-              message || 'Privacy Pools could not save its progress. It will be rebuilt next time.',
-            level: 'silent',
-            error: error instanceof Error ? error : new Error('privacyPools: storage write failed')
-          })
-      }),
+      chainStorage: traceKohakuStorage(
+        createKohakuStorage({
+          storage,
+          storageKey: 'privacyPoolsState',
+          // States of older SDKs and dropped chains, a few MB each that each sync would otherwise rewrite
+          isObsoleteKey: isPrivacyPoolsObsoleteStoreKey,
+          onError: (error, message) =>
+            this.emitError({
+              message:
+                message ||
+                'Privacy Pools could not save its progress. It will be rebuilt next time.',
+              level: 'silent',
+              error:
+                error instanceof Error ? error : new Error('privacyPools: storage write failed')
+            })
+        })
+      ),
       lock: this.#lock,
       hasAccount: (seedId) => this.#hasAccount(seedId),
       getPendingAccountOps,
@@ -370,7 +375,11 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
     const isLatest = () => this.#poolStatsRefreshIds[chainId] === refreshId
 
     try {
-      const pools = await this.#poolStatsReader.read(chainId)
+      const pools = await tracePrivacyPools(
+        'poolStats.read',
+        () => this.#poolStatsReader.read(chainId),
+        { details: { chainId } }
+      )
       // Before the chain's first sync there is nothing to show yet, not an error
       if (!pools || !isLatest()) return
 
@@ -415,11 +424,16 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
         const network = this.#networks.networks.find((n) => n.chainId.toString() === chainId)
         if (!network) throw new Error(`privacyPools: no network for chain ${chainId}`)
 
-        checked = await checkKohakuFingerprints({
-          provider: getChainProvider(this.#providers, chainId),
-          supportsStateOverride: !network.rpcNoStateOverride,
-          addresses: uncheckedDepositors
-        })
+        checked = await tracePrivacyPools(
+          'poolStats.fingerprints',
+          () =>
+            checkKohakuFingerprints({
+              provider: getChainProvider(this.#providers, chainId),
+              supportsStateOverride: !network.rpcNoStateOverride,
+              addresses: uncheckedDepositors
+            }),
+          { details: { chainId, depositors: uncheckedDepositors.length } }
+        )
       }
       // Added even when empty, so a chain with no depositors to check counts as checked
       this.#poolStatsReader.addFingerprints(chainId, checked)

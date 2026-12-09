@@ -23,6 +23,12 @@ import { createPrivacyPoolsDataService } from '../../libs/privacyPools/dataServi
 import { PrivacyPoolsProverFactory } from '../../libs/privacyPools/prover'
 import { getPrivacyPoolsChainStateKey } from '../../libs/privacyPools/storeKeys'
 import {
+  traceKohakuNetwork,
+  traceKohakuProvider,
+  tracePrivacyPools,
+  tracePrivacyPoolsEvent
+} from '../../libs/privacyPools/trace'
+import {
   getChainConfig,
   getChainProvider,
   PhraseScopedModule,
@@ -89,6 +95,7 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
     const provider = getChainProvider(this.#ctx.providers, chainId)
     const host = this.#createHost(chainId, provider, seedId)
     const { dataService, isSagaHydrated } = await this.#getDataService(config, host.provider)
+    tracePrivacyPoolsEvent('registry.pluginCreated', { chainId, isSagaHydrated })
 
     const protocol = new PrivacyPoolsV1Protocol(host, {
       accountIndex: PRIVACY_POOLS_ACCOUNT_INDEX,
@@ -180,12 +187,14 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
     )
 
     return {
-      network: createKohakuNetwork(this.#ctx.fetch, PRIVACY_POOLS_READ_TIMEOUT, relayerQuoteUrls),
+      network: traceKohakuNetwork(
+        createKohakuNetwork(this.#ctx.fetch, PRIVACY_POOLS_READ_TIMEOUT, relayerQuoteUrls)
+      ),
       // Required by `Host`, but not read: the SDK stores nothing per account, and the chain's
       // state in `chainStorage`
       storage: this.#ctx.chainStorage,
       keystore: this.#getKohakuKeystore(seedId),
-      provider: createKohakuProvider(provider)
+      provider: traceKohakuProvider(createKohakuProvider(provider), BigInt(chainId))
     }
   }
 
@@ -193,8 +202,11 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
     const existing = this.#kohakuKeystores.get(seedId)
     if (existing) return existing
 
+    // Traced by time only: neither the path nor the key is reported
     const keystore = createKohakuKeystore((path) =>
-      this.#ctx.keystore.derivePrivacyKey(seedId, 'privacyPools', path)
+      tracePrivacyPools('keystore.deriveKey', () =>
+        this.#ctx.keystore.derivePrivacyKey(seedId, 'privacyPools', path)
+      )
     )
     this.#kohakuKeystores.set(seedId, keystore)
 
@@ -209,8 +221,24 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
   async #getDataService(config: PrivacyPoolsChainConfig, provider: Host['provider']) {
     const canUseSaga = !!config.sagaSyncUrl && (await this.isChainCold(config))
 
+    return tracePrivacyPools(
+      'registry.createDataService',
+      () => this.#createDataService(config, provider, canUseSaga),
+      {
+        details: { chainId: config.chainId.toString(), canUseSaga },
+        describe: ({ isSagaHydrated }) => ({ isSagaHydrated })
+      }
+    )
+  }
+
+  #createDataService(
+    config: PrivacyPoolsChainConfig,
+    provider: Host['provider'],
+    canUseSaga: boolean
+  ) {
     return createPrivacyPoolsDataService({
       provider,
+      chainId: config.chainId,
       ...(canUseSaga
         ? { saga: { sourceUrl: config.sagaSyncUrl as string, chainId: config.chainId } }
         : {}),

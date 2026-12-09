@@ -5,8 +5,22 @@ import {
   PRIVACY_POOLS_SAGA_READ_TIMEOUT,
   PRIVACY_POOLS_SAGA_SYNC_PUBLIC_KEY
 } from '../../consts/privacyPools'
-import { withTimeout } from '../../utils/with-timeout'
-import { createParallelLogSource } from './parallelLogSource'
+import { DEFAULT_TIMEOUT_MESSAGE, withTimeout } from '../../utils/with-timeout'
+import { createParallelLogSource, PrivacyPoolsLogsParams } from './parallelLogSource'
+import { describePrivacyPoolsAddress, tracePrivacyPools, tracePrivacyPoolsEvent } from './trace'
+
+/** What a log read is about, for the trace: the contract and the block range. */
+const describeLogsParams = (chainId: bigint, params: PrivacyPoolsLogsParams) => ({
+  address: describePrivacyPoolsAddress(chainId, params.address),
+  from: params.fromBlock.toString(),
+  to: params.toBlock?.toString() ?? 'latest'
+})
+
+/** Why the CDN was given up on, for the trace. */
+const describeSagaFailure = (error: unknown) => ({
+  reason: error instanceof Error && error.message === DEFAULT_TIMEOUT_MESSAGE ? 'timeout' : 'error',
+  error: error instanceof Error ? error.message : String(error)
+})
 
 /**
  * How the plugin reads the chain. The pools' history comes from the saga-sync CDN when given;
@@ -18,15 +32,23 @@ import { createParallelLogSource } from './parallelLogSource'
  */
 export const createPrivacyPoolsDataService = async ({
   provider,
+  chainId,
   saga,
   onSagaUnavailable
 }: {
   provider: EthereumProvider
+  /** Only names the contracts in the trace. */
+  chainId: bigint
   /** Left out for a chain with nothing published, or one that already has a stored history. */
   saga?: { sourceUrl: string; chainId: bigint }
   onSagaUnavailable: (error: unknown) => void
 }): Promise<{ dataService: DataService; isSagaHydrated: boolean }> => {
-  const getLogs = createParallelLogSource({ provider })
+  const getLogsInParallel = createParallelLogSource({ provider })
+  const getLogs: typeof getLogsInParallel = (params) =>
+    tracePrivacyPools('logs.rpc', () => getLogsInParallel(params), {
+      details: describeLogsParams(chainId, params),
+      describe: (logs) => ({ logs: logs.length })
+    })
 
   if (!saga) return { dataService: new DataService({ provider, getLogs }), isSagaHydrated: false }
 
@@ -44,15 +66,17 @@ export const createPrivacyPoolsDataService = async ({
 
   try {
     // The CDN is read with the global fetch inside the SDK, so a timeout can only race it
-    const sagaLogs = await withTimeout(
-      () =>
-        createSagaLogSource({
-          sourceUrl: saga.sourceUrl,
-          chainId: Number(saga.chainId),
-          fallback: getLogsFromProvider,
-          publicKey: PRIVACY_POOLS_SAGA_SYNC_PUBLIC_KEY
-        }),
-      { timeoutMs: PRIVACY_POOLS_SAGA_READ_TIMEOUT }
+    const sagaLogs = await tracePrivacyPools('saga.open', () =>
+      withTimeout(
+        () =>
+          createSagaLogSource({
+            sourceUrl: saga.sourceUrl,
+            chainId: Number(saga.chainId),
+            fallback: getLogsFromProvider,
+            publicKey: PRIVACY_POOLS_SAGA_SYNC_PUBLIC_KEY
+          }),
+        { timeoutMs: PRIVACY_POOLS_SAGA_READ_TIMEOUT }
+      )
     )
 
     let hasSagaFailed = false
@@ -60,13 +84,25 @@ export const createPrivacyPoolsDataService = async ({
       if (hasSagaFailed) return getLogs(params)
 
       try {
-        return await withTimeout(() => sagaLogs(params), {
-          timeoutMs: PRIVACY_POOLS_SAGA_READ_TIMEOUT
-        })
+        return await tracePrivacyPools(
+          'saga.getLogs',
+          () =>
+            withTimeout(() => sagaLogs(params), {
+              timeoutMs: PRIVACY_POOLS_SAGA_READ_TIMEOUT
+            }),
+          {
+            details: describeLogsParams(chainId, params),
+            describe: (logs) => ({ logs: logs.length })
+          }
+        )
       } catch (error: any) {
         if (providerErrors.has(error)) throw error
 
         hasSagaFailed = true
+        tracePrivacyPoolsEvent('saga.unavailable', {
+          ...describeLogsParams(chainId, params),
+          ...describeSagaFailure(error)
+        })
         onSagaUnavailable(error)
 
         return getLogs(params)
@@ -79,6 +115,7 @@ export const createPrivacyPoolsDataService = async ({
     }
   } catch (error: any) {
     // Not fatal: the provider yields the same history, only slower
+    tracePrivacyPoolsEvent('saga.unavailable', { step: 'open', ...describeSagaFailure(error) })
     onSagaUnavailable(error)
 
     return { dataService: new DataService({ provider, getLogs }), isSagaHydrated: false }
