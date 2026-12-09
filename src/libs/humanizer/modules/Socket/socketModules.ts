@@ -25,6 +25,13 @@ import {
   HexIrCall,
   isHexCall
 } from '../../utils'
+import isSameAddr from '../../../../utils/isSameAddr'
+
+/**
+ * Every Socket route is called through the Socket Gateway. It has this address on all the networks
+ * Ambire supports by default. Calls to any other contract are not Socket calls.
+ */
+const SOCKET_GATEWAY_ADDRESS = '0x3a23F943181408EAC424116Af7b7790c94Cb97a5'
 
 // taken from https://stargateprotocol.gitbook.io/stargate/developers/chain-ids
 const STARGATE_CHAIN_IDS: { [key: string]: bigint } = {
@@ -202,7 +209,7 @@ const matcher: {
       outputAmountToChainIdArray,
       quoteAndDeadlineTimeStamps
     } = acrossBridgeData
-    const [senderAddress, recipientAddress] = senderReceiverAddresses as [string, string]
+    const [, recipientAddress] = senderReceiverAddresses as [string, string]
     const [outputAmount, dstChain] = outputAmountToChainIdArray as [bigint, bigint]
     const deadline = (quoteAndDeadlineTimeStamps as [number, number])[1]
 
@@ -220,7 +227,7 @@ const matcher: {
         getLabel('on'),
         getChain(dstChain),
         getDeadline(deadline),
-        ...getRecipientText(senderAddress, recipientAddress)
+        ...getRecipientText(accountOp.accountAddr, recipientAddress)
       ]
     }
     return [
@@ -231,7 +238,7 @@ const matcher: {
       getLabel('on'),
       getChain(dstChain),
       getDeadline(deadline),
-      ...getRecipientText(senderAddress, recipientAddress)
+      ...getRecipientText(accountOp.accountAddr, recipientAddress)
     ]
   },
   [swapAndBridgeCelerSelector]: (accountOp: AccountOp, call: HexIrCall) => {
@@ -318,7 +325,7 @@ const matcher: {
       outputAmountToChainIdArray,
       quoteAndDeadlineTimeStamps
     } = acrossBridgeData
-    const [sender, receiver] = senderReceiverAddresses as [string, string]
+    const [, receiver] = senderReceiverAddresses as [string, string]
     const [outputAmount, chainId] = outputAmountToChainIdArray as [bigint, bigint]
     const deadline = (quoteAndDeadlineTimeStamps as [number, number])[1]
 
@@ -330,7 +337,7 @@ const matcher: {
       getLabel('on'),
       getChain(chainId),
       getDeadline(deadline),
-      ...getRecipientText(sender, receiver)
+      ...getRecipientText(accountOp.accountAddr, receiver)
     ]
   },
   [bridgeNativeToStargateSelector]: (accountOp: AccountOp, call: HexIrCall) => {
@@ -338,7 +345,7 @@ const matcher: {
       abi: bridgeNativeToStargateAbi,
       data: call.data
     })
-    const [senderAddress, receiverAddress, amount, stargateBridgeExtraData] = args
+    const [, receiverAddress, amount, stargateBridgeExtraData] = args
     const { minReceivedAmt, stargateDstChainId } = stargateBridgeExtraData
     const chainId = STARGATE_CHAIN_IDS[stargateDstChainId.toString()]!
     return [
@@ -348,7 +355,7 @@ const matcher: {
       getTokenWithChain(zeroAddress, minReceivedAmt),
       getLabel('on'),
       getChain(chainId),
-      ...getRecipientText(senderAddress, receiverAddress)
+      ...getRecipientText(accountOp.accountAddr, receiverAddress)
     ]
   },
   [performActionSelector]: (accountOp: AccountOp, call: HexIrCall) => {
@@ -408,7 +415,7 @@ const matcher: {
     const [amount, acrossBridgeData] = args
     const { senderReceiverAddresses, inputOutputTokens, outputAmountToChainIdArray } =
       acrossBridgeData
-    const [sender, receiver] = senderReceiverAddresses as [string, string]
+    const [, receiver] = senderReceiverAddresses as [string, string]
     const [inputToken, outputToken] = inputOutputTokens as [string, string]
     const [outputAmount, chainId] = outputAmountToChainIdArray as [bigint, bigint]
     return [
@@ -418,7 +425,7 @@ const matcher: {
       getTokenWithChain(eToNative(outputToken), outputAmount, chainId),
       getLabel('on'),
       getChain(chainId),
-      ...getRecipientText(sender, receiver)
+      ...getRecipientText(accountOp.accountAddr, receiver)
     ]
   },
   [bridgeERC20ToConnextSelector]: (accountOp: AccountOp, call: HexIrCall) => {
@@ -618,8 +625,7 @@ const matcher: {
       data: call.data
     })
     const [, swapData, acrossBridgeData] = args
-    const { receiverAddress, senderAddress, value, stargateDstChainId, minReceivedAmt } =
-      acrossBridgeData
+    const { receiverAddress, value, stargateDstChainId, minReceivedAmt } = acrossBridgeData
 
     const dstChain: HumanizerVisualization[] = []
     const tokensData: HumanizerVisualization[] = []
@@ -638,7 +644,7 @@ const matcher: {
       getAction('Bridge'),
       ...tokensData,
       ...dstChain,
-      ...getRecipientText(senderAddress, receiverAddress)
+      ...getRecipientText(accountOp.accountAddr, receiverAddress)
     ]
   },
 
@@ -813,7 +819,7 @@ const matcher: {
 }
 
 export const SocketModule: HumanizerCallModule = (accountOp: AccountOp, call: IrCall) => {
-  if (!call.to) return call
+  if (!call.to || !isSameAddr(call.to, SOCKET_GATEWAY_ADDRESS)) return call
   if (!isHexCall(call)) return call
 
   let dataToUse: `0x${string}` = call.data
