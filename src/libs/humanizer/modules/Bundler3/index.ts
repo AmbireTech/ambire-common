@@ -1,8 +1,10 @@
 import { decodeFunctionData, toFunctionSelector } from 'viem'
 
+import isSameAddr from '../../../../utils/isSameAddr'
 import { AccountOp } from '../../../accountOp/accountOp'
 import { HumanizerCallModule, HumanizerRow, IrCall } from '../../interfaces'
 import { dedupeWarnings, getAction, getStructuredVisualization, isHexCall } from '../../utils'
+import { BUNDLER3_DEPLOYMENTS } from './deployments'
 import { decodeGeneralAdapterCall } from './generalAdapter'
 
 const multicallAbi = [
@@ -58,10 +60,20 @@ const Bundler3Module: HumanizerCallModule = (accOp: AccountOp, call: IrCall): Ir
   const matcher: { [sighash: string]: (call: IrCall) => IrCall | undefined } = {
     [multicallSelector]: (call) => {
       if (!call.to) return
+      // only the real Bundler3 of the network: another contract can have the same function and do
+      // something else than the steps say
+      const deployment = BUNDLER3_DEPLOYMENTS[accOp.chainId.toString()]
+      if (!deployment || !isSameAddr(call.to, deployment.bundler3)) return
       if (!isHexCall(call)) return
       const { args } = decodeFunctionData({ abi: multicallAbi, data: call.data })
       const [bundle] = args
       if (!bundle.length) return
+      // the step rows are read from the calldata alone, so they are true only for the contracts
+      // whose functions they describe
+      const isKnownStepTarget = (to: string) =>
+        isSameAddr(to, deployment.generalAdapter1) ||
+        (!!deployment.publicAllocator && isSameAddr(to, deployment.publicAllocator))
+      if (bundle.some((step) => !isKnownStepTarget(step.to))) return
       const decodedSteps = decodeBundle(accOp.accountAddr, bundle)
       if (!decodedSteps) return
 

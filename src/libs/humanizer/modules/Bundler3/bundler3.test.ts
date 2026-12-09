@@ -24,7 +24,9 @@ import {
   wrapStEthAbi
 } from './generalAdapter'
 
-const BUNDLER3 = '0x6BFd8137e702540E7A42B74177A99878FCAE1B0'
+// the Ethereum Bundler3 and GeneralAdapter1, as the account operations below are on Ethereum
+const BUNDLER3 = '0x6566194141eefa99Af43Bb5Aa71460Ca2Dc90245'
+const GENERAL_ADAPTER = '0x4A6c312ec70E8747a587EE860a0353cd42Be0aE0'
 const LOAN_TOKEN = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
 const COLLATERAL_TOKEN = '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045'
 const VAULT = '0xbeeF010f9cb27031ad51e3333f9aF9C6B1228183'
@@ -169,7 +171,7 @@ describe('Bundler3Module (multicall) short calldata protection', () => {
       args: [
         [
           {
-            to: VAULT as `0x${string}`,
+            to: GENERAL_ADAPTER,
             data: innerData,
             value: 0n,
             skipRevert: false,
@@ -217,14 +219,18 @@ describe('Bundler3Module (multicall) shows every step and its warnings', () => {
     }
   ] as const
 
-  const toMulticallCall = (stepsData: `0x${string}`[]): IrCall => ({
-    to: BUNDLER3,
+  const toMulticallCall = (
+    stepsData: `0x${string}`[],
+    stepTarget: `0x${string}` = GENERAL_ADAPTER,
+    bundler: string = BUNDLER3
+  ): IrCall => ({
+    to: bundler,
     value: 0n,
     data: encodeFunctionData({
       abi: multicallAbi,
       args: [
         stepsData.map((stepData) => ({
-          to: VAULT as `0x${string}`,
+          to: stepTarget,
           data: stepData,
           value: 0n,
           skipRevert: false,
@@ -283,6 +289,35 @@ describe('Bundler3Module (multicall) shows every step and its warnings', () => {
     const irCall = Bundler3Module(accountOp, call)
 
     expect(irCall).toEqual(call)
+  })
+
+  test('leaves a call to a contract that is not the Bundler3 of the network unchanged', () => {
+    const fakeBundler = toMulticallCall(
+      [borrowTo(accountOp.accountAddr)],
+      GENERAL_ADAPTER,
+      '0x00000000000000000000000000000000000B0B03'
+    )
+    // the Base Bundler3, but the account operation is on Ethereum
+    const otherNetworkBundler = toMulticallCall(
+      [borrowTo(accountOp.accountAddr)],
+      GENERAL_ADAPTER,
+      '0x6BFd8137e702540E7A42B74178A4a49Ba43920C4'
+    )
+
+    expect(Bundler3Module(accountOp, fakeBundler)).toEqual(fakeBundler)
+    expect(Bundler3Module(accountOp, otherNetworkBundler)).toEqual(otherNetworkBundler)
+  })
+
+  test('leaves the bundle unchanged on a network without Bundler3', () => {
+    const call = toMulticallCall([borrowTo(accountOp.accountAddr)])
+
+    expect(Bundler3Module({ ...accountOp, chainId: 1337n }, call)).toEqual(call)
+  })
+
+  test('leaves the bundle unchanged when a step calls a contract that is not a known adapter', () => {
+    const call = toMulticallCall([borrowTo(accountOp.accountAddr)], VAULT as `0x${string}`)
+
+    expect(Bundler3Module(accountOp, call)).toEqual(call)
   })
 })
 
