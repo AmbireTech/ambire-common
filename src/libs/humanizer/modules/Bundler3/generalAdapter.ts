@@ -131,7 +131,7 @@ export const getWarnings = (accAddr: string, onBehalf: string): HumanizerWarning
  * Shows the receiver (or the `onBehalf` address) of a bundle step in its preview, but only when it
  * is not the account. A step for the account itself needs no extra text.
  */
-const getOtherAddressVisualization = (
+export const getOtherAddressVisualization = (
   accAddr: string,
   address: string,
   label: 'To' | 'For'

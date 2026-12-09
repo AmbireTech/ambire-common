@@ -1,45 +1,50 @@
 /**
  * The Morpho Bundler3 contracts on each network (by chain id), and the contracts that its bundle
- * steps call and that this module decodes: GeneralAdapter1 (EthereumGeneralAdapter1 on Ethereum)
- * and the Public Allocator. Source: `@morpho-org/morpho-ts` (morpho-org/sdks commit d98eca535f,
- * `packages/morpho-ts/src/addresses.ts`), the last version that lists Bundler3. Morpho's docs no
- * longer list it. Checked on-chain (2026-12-09): GeneralAdapter1's `BUNDLER3()` returns the Bundler3
- * address and the Public Allocator has code, on every network but Lisk, Corn and Camp (no public RPC
- * answered there).
+ * steps call and that this module decodes: GeneralAdapter1 (EthereumGeneralAdapter1 on Ethereum),
+ * the Public Allocator and, where Morpho lists it, ParaswapAdapter. Source: `@morpho-org/morpho-ts`
+ * (morpho-org/sdks commit d98eca535f, `packages/morpho-ts/src/addresses.ts`), the last version that
+ * lists Bundler3. Morpho's docs no longer list it. Checked on-chain (2026-12-09): the `BUNDLER3()` of
+ * GeneralAdapter1 and of ParaswapAdapter returns the Bundler3 address and the Public Allocator has
+ * code, on every network but Lisk, Corn and Camp (no public RPC answered there).
  */
 export const BUNDLER3_DEPLOYMENTS: Record<
   string,
-  { bundler3: string; generalAdapter1: string; publicAllocator?: string }
+  { bundler3: string; generalAdapter1: string; publicAllocator?: string; paraswapAdapter?: string }
 > = {
   // EthMainnet
   '1': {
     bundler3: '0x6566194141eefa99Af43Bb5Aa71460Ca2Dc90245',
     generalAdapter1: '0x4A6c312ec70E8747a587EE860a0353cd42Be0aE0',
-    publicAllocator: '0xfd32fA2ca22c76dD6E550706Ad913FC6CE91c75D'
+    publicAllocator: '0xfd32fA2ca22c76dD6E550706Ad913FC6CE91c75D',
+    paraswapAdapter: '0x03b5259Bd204BfD4A616E5B79b0B786d90c6C38f'
   },
   // BaseMainnet
   '8453': {
     bundler3: '0x6BFd8137e702540E7A42B74178A4a49Ba43920C4',
     generalAdapter1: '0xb98c948CFA24072e58935BC004a8A7b376AE746A',
-    publicAllocator: '0xA090dD1a701408Df1d4d0B85b716c87565f90467'
+    publicAllocator: '0xA090dD1a701408Df1d4d0B85b716c87565f90467',
+    paraswapAdapter: '0x6abE8ABd0275E5564ed1336F0243A52C32562F71'
   },
   // PolygonMainnet
   '137': {
     bundler3: '0x2d9C3A9E67c966C711208cc78b34fB9E9f8db589',
     generalAdapter1: '0xB261B51938A9767406ef83bbFbaAFE16691b7047',
-    publicAllocator: '0xfac15aff53ADd2ff80C2962127C434E8615Df0d3'
+    publicAllocator: '0xfac15aff53ADd2ff80C2962127C434E8615Df0d3',
+    paraswapAdapter: '0x5F2617F12D1fDd1e43e72Cb80C92dFcE8124Db8d'
   },
   // ArbitrumMainnet
   '42161': {
     bundler3: '0x1FA4431bC113D308beE1d46B0e98Cb805FB48C13',
     generalAdapter1: '0x9954aFB60BB5A222714c478ac86990F221788B88',
-    publicAllocator: '0x769583Af5e9D03589F159EbEC31Cc2c23E8C355E'
+    publicAllocator: '0x769583Af5e9D03589F159EbEC31Cc2c23E8C355E',
+    paraswapAdapter: '0xAA5c30C1482c189cA0d56057D3ac4dD7Af1e4726'
   },
   // OptimismMainnet
   '10': {
     bundler3: '0xFBCd3C258feB131D8E038F2A3a670A7bE0507C05',
     generalAdapter1: '0x79481C87f24A3C4332442A2E9faaf675e5F141f0',
-    publicAllocator: '0x0d68a97324E602E02799CD83B42D337207B40658'
+    publicAllocator: '0x0d68a97324E602E02799CD83B42D337207B40658',
+    paraswapAdapter: '0x31F539f4Ed14fA1fd18781e93f6739249692aDC5'
   },
   // WorldChainMainnet
   '480': {
@@ -69,7 +74,8 @@ export const BUNDLER3_DEPLOYMENTS: Record<
   '130': {
     bundler3: '0x7DD85759182495AF7F6757DA75036d24A9B58bc3',
     generalAdapter1: '0xC11329d19C2275c9E759867e879ECFcEeD7e30A0',
-    publicAllocator: '0xB0c9a107fA17c779B3378210A7a593e88938C7C9'
+    publicAllocator: '0xB0c9a107fA17c779B3378210A7a593e88938C7C9',
+    paraswapAdapter: '0xAa870Da2a9F611A3A53d0D2AEe5664B3700a59c9'
   },
   // SonicMainnet
   '146': {
@@ -195,7 +201,8 @@ export const BUNDLER3_DEPLOYMENTS: Record<
   '56': {
     bundler3: '0x16D40b9DF1497468195BFAfeb2718e486E15bF91',
     generalAdapter1: '0x87c93660ECe6E68C6492EabBbBdbaafA102ae3a3',
-    publicAllocator: '0x842bEccF8eBC11006c4bE96DEfE09b60326D0495'
+    publicAllocator: '0x842bEccF8eBC11006c4bE96DEfE09b60326D0495',
+    paraswapAdapter: '0xBb12B012Fa31f7FE418236cAf625713Edc852F82'
   },
   // SoneiumMainnet
   '1868': {
