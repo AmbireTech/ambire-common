@@ -21,6 +21,7 @@ import {
 } from '../../utils'
 import { BUNDLER3_DEPLOYMENTS } from './deployments'
 import { decodeGeneralAdapterCall, getCallbackBundle } from './generalAdapter'
+import { decodeOtherAdapterCall } from './otherAdapters'
 import { decodeParaswapAdapterCall } from './paraswapAdapter'
 
 const multicallAbi = [
@@ -138,8 +139,12 @@ const Bundler3Module: HumanizerCallModule = (accOp: AccountOp, call: IrCall): Ir
       if (!bundle.length) return
       const isParaswapAdapter = (address: string) =>
         !!deployment.paraswapAdapter && isSameAddr(address, deployment.paraswapAdapter)
+      const getOtherAdapter = (address: string) =>
+        deployment.otherAdapters?.find((adapter) => isSameAddr(address, adapter.address))
       const isMorphoAdapter = (address: string) =>
-        isSameAddr(address, deployment.generalAdapter1) || isParaswapAdapter(address)
+        isSameAddr(address, deployment.generalAdapter1) ||
+        isParaswapAdapter(address) ||
+        !!getOtherAdapter(address)
       const decodeStep = (step: BundleStep): IrCall | undefined => {
         const stepCall = { to: step.to, data: step.data, value: step.value }
         // the step rows are read from the calldata alone, so they are true only for the contracts
@@ -152,6 +157,9 @@ const Bundler3Module: HumanizerCallModule = (accOp: AccountOp, call: IrCall): Ir
           decodedCall = decodeGeneralAdapterCall(accOp.accountAddr, stepCall)
         if (isParaswapAdapter(step.to))
           decodedCall = decodeParaswapAdapterCall(accOp.accountAddr, stepCall)
+        const otherAdapter = getOtherAdapter(step.to)
+        if (otherAdapter)
+          decodedCall = decodeOtherAdapterCall(otherAdapter.kind, accOp.accountAddr, stepCall)
         if (!decodedCall) return
 
         // Tokens that a step sends to a Morpho adapter stay there for the next steps of the
