@@ -549,6 +549,22 @@ describe('Bundler3 generalAdapter steps for the loan token, native ETH, Lido and
     expect(decoded.warnings).toEqual([])
   })
 
+  test('a step done for the adapter it calls keeps its warning', () => {
+    const ADAPTER = '0x4A6c312ec70E8747a587EE860a0353cd42Be0aE0'
+    const decoded = decodeGeneralAdapterCall(accountOp.accountAddr, {
+      to: ADAPTER,
+      value: 0n,
+      data: encodeFunctionData({
+        abi: morphoSupplyCollateralAbi,
+        args: [marketParams, 7n, ADAPTER, '0x']
+      })
+    })
+
+    expect(decoded.warnings?.map((warning) => [warning.code, warning.address])).toEqual([
+      ['Morpho_diff_addr', ADAPTER]
+    ])
+  })
+
   // the steps the Morpho app uses to deposit ETH in a vault: send ETH to the adapter, wrap it, deposit it
   test('shows every step of an ETH deposit bundle and the ETH it sends', () => {
     const ADAPTER = '0x4A6c312ec70E8747a587EE860a0353cd42Be0aE0'
@@ -1012,6 +1028,27 @@ describe('Bundler3Module shows ParaswapAdapter steps', () => {
     expect(irCall.warnings).toEqual([])
   })
 
+  test('warns for a GeneralAdapter1 step done for a Morpho adapter', () => {
+    const supplyFor = (onBehalf: string) =>
+      encodeFunctionData({
+        abi: morphoSupplyCollateralAbi,
+        args: [marketParams, 7n, onBehalf as Hex, '0x']
+      })
+
+    const irCall = Bundler3Module(
+      accountOp,
+      toMulticall([
+        { to: GENERAL_ADAPTER, data: supplyFor(PARASWAP_ADAPTER) },
+        { to: GENERAL_ADAPTER, data: supplyFor(GENERAL_ADAPTER) }
+      ])
+    )
+
+    expect(irCall.warnings?.map((warning) => [warning.code, warning.address])).toEqual([
+      ['Morpho_diff_addr', PARASWAP_ADAPTER],
+      ['Morpho_diff_addr', GENERAL_ADAPTER]
+    ])
+  })
+
   test('decodes only the functions that ParaswapAdapter has, and only its address on the network', () => {
     const transferData = encodeFunctionData({
       abi: parseAbi(['function erc20Transfer(address token, address receiver, uint256 amount)']),
@@ -1151,6 +1188,44 @@ describe("Bundler3Module shows the steps of Morpho's migration adapters and ERC2
       ]
     ])
     expect(warningCodes(irCall)).toEqual(['Morpho_diff_addr'])
+  })
+
+  test('warns when a migration step repays for a Morpho adapter, but not when it withdraws to one', () => {
+    const repay = encodeFunctionData({
+      abi: aaveV3RepayAbi,
+      args: [LOAN_TOKEN, 5n, 2n, GENERAL_ADAPTER]
+    })
+    const withdraw = encodeFunctionData({
+      abi: aaveV3WithdrawAbi,
+      args: [COLLATERAL_TOKEN, 7n, GENERAL_ADAPTER]
+    })
+
+    const irCall = Bundler3Module(
+      accountOp,
+      toMulticall([
+        { to: AAVE_V3_CORE_ADAPTER, data: repay },
+        { to: AAVE_V3_CORE_ADAPTER, data: withdraw }
+      ])
+    )
+
+    expectBundleSteps(irCall, [
+      [
+        getAction('Repay'),
+        getToken(LOAN_TOKEN, 5n),
+        getLabel('on Aave'),
+        getLabel('For'),
+        getAddressVisualization(GENERAL_ADAPTER)
+      ],
+      [
+        getAction('Withdraw'),
+        getToken(COLLATERAL_TOKEN, 7n),
+        getLabel('from Aave'),
+        ...to(GENERAL_ADAPTER)
+      ]
+    ])
+    expect(irCall.warnings?.map((warning) => [warning.code, warning.address])).toEqual([
+      ['Morpho_diff_addr', GENERAL_ADAPTER]
+    ])
   })
 
   test('shows the Morpho Optimizer steps', () => {

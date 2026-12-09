@@ -138,6 +138,24 @@ export const getOtherAddressVisualization = (
 ): HumanizerVisualization[] =>
   isOtherAddress(accAddr, address) ? [getLabel(label), getAddressVisualization(address)] : []
 
+/**
+ * Whether the row of a bundle step shows the address as the one the step is done for ("For
+ * <address>"). Then the loan or position belongs to that address, not to the account.
+ */
+export const isShownAsFor = (call: IrCall, address: string): boolean => {
+  const intent = call.fullVisualization?.intent || []
+  return intent.some((part, index) => {
+    const previousPart = intent[index - 1]
+    return (
+      part.type === 'address' &&
+      !!part.address &&
+      part.address.toLowerCase() === address.toLowerCase() &&
+      previousPart?.type === 'label' &&
+      previousPart.content === 'For'
+    )
+  })
+}
+
 const toRepayAssets = (assets: bigint, shares: bigint, maxSharePriceE27: bigint): bigint => {
   if (assets > 0n) return assets
   if (shares <= 0n || maxSharePriceE27 <= 0n) return assets
@@ -626,8 +644,13 @@ export const decodeGeneralAdapterCall = (accAddr: string, call: IrCall): IrCall 
 
     // Tokens that a step sends to the adapter it calls stay there for the next steps of the
     // bundle, so they are not for another address. The step still shows "To <adapter>".
+    // A step done "For <adapter>" keeps its warning: the account can't use a loan or a
+    // position that belongs to an adapter.
     const warnings = decodedCall.warnings?.filter(
-      (warning) => warning.address?.toLowerCase() !== call.to?.toLowerCase()
+      (warning) =>
+        !warning.address ||
+        warning.address.toLowerCase() !== call.to?.toLowerCase() ||
+        isShownAsFor(decodedCall, warning.address)
     )
     return { ...decodedCall, warnings }
   } catch (error) {

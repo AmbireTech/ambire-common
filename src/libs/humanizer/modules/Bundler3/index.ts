@@ -20,7 +20,7 @@ import {
   isHexCall
 } from '../../utils'
 import { BUNDLER3_DEPLOYMENTS } from './deployments'
-import { decodeGeneralAdapterCall, getCallbackBundle } from './generalAdapter'
+import { decodeGeneralAdapterCall, getCallbackBundle, isShownAsFor } from './generalAdapter'
 import { decodeOtherAdapterCall } from './otherAdapters'
 import { decodeParaswapAdapterCall } from './paraswapAdapter'
 
@@ -169,8 +169,13 @@ const Bundler3Module: HumanizerCallModule = (accOp: AccountOp, call: IrCall): Ir
 
         // Tokens that a step sends to a Morpho adapter stay there for the next steps of the
         // bundle, so they are not for another address. The step still shows "To <adapter>".
+        // A step done "For <adapter>" keeps its warning: the account can't use a loan or a
+        // position that belongs to an adapter.
         const warnings = decodedCall.warnings?.filter(
-          (warning) => !warning.address || !isMorphoAdapter(warning.address)
+          (warning) =>
+            !warning.address ||
+            !isMorphoAdapter(warning.address) ||
+            isShownAsFor(decodedCall, warning.address)
         )
         return { ...decodedCall, warnings }
       }
