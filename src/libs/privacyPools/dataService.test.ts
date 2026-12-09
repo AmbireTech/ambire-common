@@ -160,4 +160,82 @@ describe('createPrivacyPoolsDataService', () => {
     expect(onSagaUnavailable).not.toHaveBeenCalled()
   })
 
+  describe('a manifest that names a file the CDN no longer has', () => {
+    // As the saga client throws it for a file its manifest names and the CDN answers with a 404
+    const missingFileError = () =>
+      Object.assign(new Error('chunk file not found: stale.hot.jsonl.gz'), {
+        name: 'ChunkNotFoundError'
+      })
+    const staleSagaLogs = () => jest.fn(async () => Promise.reject(missingFileError()))
+
+    test('reads with a fresh manifest, reopened once for the reads that hit it together', async () => {
+      const staleLogs = staleSagaLogs()
+      const freshLogs = jest.fn(async () => [SAGA_LOG])
+      const openSaga = jest
+        .mocked(createSagaLogSource)
+        .mockReset()
+        .mockResolvedValueOnce(staleLogs as any)
+        .mockResolvedValueOnce(freshLogs as any)
+      const getProviderLogs = jest.fn(async () => [RPC_LOG])
+      const { servicePromise, onSagaUnavailable } = createService(getProviderLogs)
+      const getLogs = getLogsOf((await servicePromise).dataService)
+
+      await expect(Promise.all([getLogs(LOGS_PARAMS), getLogs(LOGS_PARAMS)])).resolves.toEqual([
+        [SAGA_LOG],
+        [SAGA_LOG]
+      ])
+
+      expect(openSaga).toHaveBeenCalledTimes(2)
+      expect(staleLogs).toHaveBeenCalledTimes(2)
+      expect(freshLogs).toHaveBeenCalledTimes(2)
+      expect(getProviderLogs).not.toHaveBeenCalled()
+      expect(onSagaUnavailable).not.toHaveBeenCalled()
+    })
+
+    test('moves to the provider when the reopened manifest names a missing file too', async () => {
+      const openSaga = jest
+        .mocked(createSagaLogSource)
+        .mockReset()
+        .mockImplementation(async () => staleSagaLogs() as any)
+      const { servicePromise, onSagaUnavailable } = createService()
+      const getLogs = getLogsOf((await servicePromise).dataService)
+
+      await expect(getLogs(LOGS_PARAMS)).resolves.toEqual([RPC_LOG])
+      await expect(getLogs(LOGS_PARAMS)).resolves.toEqual([RPC_LOG])
+
+      // Opened, then reopened once: a sync does not keep refetching the manifest
+      expect(openSaga).toHaveBeenCalledTimes(2)
+      expect(onSagaUnavailable).toHaveBeenCalledTimes(1)
+    })
+
+    test('does not reopen the CDN for a read that failed for another reason', async () => {
+      const sagaLogs = jest.fn(async () => Promise.reject(new Error('digest mismatch')))
+      const openSaga = jest
+        .mocked(createSagaLogSource)
+        .mockReset()
+        .mockResolvedValue(sagaLogs as any)
+      const { servicePromise, onSagaUnavailable } = createService()
+      const getLogs = getLogsOf((await servicePromise).dataService)
+
+      await expect(getLogs(LOGS_PARAMS)).resolves.toEqual([RPC_LOG])
+
+      expect(openSaga).toHaveBeenCalledTimes(1)
+      expect(onSagaUnavailable).toHaveBeenCalledTimes(1)
+    })
+
+    test('reads from the provider when reopening the CDN fails', async () => {
+      const openError = new Error('manifest signature does not match')
+      jest
+        .mocked(createSagaLogSource)
+        .mockReset()
+        .mockResolvedValueOnce(staleSagaLogs() as any)
+        .mockRejectedValueOnce(openError)
+      const { servicePromise, onSagaUnavailable } = createService()
+      const getLogs = getLogsOf((await servicePromise).dataService)
+
+      await expect(getLogs(LOGS_PARAMS)).resolves.toEqual([RPC_LOG])
+
+      expect(onSagaUnavailable).toHaveBeenCalledWith(openError)
+    })
+  })
 })
