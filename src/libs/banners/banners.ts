@@ -1,5 +1,6 @@
 import { FEE_COLLECTOR } from '@/consts/addresses'
 import { ENS_EXPIRY_WARN_WINDOW_IN_MS } from '@/services/ensDomains/ensDomains'
+import { NameServiceId } from '@/services/nameResolvers/types'
 
 import { Account, AccountId } from '../../interfaces/account'
 import { Banner, BannerType } from '../../interfaces/banner'
@@ -285,18 +286,51 @@ export const getKeySyncBanner = (addr: string, email: string, keys: string[]) =>
 
 export const ensExpiryBannerId = 'ens-expiry-banner'
 
+const WNS_APP_URL = 'https://wei.domains/'
+
+/** Where the user renews an expiring name, per service. A service without one gets no Renew button. */
+const getNameRenewUrl = (serviceId: NameServiceId, name: string): string | null => {
+  if (serviceId === 'ens') return `https://app.ens.domains/${name}?referrer=${FEE_COLLECTOR}`
+  // The app prefills its search with the name in the hash
+  if (serviceId === 'wns') return `${WNS_APP_URL}#${name}`
+  return null
+}
+
+const getNameExpiryText = ({
+  serviceId,
+  hasExpired
+}: {
+  serviceId: NameServiceId
+  hasExpired: boolean
+}): string => {
+  // A .wei name stops working on its expiry date; its grace period only lets the owner renew it
+  if (serviceId === 'wns') {
+    return hasExpired
+      ? 'It no longer works. Renew it now - once released, the name can be taken over and funds others send to it could reach someone else.'
+      : 'Renew it to keep it working. It stops working on its expiry date, and it can then be taken over, so funds others send to the name could reach someone else.'
+  }
+
+  return hasExpired
+    ? 'It is in the grace period. Renew it now - once released, the name can be taken over and funds others send to it could reach someone else.'
+    : 'Renew it to keep ownership. Expired names can be taken over, and funds others send to the name could reach someone else.'
+}
+
 /**
- * Banner warning that the selected account's own ENS name is expiring soon or is in the grace period.
- * Escalates from a warning to an error once the name has expired.
+ * Banner warning that the selected account's own primary name is expiring soon or is in the grace
+ * period. Escalates from a warning to an error once the name has expired. Null outside that window.
  */
-export const getEnsExpiryBanner = ({
+export const getNameExpiryBanner = ({
   accountAddr,
-  ens,
+  name,
+  serviceId,
+  serviceLabel,
   expiresAt,
   gracePeriodEndsAt
 }: {
   accountAddr: string
-  ens: string
+  name: string
+  serviceId: NameServiceId
+  serviceLabel: string
   expiresAt: number
   gracePeriodEndsAt: number
 }): Banner | null => {
@@ -307,26 +341,24 @@ export const getEnsExpiryBanner = ({
 
   const hasExpired = now > expiresAt
   const type: BannerType = hasExpired ? 'error' : 'warning'
+  const renewUrl = getNameRenewUrl(serviceId, name)
 
   return {
     id: ensExpiryBannerId,
     type,
     title: hasExpired
-      ? `Your ENS name ${ens} has expired`
-      : `Your ENS name ${ens} is expiring soon`,
-    text: hasExpired
-      ? 'It is in the grace period. Renew it now - once released, the name can be taken over and funds others send to it could reach someone else.'
-      : 'Renew it to keep ownership. Expired names can be taken over, and funds others send to the name could reach someone else.',
-    actions: [
-      {
-        actionName: 'open-external-url',
-        meta: {
-          url: `https://app.ens.domains/${ens}?referrer=${FEE_COLLECTOR}`,
-          shouldOpenInAppBrowser: true
-        },
-        label: 'Renew'
-      }
-    ],
+      ? `Your ${serviceLabel} name ${name} has expired`
+      : `Your ${serviceLabel} name ${name} is expiring soon`,
+    text: getNameExpiryText({ serviceId, hasExpired }),
+    actions: renewUrl
+      ? [
+          {
+            actionName: 'open-external-url',
+            meta: { url: renewUrl, shouldOpenInAppBrowser: true },
+            label: 'Renew'
+          }
+        ]
+      : [],
     dismissAction: {
       actionName: 'dismiss-ens-expiry-banner',
       label: 'Dismiss'
