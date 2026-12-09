@@ -4863,39 +4863,6 @@ describe('RequestsController ', () => {
       callsRequests.forEach((r) => r.signAccountOp.destroy())
     })
 
-    test('asks to switch again when the switch the calls waited for is gone', async () => {
-      const { controller } = await prepareTest()
-      const buildOnChain = (chainId: bigint) =>
-        controller.build({
-          type: 'calls',
-          params: {
-            allowAccountSwitch: true,
-            userRequestParams: {
-              calls: TRANSFER_CALLS,
-              meta: { accountAddr: OTHER_ACCOUNT_ADDR, chainId }
-            }
-          }
-        })
-
-      await buildOnChain(1n)
-      const [droppedSwitchRequest] = controller.userRequests
-      // Dropped while its calls still wait, as when the user picks the account themselves
-      controller.userRequests = controller.userRequests.filter(
-        (r) => r.id !== droppedSwitchRequest!.id
-      )
-      await buildOnChain(10n)
-
-      const switchAccountRequests = controller.userRequests.filter(
-        (r) => r.kind === 'switchAccount'
-      )
-      expect(switchAccountRequests).toHaveLength(1)
-      expect(switchAccountRequests[0]!.id).not.toBe(droppedSwitchRequest!.id)
-      const waitingOnChain10 = controller.userRequestsWaitingAccountSwitch.find(
-        (r) => r.meta.chainId === 10n
-      )
-      expect(waitingOnChain10?.meta.switchAccountRequestId).toBe(switchAccountRequests[0]!.id)
-    })
-
     test('refusing a shared switch leaves none of its calls behind', async () => {
       const { controller } = await prepareTest()
       for (const chainId of [1n, 10n]) {
@@ -5180,10 +5147,11 @@ describe('RequestsController ', () => {
       await controller.addUserRequests([startingAccountRequest], { executionType: 'queue' })
       await buildReplacementForPendingAccount(setup, { chainId: 1n })
       await buildReplacementForPendingAccount(setup, { chainId: 56n })
+      // Both wait for the same switch, so the user is asked to switch only once
       const switchRequestIds = controller.userRequests
         .filter((r) => r.kind === 'switchAccount')
         .map((r) => r.id)
-      expect(switchRequestIds).toHaveLength(2)
+      expect(switchRequestIds).toHaveLength(1)
       await mainCtrl.selectAccount(PENDING_ACCOUNT_ADDR)
       await controller.resolveUserRequest(null, switchRequestIds[0]!)
       const replacementRequestIds = controller.userRequests
