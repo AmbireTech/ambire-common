@@ -25,7 +25,7 @@ import { SignTypedDataVersion, TypedDataUtils } from '@metamask/eth-sig-util'
 import SafeApiKit from '@safe-global/api-kit'
 
 import SafeAbi from '../../../contracts/compiled/Safe.json'
-import { SAFE_API_TIMEOUT_MS, SAFE_SENTINEL_OWNER, SAFE_V1_4_1 } from '../../consts/safe'
+import { SAFE_API_TIMEOUT_MS, SAFE_V1_4_1 } from '../../consts/safe'
 import { Account, SafeAccountCreation } from '../../interfaces/account'
 import { Hex } from '../../interfaces/hex'
 import { IKeystoreController, Key } from '../../interfaces/keystore'
@@ -38,6 +38,7 @@ import wait from '../../utils/wait'
 import { withTimeout } from '../../utils/with-timeout'
 import { getDefaultAccountPreferences } from '../account/account'
 import { Call } from '../accountOp/types'
+import { isAllowedSafeOwner } from './ownerChanges'
 import {
   adaptTypedMessageForMetaMaskSigUtil,
   getEIP712Hash,
@@ -230,11 +231,9 @@ export function isSafeWithImportedOwner(
   return !!account.safeCreation && !!keystore.getAccountKeys(account).length
 }
 
-export function isAllowedSafeOwner(owner: string): boolean {
-  const normalizedOwner = owner.toLowerCase()
-
-  return normalizedOwner !== ZeroAddress && normalizedOwner !== SAFE_SENTINEL_OWNER
-}
+// Kept importable from here as before. It lives in `./ownerChanges`, which the UI can load
+// without the Safe API and contract code of this file
+export { isAllowedSafeOwner }
 
 /**
  * Builds the creation data of a new Safe v1.4.1 account with the given owners and threshold.

@@ -1,8 +1,9 @@
-import { getAddress, Interface } from 'ethers'
+import { getAddress, Interface, ZeroAddress } from 'ethers'
 
 import { SAFE_SENTINEL_OWNER } from '../../consts/safe'
-import { Call } from '../accountOp/types'
-import { isAllowedSafeOwner } from './safe'
+import type { Call } from '../accountOp/types'
+
+// Kept free of the Safe API and contract code (see `./safe`), as the UI loads it on start
 
 const safeOwnerManagerInterface = new Interface([
   'function addOwnerWithThreshold(address owner, uint256 _threshold)',
@@ -25,6 +26,13 @@ export type SafeOwnerGroup = SafeOwnerSetup & { chainIds: bigint[] }
 export type SafeOwnerNetworkState = SafeOwnerSetup & { chainId: bigint; isDeployed: boolean }
 
 const isSameAddress = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+
+/** Whether Safe accepts the address as an owner: not the zero address or the one Safe uses internally */
+export function isAllowedSafeOwner(owner: string): boolean {
+  const normalizedOwner = owner.toLowerCase()
+
+  return normalizedOwner !== ZeroAddress && normalizedOwner !== SAFE_SENTINEL_OWNER
+}
 
 const getGroupKey = ({ owners, threshold }: SafeOwnerSetup) =>
   `${threshold}:${owners
