@@ -19,6 +19,7 @@ import { getAction, getAddressVisualization, getBreak, getLabel, getToken } from
 import Bundler3Module from '.'
 import {
   decodeGeneralAdapterCall,
+  erc20TransferAbi,
   erc20TransferFromAbi,
   erc4626DepositAbi,
   morphoBorrowAbi,
@@ -29,6 +30,8 @@ import {
   morphoWithdrawCollateralAbi,
   morphoWrapperDepositForAbi,
   morphoWrapperWithdrawToAbi,
+  nativeTransferAbi,
+  permit2TransferFromAbi,
   stakeEthAbi,
   unwrapNativeAbi,
   unwrapStEthAbi,
@@ -294,6 +297,27 @@ describe('Bundler3Module (multicall) shows every step and its warnings', () => {
         getAddressVisualization(OTHER_RECEIVER)
       ]
     ])
+    expect(irCall.warnings?.map((warning) => warning.code)).toEqual(['Morpho_diff_addr'])
+  })
+
+  test('warns for every kind of transfer to another address, but not to the account or the adapter', () => {
+    const transfersTo = (receiver: string) => [
+      encodeFunctionData({ abi: erc20TransferFromAbi, args: [LOAN_TOKEN, receiver as Hex, 5n] }),
+      encodeFunctionData({ abi: erc20TransferAbi, args: [LOAN_TOKEN, receiver as Hex, 5n] }),
+      encodeFunctionData({ abi: nativeTransferAbi, args: [receiver as Hex, 5n] }),
+      encodeFunctionData({ abi: permit2TransferFromAbi, args: [LOAN_TOKEN, receiver as Hex, 5n] })
+    ]
+
+    const warningsOf = (receiver: string) =>
+      transfersTo(receiver).map((transferData) =>
+        Bundler3Module(accountOp, toMulticallCall([transferData])).warnings?.map(
+          (warning) => warning.code
+        )
+      )
+
+    expect(warningsOf(OTHER_RECEIVER)).toEqual(Array(4).fill(['Morpho_diff_addr']))
+    expect(warningsOf(accountOp.accountAddr)).toEqual(Array(4).fill([]))
+    expect(warningsOf(GENERAL_ADAPTER)).toEqual(Array(4).fill([]))
   })
 
   test('shows the other receiver of a step and keeps its warning', () => {
@@ -762,12 +786,31 @@ describe('Bundler3Module shows the steps of Morpho callbacks under the step that
         getAddressVisualization(ATTACKER)
       ])
     )
+    expect(irCall.warnings?.map((warning) => warning.code)).toEqual(['Morpho_diff_addr'])
   })
 
-  test('leaves the bundle unchanged when a callback cannot be decoded', () => {
-    const call = toMulticall([supplyCollateralStep('0x1234')])
+  test('shows a step whose callback cannot be decoded as unknown, and keeps the other steps and their warnings', () => {
+    const brokenStep = supplyCollateralStep('0x1234')
+    const call = toMulticall([borrowStep(ATTACKER), brokenStep])
 
-    expect(Bundler3Module(accountOp, call)).toEqual(call)
+    const irCall = Bundler3Module(accountOp, call)
+
+    const [borrowRow, brokenRow] = irCall.fullVisualization?.fields || []
+    expect(callIntent(borrowRow)).toEqual(
+      stripVisualizationIds([
+        getAction('Borrow'),
+        getToken(LOAN_TOKEN, 5n),
+        getLabel('To'),
+        getAddressVisualization(ATTACKER)
+      ])
+    )
+    expect(callIntent(brokenRow)).toEqual(
+      unknownStepIntent(brokenStep.data.slice(0, 10), GENERAL_ADAPTER)
+    )
+    expect(irCall.warnings?.map((warning) => warning.code)).toEqual([
+      'Morpho_diff_addr',
+      'Morpho_unknown_step'
+    ])
   })
 })
 

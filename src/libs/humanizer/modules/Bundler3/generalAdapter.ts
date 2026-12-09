@@ -148,7 +148,7 @@ const toRepayAssets = (assets: bigint, shares: bigint, maxSharePriceE27: bigint)
 
 const matcher: Record<string, (accAddr: string, call: HexIrCall) => IrCall | undefined> = {
   [toFunctionSelector(erc20TransferFromAbi[0])]: (
-    _accAddr: string,
+    accAddr: string,
     call: HexIrCall
   ): IrCall | undefined => {
     const { args } = decodeFunctionData({
@@ -163,10 +163,14 @@ const matcher: Record<string, (accAddr: string, call: HexIrCall) => IrCall | und
       getLabel('To'),
       getAddressVisualization(receiver)
     ]
-    return { ...call, fullVisualization: getStructuredVisualization(fullVisualization) }
+    return {
+      ...call,
+      fullVisualization: getStructuredVisualization(fullVisualization),
+      warnings: getWarnings(accAddr, receiver)
+    }
   },
   [toFunctionSelector(erc20TransferAbi[0])]: (
-    _accAddr: string,
+    accAddr: string,
     call: HexIrCall
   ): IrCall | undefined => {
     const { args } = decodeFunctionData({ abi: erc20TransferAbi, data: padCallData(call.data, 3) })
@@ -178,10 +182,14 @@ const matcher: Record<string, (accAddr: string, call: HexIrCall) => IrCall | und
       getLabel('To'),
       getAddressVisualization(receiver)
     ]
-    return { ...call, fullVisualization: getStructuredVisualization(fullVisualization) }
+    return {
+      ...call,
+      fullVisualization: getStructuredVisualization(fullVisualization),
+      warnings: getWarnings(accAddr, receiver)
+    }
   },
   [toFunctionSelector(nativeTransferAbi[0])]: (
-    _accAddr: string,
+    accAddr: string,
     call: HexIrCall
   ): IrCall | undefined => {
     const { args } = decodeFunctionData({ abi: nativeTransferAbi, data: padCallData(call.data, 2) })
@@ -193,7 +201,11 @@ const matcher: Record<string, (accAddr: string, call: HexIrCall) => IrCall | und
       getLabel('To'),
       getAddressVisualization(receiver)
     ]
-    return { ...call, fullVisualization: getStructuredVisualization(fullVisualization) }
+    return {
+      ...call,
+      fullVisualization: getStructuredVisualization(fullVisualization),
+      warnings: getWarnings(accAddr, receiver)
+    }
   },
   [toFunctionSelector(wrapNativeAbi[0])]: (
     accAddr: string,
@@ -230,7 +242,7 @@ const matcher: Record<string, (accAddr: string, call: HexIrCall) => IrCall | und
     }
   },
   [toFunctionSelector(permit2TransferFromAbi[0])]: (
-    _accAddr: string,
+    accAddr: string,
     call: HexIrCall
   ): IrCall | undefined => {
     const { args } = decodeFunctionData({
@@ -245,7 +257,11 @@ const matcher: Record<string, (accAddr: string, call: HexIrCall) => IrCall | und
       getLabel('To'),
       getAddressVisualization(receiver)
     ]
-    return { ...call, fullVisualization: getStructuredVisualization(fullVisualization) }
+    return {
+      ...call,
+      fullVisualization: getStructuredVisualization(fullVisualization),
+      warnings: getWarnings(accAddr, receiver)
+    }
   },
   [toFunctionSelector(morphoSupplyAbi[0])]: (
     accAddr: string,

@@ -78,12 +78,13 @@ const getUnknownStepWarning = () =>
  * Decodes the steps of a Bundler3 bundle with the GeneralAdapter1 decoder, and the steps of their
  * Morpho callbacks as rows under them, at any depth. A step that can't be decoded, at any depth, is
  * shown by its function selector and target, with a warning: a bundle preview that leaves out a step
- * would hide what that step does. Returns null when the callback data of a step can't be decoded.
+ * would hide what that step does. A step whose callback data can't be decoded is shown the same way,
+ * so it can't hide the other steps.
  */
 const decodeSteps = (
   bundle: readonly BundleStep[],
   decodeStep: (step: BundleStep) => IrCall | undefined
-): DecodedStep[] | null => {
+): DecodedStep[] => {
   const decodedSteps: DecodedStep[] = []
 
   for (const step of bundle) {
@@ -104,11 +105,15 @@ const decodeSteps = (
     try {
       callbackBundle = getCallbackBundle(step.data)
     } catch (error) {
+      // the step fails onchain, but with skipRevert the bundle runs its other steps
       console.error('Failed to decode the callback of a Bundler3 step', error)
-      return null
+      decodedSteps.push({
+        row: toCallRow(getUnknownStepIntent(step)),
+        warnings: [getUnknownStepWarning()]
+      })
+      continue
     }
     const callbackSteps = decodeSteps(callbackBundle, decodeStep)
-    if (!callbackSteps) return null
 
     decodedSteps.push({
       row: toCallRow(
@@ -170,7 +175,6 @@ const Bundler3Module: HumanizerCallModule = (accOp: AccountOp, call: IrCall): Ir
         return { ...decodedCall, warnings }
       }
       const decodedSteps = decodeSteps(bundle, decodeStep)
-      if (!decodedSteps) return
 
       // one row per step, the same layout the ERC-7730 Bundler3 descriptor gives its steps
       const stepRows = decodedSteps.map((step) => step.row)
