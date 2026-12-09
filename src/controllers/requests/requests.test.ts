@@ -4863,6 +4863,39 @@ describe('RequestsController ', () => {
       callsRequests.forEach((r) => r.signAccountOp.destroy())
     })
 
+    test('asks to switch again when the switch the calls waited for is gone', async () => {
+      const { controller } = await prepareTest()
+      const buildOnChain = (chainId: bigint) =>
+        controller.build({
+          type: 'calls',
+          params: {
+            allowAccountSwitch: true,
+            userRequestParams: {
+              calls: TRANSFER_CALLS,
+              meta: { accountAddr: OTHER_ACCOUNT_ADDR, chainId }
+            }
+          }
+        })
+
+      await buildOnChain(1n)
+      const [droppedSwitchRequest] = controller.userRequests
+      // Dropped while its calls still wait, as when the user picks the account themselves
+      controller.userRequests = controller.userRequests.filter(
+        (r) => r.id !== droppedSwitchRequest!.id
+      )
+      await buildOnChain(10n)
+
+      const switchAccountRequests = controller.userRequests.filter(
+        (r) => r.kind === 'switchAccount'
+      )
+      expect(switchAccountRequests).toHaveLength(1)
+      expect(switchAccountRequests[0]!.id).not.toBe(droppedSwitchRequest!.id)
+      const waitingOnChain10 = controller.userRequestsWaitingAccountSwitch.find(
+        (r) => r.meta.chainId === 10n
+      )
+      expect(waitingOnChain10?.meta.switchAccountRequestId).toBe(switchAccountRequests[0]!.id)
+    })
+
     test('refusing a shared switch leaves none of its calls behind', async () => {
       const { controller } = await prepareTest()
       for (const chainId of [1n, 10n]) {

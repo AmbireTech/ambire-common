@@ -3560,13 +3560,18 @@ export class RequestsController extends EventEmitter implements IRequestsControl
   async #addSwitchAccountUserRequest(req: UserRequestWaitingAccountSwitch) {
     // A request the wallet builds (e.g. one per network for the same change) waits for the
     // switch the user is already asked for, so they are asked to switch only once. An app's
-    // request keeps a switch of its own, as refusing it must answer only that app
+    // request keeps a switch of its own, as refusing it must answer only that app. Only a switch
+    // that is still asked for, as one can be dropped while its requests still wait, e.g. when the
+    // user picks the account themselves
     const sharedSwitchAccountRequestId = !req.dappPromises.length
       ? this.userRequestsWaitingAccountSwitch.find(
           (waitingRequest) =>
             waitingRequest.meta.accountAddr === req.meta.accountAddr &&
             !waitingRequest.dappPromises.length &&
-            !!waitingRequest.meta.switchAccountRequestId
+            !!waitingRequest.meta.switchAccountRequestId &&
+            this.userRequests.some(
+              (request) => request.id === waitingRequest.meta.switchAccountRequestId
+            )
         )?.meta.switchAccountRequestId
       : undefined
     if (sharedSwitchAccountRequestId) {
