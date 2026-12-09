@@ -585,6 +585,31 @@ export const getTokenBalanceInUSD = (token: TokenResult) => {
   return balance * price
 }
 
+/** A received amount below this share of the balance held before is negligible (0.0001%). */
+const NEGLIGIBLE_RECEIVE_BALANCE_DIVISOR = 1_000_000n
+/** A received amount worth less than this (in USD) is negligible. */
+export const NEGLIGIBLE_RECEIVE_USD_VALUE = 0.01
+
+/**
+ * Whether the simulation only adds dust to a token the account already holds, so it isn't worth
+ * showing as received. Interest-bearing and share-based tokens (e.g. Aave's aTokens, stkWALLET)
+ * grow a little on every interaction with their pool, even when the transaction doesn't send
+ * them to the account.
+ * Sent amounts are never negligible, so the user always sees what leaves the account.
+ */
+export const isNegligibleSimulationReceive = (token: TokenResult): boolean => {
+  const { simulationAmount, amount } = token
+  if (!simulationAmount || simulationAmount < 0n || amount <= 0n) return false
+
+  if (simulationAmount < amount / NEGLIGIBLE_RECEIVE_BALANCE_DIVISOR) return true
+
+  const price = getTokenUsdPrice(token)
+  if (!price) return false
+
+  const receivedInUSD = (Number(simulationAmount) / 10 ** token.decimals) * price
+  return receivedInUSD < NEGLIGIBLE_RECEIVE_USD_VALUE
+}
+
 /**
  * Tokens ordered by their USD balance, highest first. Each token's balance is
  * calculated once instead of on every comparison, which is what a comparator
