@@ -1,34 +1,9 @@
 import { decodeFunctionData, toFunctionSelector } from 'viem'
 
 import { AccountOp } from '../../../accountOp/accountOp'
-import {
-  HumanizerCallModule,
-  HumanizerVisualization,
-  HumanizerWarning,
-  IrCall
-} from '../../interfaces'
-import {
-  getAction,
-  getAddressVisualization,
-  getBreak,
-  getLabel,
-  getStructuredVisualization,
-  getToken,
-  isHexCall,
-  padCallData
-} from '../../utils'
-import {
-  erc4626DepositAbi,
-  erc4626MintAbi,
-  erc4626RedeemAbi,
-  erc4626WithdrawAbi,
-  getWarnings,
-  morphoBorrowAbi,
-  morphoFlashLoanAbi,
-  morphoRepayAbi,
-  morphoSupplyCollateralAbi,
-  morphoWithdrawCollateralAbi
-} from './generalAdapter'
+import { HumanizerCallModule, HumanizerRow, IrCall } from '../../interfaces'
+import { dedupeWarnings, getAction, getStructuredVisualization, isHexCall } from '../../utils'
+import { decodeGeneralAdapterCall } from './generalAdapter'
 
 const multicallAbi = [
   {
@@ -52,161 +27,31 @@ const multicallAbi = [
     stateMutability: 'payable'
   }
 ] as const
-interface BundleCall {
-  to: string
-  data: `0x${string}`
-  value: bigint
-  skipRevert: boolean
-  callbackHash: string
-  fullVisualization?: HumanizerVisualization[]
-  warnings?: HumanizerWarning[]
-}
-
-const morphoSupplyCollateralSelector = toFunctionSelector(morphoSupplyCollateralAbi[0])
-const morphoBorrowSelector = toFunctionSelector(morphoBorrowAbi[0])
-const morphoRepaySelector = toFunctionSelector(morphoRepayAbi[0])
-const morphoWithdrawCollateralSelector = toFunctionSelector(morphoWithdrawCollateralAbi[0])
-const morphoFlashLoanSelector = toFunctionSelector(morphoFlashLoanAbi[0])
-const erc4626MintSelector = toFunctionSelector(erc4626MintAbi[0])
-const erc4626DepositSelector = toFunctionSelector(erc4626DepositAbi[0])
-const erc4626WithdrawSelector = toFunctionSelector(erc4626WithdrawAbi[0])
-const erc4626RedeemSelector = toFunctionSelector(erc4626RedeemAbi[0])
 const multicallSelector = toFunctionSelector(multicallAbi[0])
 
-const decodeGeneralAdapter = (accAddr: string, bundle: readonly BundleCall[]) => {
-  const matcher: { [sighash: string]: (call: BundleCall) => BundleCall | undefined } = {
-    // the below commented out humanizations are legit multicall humanizations
-    // but they don't bring any value to the user other than confusion
-    //
-    // [toFunctionSelector(erc20TransferFromAbi[0])]: ...
-    // [toFunctionSelector(erc20TransferAbi[0])]: ...
-    // [toFunctionSelector(nativeTransferAbi[0])]: ...
-    // [toFunctionSelector(wrapNativeAbi[0])]: ...
-    // [toFunctionSelector(unwrapNativeAbi[0])]: ...
-    // [toFunctionSelector(permit2TransferFromAbi[0])]: ...
-    [morphoSupplyCollateralSelector]: (call) => {
-      const { args } = decodeFunctionData({
-        abi: morphoSupplyCollateralAbi,
-        data: call.data
-      })
-      const [marketParams, assets, onBehalf] = args
-      const collateral = marketParams.collateralToken
-      const fullVisualization = [getBreak(), getAction('Supply'), getToken(collateral, assets)]
-      return { ...call, fullVisualization, warnings: getWarnings(accAddr, onBehalf) }
-    },
-    [morphoBorrowSelector]: (call) => {
-      const { args } = decodeFunctionData({
-        abi: morphoBorrowAbi,
-        data: padCallData(call.data, 9)
-      })
-      const [marketParams, assets, , , receiver] = args
-      const loanToken = marketParams.loanToken
-      const fullVisualization = [
-        getBreak(),
-        getAction('Take'),
-        getToken(loanToken, assets),
-        getLabel('loan')
-      ]
-      return { ...call, fullVisualization, warnings: getWarnings(accAddr, receiver) }
-    },
-    [morphoRepaySelector]: (call) => {
-      const { args } = decodeFunctionData({
-        abi: morphoRepayAbi,
-        data: call.data
-      })
-      const [marketParams, assets, , , onBehalf] = args
-      const loanToken = marketParams.loanToken
-      const fullVisualization = [getBreak(), getAction('Repay'), getToken(loanToken, assets)]
-      return { ...call, fullVisualization, warnings: getWarnings(accAddr, onBehalf) }
-    },
-    [morphoWithdrawCollateralSelector]: (call) => {
-      const { args } = decodeFunctionData({
-        abi: morphoWithdrawCollateralAbi,
-        data: padCallData(call.data, 7)
-      })
-      const [marketParams, assets, receiver] = args
-      const collateralToken = marketParams.collateralToken
-      const fullVisualization = [
-        getBreak(),
-        getAction('Withdraw'),
-        getToken(collateralToken, assets)
-      ]
-      return { ...call, fullVisualization, warnings: getWarnings(accAddr, receiver) }
-    },
-    [morphoFlashLoanSelector]: (call) => {
-      const { args } = decodeFunctionData({
-        abi: morphoFlashLoanAbi,
-        data: call.data
-      })
-      const [token, assets] = args
-      const fullVisualization = [
-        getBreak(),
-        getAction('Execute flash loan for'),
-        getToken(token, assets)
-      ]
-      return { ...call, fullVisualization }
-    },
-    [erc4626MintSelector]: (call) => {
-      const { args } = decodeFunctionData({
-        abi: erc4626MintAbi,
-        data: padCallData(call.data, 4)
-      })
-      const [vault, , , receiver] = args
-      const fullVisualization = [
-        getBreak(),
-        getAction('Supply to vault'),
-        getAddressVisualization(vault)
-      ]
-      return { ...call, fullVisualization, warnings: getWarnings(accAddr, receiver) }
-    },
-    [erc4626DepositSelector]: (call) => {
-      const { args } = decodeFunctionData({
-        abi: erc4626DepositAbi,
-        data: padCallData(call.data, 4)
-      })
-      const [vault, , , receiver] = args
-      const fullVisualization = [
-        getBreak(),
-        getAction('Mint from vault'),
-        getAddressVisualization(vault)
-      ]
-      return { ...call, fullVisualization, warnings: getWarnings(accAddr, receiver) }
-    },
-    [erc4626WithdrawSelector]: (call) => {
-      const { args } = decodeFunctionData({
-        abi: erc4626WithdrawAbi,
-        data: padCallData(call.data, 5)
-      })
-      const [vault, , , receiver] = args
-      const fullVisualization = [
-        getBreak(),
-        getAction('Withdraw from vault'),
-        getAddressVisualization(vault)
-      ]
-      return { ...call, fullVisualization, warnings: getWarnings(accAddr, receiver) }
-    },
-    [erc4626RedeemSelector]: (call) => {
-      const { args } = decodeFunctionData({
-        abi: erc4626RedeemAbi,
-        data: padCallData(call.data, 5)
-      })
-      const [vault, , , receiver] = args
-      const fullVisualization = [
-        getBreak(),
-        getAction('Withdraw from vault'),
-        getAddressVisualization(vault)
-      ]
-      return { ...call, fullVisualization, warnings: getWarnings(accAddr, receiver) }
-    }
+type BundleStep = { to: string; data: string; value: bigint }
+
+/**
+ * Decodes every step of a Bundler3 bundle with the GeneralAdapter1 decoder (the same one the
+ * ERC-7730 Morpho descriptor uses). Returns null when any step can't be decoded: a bundle preview
+ * that leaves out a step would hide what that step does, so the bundle is then left to the generic
+ * humanization instead.
+ */
+const decodeBundle = (accAddr: string, bundle: readonly BundleStep[]): IrCall[] | null => {
+  const decodedSteps: IrCall[] = []
+
+  for (const step of bundle) {
+    const decodedStep = decodeGeneralAdapterCall(accAddr, {
+      to: step.to,
+      data: step.data,
+      value: step.value
+    })
+    if (!decodedStep.fullVisualization?.intent.length) return null
+
+    decodedSteps.push(decodedStep)
   }
 
-  return bundle.map((call) => {
-    const match = matcher[call.data.slice(0, 10)]
-    if (!match) return call
-    const newCall = match(call)
-    if (!newCall) return call
-    return newCall
-  })
+  return decodedSteps
 }
 
 const Bundler3Module: HumanizerCallModule = (accOp: AccountOp, call: IrCall): IrCall => {
@@ -217,14 +62,25 @@ const Bundler3Module: HumanizerCallModule = (accOp: AccountOp, call: IrCall): Ir
       if (!isHexCall(call)) return
       const { args } = decodeFunctionData({ abi: multicallAbi, data: call.data })
       const [bundle] = args
-      const decodedBundle = decodeGeneralAdapter(accOp.accountAddr, bundle)
-      const bundleVisualization = decodedBundle.map((c) => c.fullVisualization || []).flat()
-      if (bundleVisualization.length) bundleVisualization.shift()
+      if (!bundle.length) return
+      const decodedSteps = decodeBundle(accOp.accountAddr, bundle)
+      if (!decodedSteps) return
+
+      // one row per step, the same layout the ERC-7730 Bundler3 descriptor gives its steps
+      const stepRows: HumanizerRow[] = decodedSteps.map((step) => ({
+        content: {
+          type: 'call',
+          call: getStructuredVisualization(
+            (step.fullVisualization?.intent || []).filter((part) => part.type !== 'break')
+          )
+        }
+      }))
+      const stepWarnings = decodedSteps.flatMap((step) => step.warnings || [])
+
       return {
         ...call,
-        fullVisualization: bundleVisualization.length
-          ? getStructuredVisualization(bundleVisualization)
-          : undefined
+        fullVisualization: getStructuredVisualization([getAction('Run Morpho actions')], stepRows),
+        warnings: dedupeWarnings([...(call.warnings || []), ...stepWarnings])
       }
     }
   }

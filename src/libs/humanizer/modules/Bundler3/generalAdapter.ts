@@ -1,6 +1,11 @@
 import { decodeFunctionData, parseAbi, toFunctionSelector, zeroAddress } from 'viem'
 
-import { HumanizerStructuredVisualization, HumanizerWarning, IrCall } from '../../interfaces'
+import {
+  HumanizerStructuredVisualization,
+  HumanizerVisualization,
+  HumanizerWarning,
+  IrCall
+} from '../../interfaces'
 import {
   getAction,
   getAddressVisualization,
@@ -71,16 +76,32 @@ export interface BundleCall {
   warnings?: HumanizerWarning[]
 }
 
+const isOtherAddress = (accAddr: string, address: string) =>
+  address.toLowerCase() !== accAddr.toLowerCase()
+
 export const getWarnings = (accAddr: string, onBehalf: string): HumanizerWarning[] => {
-  return onBehalf.toLowerCase() !== accAddr.toLowerCase()
+  return isOtherAddress(accAddr, onBehalf)
     ? [
         getWarning(
-          `Differnt action address detected! Owner is ${accAddr}, while action address is ${onBehalf}`,
-          'Morpho_diff_addr'
+          'This step is done for another address, not for your account. Continue only if you trust this address.',
+          'Morpho_diff_addr',
+          false,
+          onBehalf
         )
       ]
     : []
 }
+
+/**
+ * Shows the receiver (or the `onBehalf` address) of a bundle step in its preview, but only when it
+ * is not the account. A step for the account itself needs no extra text.
+ */
+const getOtherAddressVisualization = (
+  accAddr: string,
+  address: string,
+  label: 'To' | 'For'
+): HumanizerVisualization[] =>
+  isOtherAddress(accAddr, address) ? [getLabel(label), getAddressVisualization(address)] : []
 
 const toRepayAssets = (assets: bigint, shares: bigint, maxSharePriceE27: bigint): bigint => {
   if (assets > 0n) return assets
@@ -184,7 +205,8 @@ const matcher: Record<string, (accAddr: string, call: HexIrCall) => IrCall | und
     const fullVisualization = [
       getBreak(),
       getAction('Supply'),
-      getToken(marketParams.collateralToken, assets)
+      getToken(marketParams.collateralToken, assets),
+      ...getOtherAddressVisualization(accAddr, onBehalf, 'For')
     ]
     return {
       ...call,
@@ -201,7 +223,8 @@ const matcher: Record<string, (accAddr: string, call: HexIrCall) => IrCall | und
     const fullVisualization = [
       getBreak(),
       getAction('Borrow'),
-      getToken(marketParams.loanToken, assets)
+      getToken(marketParams.loanToken, assets),
+      ...getOtherAddressVisualization(accAddr, receiver, 'To')
     ]
     return {
       ...call,
@@ -218,7 +241,8 @@ const matcher: Record<string, (accAddr: string, call: HexIrCall) => IrCall | und
     const fullVisualization = [
       getBreak(),
       getAction('Repay'),
-      getToken(marketParams.loanToken, toRepayAssets(assets, shares, maxSharePriceE27))
+      getToken(marketParams.loanToken, toRepayAssets(assets, shares, maxSharePriceE27)),
+      ...getOtherAddressVisualization(accAddr, onBehalf, 'For')
     ]
     return {
       ...call,
@@ -238,7 +262,8 @@ const matcher: Record<string, (accAddr: string, call: HexIrCall) => IrCall | und
     const fullVisualization = [
       getBreak(),
       getAction('Withdraw'),
-      getToken(marketParams.collateralToken, assets)
+      getToken(marketParams.collateralToken, assets),
+      ...getOtherAddressVisualization(accAddr, receiver, 'To')
     ]
     return {
       ...call,
@@ -268,7 +293,8 @@ const matcher: Record<string, (accAddr: string, call: HexIrCall) => IrCall | und
     const fullVisualization = [
       getBreak(),
       getAction('Supply to vault'),
-      getAddressVisualization(vault)
+      getAddressVisualization(vault),
+      ...getOtherAddressVisualization(accAddr, receiver, 'To')
     ]
     return {
       ...call,
@@ -285,7 +311,8 @@ const matcher: Record<string, (accAddr: string, call: HexIrCall) => IrCall | und
     const fullVisualization = [
       getBreak(),
       getAction('Mint from vault'),
-      getAddressVisualization(vault)
+      getAddressVisualization(vault),
+      ...getOtherAddressVisualization(accAddr, receiver, 'To')
     ]
     return {
       ...call,
@@ -305,7 +332,8 @@ const matcher: Record<string, (accAddr: string, call: HexIrCall) => IrCall | und
     const fullVisualization = [
       getBreak(),
       getAction('Withdraw from vault'),
-      getAddressVisualization(vault)
+      getAddressVisualization(vault),
+      ...getOtherAddressVisualization(accAddr, receiver, 'To')
     ]
     return {
       ...call,
@@ -322,7 +350,8 @@ const matcher: Record<string, (accAddr: string, call: HexIrCall) => IrCall | und
     const fullVisualization = [
       getBreak(),
       getAction('Withdraw from vault'),
-      getAddressVisualization(vault)
+      getAddressVisualization(vault),
+      ...getOtherAddressVisualization(accAddr, receiver, 'To')
     ]
     return {
       ...call,
