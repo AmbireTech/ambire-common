@@ -3,6 +3,10 @@ import { getAddress } from 'ethers'
 import { expect, jest } from '@jest/globals'
 
 import { suppressConsole } from '../../../test/helpers/console'
+import {
+  PERSIST_DOMAIN_FOR_FAILED_LOOKUP_IN_MS,
+  PERSIST_DOMAIN_FOR_IN_MS
+} from '../../consts/domains'
 import { networks } from '../../consts/networks'
 import { Network } from '../../interfaces/network'
 // Must match the direct-file import used in domains.ts (not the barrel) — jest.spyOn
@@ -11,11 +15,7 @@ import { Network } from '../../interfaces/network'
 import * as ensDomainsModule from '../../services/ensDomains/ensDomains'
 import { DEFAULT_RESOLVERS, NameResolver, NameServiceId } from '../../services/nameResolvers'
 import { getRpcProvider } from '../../services/provider'
-import {
-  DomainsController,
-  PERSIST_DOMAIN_FOR_FAILED_LOOKUP_IN_MS,
-  PERSIST_DOMAIN_FOR_IN_MS
-} from './domains'
+import { DomainsController } from './domains'
 
 const citrea = {
   predefinedConfigVersion: 5,
