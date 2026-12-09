@@ -10,7 +10,12 @@ import {
 } from 'viem'
 
 import { AccountOp } from '../../../accountOp/accountOp'
-import { HumanizerCallModule, HumanizerVisualization, IrCall } from '../../interfaces'
+import {
+  HumanizerCallModule,
+  HumanizerVisualization,
+  HumanizerWarning,
+  IrCall
+} from '../../interfaces'
 import {
   eToNative,
   getAction,
@@ -22,6 +27,7 @@ import {
   getStructuredVisualization,
   getToken,
   getTokenWithChain,
+  getWarning,
   HexIrCall,
   isHexCall
 } from '../../utils'
@@ -32,6 +38,29 @@ import isSameAddr from '../../../../utils/isSameAddr'
  * Ambire supports by default. Calls to any other contract are not Socket calls.
  */
 const SOCKET_GATEWAY_ADDRESS = '0x3a23F943181408EAC424116Af7b7790c94Cb97a5'
+
+/**
+ * The bridges send refunds to the sender address in the calldata: Across a deposit that is never
+ * filled, Stargate the part of the fee that is not used. Warns when that address is not the account.
+ */
+const getRefundAddressWarnings = (
+  accountAddr: string,
+  refundAddress: string
+): HumanizerWarning[] =>
+  isSameAddr(accountAddr, refundAddress)
+    ? []
+    : [
+        getWarning(
+          'Any refund from this bridge transfer goes to another address, not to your account. Continue only if you trust this address.',
+          'SOCKET_REFUND_TO_OTHER_ADDRESS',
+          false,
+          refundAddress
+        )
+      ]
+
+/** Adds the warnings a matcher found to the warnings the call already has */
+const withWarnings = (call: IrCall, warnings: HumanizerWarning[]): Pick<IrCall, 'warnings'> =>
+  warnings.length ? { warnings: [...(call.warnings || []), ...warnings] } : {}
 
 // taken from https://stargateprotocol.gitbook.io/stargate/developers/chain-ids
 const STARGATE_CHAIN_IDS: { [key: string]: bigint } = {
@@ -195,9 +224,18 @@ const takeFeesAndSwapSelector = toFunctionSelector(takeFeesAndSwapAbi[0])
 const transformERC20Selector = toFunctionSelector(transformERC20Abi[0])
 
 const matcher: {
-  [sighash: string]: (accountOp: AccountOp, irCall: HexIrCall) => HumanizerVisualization[]
+  [sighash: string]: (
+    accountOp: AccountOp,
+    irCall: HexIrCall,
+    // the matchers that find a risk add their warnings here
+    warnings: HumanizerWarning[]
+  ) => HumanizerVisualization[]
 } = {
-  [swapAndBridgeAcrossSelector]: (accountOp: AccountOp, call: HexIrCall) => {
+  [swapAndBridgeAcrossSelector]: (
+    accountOp: AccountOp,
+    call: HexIrCall,
+    warnings: HumanizerWarning[]
+  ) => {
     const { args } = decodeFunctionData({
       abi: swapAndBridgeAcrossAbi,
       data: call.data
@@ -209,9 +247,10 @@ const matcher: {
       outputAmountToChainIdArray,
       quoteAndDeadlineTimeStamps
     } = acrossBridgeData
-    const [, recipientAddress] = senderReceiverAddresses as [string, string]
+    const [senderAddress, recipientAddress] = senderReceiverAddresses as [string, string]
     const [outputAmount, dstChain] = outputAmountToChainIdArray as [bigint, bigint]
     const deadline = (quoteAndDeadlineTimeStamps as [number, number])[1]
+    warnings.push(...getRefundAddressWarnings(accountOp.accountAddr, senderAddress))
 
     if (swapData.startsWith(performActionWithInSelector)) {
       const { args: innerArgs } = decodeFunctionData({
@@ -313,7 +352,11 @@ const matcher: {
     }
     return [getAction('Bridge'), getLabel('to'), getChain(chainId)]
   },
-  [bridgeNativeToAcrossSelector]: (accountOp: AccountOp, call: HexIrCall) => {
+  [bridgeNativeToAcrossSelector]: (
+    accountOp: AccountOp,
+    call: HexIrCall,
+    warnings: HumanizerWarning[]
+  ) => {
     const { args } = decodeFunctionData({
       abi: bridgeNativeToAcrossAbi,
       data: call.data
@@ -325,9 +368,10 @@ const matcher: {
       outputAmountToChainIdArray,
       quoteAndDeadlineTimeStamps
     } = acrossBridgeData
-    const [, receiver] = senderReceiverAddresses as [string, string]
+    const [sender, receiver] = senderReceiverAddresses as [string, string]
     const [outputAmount, chainId] = outputAmountToChainIdArray as [bigint, bigint]
     const deadline = (quoteAndDeadlineTimeStamps as [number, number])[1]
+    warnings.push(...getRefundAddressWarnings(accountOp.accountAddr, sender))
 
     return [
       getAction('Bridge'),
@@ -340,14 +384,19 @@ const matcher: {
       ...getRecipientText(accountOp.accountAddr, receiver)
     ]
   },
-  [bridgeNativeToStargateSelector]: (accountOp: AccountOp, call: HexIrCall) => {
+  [bridgeNativeToStargateSelector]: (
+    accountOp: AccountOp,
+    call: HexIrCall,
+    warnings: HumanizerWarning[]
+  ) => {
     const { args } = decodeFunctionData({
       abi: bridgeNativeToStargateAbi,
       data: call.data
     })
-    const [, receiverAddress, amount, stargateBridgeExtraData] = args
+    const [senderAddress, receiverAddress, amount, stargateBridgeExtraData] = args
     const { minReceivedAmt, stargateDstChainId } = stargateBridgeExtraData
     const chainId = STARGATE_CHAIN_IDS[stargateDstChainId.toString()]!
+    warnings.push(...getRefundAddressWarnings(accountOp.accountAddr, senderAddress))
     return [
       getAction('Bridge'),
       getToken(zeroAddress, amount),
@@ -407,7 +456,11 @@ const matcher: {
       getToken(eToNative(toToken), 0n)
     ]
   },
-  [bridgeERC20ToAcrossSelector]: (accountOp: AccountOp, call: HexIrCall) => {
+  [bridgeERC20ToAcrossSelector]: (
+    accountOp: AccountOp,
+    call: HexIrCall,
+    warnings: HumanizerWarning[]
+  ) => {
     const { args } = decodeFunctionData({
       abi: bridgeERC20ToAcrossAbi,
       data: call.data
@@ -415,9 +468,10 @@ const matcher: {
     const [amount, acrossBridgeData] = args
     const { senderReceiverAddresses, inputOutputTokens, outputAmountToChainIdArray } =
       acrossBridgeData
-    const [, receiver] = senderReceiverAddresses as [string, string]
+    const [sender, receiver] = senderReceiverAddresses as [string, string]
     const [inputToken, outputToken] = inputOutputTokens as [string, string]
     const [outputAmount, chainId] = outputAmountToChainIdArray as [bigint, bigint]
+    warnings.push(...getRefundAddressWarnings(accountOp.accountAddr, sender))
     return [
       getAction('Bridge'),
       getToken(eToNative(inputToken), amount),
@@ -619,13 +673,19 @@ const matcher: {
       ...getRecipientText(accountOp.accountAddr, receiverAddress)
     ].filter((x) => x)
   },
-  [swapAndBridgeStargateSelector]: (accountOp: AccountOp, call: HexIrCall) => {
+  [swapAndBridgeStargateSelector]: (
+    accountOp: AccountOp,
+    call: HexIrCall,
+    warnings: HumanizerWarning[]
+  ) => {
     const { args } = decodeFunctionData({
       abi: swapAndBridgeStargateAbi,
       data: call.data
     })
     const [, swapData, acrossBridgeData] = args
-    const { receiverAddress, value, stargateDstChainId, minReceivedAmt } = acrossBridgeData
+    const { receiverAddress, senderAddress, value, stargateDstChainId, minReceivedAmt } =
+      acrossBridgeData
+    warnings.push(...getRefundAddressWarnings(accountOp.accountAddr, senderAddress))
 
     const dstChain: HumanizerVisualization[] = []
     const tokensData: HumanizerVisualization[] = []
@@ -822,6 +882,7 @@ export const SocketModule: HumanizerCallModule = (accountOp: AccountOp, call: Ir
   if (!call.to || !isSameAddr(call.to, SOCKET_GATEWAY_ADDRESS)) return call
   if (!isHexCall(call)) return call
 
+  const warnings: HumanizerWarning[] = []
   let dataToUse: `0x${string}` = call.data
   if (call.data.startsWith(executeControllerSelector)) {
     const { args } = decodeFunctionData({ abi: executeControllerAbi, data: call.data })
@@ -837,7 +898,7 @@ export const SocketModule: HumanizerCallModule = (accountOp: AccountOp, call: Ir
       const { swapData, bridgeData } = fsbRequest
       const swapMatcher = matcher[swapData.slice(0, 10)]
       const humanizationOfSwap = swapMatcher
-        ? swapMatcher(accountOp, { ...call, data: swapData })
+        ? swapMatcher(accountOp, { ...call, data: swapData }, warnings)
         : [getAction('Swap')]
 
       let humanizationOfBridge: HumanizerVisualization[] = [getAction('Bridge')]
@@ -849,11 +910,12 @@ export const SocketModule: HumanizerCallModule = (accountOp: AccountOp, call: Ir
           ),
           bridgeData
         )
-        const [, receiver] = decoded.senderReceiverAddresses as [string, string]
+        const [sender, receiver] = decoded.senderReceiverAddresses as [string, string]
         const [tokenIn] = decoded.inputOutputTokens as [string, string]
         const [, chainId] = decoded.outputAmountToChainIdArray as [bigint, bigint]
         const [, deadline] = decoded.quoteAndDeadlineTimeStamps as [number, number]
 
+        warnings.push(...getRefundAddressWarnings(accountOp.accountAddr, sender))
         humanizationOfBridge = [
           getAction('Bridge'),
           getToken(tokenIn, 0n),
@@ -871,7 +933,8 @@ export const SocketModule: HumanizerCallModule = (accountOp: AccountOp, call: Ir
           ...humanizationOfSwap,
           getLabel('and'),
           ...humanizationOfBridge
-        ])
+        ]),
+        ...withWarnings(call, warnings)
       }
     }
     if (dataToUse.startsWith(takeFeesAndSwapSelector)) {
@@ -893,8 +956,9 @@ export const SocketModule: HumanizerCallModule = (accountOp: AccountOp, call: Ir
     return {
       ...call,
       fullVisualization: getStructuredVisualization(
-        callMatcher(accountOp, { ...call, data: dataToUse })
-      )
+        callMatcher(accountOp, { ...call, data: dataToUse }, warnings)
+      ),
+      ...withWarnings(call, warnings)
     }
   }
   return call

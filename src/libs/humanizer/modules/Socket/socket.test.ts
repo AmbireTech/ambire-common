@@ -1,4 +1,13 @@
-import { encodeFunctionData, Hex, parseAbi, toFunctionSelector, zeroAddress } from 'viem'
+import {
+  encodeAbiParameters,
+  encodeFunctionData,
+  getAddress,
+  Hex,
+  parseAbi,
+  parseAbiParameters,
+  toFunctionSelector,
+  zeroAddress
+} from 'viem'
 
 import { SocketModule } from '.'
 import humanizerInfo from '../../../../consts/humanizer/humanizerInfo.json'
@@ -86,8 +95,10 @@ const OTHER_ADDRESS = '0x00000000000000000000000000000000000bad01'
 const USDC_ON_OPTIMISM = '0x0b2c639c533813f4aa9d7837caf62653d097ff85'
 const ROUTE_ID = '0000019d'
 
-const acrossData = (outputToken: Hex) => ({
-  senderReceiverAddresses: [OTHER_ADDRESS, OTHER_ADDRESS] as Hex[],
+const REFUND_WARNING_CODE = 'SOCKET_REFUND_TO_OTHER_ADDRESS'
+
+const acrossData = (outputToken: Hex, sender: Hex = OTHER_ADDRESS) => ({
+  senderReceiverAddresses: [sender, OTHER_ADDRESS] as Hex[],
   outputToken,
   outputAmountToChainIdArray: [1000000n, 42161n],
   quoteAndDeadlineTimeStamps: [1, 2],
@@ -182,7 +193,11 @@ describe('socket recipient and target', () => {
   Object.entries(routeCalls).forEach(([name, routeCall]) => {
     test(`${name} shows the receiver when the sender in the calldata is not the account`, () => {
       const call = { to: SOCKET_GATEWAY, value: 0n, data: toGatewayCalldata(routeCall) }
-      const { fullVisualization } = SocketModule(accountOp, call, humanizerInfo as HumanizerMeta)
+      const { fullVisualization, warnings } = SocketModule(
+        accountOp,
+        call,
+        humanizerInfo as HumanizerMeta
+      )
       const intent = stripVisualizationIds(fullVisualization?.intent || [])
 
       expect(intent[0]).toEqual(stripVisualizationIds([getAction('Bridge')])[0])
@@ -191,7 +206,80 @@ describe('socket recipient and target', () => {
           stripVisualizationIds(getRecipientText(accountOp.accountAddr, OTHER_ADDRESS))
         )
       )
+      expect(warnings).toEqual([
+        expect.objectContaining({ code: REFUND_WARNING_CODE, address: getAddress(OTHER_ADDRESS) })
+      ])
     })
+  })
+
+  test('a bridge with the account as the sender has no refund warning', () => {
+    const routeCall = encodeFunctionData({
+      abi: parseAbi([
+        'function bridgeNativeTo(uint256 amount, (address[] senderReceiverAddresses, address outputToken, uint256[] outputAmountToChainIdArray, uint32[] quoteAndDeadlineTimeStamps, uint256 bridgeFee, bytes32 metadata) acrossBridgeData) payable'
+      ]),
+      args: [1n, acrossData(zeroAddress, accountOp.accountAddr as Hex)]
+    })
+    const call = { to: SOCKET_GATEWAY, value: 1n, data: toGatewayCalldata(routeCall) }
+    const irCall = SocketModule(accountOp, call, humanizerInfo as HumanizerMeta)
+    const intent = stripVisualizationIds(irCall.fullVisualization?.intent || [])
+
+    expect(intent).toEqual(
+      expect.arrayContaining(
+        stripVisualizationIds(getRecipientText(accountOp.accountAddr, OTHER_ADDRESS))
+      )
+    )
+    expect(irCall.warnings).toBeUndefined()
+  })
+
+  test('a swap and bridge with fees warns about a refund to another address', () => {
+    const bridgeData = encodeAbiParameters(
+      parseAbiParameters(
+        '(address[] senderReceiverAddresses, address[] inputOutputTokens, uint256[] outputAmountToChainIdArray, uint32[] quoteAndDeadlineTimeStamps, uint256 bridgeFee, bytes32 metadata)'
+      ),
+      [
+        {
+          ...acrossData(USDC_ON_OPTIMISM),
+          inputOutputTokens: [USDC_ON_OPTIMISM, USDC_ON_OPTIMISM]
+        }
+      ]
+    )
+    const takeFeeAndSwapAndBridgeData = encodeFunctionData({
+      abi: parseAbi([
+        'function takeFeeAndSwapAndBridge((address feesTakerAddress, address feesToken, uint256 feesAmount, uint32 swapRouteId, bytes swapData, uint32 bridgeRouteId, bytes bridgeData) fsbRequest)'
+      ]),
+      args: [
+        {
+          feesTakerAddress: OTHER_CONTRACT,
+          feesToken: USDC_ON_OPTIMISM,
+          feesAmount: 1n,
+          swapRouteId: 1,
+          swapData: performActionWithInData,
+          bridgeRouteId: 2,
+          bridgeData
+        }
+      ]
+    })
+    const data = encodeFunctionData({
+      abi: parseAbi([
+        'function executeController((uint32 controllerId, bytes data) socketControllerRequest)'
+      ]),
+      args: [{ controllerId: 1, data: takeFeeAndSwapAndBridgeData }]
+    })
+    const irCall = SocketModule(
+      accountOp,
+      { to: SOCKET_GATEWAY, value: 0n, data },
+      humanizerInfo as HumanizerMeta
+    )
+    const intent = stripVisualizationIds(irCall.fullVisualization?.intent || [])
+
+    expect(intent).toEqual(
+      expect.arrayContaining(
+        stripVisualizationIds(getRecipientText(accountOp.accountAddr, OTHER_ADDRESS))
+      )
+    )
+    expect(irCall.warnings).toEqual([
+      expect.objectContaining({ code: REFUND_WARNING_CODE, address: getAddress(OTHER_ADDRESS) })
+    ])
   })
 
   test('a Socket call to another contract is not humanized', () => {
