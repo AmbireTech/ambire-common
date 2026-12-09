@@ -1,6 +1,6 @@
 import { describe, expect, test } from '@jest/globals'
 
-import { encodeFunctionData, zeroAddress } from 'viem'
+import { encodeFunctionData, parseAbi, zeroAddress } from 'viem'
 
 import { AccountOp } from '../../../accountOp/accountOp'
 import { HumanizerVisualization, IrCall } from '../../interfaces'
@@ -12,7 +12,16 @@ import {
   erc20TransferFromAbi,
   erc4626DepositAbi,
   morphoBorrowAbi,
-  morphoWithdrawCollateralAbi
+  morphoSupplyAbi,
+  morphoWithdrawAbi,
+  morphoWithdrawCollateralAbi,
+  morphoWrapperDepositForAbi,
+  morphoWrapperWithdrawToAbi,
+  stakeEthAbi,
+  unwrapNativeAbi,
+  unwrapStEthAbi,
+  wrapNativeAbi,
+  wrapStEthAbi
 } from './generalAdapter'
 
 const BUNDLER3 = '0x6BFd8137e702540E7A42B74177A99878FCAE1B0'
@@ -274,5 +283,232 @@ describe('Bundler3Module (multicall) shows every step and its warnings', () => {
     const irCall = Bundler3Module(accountOp, call)
 
     expect(irCall).toEqual(call)
+  })
+})
+
+describe('Bundler3 generalAdapter steps for the loan token, native ETH, Lido and MORPHO', () => {
+  const ST_ETH = '0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84'
+  const WST_ETH = '0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0'
+  const MORPHO_TOKEN = '0x58D97B57BB95320F9a05dC918Aef65434969c2B2'
+  const MORPHO_TOKEN_LEGACY = '0x9994E35Db50125E0DF82e4c2dde62496CE330999'
+  const account = accountOp.accountAddr as `0x${string}`
+  const other = OTHER_RECEIVER as `0x${string}`
+
+  const decode = (data: `0x${string}`) =>
+    decodeGeneralAdapterCall(accountOp.accountAddr, { to: BUNDLER3, value: 0n, data })
+
+  const expectStep = (
+    data: `0x${string}`,
+    expectedForAccount: HumanizerVisualization[],
+    dataForOther: `0x${string}`,
+    otherLabel: 'To' | 'For' = 'To'
+  ) => {
+    const forAccount = decode(data)
+    compareHumanizerVisualizations([forAccount], [[getBreak(), ...expectedForAccount]])
+    expect(forAccount.warnings).toEqual([])
+
+    const forOther = decode(dataForOther)
+    compareHumanizerVisualizations(
+      [forOther],
+      [
+        [
+          getBreak(),
+          ...expectedForAccount,
+          getLabel(otherLabel),
+          getAddressVisualization(OTHER_RECEIVER)
+        ]
+      ]
+    )
+    expect(forOther.warnings?.map((warning) => warning.code)).toEqual(['Morpho_diff_addr'])
+  }
+
+  test('wrapNative and unwrapNative with a receiver', () => {
+    expectStep(
+      encodeFunctionData({ abi: wrapNativeAbi, args: [5n, account] }),
+      [getAction('Wrap'), getToken(zeroAddress, 5n)],
+      encodeFunctionData({ abi: wrapNativeAbi, args: [5n, other] })
+    )
+    expectStep(
+      encodeFunctionData({ abi: unwrapNativeAbi, args: [5n, account] }),
+      [getAction('Unwrap'), getToken(zeroAddress, 5n)],
+      encodeFunctionData({ abi: unwrapNativeAbi, args: [5n, other] })
+    )
+  })
+
+  test('morphoSupply shows the supplied loan token, from assets or from shares', () => {
+    expectStep(
+      encodeFunctionData({ abi: morphoSupplyAbi, args: [marketParams, 7n, 0n, 0n, account, '0x'] }),
+      [getAction('Supply'), getToken(LOAN_TOKEN, 7n)],
+      encodeFunctionData({ abi: morphoSupplyAbi, args: [marketParams, 7n, 0n, 0n, other, '0x'] }),
+      'For'
+    )
+    // 3 shares at a max price of 2 assets per share (in 1e27 units) can cost up to 6 assets
+    const bySharesData = encodeFunctionData({
+      abi: morphoSupplyAbi,
+      args: [marketParams, 0n, 3n, 2n * 10n ** 27n, account, '0x']
+    })
+    compareHumanizerVisualizations(
+      [decode(bySharesData)],
+      [[getBreak(), getAction('Supply'), getToken(LOAN_TOKEN, 6n)]]
+    )
+  })
+
+  test('morphoWithdraw shows the withdrawn loan token', () => {
+    expectStep(
+      encodeFunctionData({ abi: morphoWithdrawAbi, args: [marketParams, 7n, 0n, 0n, account] }),
+      [getAction('Withdraw'), getToken(LOAN_TOKEN, 7n)],
+      encodeFunctionData({ abi: morphoWithdrawAbi, args: [marketParams, 7n, 0n, 0n, other] })
+    )
+  })
+
+  test('stakeEth, wrapStEth and unwrapStEth', () => {
+    expectStep(
+      encodeFunctionData({ abi: stakeEthAbi, args: [5n, 0n, zeroAddress, account] }),
+      [getAction('Stake'), getToken(zeroAddress, 5n), getLabel('with Lido')],
+      encodeFunctionData({ abi: stakeEthAbi, args: [5n, 0n, zeroAddress, other] })
+    )
+    expectStep(
+      encodeFunctionData({ abi: wrapStEthAbi, args: [5n, account] }),
+      [getAction('Wrap'), getToken(ST_ETH, 5n)],
+      encodeFunctionData({ abi: wrapStEthAbi, args: [5n, other] })
+    )
+    expectStep(
+      encodeFunctionData({ abi: unwrapStEthAbi, args: [5n, account] }),
+      [getAction('Unwrap'), getToken(WST_ETH, 5n)],
+      encodeFunctionData({ abi: unwrapStEthAbi, args: [5n, other] })
+    )
+  })
+
+  test('morphoWrapperDepositFor and morphoWrapperWithdrawTo', () => {
+    expectStep(
+      encodeFunctionData({ abi: morphoWrapperDepositForAbi, args: [account, 5n] }),
+      [
+        getAction('Convert'),
+        getToken(MORPHO_TOKEN_LEGACY, 5n),
+        getLabel('to the new MORPHO token')
+      ],
+      encodeFunctionData({ abi: morphoWrapperDepositForAbi, args: [other, 5n] })
+    )
+    expectStep(
+      encodeFunctionData({ abi: morphoWrapperWithdrawToAbi, args: [account, 5n] }),
+      [getAction('Convert'), getToken(MORPHO_TOKEN, 5n), getLabel('to the legacy MORPHO token')],
+      encodeFunctionData({ abi: morphoWrapperWithdrawToAbi, args: [other, 5n] })
+    )
+  })
+
+  test('a step with no calldata shows the ETH sent to its target', () => {
+    const decoded = decodeGeneralAdapterCall(accountOp.accountAddr, {
+      to: VAULT,
+      value: 5n,
+      data: '0x'
+    })
+    compareHumanizerVisualizations(
+      [decoded],
+      [
+        [
+          getBreak(),
+          getAction('Send'),
+          getToken(zeroAddress, 5n),
+          getLabel('to'),
+          getAddressVisualization(VAULT)
+        ]
+      ]
+    )
+  })
+
+  test('a step that sends tokens to the adapter it calls shows the adapter but does not warn', () => {
+    const ADAPTER = '0x4A6c312ec70E8747a587EE860a0353cd42Be0aE0'
+    const decoded = decodeGeneralAdapterCall(accountOp.accountAddr, {
+      to: ADAPTER,
+      value: 0n,
+      data: encodeFunctionData({
+        abi: morphoBorrowAbi,
+        args: [marketParams, 10n ** 18n, 0n, 0n, ADAPTER]
+      })
+    })
+
+    compareHumanizerVisualizations(
+      [decoded],
+      [
+        [
+          getBreak(),
+          getAction('Borrow'),
+          getToken(LOAN_TOKEN, 10n ** 18n),
+          getLabel('To'),
+          getAddressVisualization(ADAPTER)
+        ]
+      ]
+    )
+    expect(decoded.warnings).toEqual([])
+  })
+
+  // the steps the Morpho app uses to deposit ETH in a vault: send ETH to the adapter, wrap it, deposit it
+  test('shows every step of an ETH deposit bundle and the ETH it sends', () => {
+    const ADAPTER = '0x4A6c312ec70E8747a587EE860a0353cd42Be0aE0'
+    const amount = 5n * 10n ** 17n
+    const steps = [
+      { to: ADAPTER, data: '0x', value: amount },
+      {
+        to: ADAPTER,
+        data: encodeFunctionData({ abi: wrapNativeAbi, args: [amount, ADAPTER] }),
+        value: 0n
+      },
+      {
+        to: ADAPTER,
+        data: encodeFunctionData({
+          abi: erc4626DepositAbi,
+          args: [VAULT as `0x${string}`, amount, 10n ** 27n, accountOp.accountAddr as `0x${string}`]
+        }),
+        value: 0n
+      }
+    ] as const
+    const call: IrCall = {
+      to: '0x6566194141eefa99af43bb5aa71460ca2dc90245',
+      value: amount,
+      data: encodeFunctionData({
+        abi: parseAbi([
+          'function multicall((address to, bytes data, uint256 value, bool skipRevert, bytes32 callbackHash)[] bundle)'
+        ]),
+        args: [
+          steps.map((step) => ({
+            ...step,
+            skipRevert: false,
+            callbackHash: `0x${'0'.repeat(64)}` as `0x${string}`
+          }))
+        ]
+      })
+    }
+
+    const irCall = Bundler3Module(accountOp, call)
+
+    expect(stripVisualizationIds(irCall.fullVisualization?.intent)).toEqual(
+      stripVisualizationIds([
+        getAction('Run Morpho actions'),
+        getLabel('and send'),
+        getToken(zeroAddress, amount)
+      ])
+    )
+    const stepIntents = (irCall.fullVisualization?.fields || []).map((row) =>
+      row.content.type === 'call' ? row.content.call.intent : null
+    )
+    expect(stepIntents).toHaveLength(3)
+    expect(stripVisualizationIds(stepIntents.slice(0, 2))).toEqual(
+      stripVisualizationIds([
+        [
+          getAction('Send'),
+          getToken(zeroAddress, amount),
+          getLabel('to'),
+          getAddressVisualization(ADAPTER)
+        ],
+        [
+          getAction('Wrap'),
+          getToken(zeroAddress, amount),
+          getLabel('To'),
+          getAddressVisualization(ADAPTER)
+        ]
+      ])
+    )
+    // the wrapped ETH stays in the adapter for the deposit step, so no step warns
+    expect(irCall.warnings || []).toEqual([])
   })
 })

@@ -1,8 +1,15 @@
-import { decodeFunctionData, toFunctionSelector } from 'viem'
+import { decodeFunctionData, toFunctionSelector, zeroAddress } from 'viem'
 
 import { AccountOp } from '../../../accountOp/accountOp'
 import { HumanizerCallModule, HumanizerRow, IrCall } from '../../interfaces'
-import { dedupeWarnings, getAction, getStructuredVisualization, isHexCall } from '../../utils'
+import {
+  dedupeWarnings,
+  getAction,
+  getLabel,
+  getStructuredVisualization,
+  getToken,
+  isHexCall
+} from '../../utils'
 import { decodeGeneralAdapterCall } from './generalAdapter'
 
 const multicallAbi = [
@@ -58,7 +65,6 @@ const Bundler3Module: HumanizerCallModule = (accOp: AccountOp, call: IrCall): Ir
   const matcher: { [sighash: string]: (call: IrCall) => IrCall | undefined } = {
     [multicallSelector]: (call) => {
       if (!call.to) return
-      if (call.value) return
       if (!isHexCall(call)) return
       const { args } = decodeFunctionData({ abi: multicallAbi, data: call.data })
       const [bundle] = args
@@ -76,10 +82,14 @@ const Bundler3Module: HumanizerCallModule = (accOp: AccountOp, call: IrCall): Ir
         }
       }))
       const stepWarnings = decodedSteps.flatMap((step) => step.warnings || [])
+      // the ETH sent with the bundle leaves the account, so the title shows it
+      const title = call.value
+        ? [getAction('Run Morpho actions'), getLabel('and send'), getToken(zeroAddress, call.value)]
+        : [getAction('Run Morpho actions')]
 
       return {
         ...call,
-        fullVisualization: getStructuredVisualization([getAction('Run Morpho actions')], stepRows),
+        fullVisualization: getStructuredVisualization(title, stepRows),
         warnings: dedupeWarnings([...(call.warnings || []), ...stepWarnings])
       }
     }
