@@ -59,7 +59,11 @@ import { DecodedCall } from '../../interfaces/decodeCall'
 import { ErrorRef } from '../../interfaces/eventEmitter'
 import { Fetch } from '../../interfaces/fetch'
 import { Hex } from '../../interfaces/hex'
-import { ExternalSignerController, ExternalSignerControllers } from '../../interfaces/keystore'
+import {
+  ExternalSignerController,
+  ExternalSignerControllers,
+  KeystoreSignerInterface
+} from '../../interfaces/keystore'
 import { Platform } from '../../interfaces/platform'
 import { IProvidersController } from '../../interfaces/provider'
 import { FeeSpeed, SigningStatus, TraceCallDiscoveryStatus } from '../../interfaces/signAccountOp'
@@ -4566,6 +4570,236 @@ describe('external signer PIN sessions', () => {
 
     expect(nfc.beginPinSession).toHaveBeenCalledTimes(2)
     expect(nfc.endPinSession).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('stopping the signing on the device', () => {
+  suppressConsoleBeforeEach(true)
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  const gasPrices = {
+    slow: { maxFeePerGas: toBeHex(200n) as Hex, maxPriorityFeePerGas: toBeHex(100n) as Hex },
+    medium: { maxFeePerGas: toBeHex(400n) as Hex, maxPriorityFeePerGas: toBeHex(200n) as Hex },
+    fast: { maxFeePerGas: toBeHex(600n) as Hex, maxPriorityFeePerGas: toBeHex(300n) as Hex },
+    ape: { maxFeePerGas: toBeHex(800n) as Hex, maxPriorityFeePerGas: toBeHex(400n) as Hex }
+  }
+
+  /**
+   * An op of an EOA paying in native, with a device controller that records the cleanups that
+   * reach it, as when the device signs another op or a message meanwhile
+   */
+  const initWithDevice = async () => {
+    const device = {
+      type: 'lattice',
+      deviceModel: '',
+      deviceId: '',
+      signingCleanup: jest.fn(async () => {})
+    } as unknown as ExternalSignerController & { signingCleanup: jest.Mock }
+    const feePaymentOptions = [
+      {
+        paidBy: eoaAccount.addr,
+        availableAmount: 1000000000000000000n,
+        gasUsed: 0n,
+        addedNative: 5000n,
+        token: nativeFeeToken
+      }
+    ]
+    const { controller } = await init(
+      eoaAccount,
+      createEOAAccountOp(eoaAccount),
+      eoaSigner,
+      {
+        providerEstimation: { gasUsed: 10000n, feePaymentOptions },
+        flags: {},
+        updatedAt: Date.now()
+      } as any,
+      gasPrices,
+      false,
+      {
+        externalSignerControllers: { lattice: device } as any,
+        // Sends the txn by itself, not through an EIP-7702 delegation
+        featureFlags: { eip7702: false }
+      }
+    )
+
+    return { controller, device }
+  }
+
+  /**
+   * Gives every signer the keystore hands out a cleanup of its own, which rejects its request
+   * waiting on the device, as a hardware wallet does. The request waits until then.
+   */
+  const mockSignersOnDevice = () => {
+    const signingStarted = createDeferred<void>()
+    const signerCleanups: jest.Mock[] = []
+    let rejectRequest: (error: Error) => void = () => {}
+    jest
+      .spyOn(broadcastLib, 'buildRawTransaction')
+      .mockImplementation(async () => ({ to: '0x', value: 0n }) as any)
+    jest.spyOn(KeystoreSigner.prototype, 'signRawTransaction').mockImplementation(
+      () =>
+        new Promise<Hex>((_resolve, reject) => {
+          rejectRequest = reject
+          signingStarted.resolve()
+        })
+    )
+    const getSigner = KeystoreController.prototype.getSigner
+    jest.spyOn(KeystoreController.prototype, 'getSigner').mockImplementation(async function (
+      this: KeystoreController,
+      ...args
+    ) {
+      const signer = await getSigner.apply(this, args)
+      const signingCleanup = jest.fn(async () => {
+        rejectRequest(new Error('Operation cancelled by user'))
+      })
+      signer.signingCleanup = signingCleanup
+      signerCleanups.push(signingCleanup)
+      return signer
+    })
+
+    return { signingStarted: signingStarted.promise, signerCleanups }
+  }
+
+  test('BUG: destroying an op that never signed leaves alone a device signing something else', async () => {
+    const { controller, device } = await initWithDevice()
+    // E.g. a swap quote refresh replaces the op of a quote the user didn't sign
+    ;(controller.accountOp as any).signingKeyType = 'lattice'
+
+    controller.destroy()
+
+    expect(device.signingCleanup).not.toHaveBeenCalled()
+  })
+
+  test('a cancel stops the request of the signer the op signs with', async () => {
+    const { controller, device } = await initWithDevice()
+    const { signingStarted, signerCleanups } = mockSignersOnDevice()
+    const signAndBroadcastPromise = controller.signAndBroadcast().catch(() => {})
+    await signingStarted
+
+    controller.cancelSignReq()
+    await signAndBroadcastPromise
+
+    expect(signerCleanups.length).toBeGreaterThan(0)
+    signerCleanups.forEach((signingCleanup) => expect(signingCleanup).toHaveBeenCalledTimes(1))
+    // Not through the device's controller, which may be signing something else too
+    expect(device.signingCleanup).not.toHaveBeenCalled()
+    expect(controller.status?.type).toBe(SigningStatus.ReadyToSign)
+  })
+
+  test('destroying an op while it signs stops the request of its signer', async () => {
+    const { controller, device } = await initWithDevice()
+    const { signingStarted, signerCleanups } = mockSignersOnDevice()
+    const signAndBroadcastPromise = controller.signAndBroadcast().catch(() => {})
+    await signingStarted
+
+    controller.destroy()
+    await signAndBroadcastPromise
+
+    expect(signerCleanups.length).toBeGreaterThan(0)
+    signerCleanups.forEach((signingCleanup) => expect(signingCleanup).toHaveBeenCalledTimes(1))
+    expect(device.signingCleanup).not.toHaveBeenCalled()
+  })
+
+  test('stops the signers of a cancelled signing only once', async () => {
+    const { controller } = await initWithDevice()
+    const { signingStarted, signerCleanups } = mockSignersOnDevice()
+    const signAndBroadcastPromise = controller.signAndBroadcast().catch(() => {})
+    await signingStarted
+    controller.cancelSignReq()
+    await signAndBroadcastPromise
+
+    // Nothing of this op is on the device anymore
+    controller.destroy()
+
+    signerCleanups.forEach((signingCleanup) => expect(signingCleanup).toHaveBeenCalledTimes(1))
+  })
+
+  test('a failing cleanup is logged, not thrown', async () => {
+    const { controller } = await initWithDevice()
+    const { signingStarted, signerCleanups } = mockSignersOnDevice()
+    const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {})
+    const signAndBroadcastPromise = controller.signAndBroadcast().catch(() => {})
+    await signingStarted
+    signerCleanups.forEach((signingCleanup) =>
+      signingCleanup.mockRejectedValueOnce(new Error('The device is disconnected'))
+    )
+
+    expect(() => controller.destroy()).not.toThrow()
+    await wait(0)
+
+    expect(consoleError).toHaveBeenCalledWith(
+      'signAccountOp: failed to stop the signing on the device',
+      new Error('The device is disconnected')
+    )
+    // The cleanup didn't reject the request, so the signing waits; it's not awaited here
+    void signAndBroadcastPromise
+  })
+
+  test('a cleanup that throws right away is logged, and the rest of destroy still runs', async () => {
+    const { controller } = await initWithDevice()
+    const { signingStarted, signerCleanups } = mockSignersOnDevice()
+    const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {})
+    const signAndBroadcastPromise = controller.signAndBroadcast().catch(() => {})
+    await signingStarted
+    signerCleanups.forEach((signingCleanup) =>
+      signingCleanup.mockImplementationOnce(() => {
+        throw new Error('The device controller is missing')
+      })
+    )
+
+    expect(() => controller.destroy()).not.toThrow()
+
+    expect(consoleError).toHaveBeenCalledWith(
+      'signAccountOp: failed to stop the signing on the device',
+      new Error('The device controller is missing')
+    )
+    // Reset after the cleanup in destroy()
+    expect(controller.gasPrices).toBeUndefined()
+    // The cleanup didn't reject the request, so the signing waits; it's not awaited here
+    void signAndBroadcastPromise
+  })
+
+  test('does not keep a signer without a cleanup, e.g. of an internal key', async () => {
+    const { controller } = await initWithDevice()
+    const { signingStarted } = mockSignersOnDevice()
+    const signers: KeystoreSignerInterface[] = []
+    const getSigner = jest.mocked(KeystoreController.prototype.getSigner).getMockImplementation()!
+    jest.spyOn(KeystoreController.prototype, 'getSigner').mockImplementation(async function (
+      this: KeystoreController,
+      ...args
+    ) {
+      const signer = await getSigner.apply(this, args)
+      // Like an internal key's signer, which holds the decrypted private key
+      delete signer.signingCleanup
+      signers.push(signer)
+      return signer
+    })
+    const signAndBroadcastPromise = controller.signAndBroadcast().catch(() => {})
+    await signingStarted
+
+    // Only a signer the op kept would have this cleanup called
+    const laterCleanups = signers.map((signer) => {
+      const signingCleanup = jest.fn(async () => {})
+      signer.signingCleanup = signingCleanup
+      return signingCleanup
+    })
+    controller.destroy()
+
+    expect(signers.length).toBeGreaterThan(0)
+    laterCleanups.forEach((signingCleanup) => expect(signingCleanup).not.toHaveBeenCalled())
+    void signAndBroadcastPromise
+  })
+
+  test('starting to sign stops what is pending on the devices of its keys', async () => {
+    const { controller, device } = await initWithDevice()
+    ;(controller.accountOp as any).signingKeyType = 'lattice'
+
+    // The op has no Lattice1 key to sign with, so the signing fails after the cleanup
+    await controller.sign().catch(() => {})
+
+    expect(device.signingCleanup).toHaveBeenCalledTimes(1)
   })
 })
 
