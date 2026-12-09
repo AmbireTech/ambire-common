@@ -40,6 +40,12 @@ type TracerHolder = { [PRIVACY_POOLS_TRACER_GLOBAL_KEY]?: PrivacyPoolsTracer }
 const getTracer = (): PrivacyPoolsTracer | undefined =>
   (globalThis as TracerHolder)[PRIVACY_POOLS_TRACER_GLOBAL_KEY]
 
+/**
+ * The installed tracer, if any, for a platform that runs the plugins elsewhere and reports their
+ * steps into it.
+ */
+export const getPrivacyPoolsTracer = (): PrivacyPoolsTracer | null => getTracer() ?? null
+
 /** Turns tracing on with `tracer`, or off with null. */
 export const setPrivacyPoolsTracer = (tracer: PrivacyPoolsTracer | null) => {
   ;(globalThis as TracerHolder)[PRIVACY_POOLS_TRACER_GLOBAL_KEY] = tracer ?? undefined

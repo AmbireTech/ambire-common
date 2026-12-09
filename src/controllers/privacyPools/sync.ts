@@ -1,7 +1,5 @@
 import { getAddress, toBeHex } from 'ethers'
 
-import type { PrivacyPoolsV1Protocol } from '@kohaku-eth/privacy-pools'
-
 import { fromPrivacyPoolsAssetAddress, getPrivacyPoolsChainConfig } from '../../consts/privacyPools'
 import { Hex } from '../../interfaces/hex'
 import {
@@ -10,6 +8,7 @@ import {
   PrivacyPoolsNote
 } from '../../interfaces/privacyPools'
 import { toPrivacyPoolsHistoryEntries } from '../../libs/privacyPools/history'
+import { PrivacyPoolsPlugin } from '../../libs/privacyPools/plugin'
 import {
   startPrivacyPoolsTrace,
   tracePrivacyPools,
@@ -25,7 +24,7 @@ import { PrivacyPoolsProtocolRegistry } from './protocolRegistry'
  * it. Throws if the plugin has no notes, so an SDK that drops them fails clearly.
  */
 export const readPrivacyPoolsNotes = async (
-  protocol: PrivacyPoolsV1Protocol,
+  protocol: PrivacyPoolsPlugin,
   shouldSync: boolean
 ): Promise<PrivacyPoolsNote[]> => {
   // Optional on the plugin interface
@@ -111,7 +110,7 @@ export class PrivacyPoolsSync implements PhraseScopedModule {
    * The plugins a sync has read an account's notes with. Only these know the account's deposits,
    * so only their history can be read without syncing - see `readHistoryWithoutSync`.
    */
-  #syncedProtocols = new WeakSet<PrivacyPoolsV1Protocol>()
+  #syncedProtocols = new WeakSet<PrivacyPoolsPlugin>()
 
   /** Per account and chain: its sync and its notes. Written only through `#writeAccountState`. */
   #accountStates: { [seedId: string]: { [chainId: string]: PrivacyPoolsAccountChainState } } = {}
@@ -455,7 +454,7 @@ export class PrivacyPoolsSync implements PhraseScopedModule {
     notes,
     syncEpoch
   }: {
-    protocol: PrivacyPoolsV1Protocol
+    protocol: PrivacyPoolsPlugin
     chainId: string
     seedId: string
     generation: number
