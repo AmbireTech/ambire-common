@@ -19,6 +19,20 @@ jest.mock('@kohaku-eth/privacy-pools', () => ({
 
 const POOL_ADDRESS = '0xf241d57c6debae225c0f2e6ea1529373c9a9c9fb'
 const RPC_LOG: TxLog = { blockNumber: 1n, topics: [], data: '0x', address: POOL_ADDRESS }
+const SAGA_LOG: TxLog = { blockNumber: 2n, topics: [], data: '0x', address: POOL_ADDRESS }
+
+/** Keeps the thread busy, as checking and decoding a large history does on a slow phone. */
+const blockThread = (ms: number) => {
+  const until = Date.now() + ms
+  while (Date.now() < until) {
+    // busy
+  }
+}
+
+const wait = (ms: number) =>
+  new Promise<void>((resolve) => {
+    setTimeout(resolve, ms)
+  })
 const LOGS_PARAMS = { address: POOL_ADDRESS, fromBlock: 0n, toBlock: 0n }
 
 /** A CDN read that was accepted and never answers. */
@@ -75,6 +89,47 @@ describe('createPrivacyPoolsDataService', () => {
     expect(onSagaUnavailable).toHaveBeenCalledTimes(1)
   })
 
+  test('stays on the CDN when reading it keeps the thread busy for longer than the timeout', async () => {
+    // A shorter timeout, so the thread can stay busy past it in real time. Loaded on its own, with
+    // the SDK mock of that module registry
+    const shortTimeout = 2000
+    let isolated: {
+      createService: typeof createPrivacyPoolsDataService
+      createSagaLogSource: jest.Mock
+    } | null = null
+    jest.isolateModules(() => {
+      jest.doMock('../../consts/privacyPools', () => ({
+        ...jest.requireActual<object>('../../consts/privacyPools'),
+        PRIVACY_POOLS_SAGA_READ_TIMEOUT: shortTimeout
+      }))
+      isolated = {
+        // A fresh module registry is reached only through require
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        createService: require('./dataService').createPrivacyPoolsDataService,
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        createSagaLogSource: require('@kohaku-eth/privacy-pools').createSagaLogSource
+      }
+    })
+    const sagaLogs = jest.fn(async () => {
+      await wait(10)
+      blockThread(shortTimeout + 500)
+      await wait(200)
+      return [SAGA_LOG]
+    })
+    isolated!.createSagaLogSource.mockResolvedValue(sagaLogs as never)
+    const onSagaUnavailable = jest.fn()
+    const { dataService } = await isolated!.createService({
+      provider: { getLogs: async () => [RPC_LOG], getBlockNumber: async () => 0n } as never,
+      chainId: 1n,
+      saga: { sourceUrl: 'https://saga.example/v2', chainId: 1n },
+      onSagaUnavailable
+    })
+    const getLogs = getLogsOf(dataService)
+
+    await expect(getLogs(LOGS_PARAMS)).resolves.toEqual([SAGA_LOG])
+    expect(onSagaUnavailable).not.toHaveBeenCalled()
+  })
+
   test('stays on the CDN when the provider fails on the blocks the CDN has not indexed', async () => {
     jest.useFakeTimers()
     const rpcError = new Error('RPC unavailable')
@@ -104,4 +159,5 @@ describe('createPrivacyPoolsDataService', () => {
     expect(sagaLogs).toHaveBeenCalledTimes(2)
     expect(onSagaUnavailable).not.toHaveBeenCalled()
   })
+
 })

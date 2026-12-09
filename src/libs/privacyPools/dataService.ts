@@ -5,7 +5,7 @@ import {
   PRIVACY_POOLS_SAGA_READ_TIMEOUT,
   PRIVACY_POOLS_SAGA_SYNC_PUBLIC_KEY
 } from '../../consts/privacyPools'
-import { DEFAULT_TIMEOUT_MESSAGE, withTimeout } from '../../utils/with-timeout'
+import { DEFAULT_TIMEOUT_MESSAGE, withResponsiveTimeout } from '../../utils/with-timeout'
 import { createParallelLogSource, PrivacyPoolsLogsParams } from './parallelLogSource'
 import { describePrivacyPoolsAddress, tracePrivacyPools, tracePrivacyPoolsEvent } from './trace'
 
@@ -65,9 +65,12 @@ export const createPrivacyPoolsDataService = async ({
   }
 
   try {
-    // The CDN is read with the global fetch inside the SDK, so a timeout can only race it
+    // The CDN is read with the global fetch inside the SDK, so a timeout can only race it. It
+    // counts only the time the thread was free: on a slow phone, checking and decoding a pool's
+    // history keeps the thread busy for longer than the timeout, and a read given up on for that
+    // would move every pool to the provider, which is far slower
     const sagaLogs = await tracePrivacyPools('saga.open', () =>
-      withTimeout(
+      withResponsiveTimeout(
         () =>
           createSagaLogSource({
             sourceUrl: saga.sourceUrl,
@@ -87,7 +90,7 @@ export const createPrivacyPoolsDataService = async ({
         return await tracePrivacyPools(
           'saga.getLogs',
           () =>
-            withTimeout(() => sagaLogs(params), {
+            withResponsiveTimeout(() => sagaLogs(params), {
               timeoutMs: PRIVACY_POOLS_SAGA_READ_TIMEOUT
             }),
           {
