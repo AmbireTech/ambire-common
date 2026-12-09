@@ -1,9 +1,17 @@
 import { describe, expect, test } from '@jest/globals'
 
-import { encodeFunctionData, parseAbi, zeroAddress } from 'viem'
+import {
+  encodeAbiParameters,
+  encodeFunctionData,
+  Hex,
+  keccak256,
+  parseAbi,
+  parseAbiParameters,
+  zeroAddress
+} from 'viem'
 
 import { AccountOp } from '../../../accountOp/accountOp'
-import { HumanizerVisualization, IrCall } from '../../interfaces'
+import { HumanizerRow, HumanizerVisualization, IrCall } from '../../interfaces'
 import { compareHumanizerVisualizations, stripVisualizationIds } from '../../testHelpers'
 import { getAction, getAddressVisualization, getBreak, getLabel, getToken } from '../../utils'
 import Bundler3Module from '.'
@@ -12,7 +20,9 @@ import {
   erc20TransferFromAbi,
   erc4626DepositAbi,
   morphoBorrowAbi,
+  morphoFlashLoanAbi,
   morphoSupplyAbi,
+  morphoSupplyCollateralAbi,
   morphoWithdrawAbi,
   morphoWithdrawCollateralAbi,
   morphoWrapperDepositForAbi,
@@ -541,5 +551,159 @@ describe('Bundler3 generalAdapter steps for the loan token, native ETH, Lido and
     )
     // the wrapped ETH stays in the adapter for the deposit step, so no step warns
     expect(irCall.warnings || []).toEqual([])
+  })
+})
+
+describe('Bundler3Module shows the steps of Morpho callbacks under the step that runs them', () => {
+  const PARASWAP_ADAPTER = '0x03b5259Bd204BfD4A616E5B79b0B786d90c6C38f'
+  const ATTACKER = '0x00000000000000000000000000000000000bad01'
+  const zeroHash: Hex = `0x${'0'.repeat(64)}`
+  const bundleParameters = parseAbiParameters(
+    '(address to, bytes data, uint256 value, bool skipRevert, bytes32 callbackHash)[]'
+  )
+  const multicallAbi = parseAbi([
+    'function multicall((address to, bytes data, uint256 value, bool skipRevert, bytes32 callbackHash)[] bundle)'
+  ])
+
+  type Step = { to: Hex; data: Hex; callbackData?: Hex }
+  const toBundle = (steps: Step[]) =>
+    steps.map((step) => ({
+      to: step.to,
+      data: step.data,
+      value: 0n,
+      skipRevert: false,
+      // Bundler3 runs a callback only when it hashes to the step's callbackHash
+      callbackHash: step.callbackData ? keccak256(step.callbackData) : zeroHash
+    }))
+  const encodeCallback = (steps: Step[]) => encodeAbiParameters(bundleParameters, [toBundle(steps)])
+  const toMulticall = (steps: Step[]): IrCall => ({
+    to: BUNDLER3,
+    value: 0n,
+    data: encodeFunctionData({ abi: multicallAbi, args: [toBundle(steps)] })
+  })
+
+  const borrowStep = (receiver: Hex): Step => ({
+    to: GENERAL_ADAPTER,
+    data: encodeFunctionData({ abi: morphoBorrowAbi, args: [marketParams, 5n, 0n, 0n, receiver] })
+  })
+  const supplyCollateralStep = (callbackData: Hex): Step => ({
+    to: GENERAL_ADAPTER,
+    data: encodeFunctionData({
+      abi: morphoSupplyCollateralAbi,
+      args: [marketParams, 7n, accountOp.accountAddr as Hex, callbackData]
+    }),
+    callbackData
+  })
+  const swapStep: Step = { to: PARASWAP_ADAPTER, data: '0x24856bc3000000000000000000000000' }
+
+  const callIntent = (row: HumanizerRow | undefined) =>
+    row?.content.type === 'call' ? stripVisualizationIds(row.content.call.intent) : null
+  const callFields = (row: HumanizerRow | undefined) =>
+    row?.content.type === 'call' ? row.content.call.fields : []
+  const unknownStepIntent = (selector: string, target: string) =>
+    stripVisualizationIds([
+      getAction('Call'),
+      getLabel(selector),
+      getLabel('on'),
+      getAddressVisualization(target)
+    ])
+
+  test('shows the callback steps as rows under the step, and an unknown one by its selector and target', () => {
+    const callbackData = encodeCallback([borrowStep(GENERAL_ADAPTER), swapStep])
+
+    const irCall = Bundler3Module(accountOp, toMulticall([supplyCollateralStep(callbackData)]))
+
+    const [supplyRow] = irCall.fullVisualization?.fields || []
+    expect(callIntent(supplyRow)).toEqual(
+      stripVisualizationIds([getAction('Supply'), getToken(COLLATERAL_TOKEN, 7n)])
+    )
+    const [borrowRow, swapRow] = callFields(supplyRow)
+    expect(callIntent(borrowRow)).toEqual(
+      stripVisualizationIds([
+        getAction('Borrow'),
+        getToken(LOAN_TOKEN, 5n),
+        getLabel('To'),
+        getAddressVisualization(GENERAL_ADAPTER)
+      ])
+    )
+    expect(callIntent(swapRow)).toEqual(unknownStepIntent('0x24856bc3', PARASWAP_ADAPTER))
+    expect(irCall.warnings?.map((warning) => warning.code)).toEqual(['Morpho_unknown_step'])
+  })
+
+  test('shows callbacks inside callbacks as deeper rows', () => {
+    const innerCallback = encodeCallback([borrowStep(accountOp.accountAddr as Hex)])
+    const outerCallback = encodeCallback([supplyCollateralStep(innerCallback)])
+    const flashLoanStep: Step = {
+      to: GENERAL_ADAPTER,
+      data: encodeFunctionData({
+        abi: morphoFlashLoanAbi,
+        args: [LOAN_TOKEN, 9n, outerCallback]
+      }),
+      callbackData: outerCallback
+    }
+
+    const irCall = Bundler3Module(accountOp, toMulticall([flashLoanStep]))
+
+    const [flashLoanRow] = irCall.fullVisualization?.fields || []
+    const [supplyRow] = callFields(flashLoanRow)
+    const [borrowRow] = callFields(supplyRow)
+    expect(callIntent(supplyRow)?.[0]).toEqual(stripVisualizationIds([getAction('Supply')])[0])
+    expect(callIntent(borrowRow)).toEqual(
+      stripVisualizationIds([getAction('Borrow'), getToken(LOAN_TOKEN, 5n)])
+    )
+    expect(irCall.warnings || []).toEqual([])
+  })
+
+  test('keeps the warnings of the callback steps', () => {
+    const callbackData = encodeCallback([borrowStep(ATTACKER)])
+
+    const irCall = Bundler3Module(accountOp, toMulticall([supplyCollateralStep(callbackData)]))
+
+    expect(irCall.warnings?.map((warning) => warning.code)).toEqual(['Morpho_diff_addr'])
+  })
+
+  test('shows a known function on an unknown contract in a callback as an unknown step', () => {
+    const transferOnOtherContract: Step = {
+      to: ATTACKER,
+      data: encodeFunctionData({
+        abi: erc20TransferFromAbi,
+        args: [LOAN_TOKEN, accountOp.accountAddr as Hex, 5n]
+      })
+    }
+    const callbackData = encodeCallback([transferOnOtherContract])
+
+    const irCall = Bundler3Module(accountOp, toMulticall([supplyCollateralStep(callbackData)]))
+
+    const [supplyRow] = irCall.fullVisualization?.fields || []
+    expect(callIntent(callFields(supplyRow)[0])).toEqual(
+      unknownStepIntent(transferOnOtherContract.data.slice(0, 10), ATTACKER)
+    )
+    expect(irCall.warnings?.map((warning) => warning.code)).toEqual(['Morpho_unknown_step'])
+  })
+
+  test('shows a callback transfer of the account tokens to another address', () => {
+    const transferToAttacker: Step = {
+      to: GENERAL_ADAPTER,
+      data: encodeFunctionData({ abi: erc20TransferFromAbi, args: [LOAN_TOKEN, ATTACKER, 5n] })
+    }
+    const callbackData = encodeCallback([transferToAttacker])
+
+    const irCall = Bundler3Module(accountOp, toMulticall([supplyCollateralStep(callbackData)]))
+
+    const [supplyRow] = irCall.fullVisualization?.fields || []
+    expect(callIntent(callFields(supplyRow)[0])).toEqual(
+      stripVisualizationIds([
+        getAction('Transfer'),
+        getToken(LOAN_TOKEN, 5n),
+        getLabel('To'),
+        getAddressVisualization(ATTACKER)
+      ])
+    )
+  })
+
+  test('leaves the bundle unchanged when a callback cannot be decoded', () => {
+    const call = toMulticall([supplyCollateralStep('0x1234')])
+
+    expect(Bundler3Module(accountOp, call)).toEqual(call)
   })
 })

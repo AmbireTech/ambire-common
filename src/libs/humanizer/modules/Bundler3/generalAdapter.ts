@@ -1,4 +1,12 @@
-import { decodeFunctionData, parseAbi, toFunctionSelector, zeroAddress } from 'viem'
+import {
+  decodeAbiParameters,
+  decodeFunctionData,
+  Hex,
+  parseAbi,
+  parseAbiParameters,
+  toFunctionSelector,
+  zeroAddress
+} from 'viem'
 
 import {
   HumanizerStructuredVisualization,
@@ -544,6 +552,38 @@ const matcher: Record<string, (accAddr: string, call: HexIrCall) => IrCall | und
 
     return { ...call, fullVisualization: getStructuredVisualization(fullVisualization) }
   }
+}
+
+const bundleParameters = parseAbiParameters(
+  '(address to, bytes data, uint256 value, bool skipRevert, bytes32 callbackHash)[]'
+)
+
+/** Reads the `data` argument of the GeneralAdapter1 functions that call back into Bundler3 */
+const callbackDataReaders: Record<string, (data: Hex) => Hex> = {
+  [toFunctionSelector(morphoSupplyAbi[0])]: (data) =>
+    decodeFunctionData({ abi: morphoSupplyAbi, data }).args[5],
+  [toFunctionSelector(morphoSupplyCollateralAbi[0])]: (data) =>
+    decodeFunctionData({ abi: morphoSupplyCollateralAbi, data }).args[3],
+  [toFunctionSelector(morphoRepayAbi[0])]: (data) =>
+    decodeFunctionData({ abi: morphoRepayAbi, data }).args[5],
+  [toFunctionSelector(morphoFlashLoanAbi[0])]: (data) =>
+    decodeFunctionData({ abi: morphoFlashLoanAbi, data }).args[2]
+}
+
+/**
+ * The steps that a bundle step runs from its Morpho callback. GeneralAdapter1 passes the `data`
+ * argument of `morphoSupply`, `morphoSupplyCollateral`, `morphoRepay` and `morphoFlashLoan` to
+ * Bundler3's `reenter`, which runs it only when it matches the step's `callbackHash`, so these are
+ * the steps that run. Empty when the step has no callback. Throws when the data can't be decoded
+ * (the step would then revert onchain).
+ */
+export const getCallbackBundle = (stepData: Hex) => {
+  const readCallbackData = callbackDataReaders[stepData.slice(0, 10)]
+  const callbackData = readCallbackData?.(stepData)
+  if (!callbackData || callbackData === '0x') return []
+
+  const [bundle] = decodeAbiParameters(bundleParameters, callbackData)
+  return bundle
 }
 
 export const decodeGeneralAdapterCall = (accAddr: string, call: IrCall): IrCall => {

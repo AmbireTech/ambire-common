@@ -1,11 +1,26 @@
-import { decodeFunctionData, toFunctionSelector } from 'viem'
+import { decodeFunctionData, Hex, toFunctionSelector, zeroAddress } from 'viem'
 
 import isSameAddr from '../../../../utils/isSameAddr'
 import { AccountOp } from '../../../accountOp/accountOp'
-import { HumanizerCallModule, HumanizerRow, IrCall } from '../../interfaces'
-import { dedupeWarnings, getAction, getStructuredVisualization, isHexCall } from '../../utils'
+import {
+  HumanizerCallModule,
+  HumanizerRow,
+  HumanizerVisualization,
+  HumanizerWarning,
+  IrCall
+} from '../../interfaces'
+import {
+  dedupeWarnings,
+  getAction,
+  getAddressVisualization,
+  getLabel,
+  getStructuredVisualization,
+  getToken,
+  getWarning,
+  isHexCall
+} from '../../utils'
 import { BUNDLER3_DEPLOYMENTS } from './deployments'
-import { decodeGeneralAdapterCall } from './generalAdapter'
+import { decodeGeneralAdapterCall, getCallbackBundle } from './generalAdapter'
 
 const multicallAbi = [
   {
@@ -31,26 +46,86 @@ const multicallAbi = [
 ] as const
 const multicallSelector = toFunctionSelector(multicallAbi[0])
 
-type BundleStep = { to: string; data: string; value: bigint }
+type BundleStep = { to: string; data: Hex; value: bigint }
+
+type DecodedStep = { row: HumanizerRow; warnings: HumanizerWarning[] }
+
+const toCallRow = (
+  intent: HumanizerVisualization[],
+  fields: HumanizerRow[] = []
+): HumanizerRow => ({
+  content: { type: 'call', call: getStructuredVisualization(intent, fields) }
+})
+
+/** A step of a callback that this module can't read: shows its function selector and target */
+const getUnknownStepIntent = (step: BundleStep): HumanizerVisualization[] => [
+  getAction('Call'),
+  getLabel(step.data === '0x' ? 'with no data' : step.data.slice(0, 10)),
+  getLabel('on'),
+  getAddressVisualization(step.to),
+  ...(step.value ? [getLabel('and send'), getToken(zeroAddress, step.value)] : [])
+]
+
+const getUnknownStepWarning = () =>
+  getWarning(
+    'This transaction runs more actions that Ambire cannot fully show. Continue only if you trust the app that made it.',
+    'Morpho_unknown_step'
+  )
 
 /**
- * Decodes every step of a Bundler3 bundle with the GeneralAdapter1 decoder (the same one the
- * ERC-7730 Morpho descriptor uses). Returns null when any step can't be decoded: a bundle preview
- * that leaves out a step would hide what that step does, so the bundle is then left to the generic
- * humanization instead.
+ * Decodes the steps of a Bundler3 bundle with the GeneralAdapter1 decoder, and the steps of their
+ * Morpho callbacks as rows under them, at any depth. Returns null when a step of the bundle itself
+ * can't be decoded: a bundle preview that leaves out a step would hide what that step does, so the
+ * bundle is then left to the generic humanization instead. A callback step that can't be decoded
+ * is shown by its function selector and target, with a warning.
  */
-const decodeBundle = (accAddr: string, bundle: readonly BundleStep[]): IrCall[] | null => {
-  const decodedSteps: IrCall[] = []
+const decodeSteps = (
+  accAddr: string,
+  bundle: readonly BundleStep[],
+  isKnownStepTarget: (to: string) => boolean,
+  isCallback: boolean
+): DecodedStep[] | null => {
+  const decodedSteps: DecodedStep[] = []
 
   for (const step of bundle) {
-    const decodedStep = decodeGeneralAdapterCall(accAddr, {
-      to: step.to,
-      data: step.data,
-      value: step.value
-    })
-    if (!decodedStep.fullVisualization?.intent.length) return null
+    // the step rows are read from the calldata alone, so they are true only for the contracts
+    // whose functions they describe
+    const decodedStep = isKnownStepTarget(step.to)
+      ? decodeGeneralAdapterCall(accAddr, { to: step.to, data: step.data, value: step.value })
+      : undefined
+    const intent = (decodedStep?.fullVisualization?.intent || []).filter(
+      (part) => part.type !== 'break'
+    )
 
-    decodedSteps.push(decodedStep)
+    if (!decodedStep || !intent.length) {
+      if (!isCallback) return null
+      decodedSteps.push({
+        row: toCallRow(getUnknownStepIntent(step)),
+        warnings: [getUnknownStepWarning()]
+      })
+      continue
+    }
+
+    let callbackBundle: readonly BundleStep[]
+    try {
+      callbackBundle = getCallbackBundle(step.data)
+    } catch (error) {
+      console.error('Failed to decode the callback of a Bundler3 step', error)
+      return null
+    }
+    const callbackSteps = decodeSteps(accAddr, callbackBundle, isKnownStepTarget, true)
+    if (!callbackSteps) return null
+
+    decodedSteps.push({
+      row: toCallRow(
+        intent,
+        callbackSteps.map((callbackStep) => callbackStep.row)
+      ),
+      warnings: [
+        ...(decodedStep.warnings || []),
+        ...callbackSteps.flatMap((callbackStep) => callbackStep.warnings)
+      ]
+    })
   }
 
   return decodedSteps
@@ -68,25 +143,15 @@ const Bundler3Module: HumanizerCallModule = (accOp: AccountOp, call: IrCall): Ir
       const { args } = decodeFunctionData({ abi: multicallAbi, data: call.data })
       const [bundle] = args
       if (!bundle.length) return
-      // the step rows are read from the calldata alone, so they are true only for the contracts
-      // whose functions they describe
       const isKnownStepTarget = (to: string) =>
         isSameAddr(to, deployment.generalAdapter1) ||
         (!!deployment.publicAllocator && isSameAddr(to, deployment.publicAllocator))
-      if (bundle.some((step) => !isKnownStepTarget(step.to))) return
-      const decodedSteps = decodeBundle(accOp.accountAddr, bundle)
+      const decodedSteps = decodeSteps(accOp.accountAddr, bundle, isKnownStepTarget, false)
       if (!decodedSteps) return
 
       // one row per step, the same layout the ERC-7730 Bundler3 descriptor gives its steps
-      const stepRows: HumanizerRow[] = decodedSteps.map((step) => ({
-        content: {
-          type: 'call',
-          call: getStructuredVisualization(
-            (step.fullVisualization?.intent || []).filter((part) => part.type !== 'break')
-          )
-        }
-      }))
-      const stepWarnings = decodedSteps.flatMap((step) => step.warnings || [])
+      const stepRows = decodedSteps.map((step) => step.row)
+      const stepWarnings = decodedSteps.flatMap((step) => step.warnings)
       return {
         ...call,
         fullVisualization: getStructuredVisualization([getAction('Run Morpho actions')], stepRows),
