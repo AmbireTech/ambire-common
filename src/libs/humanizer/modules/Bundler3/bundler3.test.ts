@@ -746,9 +746,27 @@ describe('Bundler3Module shows the steps of Morpho callbacks under the step that
     )
   })
 
-  test('leaves the bundle unchanged when a callback cannot be decoded', () => {
-    const call = toMulticall([supplyCollateralStep('0x1234')])
+  test('shows a step whose callback cannot be decoded as unknown, and keeps the other steps and their warnings', () => {
+    const brokenStep = supplyCollateralStep('0x1234')
+    const call = toMulticall([borrowStep(ATTACKER), brokenStep])
 
-    expect(Bundler3Module(accountOp, call)).toEqual(call)
+    const irCall = Bundler3Module(accountOp, call)
+
+    const [borrowRow, brokenRow] = irCall.fullVisualization?.fields || []
+    expect(callIntent(borrowRow)).toEqual(
+      stripVisualizationIds([
+        getAction('Borrow'),
+        getToken(LOAN_TOKEN, 5n),
+        getLabel('To'),
+        getAddressVisualization(ATTACKER)
+      ])
+    )
+    expect(callIntent(brokenRow)).toEqual(
+      unknownStepIntent(brokenStep.data.slice(0, 10), GENERAL_ADAPTER)
+    )
+    expect(irCall.warnings?.map((warning) => warning.code)).toEqual([
+      'Morpho_diff_addr',
+      'Morpho_unknown_step'
+    ])
   })
 })
