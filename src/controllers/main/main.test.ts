@@ -302,6 +302,43 @@ describe('Main Controller ', () => {
     fetchSafeTxnsSpy.mockRestore()
   })
 
+  test('a forced Safe fetch waits for the running one instead of taking its result', async () => {
+    // Each fetch starts by reading the flags' initialLoadPromise, so the reads count the fetches
+    let finishFirstFetch = () => {}
+    const firstFetchLoading = new Promise<void>((resolve) => {
+      finishFirstFetch = resolve
+    })
+    let fetchesStarted = 0
+    const { featureFlags } = controller
+    const originalDescriptor = Object.getOwnPropertyDescriptor(featureFlags, 'initialLoadPromise')
+    Object.defineProperty(featureFlags, 'initialLoadPromise', {
+      configurable: true,
+      get: () => {
+        fetchesStarted++
+        return fetchesStarted === 1 ? firstFetchLoading : Promise.resolve()
+      }
+    })
+
+    try {
+      const regularFetch = controller.fetchSafeTxns()
+      const forcedFetch = controller.fetchSafeTxns([], true)
+      await Promise.resolve()
+      expect(fetchesStarted).toBe(1)
+
+      finishFirstFetch()
+      await Promise.all([regularFetch, forcedFetch])
+      expect(fetchesStarted).toBe(2)
+
+      // a regular fetch still takes the result of the running one
+      await Promise.all([controller.fetchSafeTxns(), controller.fetchSafeTxns()])
+      expect(fetchesStarted).toBe(3)
+    } finally {
+      if (originalDescriptor)
+        Object.defineProperty(featureFlags, 'initialLoadPromise', originalDescriptor)
+      else delete (featureFlags as { initialLoadPromise?: Promise<void> }).initialLoadPromise
+    }
+  })
+
   test('refetches the Safe transactions only on the chains a reload is filtered by', async () => {
     const fetchSafeTxnsSpy = jest.spyOn(controller, 'fetchSafeTxns').mockResolvedValue()
     const updateAccountStateSpy = jest
@@ -1767,6 +1804,47 @@ describe('Main Controller ', () => {
       await flushAsyncUpdates()
 
       expect(finalizedOnPrivacyPoolsSpy.mock.calls).toEqual([[[finalizedOp, failedOp]]])
+    })
+
+    test('gives the subscribers the ops that are no longer pending, with their status', async () => {
+      const mainCtrl = await setupController()
+      const confirmedOp = {
+        accountAddr: senderAccount,
+        chainId: 1n,
+        status: AccountOpStatus.Success,
+        calls: []
+      } as any
+      const stuckOp = { ...confirmedOp, status: AccountOpStatus.BroadcastButStuck }
+      const pendingOp = { ...confirmedOp, status: AccountOpStatus.BroadcastedButNotConfirmed }
+      jest.spyOn(mainCtrl.privacyPools, 'onAccountOpsFinalized').mockResolvedValue(undefined)
+      jest
+        .spyOn(mainCtrl.activity, 'broadcastedButNotConfirmed', 'get')
+        .mockReturnValue({ [senderAccount]: [{ id: 'pending-op', calls: [] } as any] })
+      jest.spyOn(mainCtrl.activity, 'updateAccountsOpsStatuses').mockResolvedValue({
+        [senderAccount]: {
+          shouldEmitUpdate: true,
+          chainsToUpdate: [],
+          portfoliosToUpdate: {},
+          shouldFetchSafeTxns: false,
+          newestOpTimestamp: Date.now(),
+          updatedAccountsOps: [confirmedOp, pendingOp, stuckOp]
+        }
+      })
+      const failingListener = jest.fn(() => {
+        throw new Error('listener failed')
+      })
+      const listener = jest.fn()
+      const unsubscribedListener = jest.fn()
+      mainCtrl.onAccountOpsFinalized(failingListener)
+      mainCtrl.onAccountOpsFinalized(listener)
+      mainCtrl.onAccountOpsFinalized(unsubscribedListener)()
+
+      await mainCtrl.updateAccountsOpsStatuses()
+      await flushAsyncUpdates()
+
+      // A failing subscriber doesn't keep the others from hearing about them
+      expect(listener.mock.calls).toEqual([[[confirmedOp, stuckOp]]])
+      expect(unsubscribedListener).not.toHaveBeenCalled()
     })
 
     test('removes the safs of the Safe on the same chain when an internal deployment fails', async () => {

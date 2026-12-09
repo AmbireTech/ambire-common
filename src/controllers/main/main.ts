@@ -256,6 +256,9 @@ export class MainController extends EventEmitter implements IMainController {
   /** Stop the listeners to the feature flags changes, see `destroy` */
   #featureFlagChangeUnsubscribes: (() => void)[] = []
 
+  /** See `onAccountOpsFinalized` */
+  #accountOpsFinalizedListeners = new Set<(accountOps: SubmittedAccountOp[]) => void>()
+
   safe: ISafeController
 
   get continuousUpdates() {
@@ -2073,6 +2076,32 @@ export class MainController extends EventEmitter implements IMainController {
     ]
   }
 
+  /**
+   * Calls `listener` with the account ops that are no longer pending, each with its final status
+   * (confirmed, failed, replaced, stuck...), e.g. to tell the user how they went. Returns the
+   * function that unsubscribes it.
+   */
+  onAccountOpsFinalized(listener: (accountOps: SubmittedAccountOp[]) => void): () => void {
+    this.#accountOpsFinalizedListeners.add(listener)
+    return () => {
+      this.#accountOpsFinalizedListeners.delete(listener)
+    }
+  }
+
+  #emitAccountOpsFinalized(accountOps: SubmittedAccountOp[]) {
+    this.#accountOpsFinalizedListeners.forEach((listener) => {
+      try {
+        listener(accountOps)
+      } catch (error: any) {
+        this.emitError({
+          level: 'silent',
+          message: 'Failed to handle the finished transactions.',
+          error
+        })
+      }
+    })
+  }
+
   async updateAccountsOpsStatuses() {
     await this.initialLoadPromise
 
@@ -2136,6 +2165,7 @@ export class MainController extends EventEmitter implements IMainController {
               op.status !== AccountOpStatus.Pending &&
               op.status !== AccountOpStatus.BroadcastedButNotConfirmed
           )
+          if (finalizedAccountOps.length) this.#emitAccountOpsFinalized(finalizedAccountOps)
           const blockNumberByChainId = getReceiptBlockNumberByChainId(finalizedAccountOps)
 
           const networks = this.networks.networks.filter((n) => chainsToUpdate.includes(n.chainId))
@@ -2394,6 +2424,9 @@ export class MainController extends EventEmitter implements IMainController {
    * if the selected account is a safe
    */
   async fetchSafeTxns(chainIds: bigint[] = [], forceRefetch = false) {
+    // A forced fetch waits for the running one instead of taking its result, as that one may
+    // have skipped the Safe API because the last fetch was recent
+    if (this.#fetchSafeTxnsPromise && forceRefetch) await this.#fetchSafeTxnsPromise
     if (this.#fetchSafeTxnsPromise) return this.#fetchSafeTxnsPromise
 
     this.#fetchSafeTxnsPromise = this.#fetchSafeTxns(chainIds, forceRefetch).finally(() => {
@@ -2970,6 +3003,7 @@ export class MainController extends EventEmitter implements IMainController {
     super.destroy()
     // Emptied as they're called, so a second call can't remove other listeners of the flags
     this.#featureFlagChangeUnsubscribes.splice(0).forEach((unsubscribe) => unsubscribe())
+    this.#accountOpsFinalizedListeners.clear()
   }
 
   // includes the getters in the stringified instance

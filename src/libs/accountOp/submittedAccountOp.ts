@@ -1,4 +1,4 @@
-import { getAddress, toBeHex, TransactionReceipt, ZeroAddress } from 'ethers'
+import { getAddress, isHexString, toBeHex, TransactionReceipt, ZeroAddress } from 'ethers'
 import { decodeFunctionData, parseAbi, toFunctionSelector } from 'viem'
 
 import { BUNDLER } from '../../consts/bundlers'
@@ -209,6 +209,25 @@ export function getSubmittedAccountOpNonce(
   if (isSafeAccount && accountOpNonce !== null) return accountOpNonce
 
   return BigInt(broadcastNonce)
+}
+
+/**
+ * Whether the stored `nonce` of a Safe op is the nonce of the bundler operation it was sent
+ * with, instead of the Safe nonce. Before `getSubmittedAccountOpNonce`, a bundler broadcast
+ * stored `BigInt(Number(userOperation.nonce))`, so the stored value is the bundler nonce rounded
+ * to a float, not the exact one. Both are matched. A Safe op stored with its own nonce never
+ * matches, as the bundler nonce of a Safe starts with a random 24-byte key. Only meaningful for
+ * Safe accounts: other smart accounts store the bundler nonce on purpose.
+ */
+export function hasBundlerNonceAsSafeNonce(
+  op: Pick<SubmittedAccountOpLike, 'nonce' | 'identifiedBy' | 'asUserOperation'>
+): boolean {
+  const bundlerNonce = op.asUserOperation?.nonce
+  if (op.identifiedBy?.type !== 'UserOperation' || !bundlerNonce) return false
+  // Malformed values are not a match, so they can't make the parsing below throw
+  if (typeof op.nonce !== 'bigint' || !isHexString(bundlerNonce)) return false
+
+  return op.nonce === BigInt(bundlerNonce) || op.nonce === BigInt(Number(bundlerNonce))
 }
 
 export function isIdentifiedByTxn(identifiedBy: AccountOpIdentifiedBy): boolean {
