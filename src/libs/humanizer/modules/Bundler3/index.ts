@@ -1,34 +1,26 @@
-import { decodeFunctionData, toFunctionSelector } from 'viem'
+import { decodeFunctionData, Hex, toFunctionSelector, zeroAddress } from 'viem'
 
+import isSameAddr from '../../../../utils/isSameAddr'
 import { AccountOp } from '../../../accountOp/accountOp'
 import {
   HumanizerCallModule,
+  HumanizerRow,
   HumanizerVisualization,
   HumanizerWarning,
   IrCall
 } from '../../interfaces'
 import {
+  dedupeWarnings,
   getAction,
   getAddressVisualization,
-  getBreak,
   getLabel,
   getStructuredVisualization,
   getToken,
-  isHexCall,
-  padCallData
+  getWarning,
+  isHexCall
 } from '../../utils'
-import {
-  erc4626DepositAbi,
-  erc4626MintAbi,
-  erc4626RedeemAbi,
-  erc4626WithdrawAbi,
-  getWarnings,
-  morphoBorrowAbi,
-  morphoFlashLoanAbi,
-  morphoRepayAbi,
-  morphoSupplyCollateralAbi,
-  morphoWithdrawCollateralAbi
-} from './generalAdapter'
+import { BUNDLER3_DEPLOYMENTS } from './deployments'
+import { decodeGeneralAdapterCall, getCallbackBundle } from './generalAdapter'
 
 const multicallAbi = [
   {
@@ -52,179 +44,119 @@ const multicallAbi = [
     stateMutability: 'payable'
   }
 ] as const
-interface BundleCall {
-  to: string
-  data: `0x${string}`
-  value: bigint
-  skipRevert: boolean
-  callbackHash: string
-  fullVisualization?: HumanizerVisualization[]
-  warnings?: HumanizerWarning[]
-}
-
-const morphoSupplyCollateralSelector = toFunctionSelector(morphoSupplyCollateralAbi[0])
-const morphoBorrowSelector = toFunctionSelector(morphoBorrowAbi[0])
-const morphoRepaySelector = toFunctionSelector(morphoRepayAbi[0])
-const morphoWithdrawCollateralSelector = toFunctionSelector(morphoWithdrawCollateralAbi[0])
-const morphoFlashLoanSelector = toFunctionSelector(morphoFlashLoanAbi[0])
-const erc4626MintSelector = toFunctionSelector(erc4626MintAbi[0])
-const erc4626DepositSelector = toFunctionSelector(erc4626DepositAbi[0])
-const erc4626WithdrawSelector = toFunctionSelector(erc4626WithdrawAbi[0])
-const erc4626RedeemSelector = toFunctionSelector(erc4626RedeemAbi[0])
 const multicallSelector = toFunctionSelector(multicallAbi[0])
 
-const decodeGeneralAdapter = (accAddr: string, bundle: readonly BundleCall[]) => {
-  const matcher: { [sighash: string]: (call: BundleCall) => BundleCall | undefined } = {
-    // the below commented out humanizations are legit multicall humanizations
-    // but they don't bring any value to the user other than confusion
-    //
-    // [toFunctionSelector(erc20TransferFromAbi[0])]: ...
-    // [toFunctionSelector(erc20TransferAbi[0])]: ...
-    // [toFunctionSelector(nativeTransferAbi[0])]: ...
-    // [toFunctionSelector(wrapNativeAbi[0])]: ...
-    // [toFunctionSelector(unwrapNativeAbi[0])]: ...
-    // [toFunctionSelector(permit2TransferFromAbi[0])]: ...
-    [morphoSupplyCollateralSelector]: (call) => {
-      const { args } = decodeFunctionData({
-        abi: morphoSupplyCollateralAbi,
-        data: call.data
+type BundleStep = { to: string; data: Hex; value: bigint }
+
+type DecodedStep = { row: HumanizerRow; warnings: HumanizerWarning[] }
+
+const toCallRow = (
+  intent: HumanizerVisualization[],
+  fields: HumanizerRow[] = []
+): HumanizerRow => ({
+  content: { type: 'call', call: getStructuredVisualization(intent, fields) }
+})
+
+/** A step that this module can't read: shows its function selector and target */
+const getUnknownStepIntent = (step: BundleStep): HumanizerVisualization[] => [
+  getAction('Call'),
+  getLabel(step.data === '0x' ? 'with no data' : step.data.slice(0, 10)),
+  getLabel('on'),
+  getAddressVisualization(step.to),
+  ...(step.value ? [getLabel('and send'), getToken(zeroAddress, step.value)] : [])
+]
+
+const getUnknownStepWarning = () =>
+  getWarning(
+    'This transaction runs more actions that Ambire cannot fully show. Continue only if you trust the app that made it.',
+    'Morpho_unknown_step'
+  )
+
+/**
+ * Decodes the steps of a Bundler3 bundle with the GeneralAdapter1 decoder, and the steps of their
+ * Morpho callbacks as rows under them, at any depth. A step that can't be decoded, at any depth, is
+ * shown by its function selector and target, with a warning: a bundle preview that leaves out a step
+ * would hide what that step does. A step whose callback data can't be decoded is shown the same way,
+ * so it can't hide the other steps.
+ */
+const decodeSteps = (
+  accAddr: string,
+  bundle: readonly BundleStep[],
+  isKnownStepTarget: (to: string) => boolean
+): DecodedStep[] => {
+  const decodedSteps: DecodedStep[] = []
+
+  for (const step of bundle) {
+    // the step rows are read from the calldata alone, so they are true only for the contracts
+    // whose functions they describe
+    const decodedStep = isKnownStepTarget(step.to)
+      ? decodeGeneralAdapterCall(accAddr, { to: step.to, data: step.data, value: step.value })
+      : undefined
+    const intent = (decodedStep?.fullVisualization?.intent || []).filter(
+      (part) => part.type !== 'break'
+    )
+
+    if (!decodedStep || !intent.length) {
+      decodedSteps.push({
+        row: toCallRow(getUnknownStepIntent(step)),
+        warnings: [getUnknownStepWarning()]
       })
-      const [marketParams, assets, onBehalf] = args
-      const collateral = marketParams.collateralToken
-      const fullVisualization = [getBreak(), getAction('Supply'), getToken(collateral, assets)]
-      return { ...call, fullVisualization, warnings: getWarnings(accAddr, onBehalf) }
-    },
-    [morphoBorrowSelector]: (call) => {
-      const { args } = decodeFunctionData({
-        abi: morphoBorrowAbi,
-        data: padCallData(call.data, 9)
-      })
-      const [marketParams, assets, , , receiver] = args
-      const loanToken = marketParams.loanToken
-      const fullVisualization = [
-        getBreak(),
-        getAction('Take'),
-        getToken(loanToken, assets),
-        getLabel('loan')
-      ]
-      return { ...call, fullVisualization, warnings: getWarnings(accAddr, receiver) }
-    },
-    [morphoRepaySelector]: (call) => {
-      const { args } = decodeFunctionData({
-        abi: morphoRepayAbi,
-        data: call.data
-      })
-      const [marketParams, assets, , , onBehalf] = args
-      const loanToken = marketParams.loanToken
-      const fullVisualization = [getBreak(), getAction('Repay'), getToken(loanToken, assets)]
-      return { ...call, fullVisualization, warnings: getWarnings(accAddr, onBehalf) }
-    },
-    [morphoWithdrawCollateralSelector]: (call) => {
-      const { args } = decodeFunctionData({
-        abi: morphoWithdrawCollateralAbi,
-        data: padCallData(call.data, 7)
-      })
-      const [marketParams, assets, receiver] = args
-      const collateralToken = marketParams.collateralToken
-      const fullVisualization = [
-        getBreak(),
-        getAction('Withdraw'),
-        getToken(collateralToken, assets)
-      ]
-      return { ...call, fullVisualization, warnings: getWarnings(accAddr, receiver) }
-    },
-    [morphoFlashLoanSelector]: (call) => {
-      const { args } = decodeFunctionData({
-        abi: morphoFlashLoanAbi,
-        data: call.data
-      })
-      const [token, assets] = args
-      const fullVisualization = [
-        getBreak(),
-        getAction('Execute flash loan for'),
-        getToken(token, assets)
-      ]
-      return { ...call, fullVisualization }
-    },
-    [erc4626MintSelector]: (call) => {
-      const { args } = decodeFunctionData({
-        abi: erc4626MintAbi,
-        data: padCallData(call.data, 4)
-      })
-      const [vault, , , receiver] = args
-      const fullVisualization = [
-        getBreak(),
-        getAction('Supply to vault'),
-        getAddressVisualization(vault)
-      ]
-      return { ...call, fullVisualization, warnings: getWarnings(accAddr, receiver) }
-    },
-    [erc4626DepositSelector]: (call) => {
-      const { args } = decodeFunctionData({
-        abi: erc4626DepositAbi,
-        data: padCallData(call.data, 4)
-      })
-      const [vault, , , receiver] = args
-      const fullVisualization = [
-        getBreak(),
-        getAction('Mint from vault'),
-        getAddressVisualization(vault)
-      ]
-      return { ...call, fullVisualization, warnings: getWarnings(accAddr, receiver) }
-    },
-    [erc4626WithdrawSelector]: (call) => {
-      const { args } = decodeFunctionData({
-        abi: erc4626WithdrawAbi,
-        data: padCallData(call.data, 5)
-      })
-      const [vault, , , receiver] = args
-      const fullVisualization = [
-        getBreak(),
-        getAction('Withdraw from vault'),
-        getAddressVisualization(vault)
-      ]
-      return { ...call, fullVisualization, warnings: getWarnings(accAddr, receiver) }
-    },
-    [erc4626RedeemSelector]: (call) => {
-      const { args } = decodeFunctionData({
-        abi: erc4626RedeemAbi,
-        data: padCallData(call.data, 5)
-      })
-      const [vault, , , receiver] = args
-      const fullVisualization = [
-        getBreak(),
-        getAction('Withdraw from vault'),
-        getAddressVisualization(vault)
-      ]
-      return { ...call, fullVisualization, warnings: getWarnings(accAddr, receiver) }
+      continue
     }
+
+    let callbackBundle: readonly BundleStep[]
+    try {
+      callbackBundle = getCallbackBundle(step.data)
+    } catch (error) {
+      // the step fails onchain, but with skipRevert the bundle runs its other steps
+      console.error('Failed to decode the callback of a Bundler3 step', error)
+      decodedSteps.push({
+        row: toCallRow(getUnknownStepIntent(step)),
+        warnings: [getUnknownStepWarning()]
+      })
+      continue
+    }
+    const callbackSteps = decodeSteps(accAddr, callbackBundle, isKnownStepTarget)
+
+    decodedSteps.push({
+      row: toCallRow(
+        intent,
+        callbackSteps.map((callbackStep) => callbackStep.row)
+      ),
+      warnings: [
+        ...(decodedStep.warnings || []),
+        ...callbackSteps.flatMap((callbackStep) => callbackStep.warnings)
+      ]
+    })
   }
 
-  return bundle.map((call) => {
-    const match = matcher[call.data.slice(0, 10)]
-    if (!match) return call
-    const newCall = match(call)
-    if (!newCall) return call
-    return newCall
-  })
+  return decodedSteps
 }
 
 const Bundler3Module: HumanizerCallModule = (accOp: AccountOp, call: IrCall): IrCall => {
   const matcher: { [sighash: string]: (call: IrCall) => IrCall | undefined } = {
     [multicallSelector]: (call) => {
       if (!call.to) return
-      if (call.value) return
+      // only the real Bundler3 of the network: another contract can have the same function and do
+      // something else than the steps say
+      const deployment = BUNDLER3_DEPLOYMENTS[accOp.chainId.toString()]
+      if (!deployment || !isSameAddr(call.to, deployment.bundler3)) return
       if (!isHexCall(call)) return
       const { args } = decodeFunctionData({ abi: multicallAbi, data: call.data })
       const [bundle] = args
-      const decodedBundle = decodeGeneralAdapter(accOp.accountAddr, bundle)
-      const bundleVisualization = decodedBundle.map((c) => c.fullVisualization || []).flat()
-      if (bundleVisualization.length) bundleVisualization.shift()
+      if (!bundle.length) return
+      const isKnownStepTarget = (to: string) =>
+        isSameAddr(to, deployment.generalAdapter1) ||
+        (!!deployment.publicAllocator && isSameAddr(to, deployment.publicAllocator))
+      const decodedSteps = decodeSteps(accOp.accountAddr, bundle, isKnownStepTarget)
+
+      // one row per step, the same layout the ERC-7730 Bundler3 descriptor gives its steps
+      const stepRows = decodedSteps.map((step) => step.row)
+      const stepWarnings = decodedSteps.flatMap((step) => step.warnings)
       return {
         ...call,
-        fullVisualization: bundleVisualization.length
-          ? getStructuredVisualization(bundleVisualization)
-          : undefined
+        fullVisualization: getStructuredVisualization([getAction('Run Morpho actions')], stepRows),
+        warnings: dedupeWarnings([...(call.warnings || []), ...stepWarnings])
       }
     }
   }
