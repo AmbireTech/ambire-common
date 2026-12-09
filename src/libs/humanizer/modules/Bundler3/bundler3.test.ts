@@ -1,10 +1,12 @@
 import { describe, expect, test } from '@jest/globals'
 
 import {
+  concat,
   encodeAbiParameters,
   encodeFunctionData,
   Hex,
   keccak256,
+  numberToHex,
   parseAbi,
   parseAbiParameters,
   zeroAddress
@@ -36,6 +38,22 @@ import {
   wrapNativeAbi,
   wrapStEthAbi
 } from './generalAdapter'
+import {
+  aaveV2RepayAbi,
+  aaveV2WithdrawAbi,
+  aaveV3OptimizerRepayAbi,
+  aaveV3OptimizerWithdrawAbi,
+  aaveV3OptimizerWithdrawCollateralAbi,
+  aaveV3RepayAbi,
+  aaveV3WithdrawAbi,
+  compoundV2RedeemEthAbi,
+  compoundV2RepayErc20Abi,
+  compoundV3RepayAbi,
+  compoundV3WithdrawFromAbi,
+  erc20WrapperDepositForAbi,
+  erc20WrapperWithdrawToAbi
+} from './otherAdapters'
+import { paraswapBuyAbi, paraswapBuyMorphoDebtAbi, paraswapSellAbi } from './paraswapAdapter'
 
 // the Ethereum Bundler3 and GeneralAdapter1, as the account operations below are on Ethereum
 const BUNDLER3 = '0x6566194141eefa99Af43Bb5Aa71460Ca2Dc90245'
@@ -531,6 +549,22 @@ describe('Bundler3 generalAdapter steps for the loan token, native ETH, Lido and
     expect(decoded.warnings).toEqual([])
   })
 
+  test('a step done for the adapter it calls keeps its warning', () => {
+    const ADAPTER = '0x4A6c312ec70E8747a587EE860a0353cd42Be0aE0'
+    const decoded = decodeGeneralAdapterCall(accountOp.accountAddr, {
+      to: ADAPTER,
+      value: 0n,
+      data: encodeFunctionData({
+        abi: morphoSupplyCollateralAbi,
+        args: [marketParams, 7n, ADAPTER, '0x']
+      })
+    })
+
+    expect(decoded.warnings?.map((warning) => [warning.code, warning.address])).toEqual([
+      ['Morpho_diff_addr', ADAPTER]
+    ])
+  })
+
   // the steps the Morpho app uses to deposit ETH in a vault: send ETH to the adapter, wrap it, deposit it
   test('shows every step of an ETH deposit bundle and the ETH it sends', () => {
     const ADAPTER = '0x4A6c312ec70E8747a587EE860a0353cd42Be0aE0'
@@ -793,5 +827,552 @@ describe('Bundler3Module shows the steps of Morpho callbacks under the step that
       'Morpho_diff_addr',
       'Morpho_unknown_step'
     ])
+  })
+})
+
+describe('Bundler3Module shows ParaswapAdapter steps', () => {
+  // the Ethereum ParaswapAdapter, and the Base one that is not valid on Ethereum
+  const PARASWAP_ADAPTER = '0x03b5259Bd204BfD4A616E5B79b0B786d90c6C38f'
+  const BASE_PARASWAP_ADAPTER = '0x6abE8ABd0275E5564ed1336F0243A52C32562F71'
+  const AUGUSTUS = '0x6A000F20005980200259B80c5102003040001068'
+  const zeroHash: Hex = `0x${'0'.repeat(64)}`
+  const multicallAbi = parseAbi([
+    'function multicall((address to, bytes data, uint256 value, bool skipRevert, bytes32 callbackHash)[] bundle)'
+  ])
+  const toMulticall = (steps: { to: string; data: Hex }[]): IrCall => ({
+    to: BUNDLER3,
+    value: 0n,
+    data: encodeFunctionData({
+      abi: multicallAbi,
+      args: [
+        steps.map((step) => ({
+          to: step.to as Hex,
+          data: step.data,
+          value: 0n,
+          skipRevert: false,
+          callbackHash: zeroHash
+        }))
+      ]
+    })
+  })
+
+  // ParaSwap calldata with its exact, limit and quoted amounts at bytes 4, 36 and 68
+  const swapCallData = (exactAmount: bigint, limitAmount: bigint) =>
+    concat([
+      '0xa7b4c2d1',
+      numberToHex(exactAmount, { size: 32 }),
+      numberToHex(limitAmount, { size: 32 }),
+      numberToHex(limitAmount, { size: 32 })
+    ])
+  const offsets = { exactAmount: 4n, limitAmount: 36n, quotedAmount: 68n }
+  const sellData = (receiver: string, sellEntireBalance = false, stepOffsets = offsets) =>
+    encodeFunctionData({
+      abi: paraswapSellAbi,
+      args: [
+        AUGUSTUS,
+        swapCallData(100n, 5n),
+        LOAN_TOKEN,
+        COLLATERAL_TOKEN,
+        sellEntireBalance,
+        stepOffsets,
+        receiver as Hex
+      ]
+    })
+  const ticker = (token: string) => getToken(token, 0n, undefined, { isTickerOnly: true })
+
+  test('shows a sell with its amounts, and no warning when the receiver is a Morpho adapter', () => {
+    const irCall = Bundler3Module(
+      accountOp,
+      toMulticall([
+        { to: PARASWAP_ADAPTER, data: sellData(GENERAL_ADAPTER) },
+        { to: PARASWAP_ADAPTER, data: sellData(PARASWAP_ADAPTER) },
+        { to: PARASWAP_ADAPTER, data: sellData(accountOp.accountAddr) }
+      ])
+    )
+
+    const swap = [
+      getAction('Swap'),
+      getToken(LOAN_TOKEN, 100n),
+      getLabel('for at least'),
+      getToken(COLLATERAL_TOKEN, 5n)
+    ]
+    expectBundleSteps(irCall, [
+      [...swap, getLabel('To'), getAddressVisualization(GENERAL_ADAPTER)],
+      [...swap, getLabel('To'), getAddressVisualization(PARASWAP_ADAPTER)],
+      swap
+    ])
+    expect(irCall.warnings).toEqual([])
+  })
+
+  test('warns when a sell sends the tokens to another address', () => {
+    const irCall = Bundler3Module(
+      accountOp,
+      toMulticall([{ to: PARASWAP_ADAPTER, data: sellData(OTHER_RECEIVER) }])
+    )
+
+    expect(irCall.warnings?.map((warning) => warning.code)).toEqual(['Morpho_diff_addr'])
+  })
+
+  test('shows no amounts when a sell sells the whole balance or its amounts are out of the calldata', () => {
+    const outOfCalldata = { exactAmount: 1000n, limitAmount: 1000n, quotedAmount: 1000n }
+    const irCall = Bundler3Module(
+      accountOp,
+      toMulticall([
+        { to: PARASWAP_ADAPTER, data: sellData(accountOp.accountAddr, true) },
+        { to: PARASWAP_ADAPTER, data: sellData(accountOp.accountAddr, false, outOfCalldata) }
+      ])
+    )
+
+    expectBundleSteps(irCall, [
+      [
+        getAction('Swap'),
+        getLabel('all'),
+        ticker(LOAN_TOKEN),
+        getLabel('for'),
+        ticker(COLLATERAL_TOKEN)
+      ],
+      [getAction('Swap'), ticker(LOAN_TOKEN), getLabel('for'), ticker(COLLATERAL_TOKEN)]
+    ])
+  })
+
+  test('shows a buy, and scales the maximum it pays when the amount to buy is replaced', () => {
+    const buyData = (newDestAmount: bigint) =>
+      encodeFunctionData({
+        abi: paraswapBuyAbi,
+        args: [
+          AUGUSTUS,
+          swapCallData(3n, 10n),
+          COLLATERAL_TOKEN,
+          LOAN_TOKEN,
+          newDestAmount,
+          offsets,
+          GENERAL_ADAPTER
+        ]
+      })
+
+    const irCall = Bundler3Module(
+      accountOp,
+      toMulticall([
+        { to: PARASWAP_ADAPTER, data: buyData(0n) },
+        { to: PARASWAP_ADAPTER, data: buyData(4n) }
+      ])
+    )
+
+    const to = [getLabel('To'), getAddressVisualization(GENERAL_ADAPTER)]
+    expectBundleSteps(irCall, [
+      [
+        getAction('Buy'),
+        getToken(LOAN_TOKEN, 3n),
+        getLabel('for at most'),
+        getToken(COLLATERAL_TOKEN, 10n),
+        ...to
+      ],
+      // 10 * 4 / 3, rounded up
+      [
+        getAction('Buy'),
+        getToken(LOAN_TOKEN, 4n),
+        getLabel('for at most'),
+        getToken(COLLATERAL_TOKEN, 14n),
+        ...to
+      ]
+    ])
+    expect(irCall.warnings).toEqual([])
+  })
+
+  test('shows a buy of the loan to repay', () => {
+    const data = encodeFunctionData({
+      abi: paraswapBuyMorphoDebtAbi,
+      args: [
+        AUGUSTUS,
+        swapCallData(3n, 10n),
+        COLLATERAL_TOKEN,
+        marketParams,
+        offsets,
+        accountOp.accountAddr as Hex,
+        GENERAL_ADAPTER
+      ]
+    })
+
+    const irCall = Bundler3Module(accountOp, toMulticall([{ to: PARASWAP_ADAPTER, data }]))
+
+    expectBundleSteps(irCall, [
+      [
+        getAction('Buy'),
+        ticker(LOAN_TOKEN),
+        getLabel('to repay the loan'),
+        getLabel('with'),
+        ticker(COLLATERAL_TOKEN),
+        getLabel('To'),
+        getAddressVisualization(GENERAL_ADAPTER)
+      ]
+    ])
+    expect(irCall.warnings).toEqual([])
+  })
+
+  test('gives no warning for a GeneralAdapter1 step that sends tokens to ParaswapAdapter', () => {
+    const data = encodeFunctionData({
+      abi: morphoBorrowAbi,
+      args: [marketParams, 5n, 0n, 0n, PARASWAP_ADAPTER]
+    })
+
+    const irCall = Bundler3Module(accountOp, toMulticall([{ to: GENERAL_ADAPTER, data }]))
+
+    expectBundleSteps(irCall, [
+      [
+        getAction('Borrow'),
+        getToken(LOAN_TOKEN, 5n),
+        getLabel('To'),
+        getAddressVisualization(PARASWAP_ADAPTER)
+      ]
+    ])
+    expect(irCall.warnings).toEqual([])
+  })
+
+  test('warns for a GeneralAdapter1 step done for a Morpho adapter', () => {
+    const supplyFor = (onBehalf: string) =>
+      encodeFunctionData({
+        abi: morphoSupplyCollateralAbi,
+        args: [marketParams, 7n, onBehalf as Hex, '0x']
+      })
+
+    const irCall = Bundler3Module(
+      accountOp,
+      toMulticall([
+        { to: GENERAL_ADAPTER, data: supplyFor(PARASWAP_ADAPTER) },
+        { to: GENERAL_ADAPTER, data: supplyFor(GENERAL_ADAPTER) }
+      ])
+    )
+
+    expect(irCall.warnings?.map((warning) => [warning.code, warning.address])).toEqual([
+      ['Morpho_diff_addr', PARASWAP_ADAPTER],
+      ['Morpho_diff_addr', GENERAL_ADAPTER]
+    ])
+  })
+
+  test('decodes only the functions that ParaswapAdapter has, and only its address on the network', () => {
+    const transferData = encodeFunctionData({
+      abi: parseAbi(['function erc20Transfer(address token, address receiver, uint256 amount)']),
+      args: [LOAN_TOKEN, accountOp.accountAddr as Hex, 5n]
+    })
+    const borrowData = encodeFunctionData({
+      abi: morphoBorrowAbi,
+      args: [marketParams, 5n, 0n, 0n, accountOp.accountAddr as Hex]
+    })
+    const sell = sellData(accountOp.accountAddr)
+
+    const irCall = Bundler3Module(
+      accountOp,
+      toMulticall([
+        { to: PARASWAP_ADAPTER, data: transferData },
+        { to: PARASWAP_ADAPTER, data: borrowData },
+        { to: BASE_PARASWAP_ADAPTER, data: sell }
+      ])
+    )
+
+    const unknown = (data: Hex, target: string) => [
+      getAction('Call'),
+      getLabel(data.slice(0, 10)),
+      getLabel('on'),
+      getAddressVisualization(target)
+    ]
+    expectBundleSteps(irCall, [
+      [
+        getAction('Transfer'),
+        getToken(LOAN_TOKEN, 5n),
+        getLabel('To'),
+        getAddressVisualization(accountOp.accountAddr)
+      ],
+      unknown(borrowData, PARASWAP_ADAPTER),
+      unknown(sell, BASE_PARASWAP_ADAPTER)
+    ])
+    expect(irCall.warnings?.map((warning) => warning.code)).toEqual(['Morpho_unknown_step'])
+  })
+})
+
+describe("Bundler3Module shows the steps of Morpho's migration adapters and ERC20WrapperAdapter", () => {
+  // Morpho's adapters on Ethereum
+  const AAVE_V2_ADAPTER = '0x40288815C399709dFC0875A384B637fFe387961B'
+  const AAVE_V3_CORE_ADAPTER = '0xb09e40EbE31b738fbf20289270a397118707D475'
+  const AAVE_V3_PRIME_ADAPTER = '0x2CC8d502a65824B4cF9A58DB03490bA024BDB806'
+  const AAVE_V3_OPTIMIZER_ADAPTER = '0x9e2ea2d5785598a163D569D795f286F5C55ad972'
+  const COMPOUND_V2_ADAPTER = '0x9B89c07f480Df1945279031b5fC6fF241b8f1101'
+  const COMPOUND_V3_ADAPTER = '0xdBa5bdE29eA030Bfa6A608592dFcA1D02CB26773'
+  const ERC20_WRAPPER_ADAPTER = '0xf83D17dFE160597b19e4FdD8ea61A23e9a87F962'
+  // public Compound contracts on Ethereum: cUSDC, cETH and the cUSDCv3 market
+  const C_USDC = '0x39AA39c021dfbaE8faC545936693aC917d5E7563'
+  const C_ETH = '0x4Ddc2D193948926D02f9B1fE9e1daa0718270ED5'
+  const C_USDC_V3 = '0xc3d688B66703497DAA19211EEdff47f25384cdc3'
+  const ACCOUNT = accountOp.accountAddr as Hex
+  const zeroHash: Hex = `0x${'0'.repeat(64)}`
+  const multicallAbi = parseAbi([
+    'function multicall((address to, bytes data, uint256 value, bool skipRevert, bytes32 callbackHash)[] bundle)'
+  ])
+  const toMulticall = (steps: { to: string; data: Hex }[]): IrCall => ({
+    to: BUNDLER3,
+    value: 0n,
+    data: encodeFunctionData({
+      abi: multicallAbi,
+      args: [
+        steps.map((step) => ({
+          to: step.to as Hex,
+          data: step.data,
+          value: 0n,
+          skipRevert: false,
+          callbackHash: zeroHash
+        }))
+      ]
+    })
+  })
+  const ticker = (token: string) => getToken(token, 0n, undefined, { isTickerOnly: true })
+  const to = (address: string) => [getLabel('To'), getAddressVisualization(address)]
+  const warningCodes = (irCall: IrCall) => irCall.warnings?.map((warning) => warning.code)
+
+  test('shows an Aave migration, on every Aave V3 adapter of the network, with no warning', () => {
+    const repay = encodeFunctionData({ abi: aaveV3RepayAbi, args: [LOAN_TOKEN, 5n, 2n, ACCOUNT] })
+    const withdraw = encodeFunctionData({
+      abi: aaveV3WithdrawAbi,
+      args: [COLLATERAL_TOKEN, 7n, GENERAL_ADAPTER]
+    })
+
+    const irCall = Bundler3Module(
+      accountOp,
+      toMulticall([
+        { to: AAVE_V3_CORE_ADAPTER, data: repay },
+        { to: AAVE_V3_PRIME_ADAPTER, data: withdraw }
+      ])
+    )
+
+    expectBundleSteps(irCall, [
+      [getAction('Repay'), getToken(LOAN_TOKEN, 5n), getLabel('on Aave')],
+      [
+        getAction('Withdraw'),
+        getToken(COLLATERAL_TOKEN, 7n),
+        getLabel('from Aave'),
+        ...to(GENERAL_ADAPTER)
+      ]
+    ])
+    expect(irCall.warnings).toEqual([])
+  })
+
+  test('warns when a migration step repays or withdraws for another address', () => {
+    const repay = encodeFunctionData({
+      abi: aaveV2RepayAbi,
+      args: [LOAN_TOKEN, 5n, 2n, OTHER_RECEIVER]
+    })
+    const withdraw = encodeFunctionData({
+      abi: aaveV2WithdrawAbi,
+      args: [COLLATERAL_TOKEN, 7n, OTHER_RECEIVER]
+    })
+
+    const irCall = Bundler3Module(
+      accountOp,
+      toMulticall([
+        { to: AAVE_V2_ADAPTER, data: repay },
+        { to: AAVE_V2_ADAPTER, data: withdraw }
+      ])
+    )
+
+    expectBundleSteps(irCall, [
+      [
+        getAction('Repay'),
+        getToken(LOAN_TOKEN, 5n),
+        getLabel('on Aave'),
+        getLabel('For'),
+        getAddressVisualization(OTHER_RECEIVER)
+      ],
+      [
+        getAction('Withdraw'),
+        getToken(COLLATERAL_TOKEN, 7n),
+        getLabel('from Aave'),
+        ...to(OTHER_RECEIVER)
+      ]
+    ])
+    expect(warningCodes(irCall)).toEqual(['Morpho_diff_addr'])
+  })
+
+  test('warns when a migration step repays for a Morpho adapter, but not when it withdraws to one', () => {
+    const repay = encodeFunctionData({
+      abi: aaveV3RepayAbi,
+      args: [LOAN_TOKEN, 5n, 2n, GENERAL_ADAPTER]
+    })
+    const withdraw = encodeFunctionData({
+      abi: aaveV3WithdrawAbi,
+      args: [COLLATERAL_TOKEN, 7n, GENERAL_ADAPTER]
+    })
+
+    const irCall = Bundler3Module(
+      accountOp,
+      toMulticall([
+        { to: AAVE_V3_CORE_ADAPTER, data: repay },
+        { to: AAVE_V3_CORE_ADAPTER, data: withdraw }
+      ])
+    )
+
+    expectBundleSteps(irCall, [
+      [
+        getAction('Repay'),
+        getToken(LOAN_TOKEN, 5n),
+        getLabel('on Aave'),
+        getLabel('For'),
+        getAddressVisualization(GENERAL_ADAPTER)
+      ],
+      [
+        getAction('Withdraw'),
+        getToken(COLLATERAL_TOKEN, 7n),
+        getLabel('from Aave'),
+        ...to(GENERAL_ADAPTER)
+      ]
+    ])
+    expect(irCall.warnings?.map((warning) => [warning.code, warning.address])).toEqual([
+      ['Morpho_diff_addr', GENERAL_ADAPTER]
+    ])
+  })
+
+  test('shows the Morpho Optimizer steps', () => {
+    const irCall = Bundler3Module(
+      accountOp,
+      toMulticall([
+        {
+          to: AAVE_V3_OPTIMIZER_ADAPTER,
+          data: encodeFunctionData({
+            abi: aaveV3OptimizerRepayAbi,
+            args: [LOAN_TOKEN, 5n, ACCOUNT]
+          })
+        },
+        {
+          to: AAVE_V3_OPTIMIZER_ADAPTER,
+          data: encodeFunctionData({
+            abi: aaveV3OptimizerWithdrawAbi,
+            args: [LOAN_TOKEN, 6n, 4n, ACCOUNT]
+          })
+        },
+        {
+          to: AAVE_V3_OPTIMIZER_ADAPTER,
+          data: encodeFunctionData({
+            abi: aaveV3OptimizerWithdrawCollateralAbi,
+            args: [COLLATERAL_TOKEN, 7n, GENERAL_ADAPTER]
+          })
+        }
+      ])
+    )
+
+    expectBundleSteps(irCall, [
+      [getAction('Repay'), getToken(LOAN_TOKEN, 5n), getLabel('on Morpho Optimizer')],
+      [getAction('Withdraw'), getToken(LOAN_TOKEN, 6n), getLabel('from Morpho Optimizer')],
+      [
+        getAction('Withdraw'),
+        getToken(COLLATERAL_TOKEN, 7n),
+        getLabel('collateral from Morpho Optimizer'),
+        ...to(GENERAL_ADAPTER)
+      ]
+    ])
+    expect(irCall.warnings).toEqual([])
+  })
+
+  test('shows the Compound steps', () => {
+    const irCall = Bundler3Module(
+      accountOp,
+      toMulticall([
+        {
+          to: COMPOUND_V2_ADAPTER,
+          data: encodeFunctionData({ abi: compoundV2RepayErc20Abi, args: [C_USDC, 5n, ACCOUNT] })
+        },
+        {
+          to: COMPOUND_V2_ADAPTER,
+          data: encodeFunctionData({ abi: compoundV2RedeemEthAbi, args: [8n, GENERAL_ADAPTER] })
+        },
+        {
+          to: COMPOUND_V3_ADAPTER,
+          data: encodeFunctionData({ abi: compoundV3RepayAbi, args: [C_USDC_V3, 5n, ACCOUNT] })
+        },
+        {
+          to: COMPOUND_V3_ADAPTER,
+          data: encodeFunctionData({
+            abi: compoundV3WithdrawFromAbi,
+            args: [C_USDC_V3, COLLATERAL_TOKEN, 7n, GENERAL_ADAPTER]
+          })
+        }
+      ])
+    )
+
+    expectBundleSteps(irCall, [
+      [getAction('Repay'), getLabel('a'), ticker(C_USDC), getLabel('loan on Compound')],
+      [
+        getAction('Withdraw'),
+        getToken(C_ETH, 8n),
+        getLabel('from Compound'),
+        ...to(GENERAL_ADAPTER)
+      ],
+      [getAction('Repay'), getLabel('a'), ticker(C_USDC_V3), getLabel('loan on Compound')],
+      [
+        getAction('Withdraw'),
+        getToken(COLLATERAL_TOKEN, 7n),
+        getLabel('from Compound'),
+        ...to(GENERAL_ADAPTER)
+      ]
+    ])
+    expect(irCall.warnings).toEqual([])
+  })
+
+  test('shows wrapping for the account, and warns when the unwrapped tokens go to another address', () => {
+    const irCall = Bundler3Module(
+      accountOp,
+      toMulticall([
+        {
+          to: ERC20_WRAPPER_ADAPTER,
+          data: encodeFunctionData({ abi: erc20WrapperDepositForAbi, args: [VAULT, 5n] })
+        },
+        {
+          to: ERC20_WRAPPER_ADAPTER,
+          data: encodeFunctionData({
+            abi: erc20WrapperWithdrawToAbi,
+            args: [VAULT, OTHER_RECEIVER, 5n]
+          })
+        }
+      ])
+    )
+
+    expectBundleSteps(irCall, [
+      [getAction('Wrap'), getToken(VAULT, 5n)],
+      [getAction('Unwrap'), getToken(VAULT, 5n), ...to(OTHER_RECEIVER)]
+    ])
+    expect(warningCodes(irCall)).toEqual(['Morpho_diff_addr'])
+  })
+
+  test('gives no warning for tokens sent to a migration adapter, and decodes only the functions of its kind', () => {
+    const borrowToAdapter = encodeFunctionData({
+      abi: morphoBorrowAbi,
+      args: [marketParams, 5n, 0n, 0n, AAVE_V3_CORE_ADAPTER]
+    })
+    const aaveV2Repay = encodeFunctionData({
+      abi: aaveV2RepayAbi,
+      args: [LOAN_TOKEN, 5n, 2n, ACCOUNT]
+    })
+    const transfer = encodeFunctionData({
+      abi: parseAbi(['function erc20Transfer(address token, address receiver, uint256 amount)']),
+      args: [LOAN_TOKEN, ACCOUNT, 5n]
+    })
+
+    const irCall = Bundler3Module(
+      accountOp,
+      toMulticall([
+        { to: GENERAL_ADAPTER, data: borrowToAdapter },
+        { to: AAVE_V3_CORE_ADAPTER, data: transfer },
+        // an Aave V2 function on the Aave V3 adapter
+        { to: AAVE_V3_CORE_ADAPTER, data: aaveV2Repay }
+      ])
+    )
+
+    expectBundleSteps(irCall, [
+      [getAction('Borrow'), getToken(LOAN_TOKEN, 5n), ...to(AAVE_V3_CORE_ADAPTER)],
+      [getAction('Transfer'), getToken(LOAN_TOKEN, 5n), ...to(ACCOUNT)],
+      [
+        getAction('Call'),
+        getLabel(aaveV2Repay.slice(0, 10)),
+        getLabel('on'),
+        getAddressVisualization(AAVE_V3_CORE_ADAPTER)
+      ]
+    ])
+    expect(warningCodes(irCall)).toEqual(['Morpho_unknown_step'])
   })
 })

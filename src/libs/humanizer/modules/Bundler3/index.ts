@@ -20,7 +20,9 @@ import {
   isHexCall
 } from '../../utils'
 import { BUNDLER3_DEPLOYMENTS } from './deployments'
-import { decodeGeneralAdapterCall, getCallbackBundle } from './generalAdapter'
+import { decodeGeneralAdapterCall, getCallbackBundle, isShownAsFor } from './generalAdapter'
+import { decodeOtherAdapterCall } from './otherAdapters'
+import { decodeParaswapAdapterCall } from './paraswapAdapter'
 
 const multicallAbi = [
   {
@@ -80,18 +82,13 @@ const getUnknownStepWarning = () =>
  * so it can't hide the other steps.
  */
 const decodeSteps = (
-  accAddr: string,
   bundle: readonly BundleStep[],
-  isKnownStepTarget: (to: string) => boolean
+  decodeStep: (step: BundleStep) => IrCall | undefined
 ): DecodedStep[] => {
   const decodedSteps: DecodedStep[] = []
 
   for (const step of bundle) {
-    // the step rows are read from the calldata alone, so they are true only for the contracts
-    // whose functions they describe
-    const decodedStep = isKnownStepTarget(step.to)
-      ? decodeGeneralAdapterCall(accAddr, { to: step.to, data: step.data, value: step.value })
-      : undefined
+    const decodedStep = decodeStep(step)
     const intent = (decodedStep?.fullVisualization?.intent || []).filter(
       (part) => part.type !== 'break'
     )
@@ -116,7 +113,7 @@ const decodeSteps = (
       })
       continue
     }
-    const callbackSteps = decodeSteps(accAddr, callbackBundle, isKnownStepTarget)
+    const callbackSteps = decodeSteps(callbackBundle, decodeStep)
 
     decodedSteps.push({
       row: toCallRow(
@@ -145,10 +142,44 @@ const Bundler3Module: HumanizerCallModule = (accOp: AccountOp, call: IrCall): Ir
       const { args } = decodeFunctionData({ abi: multicallAbi, data: call.data })
       const [bundle] = args
       if (!bundle.length) return
-      const isKnownStepTarget = (to: string) =>
-        isSameAddr(to, deployment.generalAdapter1) ||
-        (!!deployment.publicAllocator && isSameAddr(to, deployment.publicAllocator))
-      const decodedSteps = decodeSteps(accOp.accountAddr, bundle, isKnownStepTarget)
+      const isParaswapAdapter = (address: string) =>
+        !!deployment.paraswapAdapter && isSameAddr(address, deployment.paraswapAdapter)
+      const getOtherAdapter = (address: string) =>
+        deployment.otherAdapters?.find((adapter) => isSameAddr(address, adapter.address))
+      const isMorphoAdapter = (address: string) =>
+        isSameAddr(address, deployment.generalAdapter1) ||
+        isParaswapAdapter(address) ||
+        !!getOtherAdapter(address)
+      const decodeStep = (step: BundleStep): IrCall | undefined => {
+        const stepCall = { to: step.to, data: step.data, value: step.value }
+        // the step rows are read from the calldata alone, so they are true only for the contracts
+        // whose functions they describe
+        let decodedCall: IrCall | undefined
+        if (
+          isSameAddr(step.to, deployment.generalAdapter1) ||
+          (!!deployment.publicAllocator && isSameAddr(step.to, deployment.publicAllocator))
+        )
+          decodedCall = decodeGeneralAdapterCall(accOp.accountAddr, stepCall)
+        if (isParaswapAdapter(step.to))
+          decodedCall = decodeParaswapAdapterCall(accOp.accountAddr, stepCall)
+        const otherAdapter = getOtherAdapter(step.to)
+        if (otherAdapter)
+          decodedCall = decodeOtherAdapterCall(otherAdapter.kind, accOp.accountAddr, stepCall)
+        if (!decodedCall) return
+
+        // Tokens that a step sends to a Morpho adapter stay there for the next steps of the
+        // bundle, so they are not for another address. The step still shows "To <adapter>".
+        // A step done "For <adapter>" keeps its warning: the account can't use a loan or a
+        // position that belongs to an adapter.
+        const warnings = decodedCall.warnings?.filter(
+          (warning) =>
+            !warning.address ||
+            !isMorphoAdapter(warning.address) ||
+            isShownAsFor(decodedCall, warning.address)
+        )
+        return { ...decodedCall, warnings }
+      }
+      const decodedSteps = decodeSteps(bundle, decodeStep)
 
       // one row per step, the same layout the ERC-7730 Bundler3 descriptor gives its steps
       const stepRows = decodedSteps.map((step) => step.row)
