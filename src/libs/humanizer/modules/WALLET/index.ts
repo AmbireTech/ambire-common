@@ -1,6 +1,11 @@
 import { decodeFunctionData, parseAbi, toFunctionSelector } from 'viem'
 
-import { STK_WALLET, WALLET_STAKING_ADDR, WALLET_TOKEN } from '../../../../consts/addresses'
+import {
+  STK_WALLET,
+  SUPPLY_CONTROLLER_ADDR,
+  WALLET_STAKING_ADDR,
+  WALLET_TOKEN
+} from '../../../../consts/addresses'
 import { AccountOp } from '../../../accountOp/accountOp'
 import { HumanizerCallModule, IrCall } from '../../interfaces'
 import {
@@ -14,6 +19,7 @@ import {
 import { StakingPools } from './stakingPools'
 // update return ir to be {...ir,calls:newCalls} instead of {calls:newCalls} everywhere
 import { WALLETSupplyControllerMapping } from './WALLETSupplyController'
+import isSameAddr from '../../../../utils/isSameAddr'
 
 const stakingAddresses = [
   '0x47cd7e91c3cbaaf266369fe8518345fc4fc12935',
@@ -92,7 +98,11 @@ export const WALLETModule: HumanizerCallModule = (_: AccountOp, call: IrCall) =>
       }
     }
   }
-  if (matcher.supplyController[selector]) {
+  if (
+    call.to &&
+    isSameAddr(call.to, SUPPLY_CONTROLLER_ADDR) &&
+    matcher.supplyController[selector]
+  ) {
     return {
       ...call,
       fullVisualization: getStructuredVisualization(matcher.supplyController[selector](call))

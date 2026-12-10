@@ -12,6 +12,7 @@ import {
   getToken,
   isHexCall
 } from '../../utils'
+import isSameAddr from '../../../../utils/isSameAddr'
 
 const fulfillBasicOrderEfficientAbi = parseAbi([
   'function fulfillBasicOrder_efficient_6GL6yc((address considerationToken, uint256 considerationIdentifier, uint256 considerationAmount, address offerer, address zone, address offerToken, uint256 offerIdentifier, uint256 offerAmount, uint8 basicOrderType, uint256 startTime, uint256 endTime, bytes32 zoneHash, uint256 salt, bytes32 offererConduitKey, bytes32 fulfillerConduitKey, uint256 totalOriginalAdditionalRecipients, (uint256 amount, address recipient)[] additionalRecipients, bytes signature) args) payable returns (bool fulfilled)'
@@ -208,8 +209,21 @@ const fulfillAvailableAdvancedOrdersSelector = toFunctionSelector(
 )
 const fulfillAdvancedOrderSelector = toFunctionSelector(fulfillAdvancedOrderAbi[0])
 
+/**
+ * The Seaport versions that OpenSea uses. Other contracts can have functions with the same
+ * selectors, so the module describes only calls to these.
+ */
+const SEAPORT_CONTRACTS = [
+  '0x00000000006c3852cbEf3e08E8dF289169EdE581', // Seaport 1.1
+  '0x00000000000001ad428e4906aE43D8F9852d0dD6', // Seaport 1.4
+  '0x00000000000000ADc04C56Bf30aC9d3c0aAF14dC', // Seaport 1.5
+  '0x0000000000000068F116a894984e2DB1123eB395' // Seaport 1.6
+]
+
 export const openSeaModule: HumanizerCallModule = (accountOp: AccountOp, call: IrCall) => {
-  if (!call.to || !isHexCall(call)) return call
+  const { to } = call
+  if (!to || !SEAPORT_CONTRACTS.some((contract) => isSameAddr(contract, to))) return call
+  if (!isHexCall(call)) return call
   if (
     [fulfillBasicOrderEfficientSelector, fulfillBasicOrderSelector].some((sel) =>
       call.data.startsWith(sel)
@@ -262,7 +276,7 @@ export const openSeaModule: HumanizerCallModule = (accountOp: AccountOp, call: I
         fullVisualization: getStructuredVisualization([
           getAction('Buy NFTs'),
           getLabel('from'),
-          getAddressVisualization(call.to)
+          getAddressVisualization(to)
         ])
       }
     const fullVisualization = totalOrders.map(humanizerOrder).flat()

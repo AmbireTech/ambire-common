@@ -101,4 +101,17 @@ describe('AAVE', () => {
     irCalls = irCalls.map((c) => aaveHumanizer(accountOp, c, humanizerInfo as HumanizerMeta))
     compareHumanizerVisualizations(irCalls, expectedHumanization)
   })
+
+  test('does not describe the calls when they go to another contract', () => {
+    const irCalls = Object.values(transactions)
+      .flat()
+      .map((call) =>
+        aaveHumanizer(
+          accountOp,
+          { ...call, to: '0x1234567890123456789012345678901234567890' },
+          humanizerInfo as HumanizerMeta
+        )
+      )
+    irCalls.forEach((irCall) => expect(irCall.fullVisualization).toBeUndefined())
+  })
 })

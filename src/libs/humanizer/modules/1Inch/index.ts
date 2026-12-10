@@ -13,6 +13,7 @@ import {
   isHexCall,
   uintToAddress
 } from '../../utils'
+import isSameAddr from '../../../../utils/isSameAddr'
 
 const cancelOrderAbi = parseAbi(['function cancelOrder(uint256 makerTraits, bytes32 orderHash)'])
 const unoswap2Abi = parseAbi([
@@ -44,7 +45,18 @@ const unoswapToSelector = toFunctionSelector(unoswapToAbi[0])
 const unoswap3Selector = toFunctionSelector(unoswap3Abi[0])
 const swapWithPermitSelector = toFunctionSelector(swapWithPermitAbi[0])
 
+/**
+ * The 1inch Aggregation Routers. Other contracts can have functions with the same selectors, so the
+ * module describes only calls to these.
+ */
+const ONE_INCH_ROUTERS = [
+  '0x111111125421cA6dc452d289314280a0f8842A65', // Aggregation Router V6
+  '0x1111111254EEB25477B68fb85Ed929f73A960582' // Aggregation Router V5
+]
+
 const OneInchModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall) => {
+  const { to } = call
+  if (!to || !ONE_INCH_ROUTERS.some((contract) => isSameAddr(contract, to))) return call
   const matcher: Record<string, (call: HexIrCall) => any> = {
     [cancelOrderSelector]: (call) => {
       const { args } = decodeFunctionData({ abi: cancelOrderAbi, data: call.data })

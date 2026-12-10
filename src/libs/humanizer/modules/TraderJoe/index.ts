@@ -12,6 +12,7 @@ import {
   HexIrCall,
   isHexCall
 } from '../../utils'
+import isSameAddr from '../../../../utils/isSameAddr'
 
 // @TODO limit order manager
 // @TODO those use AVAX in the function method
@@ -45,7 +46,19 @@ const swapTokensForExactNATIVESelector = toFunctionSelector(swapTokensForExactNA
 const swapExactTokensForTokensSelector = toFunctionSelector(swapExactTokensForTokensAbi[0])
 const swapTokensForExactTokensSelector = toFunctionSelector(swapTokensForExactTokensAbi[0])
 
+/**
+ * The Trader Joe (LFJ) Liquidity Book routers V2.1 and V2.2, which take the swap path as a struct.
+ * Other contracts can have functions with the same selectors, so the module describes only calls to
+ * these.
+ */
+const TRADER_JOE_ROUTERS = [
+  '0xb4315e873dBcf96Ffd0acd8EA43f689D8c20fB30', // LBRouter V2.1
+  '0x18556DA13313f3532c54711497A8FedAC273220E' // LBRouter V2.2
+]
+
 const traderJoeModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall) => {
+  const { to } = call
+  if (!to || !TRADER_JOE_ROUTERS.some((contract) => isSameAddr(contract, to))) return call
   const matcher = {
     [swapExactNATIVEForTokensSelector]: (call: HexIrCall) => {
       const { args } = decodeFunctionData({
