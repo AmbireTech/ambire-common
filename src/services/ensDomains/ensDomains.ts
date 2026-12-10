@@ -79,7 +79,7 @@ const throwOffchainNameError = (error: unknown): never => {
   if (!isOffchainLookupError(error)) throw error
 
   throw new EmittableError({
-    level: 'silent',
+    level: 'expected',
     message:
       "This name is stored offchain and needs an external request to resolve. To use it, turn on 'External requests to resolve names' in the privacy settings.",
     error: error instanceof Error ? error : undefined

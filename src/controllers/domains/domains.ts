@@ -429,7 +429,7 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
         this.emitError({
           error: e,
           message: `${resolver.label} resolution failed for ${domain}: ${e?.message || e}`,
-          level: 'silent'
+          level: e instanceof EmittableError ? e.level : 'silent'
         })
         await this.#setResolveDomainFailure(domain, e)
       })
