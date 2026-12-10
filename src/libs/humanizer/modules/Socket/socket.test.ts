@@ -1,14 +1,26 @@
+import {
+  encodeAbiParameters,
+  encodeFunctionData,
+  getAddress,
+  Hex,
+  parseAbi,
+  parseAbiParameters,
+  toFunctionSelector,
+  zeroAddress
+} from 'viem'
+
 import { SocketModule } from '.'
 import humanizerInfo from '../../../../consts/humanizer/humanizerInfo.json'
 import { AccountOp } from '../../../accountOp/accountOp'
 import { HumanizerMeta } from '../../interfaces'
-import { compareHumanizerVisualizations } from '../../testHelpers'
+import { compareHumanizerVisualizations, stripVisualizationIds } from '../../testHelpers'
 import {
   getAction,
   getAddressVisualization,
   getChain,
   getDeadline,
   getLabel,
+  getRecipientText,
   getToken,
   getTokenWithChain
 } from '../../utils'
@@ -74,5 +86,247 @@ describe('socket', () => {
     )
     irCalls = irCalls.map((c) => AcrossModule(accountOp, c, humanizerInfo as HumanizerMeta))
     compareHumanizerVisualizations(irCalls, expectedVisualization)
+  })
+})
+
+const SOCKET_GATEWAY = '0x3a23F943181408EAC424116Af7b7790c94Cb97a5'
+const OTHER_CONTRACT = '0x00000000000000000000000000000000000c0de1'
+const OTHER_ADDRESS = '0x00000000000000000000000000000000000bad01'
+const USDC_ON_OPTIMISM = '0x0b2c639c533813f4aa9d7837caf62653d097ff85'
+const ROUTE_ID = '0000019d'
+
+const REFUND_WARNING_CODE = 'SOCKET_REFUND_TO_OTHER_ADDRESS'
+
+const acrossData = (outputToken: Hex, sender: Hex = OTHER_ADDRESS) => ({
+  senderReceiverAddresses: [sender, OTHER_ADDRESS] as Hex[],
+  outputToken,
+  outputAmountToChainIdArray: [1000000n, 42161n],
+  quoteAndDeadlineTimeStamps: [1, 2],
+  bridgeFee: 0n,
+  metadata: `0x${'00'.repeat(32)}` as Hex
+})
+const stargateExtraData = {
+  srcPoolId: 13n,
+  dstPoolId: 13n,
+  destinationGasLimit: 0n,
+  minReceivedAmt: 1n,
+  value: 1n,
+  stargateDstChainId: 110,
+  swapId: 0,
+  metadata: `0x${'00'.repeat(32)}` as Hex,
+  swapData: '0x' as Hex,
+  destinationPayload: '0x' as Hex
+}
+const performActionWithInData = encodeFunctionData({
+  abi: parseAbi([
+    'function performActionWithIn(address fromToken, address toToken, uint256 amount, bytes32 metadata, bytes swapExtraData) payable returns (uint256, address)'
+  ]),
+  args: [USDC_ON_OPTIMISM, zeroAddress, 1000000n, `0x${'00'.repeat(32)}`, '0x']
+})
+
+// Socket Gateway calldata: the route id, then the call to the route
+const routeCalls: { [name: string]: Hex } = {
+  'bridgeERC20To (Across)': encodeFunctionData({
+    abi: parseAbi([
+      'function bridgeERC20To(uint256 amount, (address[] senderReceiverAddresses, address[] inputOutputTokens, uint256[] outputAmountToChainIdArray, uint32[] quoteAndDeadlineTimeStamps, uint256 bridgeFee, bytes32 metadata) acrossBridgeData) payable'
+    ]),
+    args: [
+      1000000n,
+      {
+        ...acrossData(USDC_ON_OPTIMISM),
+        inputOutputTokens: [USDC_ON_OPTIMISM, USDC_ON_OPTIMISM]
+      }
+    ]
+  }),
+  'bridgeNativeTo (Across)': encodeFunctionData({
+    abi: parseAbi([
+      'function bridgeNativeTo(uint256 amount, (address[] senderReceiverAddresses, address outputToken, uint256[] outputAmountToChainIdArray, uint32[] quoteAndDeadlineTimeStamps, uint256 bridgeFee, bytes32 metadata) acrossBridgeData) payable'
+    ]),
+    args: [1n, acrossData(zeroAddress)]
+  }),
+  'swapAndBridge (Across, with a swap)': encodeFunctionData({
+    abi: parseAbi([
+      'function swapAndBridge(uint32 swapId, bytes swapData, (address[] senderReceiverAddresses, address outputToken, uint256[] outputAmountToChainIdArray, uint32[] quoteAndDeadlineTimeStamps, uint256 bridgeFee, bytes32 metadata) acrossBridgeData) payable'
+    ]),
+    args: [1, performActionWithInData, acrossData(USDC_ON_OPTIMISM)]
+  }),
+  'swapAndBridge (Across, other swap)': encodeFunctionData({
+    abi: parseAbi([
+      'function swapAndBridge(uint32 swapId, bytes swapData, (address[] senderReceiverAddresses, address outputToken, uint256[] outputAmountToChainIdArray, uint32[] quoteAndDeadlineTimeStamps, uint256 bridgeFee, bytes32 metadata) acrossBridgeData) payable'
+    ]),
+    args: [1, '0x', acrossData(USDC_ON_OPTIMISM)]
+  }),
+  'bridgeNativeTo (Stargate)': encodeFunctionData({
+    abi: parseAbi([
+      'function bridgeNativeTo(address senderAddress, address receiverAddress, uint256 amount, (uint256 srcPoolId, uint256 dstPoolId, uint256 destinationGasLimit, uint256 minReceivedAmt, uint256 value, uint16 stargateDstChainId, uint32 swapId, bytes32 metadata, bytes swapData, bytes destinationPayload) stargateBridgeExtraData) payable'
+    ]),
+    args: [OTHER_ADDRESS, OTHER_ADDRESS, 1n, stargateExtraData]
+  }),
+  'swapAndBridge (Stargate)': encodeFunctionData({
+    abi: parseAbi([
+      'function swapAndBridge(uint32 swapId, bytes swapData, (address receiverAddress, address senderAddress, uint256 value, uint256 srcPoolId, uint256 dstPoolId, uint256 minReceivedAmt, uint256 destinationGasLimit, bool isNativeSwapRequired, uint16 stargateDstChainId, uint32 swapId, bytes swapData, bytes32 metadata, bytes destinationPayload) acrossBridgeData) payable'
+    ]),
+    args: [
+      1,
+      performActionWithInData,
+      {
+        receiverAddress: OTHER_ADDRESS,
+        senderAddress: OTHER_ADDRESS,
+        value: 1n,
+        srcPoolId: 1n,
+        dstPoolId: 1n,
+        minReceivedAmt: 1n,
+        destinationGasLimit: 0n,
+        isNativeSwapRequired: false,
+        stargateDstChainId: 110,
+        swapId: 0,
+        swapData: '0x',
+        metadata: `0x${'00'.repeat(32)}`,
+        destinationPayload: '0x'
+      }
+    ]
+  })
+}
+const toGatewayCalldata = (routeCall: Hex): Hex => `0x${ROUTE_ID}${routeCall.slice(2)}`
+
+describe('socket recipient and target', () => {
+  Object.entries(routeCalls).forEach(([name, routeCall]) => {
+    test(`${name} shows the receiver when the sender in the calldata is not the account`, () => {
+      const call = { to: SOCKET_GATEWAY, value: 0n, data: toGatewayCalldata(routeCall) }
+      const { fullVisualization, warnings } = SocketModule(
+        accountOp,
+        call,
+        humanizerInfo as HumanizerMeta
+      )
+      const intent = stripVisualizationIds(fullVisualization?.intent || [])
+
+      expect(intent[0]).toEqual(stripVisualizationIds([getAction('Bridge')])[0])
+      expect(intent).toEqual(
+        expect.arrayContaining(
+          stripVisualizationIds(getRecipientText(accountOp.accountAddr, OTHER_ADDRESS))
+        )
+      )
+      expect(warnings).toEqual([
+        expect.objectContaining({ code: REFUND_WARNING_CODE, address: getAddress(OTHER_ADDRESS) })
+      ])
+    })
+  })
+
+  test('a bridge with the account as the sender has no refund warning', () => {
+    const routeCall = encodeFunctionData({
+      abi: parseAbi([
+        'function bridgeNativeTo(uint256 amount, (address[] senderReceiverAddresses, address outputToken, uint256[] outputAmountToChainIdArray, uint32[] quoteAndDeadlineTimeStamps, uint256 bridgeFee, bytes32 metadata) acrossBridgeData) payable'
+      ]),
+      args: [1n, acrossData(zeroAddress, accountOp.accountAddr as Hex)]
+    })
+    const call = { to: SOCKET_GATEWAY, value: 1n, data: toGatewayCalldata(routeCall) }
+    const irCall = SocketModule(accountOp, call, humanizerInfo as HumanizerMeta)
+    const intent = stripVisualizationIds(irCall.fullVisualization?.intent || [])
+
+    expect(intent).toEqual(
+      expect.arrayContaining(
+        stripVisualizationIds(getRecipientText(accountOp.accountAddr, OTHER_ADDRESS))
+      )
+    )
+    expect(irCall.warnings).toBeUndefined()
+  })
+
+  test('a swap and bridge with fees warns about a refund to another address', () => {
+    const bridgeData = encodeAbiParameters(
+      parseAbiParameters(
+        '(address[] senderReceiverAddresses, address[] inputOutputTokens, uint256[] outputAmountToChainIdArray, uint32[] quoteAndDeadlineTimeStamps, uint256 bridgeFee, bytes32 metadata)'
+      ),
+      [
+        {
+          ...acrossData(USDC_ON_OPTIMISM),
+          inputOutputTokens: [USDC_ON_OPTIMISM, USDC_ON_OPTIMISM]
+        }
+      ]
+    )
+    const takeFeeAndSwapAndBridgeData = encodeFunctionData({
+      abi: parseAbi([
+        'function takeFeeAndSwapAndBridge((address feesTakerAddress, address feesToken, uint256 feesAmount, uint32 swapRouteId, bytes swapData, uint32 bridgeRouteId, bytes bridgeData) fsbRequest)'
+      ]),
+      args: [
+        {
+          feesTakerAddress: OTHER_CONTRACT,
+          feesToken: USDC_ON_OPTIMISM,
+          feesAmount: 1n,
+          swapRouteId: 1,
+          swapData: performActionWithInData,
+          bridgeRouteId: 2,
+          bridgeData
+        }
+      ]
+    })
+    const data = encodeFunctionData({
+      abi: parseAbi([
+        'function executeController((uint32 controllerId, bytes data) socketControllerRequest)'
+      ]),
+      args: [{ controllerId: 1, data: takeFeeAndSwapAndBridgeData }]
+    })
+    const irCall = SocketModule(
+      accountOp,
+      { to: SOCKET_GATEWAY, value: 0n, data },
+      humanizerInfo as HumanizerMeta
+    )
+    const intent = stripVisualizationIds(irCall.fullVisualization?.intent || [])
+
+    expect(intent).toEqual(
+      expect.arrayContaining(
+        stripVisualizationIds(getRecipientText(accountOp.accountAddr, OTHER_ADDRESS))
+      )
+    )
+    expect(irCall.warnings).toEqual([
+      expect.objectContaining({ code: REFUND_WARNING_CODE, address: getAddress(OTHER_ADDRESS) })
+    ])
+  })
+
+  test('a Socket call to another contract is not humanized', () => {
+    const call = {
+      to: OTHER_CONTRACT,
+      value: 1000000000000000000n,
+      data: toGatewayCalldata(routeCalls['bridgeNativeTo (Across)']!)
+    }
+    const irCall = SocketModule(accountOp, call, humanizerInfo as HumanizerMeta)
+
+    expect(irCall.fullVisualization).toBeUndefined()
+  })
+
+  test('another contract call with a Socket function after its own selector is not humanized', () => {
+    const performActionAbi = parseAbi([
+      'function performAction(address fromToken, address toToken, uint256 amount, address receiverAddress, bytes32 metadata, bytes swapExtraData) payable returns (uint256)'
+    ])
+    // bytes 4..7 of the calldata are the selector of a Socket swap
+    const data: Hex = `0x12345678${encodeFunctionData({
+      abi: performActionAbi,
+      args: [
+        USDC_ON_OPTIMISM,
+        zeroAddress,
+        1n,
+        accountOp.accountAddr as Hex,
+        `0x${'00'.repeat(32)}`,
+        '0x'
+      ]
+    }).slice(2)}`
+    expect(data.slice(10, 18)).toBe(toFunctionSelector(performActionAbi[0]).slice(2))
+
+    const call = { to: OTHER_CONTRACT, value: 1000000000000000000n, data }
+    const irCall = SocketModule(accountOp, call, humanizerInfo as HumanizerMeta)
+
+    expect(irCall.fullVisualization).toBeUndefined()
+  })
+
+  test('the same calldata to the Socket Gateway is humanized', () => {
+    const call = {
+      to: SOCKET_GATEWAY.toLowerCase(),
+      value: 1n,
+      data: toGatewayCalldata(routeCalls['bridgeNativeTo (Across)']!)
+    }
+    const irCall = SocketModule(accountOp, call, humanizerInfo as HumanizerMeta)
+
+    const intent = stripVisualizationIds(irCall.fullVisualization?.intent || [])
+
+    expect(intent[0]).toEqual(stripVisualizationIds([getAction('Bridge')])[0])
   })
 })
