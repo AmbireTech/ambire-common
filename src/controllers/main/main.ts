@@ -988,9 +988,9 @@ export class MainController extends EventEmitter implements IMainController {
 
     if (selectedAccountAddr) {
       // Passively bulk-resolving ENS for all accounts links them together, so we
-      // only do it when the user opts out of privacy. Otherwise accounts are
+      // only do it when the user turns on `domainsLookupAllAccounts`. Otherwise accounts are
       // refreshed on interaction (see DomainsController).
-      if (this.featureFlags.isFeatureEnabled('keepEnsProfilesUpToDate')) {
+      if (this.featureFlags.isFeatureEnabled('domainsLookupAllAccounts')) {
         this.domains.batchReverseLookup(
           this.accounts.accounts.map((a) => a.addr),
           this.selectedAccount.account ? [this.selectedAccount.account.addr] : []
@@ -1042,9 +1042,9 @@ export class MainController extends EventEmitter implements IMainController {
     await this.domains.init(this.addressBook.contacts)
 
     this.updateSelectedAccountPortfolio()
-    // Only passively bulk-resolve ENS for all accounts when the user opts out of
-    // privacy (see onPopupOpen and DomainsController for the default behaviour).
-    if (this.featureFlags.isFeatureEnabled('keepEnsProfilesUpToDate')) {
+    // Only passively bulk-resolve ENS for all accounts when the user turns on
+    // `domainsLookupAllAccounts` (see onPopupOpen and DomainsController for the default behaviour).
+    if (this.featureFlags.isFeatureEnabled('domainsLookupAllAccounts')) {
       this.domains.batchReverseLookup(
         this.accounts.accounts.map((a) => a.addr),
         this.selectedAccount.account ? [this.selectedAccount.account.addr] : []
