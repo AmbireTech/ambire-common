@@ -5,7 +5,8 @@ import {
   HumanizerPlainTextMessageModule,
   HumanizerRow,
   HumanizerTypedMessageFunction,
-  HumanizerVisualization
+  HumanizerVisualization,
+  HumanizerWarning
 } from '../interfaces'
 import {
   getStructuredVisualization,
@@ -74,6 +75,25 @@ const ITEM_TYPE = {
 
 /** The code of the warning shown when the amounts of a Seaport order change over time */
 export const SEAPORT_CHANGING_AMOUNTS_WARNING_CODE = 'SEAPORT_CHANGING_AMOUNTS'
+
+/** The code of the warning shown when the other party chooses an item that the account gives */
+export const SEAPORT_OTHER_PARTY_CHOOSES_WARNING_CODE = 'SEAPORT_OTHER_PARTY_CHOOSES'
+
+/** The labels of the row of an item: one for an item the order names, one for a criteria item */
+type ItemLabels = { named: string; criteria: string }
+
+const OFFER_ITEM_LABELS: ItemLabels = {
+  named: 'You give',
+  criteria: 'Other party can take any item from'
+}
+const ACCOUNT_ITEM_LABELS: ItemLabels = {
+  named: 'You receive',
+  criteria: 'You receive any NFT from'
+}
+const OTHERS_ITEM_LABELS: ItemLabels = {
+  named: 'Others receive',
+  criteria: 'Others receive any NFT from'
+}
 
 /** A Seaport offer or consideration item, read from the signed message */
 type SeaportItem = {
@@ -158,19 +178,19 @@ const getItemValue = (item: SeaportItem): HumanizerVisualization => {
   // Seaport pays this item type in the native coin of the network and does not use the token address
   if (item.itemType === ITEM_TYPE.native) return getToken(zeroAddress, item.amount)
   if (item.itemType === ITEM_TYPE.erc20) return getToken(item.token, item.amount)
-  // The other party chooses the NFT of the collection, so only the collection is known
+  // The other party chooses the item, so only the address of the token or collection is known
   if (isCriteriaItem(item)) return getAddressVisualization(item.token)
 
   return getToken(item.token, item.identifierOrCriteria)
 }
 
 /** The rows of one item: what moves, the quantity of an ERC-1155 token and who gets it */
-const getItemRows = (label: string, item: SeaportItem, recipient?: string): HumanizerRow[] => {
+const getItemRows = (labels: ItemLabels, item: SeaportItem, recipient?: string): HumanizerRow[] => {
   const rows: HumanizerRow[] = [
     {
       content: {
         type: 'single',
-        label: isCriteriaItem(item) ? `${label} any NFT from` : label,
+        label: isCriteriaItem(item) ? labels.criteria : labels.named,
         value: getItemValue(item)
       }
     }
@@ -186,6 +206,22 @@ const getItemRows = (label: string, item: SeaportItem, recipient?: string): Huma
 
   return rows
 }
+
+/**
+ * Warns that the other party chooses what the account gives from `token`. Seaport does not check
+ * that the address is an NFT collection, so the warning also covers a token. It has to be
+ * confirmed before signing.
+ */
+const getOtherPartyChoosesWarning = (token: string): HumanizerWarning => ({
+  ...getWarning(
+    'The other party chooses what they take from this token or collection. If it is a token and not an NFT collection, they can take any amount of it. Sign only if you trust this app.',
+    SEAPORT_OTHER_PARTY_CHOOSES_WARNING_CODE,
+    false,
+    token
+  ),
+  title: 'The other party chooses what you give',
+  promptBefore: ['sign']
+})
 
 /** The date and time of a Unix timestamp in seconds, or the number when it is not a valid date */
 const getDateText = (seconds: bigint): string => {
@@ -290,27 +326,33 @@ export const humanizeSeaportOrder: HumanizerTypedMessageFunction = (message) => 
   const hasChangingAmount = [...offerItems, ...considerationItems].some(
     (item) => item.hasChangingAmount
   )
+  const criteriaOfferTokens = new Set(
+    offerItems.filter(isCriteriaItem).map(({ token }) => token.toLowerCase())
+  )
 
   return {
     fullVisualization: getStructuredVisualization(
       [getAction('Make offer to swap')],
       [
-        ...offerItems.flatMap((item) => getItemRows('You give', item)),
-        ...itemsToAccount.flatMap((item) => getItemRows('You receive', item)),
-        ...itemsToOthers.flatMap((item) => getItemRows('Others receive', item, item.recipient)),
+        ...offerItems.flatMap((item) => getItemRows(OFFER_ITEM_LABELS, item)),
+        ...itemsToAccount.flatMap((item) => getItemRows(ACCOUNT_ITEM_LABELS, item)),
+        ...itemsToOthers.flatMap((item) => getItemRows(OTHERS_ITEM_LABELS, item, item.recipient)),
         {
           content: { type: 'single', label: 'Valid from', value: getText(getDateText(startTime)) }
         },
         { content: { type: 'single', label: 'Expires', value: getDeadline(endTime) } }
       ]
     ),
-    warnings: hasChangingAmount
-      ? [
-          getWarning(
-            'The amounts in this order change over time. You see the most that you can give and the least that the other party must pay.',
-            SEAPORT_CHANGING_AMOUNTS_WARNING_CODE
-          )
-        ]
-      : []
+    warnings: [
+      ...[...criteriaOfferTokens].map(getOtherPartyChoosesWarning),
+      ...(hasChangingAmount
+        ? [
+            getWarning(
+              'The amounts in this order change over time. You see the most that you can give and the least that the other party must pay.',
+              SEAPORT_CHANGING_AMOUNTS_WARNING_CODE
+            )
+          ]
+        : [])
+    ]
   }
 }

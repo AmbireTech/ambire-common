@@ -8,7 +8,10 @@ import { suppressConsole } from '../../../test/helpers/console'
 import { humanizeMessage } from './index'
 import { HumanizerRow, HumanizerTypedMessage, HumanizerVisualization } from './interfaces'
 import { getTypedMessageHumanizer } from './messageModules'
-import { SEAPORT_CHANGING_AMOUNTS_WARNING_CODE } from './messageModules/openseaModule'
+import {
+  SEAPORT_CHANGING_AMOUNTS_WARNING_CODE,
+  SEAPORT_OTHER_PARTY_CHOOSES_WARNING_CODE
+} from './messageModules/openseaModule'
 import { compareVisualizations, stripVisualizationIds } from './testHelpers'
 import {
   APP_DEFINED_STRUCT_TYPE,
@@ -1034,42 +1037,64 @@ describe('typed message tests', () => {
     ])
   })
 
-  test('opensea module shows Seaport items that the other party chooses from a collection', () => {
+  test('opensea module shows a Seaport collection offer', () => {
     const [nftItem] = getSeaportOrder('1').offer
     const [wethItem] = getSeaportOrder('1').consideration
-    // A collection offer: WETH for any NFT of the collection, as the other party chooses
-    expectSeaportRows(
-      humanizeSeaportOrder({
-        offer: [{ ...wethItem, recipient: undefined }],
-        consideration: [
-          { ...nftItem, itemType: '4', identifierOrCriteria: '0', recipient: address1 },
-          { ...wethItem, startAmount: '25', endAmount: '25', recipient: address2 }
-        ]
-      }),
-      [
-        getSeaportRow('You give', getToken(WETH_ADDRESS, 1000n)),
-        getSeaportRow('You receive any NFT from', getAddressVisualization(NFT_ADDRESS)),
-        getSeaportRow('Others receive', getToken(WETH_ADDRESS, 25n)),
-        getSeaportRow('Recipient', getAddressVisualization(address2)),
-        ...SEAPORT_ORDER_TIME_ROWS
+    // WETH for any NFT of the collection, as the other party chooses
+    const humanization = humanizeSeaportOrder({
+      offer: [{ ...wethItem, recipient: undefined }],
+      consideration: [
+        { ...nftItem, itemType: '4', identifierOrCriteria: '0', recipient: address1 },
+        { ...wethItem, startAmount: '25', endAmount: '25', recipient: address2 }
       ]
-    )
-    // The other party chooses which NFTs of the collection the account gives
-    expectSeaportRows(
-      humanizeSeaportOrder({
-        offer: [
-          { ...nftItem, itemType: '4', identifierOrCriteria: `0x${'ab'.repeat(32)}` },
-          { ...nftItem, itemType: '5', identifierOrCriteria: '0', startAmount: '3', endAmount: '3' }
-        ]
-      }),
-      [
-        getSeaportRow('You give any NFT from', getAddressVisualization(NFT_ADDRESS)),
-        getSeaportRow('You give any NFT from', getAddressVisualization(NFT_ADDRESS)),
-        getSeaportRow('Quantity', getText('3')),
-        getSeaportRow('You receive', getToken(WETH_ADDRESS, 1000n)),
-        ...SEAPORT_ORDER_TIME_ROWS
+    })
+    expectSeaportRows(humanization, [
+      getSeaportRow('You give', getToken(WETH_ADDRESS, 1000n)),
+      getSeaportRow('You receive any NFT from', getAddressVisualization(NFT_ADDRESS)),
+      getSeaportRow('Others receive', getToken(WETH_ADDRESS, 25n)),
+      getSeaportRow('Recipient', getAddressVisualization(address2)),
+      ...SEAPORT_ORDER_TIME_ROWS
+    ])
+    expect(humanization.warnings).toEqual([])
+  })
+
+  test('opensea module warns when the other party chooses what a Seaport order gives', () => {
+    const [nftItem] = getSeaportOrder('1').offer
+    const humanization = humanizeSeaportOrder({
+      offer: [
+        { ...nftItem, itemType: '4', identifierOrCriteria: `0x${'ab'.repeat(32)}` },
+        { ...nftItem, itemType: '5', identifierOrCriteria: '0', startAmount: '3', endAmount: '3' },
+        // Seaport does not check that a criteria item is an NFT collection
+        { ...nftItem, itemType: 4, token: WETH_ADDRESS, identifierOrCriteria: 0 }
       ]
-    )
+    })
+    expectSeaportRows(humanization, [
+      getSeaportRow('Other party can take any item from', getAddressVisualization(NFT_ADDRESS)),
+      getSeaportRow('Other party can take any item from', getAddressVisualization(NFT_ADDRESS)),
+      getSeaportRow('Quantity', getText('3')),
+      getSeaportRow('Other party can take any item from', getAddressVisualization(WETH_ADDRESS)),
+      getSeaportRow('You receive', getToken(WETH_ADDRESS, 1000n)),
+      ...SEAPORT_ORDER_TIME_ROWS
+    ])
+    // One warning for each address, to be confirmed before signing
+    expect(
+      humanization.warnings?.map(({ code, address, promptBefore }) => ({
+        code,
+        address,
+        promptBefore
+      }))
+    ).toEqual([
+      {
+        code: SEAPORT_OTHER_PARTY_CHOOSES_WARNING_CODE,
+        address: NFT_ADDRESS.toLowerCase(),
+        promptBefore: ['sign']
+      },
+      {
+        code: SEAPORT_OTHER_PARTY_CHOOSES_WARNING_CODE,
+        address: WETH_ADDRESS,
+        promptBefore: ['sign']
+      }
+    ])
   })
 
   test('opensea module shows the quantity of a Seaport ERC-1155 item', () => {
