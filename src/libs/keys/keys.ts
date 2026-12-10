@@ -1,4 +1,4 @@
-import { Account, AccountId } from '../../interfaces/account'
+import { Account, AccountId, AccountStates } from '../../interfaces/account'
 import { Key, StoredKey } from '../../interfaces/keystore'
 
 /**
@@ -37,4 +37,54 @@ export const getAccountKeysCount = ({
   const account = accounts.find((x) => x.addr === accountAddr)
 
   return keys.filter((x) => account?.associatedKeys.includes(x.addr)).length
+}
+
+/**
+ * The addresses of the keys that sign for an account, in lower case. They include the signers
+ * read from the blockchain, as a Safe can get owners after it is imported.
+ */
+const getAccountKeyAddrs = (account: Account, accountStates: AccountStates): string[] => {
+  const onchainKeyAddrs = Object.values(accountStates[account.addr] || {}).flatMap(
+    (state) => state.associatedKeys
+  )
+
+  return [account.addr, ...account.associatedKeys, ...onchainKeyAddrs].map((keyAddr) =>
+    keyAddr.toLowerCase()
+  )
+}
+
+/**
+ * Tells what removing an account does to its keys. A key is deleted with the account only when
+ * no other account signs with it, and `accountsSharingKeys` lists the accounts that keep the rest.
+ */
+export const getAccountRemovalKeys = <T extends Pick<Key, 'addr'>>({
+  account,
+  accounts,
+  accountStates,
+  keys
+}: {
+  account: Account
+  accounts: Account[]
+  accountStates: AccountStates
+  keys: T[]
+}): { keysToRemove: T[]; accountsSharingKeys: Account[] } => {
+  const accountKeyAddrs = new Set(getAccountKeyAddrs(account, accountStates))
+  const accountKeys = keys.filter((key) => accountKeyAddrs.has(key.addr.toLowerCase()))
+  const importedKeyAddrs = new Set(accountKeys.map((key) => key.addr.toLowerCase()))
+  const otherAccounts = accounts.filter((acc) => acc.addr !== account.addr)
+
+  const sharedKeyAddrs = new Set<string>()
+  const accountsSharingKeys = otherAccounts.filter((otherAccount) => {
+    const sharedAddrs = getAccountKeyAddrs(otherAccount, accountStates).filter((keyAddr) =>
+      importedKeyAddrs.has(keyAddr)
+    )
+    sharedAddrs.forEach((keyAddr) => sharedKeyAddrs.add(keyAddr))
+
+    return sharedAddrs.length > 0
+  })
+
+  return {
+    keysToRemove: accountKeys.filter((key) => !sharedKeyAddrs.has(key.addr.toLowerCase())),
+    accountsSharingKeys
+  }
 }

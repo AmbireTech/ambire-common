@@ -118,7 +118,7 @@ import {
 import { AccountOpStatus } from '@/libs/accountOp/types'
 import { HumanizerMeta } from '@/libs/humanizer/interfaces'
 import { KeyIterator, MAX_BULK_PRIVATE_KEYS } from '@/libs/keyIterator/keyIterator'
-import { getAccountKeysCount } from '@/libs/keys/keys'
+import { getAccountKeysCount, getAccountRemovalKeys } from '@/libs/keys/keys'
 import { getEnabledResolvers } from '@/libs/main/main'
 import { PrivacyPoolsProverFactory } from '@/libs/privacyPools/prover'
 import { BindedRelayerCall, relayerCall } from '@/libs/relayerCall/relayerCall'
@@ -2268,19 +2268,24 @@ export class MainController extends EventEmitter implements IMainController {
     await this.networks.updateNetwork({ areContractsDeployed: true }, network.chainId)
   }
 
-  // remove all keys that have this addr, including the ones this device can't sign with
-  #removeAccountKeyData(address: Account['addr']) {
-    ;[...this.keystore.keys, ...this.keystore.unsupportedKeys]
-      .filter((key) => key.addr === address)
-      .forEach((key) => {
-        this.keystore.removeKey(key.addr, key.type).catch((e) => {
-          throw new EmittableError({
-            level: 'major',
-            message: 'Failed to remove account key',
-            error: e
-          })
-        })
-      })
+  // remove the keys no other account signs with, including the ones this device can't sign with
+  async #removeAccountKeyData(address: Account['addr'], accountsToAdd: Account[]) {
+    const account = this.accounts.accounts.find((acc) => acc.addr === address)
+    if (!account) return
+
+    const { keysToRemove } = getAccountRemovalKeys({
+      account,
+      // The accounts about to be added need their keys too
+      accounts: [...this.accounts.accounts, ...accountsToAdd],
+      accountStates: this.accounts.accountStates,
+      keys: [...this.keystore.keys, ...this.keystore.unsupportedKeys]
+    })
+    if (!keysToRemove.length) return
+
+    // One at a time, as each removal writes all keys to the storage
+    for (const key of keysToRemove) {
+      await this.keystore.removeKey(key.addr, key.type)
+    }
     // the keystore doesn't update after key removals so we
     // force update it here. Main controller updates don't propagate
     // to the keystore
@@ -2288,9 +2293,9 @@ export class MainController extends EventEmitter implements IMainController {
     this.keystore.forceEmitUpdate()
   }
 
-  async #removeAccount(address: Account['addr']) {
+  async #removeAccount(address: Account['addr'], accountsToAdd: Account[] = []) {
     try {
-      this.#removeAccountKeyData(address)
+      await this.#removeAccountKeyData(address, accountsToAdd)
       // Remove account data from sub-controllers
       this.accounts.removeAccountData(address)
       this.portfolio.removeAccountData(address)
@@ -2365,7 +2370,7 @@ export class MainController extends EventEmitter implements IMainController {
       const normalizedAddress = address.toLowerCase()
       if (!importedAddresses.has(normalizedAddress) || addressesToAdd.has(normalizedAddress))
         continue
-      await this.#removeAccount(address)
+      await this.#removeAccount(address, accountsToAdd)
     }
 
     // Add accounts as a final step, because some of the next steps check if accounts have keys.
