@@ -4,6 +4,12 @@ import { Contacts } from '@/interfaces/addressBook'
 
 import EmittableError from '../../classes/EmittableError'
 import {
+  PERSIST_DOMAIN_FOR_FAILED_LOOKUP_IN_MS,
+  PERSIST_DOMAIN_FOR_IN_MS,
+  RESOLUTION_VERIFY_TIMEOUT_MS,
+  REVERSE_LOOKUP_TIMEOUT_MS
+} from '../../consts/domains'
+import {
   Domains,
   ExtraReverseData,
   IDomainsController,
@@ -16,6 +22,12 @@ import { Network } from '../../interfaces/network'
 import { RPCProviders } from '../../interfaces/provider'
 import { IStorageController } from '../../interfaces/storage'
 import { IVerificationController } from '../../interfaces/verification'
+import {
+  carryOverExpiry,
+  getUserFacingResolutionError,
+  keepPrimaryNameInGracePeriod,
+  removeNamesOfServices
+} from '../../libs/domains/domains'
 // Import directly from ensDomains.ts, not the barrel (./index.ts). With tslib 2,
 // `export *` re-exports become getter-only bindings that jest.spyOn cannot override,
 // so domains.test.ts must spy on this same direct-file module instance.
@@ -33,39 +45,9 @@ import {
 import { withTimeout } from '../../utils/with-timeout'
 import EventEmitter from '../eventEmitter/eventEmitter'
 
-// 15 minutes
-export const PERSIST_DOMAIN_FOR_IN_MS = 15 * 60 * 1000
-export const PERSIST_DOMAIN_FOR_FAILED_LOOKUP_IN_MS = 5 * 60 * 1000 // 5 minutes
-
-const REVERSE_LOOKUP_TIMEOUT_MS = 15000
-const RESOLUTION_VERIFY_TIMEOUT_MS = 15000
-
 /**
- * Only an `EmittableError`'s message is safe to show the user verbatim; it flags a deliberate,
- * user-facing resolution failure (a resolution mismatch or a disabled network for the owning
- * service). Every other failure (RPC/timeout) is a plain Error and surfaces the generic message.
- */
-const getUserFacingResolutionError = (error: any) =>
-  error instanceof EmittableError ? error.message : undefined
-
-export const PERSIST_EXPIRY_OF_SUBNAMES_FOR_IN_MS = 24 * 60 * 60 * 1000
-// Once a name is within the warn window, re-poll its expiry at most this often to catch a renewal.
-export const PERSIST_EXPIRY_FOR_IF_CLOSE_TO_DEADLINE_IN_MS = 1 * 60 * 60 * 1000
-
-/**
- * Keep the cached expiry only while the primary name it belongs to is unchanged; otherwise drop it
- * so it refetches. Expiry tracks the primary name, so a change of primary (its name or the service
- * that owns it) invalidates the cached value regardless of which service is expirable.
- */
-const carryOverExpiry = (existing: Domains[string] | undefined, nextNames: ResolvedNames) => {
-  const previous = getPrimaryName(existing?.names ?? {})
-  const next = getPrimaryName(nextNames)
-
-  return previous?.id === next?.id && previous?.name === next?.name ? existing?.expiry : undefined
-}
-
-/**
- * Domains controller- responsible for handling the reverse lookup of addresses to ENS names.
+ * Domains controller- responsible for handling the reverse lookup of addresses to names across
+ * every name service the user has not turned off.
  * Resolved names are saved in `domains` for a short period of time(15 minutes) to avoid unnecessary lookups.
  */
 export class DomainsController extends EventEmitter implements IDomainsController {
@@ -79,7 +61,10 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
 
   #featureFlags?: IFeatureFlagsController
 
-  /** Name services the controller resolves against. Defaults to the built-in set; overridable for tests. */
+  /**
+   * Every name service the controller knows. Defaults to the built-in set; overridable for tests.
+   * The ones in `disabledNameServiceIds` are skipped.
+   */
   #resolvers: NameResolver[]
 
   #getNetwork: (chainId: bigint) => Network | undefined
@@ -98,6 +83,12 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
       type: NameServiceId
     }
   } = {}
+
+  /** Name services the user turned off. Their names are neither resolved nor shown. */
+  disabledNameServiceIds: NameServiceId[] = []
+
+  /** Loads `disabledNameServiceIds`. Lookups wait for it, so a service turned off is never asked. */
+  #initialLoadPromise: Promise<void>
 
   loadingAddresses: string[] = []
 
@@ -143,6 +134,22 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
     this.#featureFlags = featureFlags
     this.#resolvers = resolvers ?? DEFAULT_RESOLVERS
     this.#getNetwork = getNetwork
+    this.#initialLoadPromise = this.#loadDisabledNameServiceIds()
+  }
+
+  async #loadDisabledNameServiceIds() {
+    if (!this.#storage) return
+
+    try {
+      const storedDisabledIds = await this.#storage.get('disabledNameServiceIds', [])
+      this.disabledNameServiceIds = this.#filterKnownServiceIds(storedDisabledIds)
+    } catch (error: any) {
+      this.emitError({
+        message: 'Something went wrong when loading your name service settings.',
+        level: 'silent',
+        error
+      })
+    }
   }
 
   #isNetworkEnabled(chainId: bigint): boolean {
@@ -158,6 +165,8 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
    */
   async init(contacts: Contacts) {
     if (!this.#storage) return
+
+    await this.#initialLoadPromise
 
     let domainsFromStorage: Domains = {}
 
@@ -179,10 +188,12 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
       if (!data) continue
 
       const isExpired = data.expiry && data.expiry.gracePeriodEndsAt < Date.now()
+      // Expiry tracks the primary name, so that is the name that expired
+      const expiredPrimary = isExpired ? getPrimaryName(data.names) : null
 
       if (isExpired) {
-        // Drop the expired ENS data (but keep names from other services)
-        data.names.ens = null
+        // Drop the expired primary name (but keep names from other services)
+        if (expiredPrimary) data.names[expiredPrimary.id] = null
         delete data.avatar
         delete data.expiry
         // If we don't delete it the update may be skipped if it's within the TTL
@@ -190,7 +201,8 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
       }
 
       const isInContacts = contacts.some(({ address }) => address === addressInDomains)
-      if (isInContacts) domains[addressInDomains] = data
+      if (isInContacts)
+        domains[addressInDomains] = removeNamesOfServices(data, this.disabledNameServiceIds)
     }
 
     this.domains = domains
@@ -223,6 +235,94 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
 
   #resolverById(id: NameServiceId): NameResolver | undefined {
     return this.#resolvers.find((resolver) => resolver.id === id)
+  }
+
+  #isNameServiceDisabled(id: NameServiceId): boolean {
+    return this.disabledNameServiceIds.includes(id)
+  }
+
+  #getNameServiceTurnedOffError(resolver: NameResolver) {
+    return new EmittableError({
+      level: 'silent',
+      message: `${resolver.label} names are turned off. You can turn them on in Settings > General > Name services.`
+    })
+  }
+
+  /** Drops duplicates and ids of services this controller does not know (e.g. from an older or newer app). */
+  #filterKnownServiceIds(ids: unknown[]): NameServiceId[] {
+    const knownIds = this.#resolvers.map((resolver) => resolver.id)
+    return knownIds.filter((id) => ids.includes(id))
+  }
+
+  /** Turns one name service on or off. Unknown ids are ignored. */
+  async setNameServiceEnabled(id: NameServiceId, isEnabled: boolean) {
+    if (!this.#resolverById(id)) return
+    await this.#initialLoadPromise
+
+    const isDisabled = this.#isNameServiceDisabled(id)
+    if (isEnabled === !isDisabled) return
+
+    await this.#setDisabledNameServiceIds(
+      isEnabled
+        ? this.disabledNameServiceIds.filter((disabledId) => disabledId !== id)
+        : [...this.disabledNameServiceIds, id]
+    )
+  }
+
+  /** Replaces the name services the user turned off (used by app data sync). Unknown ids are dropped. */
+  async setDisabledNameServiceIds(ids: string[]) {
+    await this.#initialLoadPromise
+    await this.#setDisabledNameServiceIds(this.#filterKnownServiceIds(ids))
+  }
+
+  async #setDisabledNameServiceIds(ids: NameServiceId[]) {
+    const isSame =
+      ids.length === this.disabledNameServiceIds.length &&
+      ids.every((id) => this.#isNameServiceDisabled(id))
+    if (isSame) return
+
+    const newlyDisabledIds = ids.filter((id) => !this.#isNameServiceDisabled(id))
+    const hasNewlyEnabled = this.disabledNameServiceIds.some((id) => !ids.includes(id))
+    this.disabledNameServiceIds = ids
+
+    this.#hideNamesOfServices(newlyDisabledIds)
+    // Refetch on the next lookup instead of right away, so turning a service on sends no requests by itself
+    if (hasNewlyEnabled) this.#markAllDomainsStale()
+
+    this.emitUpdate()
+
+    try {
+      await this.#storage?.set('disabledNameServiceIds', this.disabledNameServiceIds)
+    } catch (error: any) {
+      this.emitError({
+        error,
+        level: 'silent',
+        message: 'Unable to save your name service settings.'
+      })
+    }
+
+    await this.#persistDomains()
+  }
+
+  #hideNamesOfServices(serviceIds: NameServiceId[]) {
+    if (!serviceIds.length) return
+
+    Object.entries(this.domains).forEach(([address, entry]) => {
+      if (!entry) return
+      this.domains[address] = removeNamesOfServices(entry, serviceIds)
+    })
+
+    Object.entries(this.domainToAddresses).forEach(([domain, { type }]) => {
+      if (serviceIds.includes(type)) delete this.domainToAddresses[domain]
+    })
+  }
+
+  #markAllDomainsStale() {
+    Object.values(this.domains).forEach((entry) => {
+      if (!entry) return
+      delete entry.updatedAt
+      delete entry.updateFailedAt
+    })
   }
 
   /**
@@ -347,9 +447,10 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
    * Resolves a domain and persists it to state only if resolution succeeds.
    */
   async resolveDomain({ domain }: { domain: string }) {
+    // Matched over every service, so a name of a turned-off service never falls through to ENS
     const resolver = matchNameResolver(this.#resolvers, domain)
 
-    // No service owns this domain (unsupported TLD, or the owning service is disabled). Mark it
+    // No service owns this domain (unsupported TLD). Mark it
     // failed and emit so a UI awaiting this resolution settles instead of hanging forever. With the
     // default resolvers this never happens (ENS is the always-active fallback), but a resolver set
     // without a fallback would otherwise leave the caller's promise unresolved.
@@ -357,6 +458,12 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
     // @TODO: Consider persisting a "no owner" result to avoid repeated lookups for unsupported domains, but only if the domain is valid (e.g., not a random string). Otherwise, we could end up caching a lot of junk.
     if (!resolver) {
       await this.#setResolveDomainFailure(domain, new Error(`No resolver for ${domain}`))
+      return
+    }
+
+    await this.#initialLoadPromise
+    if (this.#isNameServiceDisabled(resolver.id)) {
+      await this.#setResolveDomainFailure(domain, this.#getNameServiceTurnedOffError(resolver))
       return
     }
 
@@ -400,6 +507,14 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
         if (result?.address) {
           // Verify before caching, so a mismatch throws into the catch and nothing bad is persisted.
           const isVerified = await this.#verifyResolvedAddress(resolver, name, result.address)
+          // The user may have turned the service off while it was resolving
+          if (this.#isNameServiceDisabled(resolver.id)) {
+            await this.#setResolveDomainFailure(
+              domain,
+              this.#getNameServiceTurnedOffError(resolver)
+            )
+            return
+          }
           if (isVerified) this.verifiedDomainsStatus[domain] = 'VERIFIED'
 
           this.domainToAddresses[domain] = {
@@ -559,6 +674,26 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
   }
 
   /**
+   * Records a lookup that had no service to ask (all are off, or their networks are), so the UI
+   * shows the address instead of loading forever. Cached names stay.
+   */
+  #setLookedUpWithoutService(addresses: string[]) {
+    const now = Date.now()
+
+    addresses.forEach((address) => {
+      const existing = this.domains[address]
+      const nextEntry: Domains[string] = {
+        ...existing,
+        names: existing?.names ?? {},
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now
+      }
+      delete nextEntry.updateFailedAt
+      this.domains[address] = nextEntry
+    })
+  }
+
+  /**
    * Resolves names for one or multiple addresses across every enabled service.
    */
   async #reverseLookup(
@@ -568,15 +703,23 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
   ) {
     if (!addressesToLookup.length) return
 
+    await this.#initialLoadPromise
     const ctx = this.#context()
     // Skip a service whose network is disabled: without a provider its batch would only fail and
     // retry forever. Dropping it silently lets the other services resolve (reverse lookup has no
     // user-facing error).
     const reverseResolvers = this.#resolvers.filter((resolver) => {
       if (!resolver.capabilities.reverse) return false
+      if (this.#isNameServiceDisabled(resolver.id)) return false
       const requiredChainId = resolver.requiredChainId(this.#defaultNetworksMode)
       return !requiredChainId || this.#isNetworkEnabled(BigInt(requiredChainId))
     })
+    if (!reverseResolvers.length) {
+      this.#setLookedUpWithoutService(addressesToLookup)
+      if (emitUpdate) this.emitUpdate()
+      await this.#persistDomains()
+      return
+    }
 
     this.loadingAddresses.push(...addressesToLookup)
     this.emitUpdate()
@@ -611,6 +754,9 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
 
         const names: ResolvedNames = {}
         byResolver.forEach(({ resolver, result }) => {
+          // The user may have turned the service off while the lookup was running. Skipped here so
+          // its avatar and expiry are not fetched
+          if (this.#isNameServiceDisabled(resolver.id)) return
           const entry = result[address]
           names[resolver.id] = entry && !entry.failed ? entry.name : null
         })
@@ -643,20 +789,28 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
           continue
         }
 
-        const { address, names } = entry
-        const primary = getPrimaryName(names)
-        if (primary) this.domainToAddresses[primary.name] = { address, type: primary.id }
-
+        const { address } = entry
         const now = Date.now()
         const existing = this.domains[address]
         const extra = extraDataByAddress[address]
-        this.domains[address] = {
-          names,
-          avatar: extra?.avatar ?? null,
-          createdAt: existing?.createdAt ?? now,
-          updatedAt: now,
-          expiry: extra?.expiry ?? carryOverExpiry(existing, names)
-        }
+        const names = keepPrimaryNameInGracePeriod(existing, entry.names)
+        // Checked again, as the user may have turned a service off while its avatar or expiry loaded
+        const nextEntry = removeNamesOfServices(
+          {
+            names,
+            avatar: extra?.avatar ?? null,
+            createdAt: existing?.createdAt ?? now,
+            updatedAt: now,
+            expiry: extra?.expiry ?? carryOverExpiry(existing, names)
+          },
+          this.disabledNameServiceIds
+        )
+        this.domains[address] = nextEntry
+
+        // A name kept for its grace period no longer resolves, so it is not mapped to the address
+        const primary = getPrimaryName(nextEntry.names)
+        if (primary && entry.names[primary.id] === primary.name)
+          this.domainToAddresses[primary.name] = { address, type: primary.id }
       }
     } catch (e: any) {
       console.warn('reverse name lookup failed', e)

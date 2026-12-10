@@ -1,6 +1,4 @@
-import { MainControllerOptions } from '../../interfaces/main'
 import { CallsUserRequest } from '../../interfaces/userRequest'
-import { DEFAULT_RESOLVERS, NameResolver, NameServiceId } from '../../services/nameResolvers'
 
 export const ACCOUNT_SWITCH_USER_REQUEST = 'ACCOUNT_SWITCH_USER_REQUEST'
 
@@ -18,15 +16,4 @@ export const getShouldSimulateInTheBackground = (currentReq: CallsUserRequest) =
 
   // we are simulating on the dashboard only pending Safe requests
   return (currentReq.signAccountOp.accountOp.signed || []).length === 0
-}
-
-/** The name services the options turn on, in the order of `DEFAULT_RESOLVERS` */
-export const getEnabledResolvers = (options: MainControllerOptions): NameResolver[] => {
-  const isNameServiceEnabled: Record<NameServiceId, boolean> = {
-    ens: true,
-    namoshi: options.namoshiDomains,
-    gns: options.gnsDomains
-  }
-
-  return DEFAULT_RESOLVERS.filter((resolver) => isNameServiceEnabled[resolver.id])
 }

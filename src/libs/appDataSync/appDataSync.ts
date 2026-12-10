@@ -62,6 +62,8 @@ export type AppDataSyncSettings = {
    */
   maxPrivacy?: boolean
   disabledSwapProviderIds: string[]
+  /** Name services turned off (`DomainsController.disabledNameServiceIds`). Missing in older payloads */
+  disabledNameServiceIds?: string[]
   app: { [key: string]: string | boolean }
 }
 
@@ -219,7 +221,8 @@ const validateSettings = (settings: any) => {
   if (settings === undefined) return
   if (!isPlainObject(settings)) throw new Error('appDataSync: invalid settings')
 
-  const { featureFlags, maxPrivacy, disabledSwapProviderIds, app } = settings
+  const { featureFlags, maxPrivacy, disabledSwapProviderIds, disabledNameServiceIds, app } =
+    settings
   if (
     !isPlainObject(featureFlags) ||
     !Object.values(featureFlags).every((v) => typeof v === 'boolean')
@@ -232,6 +235,12 @@ const validateSettings = (settings: any) => {
     !disabledSwapProviderIds.every((id) => typeof id === 'string')
   )
     throw new Error('appDataSync: invalid disabled swap providers')
+  if (
+    disabledNameServiceIds !== undefined &&
+    (!Array.isArray(disabledNameServiceIds) ||
+      !disabledNameServiceIds.every((id) => typeof id === 'string'))
+  )
+    throw new Error('appDataSync: invalid disabled name services')
   if (
     !isPlainObject(app) ||
     !Object.values(app).every((v) => typeof v === 'string' || typeof v === 'boolean')

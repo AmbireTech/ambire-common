@@ -24,7 +24,7 @@ import {
   defiPositionsOnDisabledNetworksBannerId,
   ensExpiryBannerId,
   getDefiPositionsOnDisabledNetworksForTheSelectedAccount,
-  getEnsExpiryBanner
+  getNameExpiryBanner
 } from '../../libs/banners/banners'
 import {
   getDefiAppsErrors,
@@ -40,6 +40,7 @@ import {
   getPendingDeliveries,
   getPendingDeliveriesSignature
 } from '../../libs/swapAndBridge/pendingDeliveries'
+import { getPrimaryName, NAME_SERVICE_LABELS } from '../../services/nameResolvers'
 import EventEmitter from '../eventEmitter/eventEmitter'
 
 import type { ISwapAndBridgeController } from '../../interfaces/swapAndBridge'
@@ -624,23 +625,25 @@ export class SelectedAccountController extends EventEmitter implements ISelected
 
     const banners: Banner[] = []
 
-    // ENS expiry banner
+    // Expiry banner of the account's own primary name (any service that has an expiry)
     const ownDomainEntry = this.#domains?.domains[this.account.addr]
-    const ensExpiry = ownDomainEntry?.expiry
-    const ensName = ownDomainEntry?.names?.ens
-    if (ensExpiry && ensName) {
-      const dismissKey = `${this.account.addr}-${ensExpiry.expiresAt}`
+    const nameExpiry = ownDomainEntry?.expiry
+    const primaryName = getPrimaryName(ownDomainEntry?.names)
+    if (nameExpiry && primaryName) {
+      const dismissKey = `${this.account.addr}-${nameExpiry.expiresAt}`
       const isDismissed = !!this.dismissedBannerIds[ensExpiryBannerId]?.includes(dismissKey)
 
-      const ensExpiryBanner = isDismissed
+      const nameExpiryBanner = isDismissed
         ? null
-        : getEnsExpiryBanner({
+        : getNameExpiryBanner({
             accountAddr: this.account.addr,
-            ens: ensName,
-            expiresAt: ensExpiry.expiresAt,
-            gracePeriodEndsAt: ensExpiry.gracePeriodEndsAt
+            name: primaryName.name,
+            serviceId: primaryName.id,
+            serviceLabel: NAME_SERVICE_LABELS[primaryName.id],
+            expiresAt: nameExpiry.expiresAt,
+            gracePeriodEndsAt: nameExpiry.gracePeriodEndsAt
           })
-      if (ensExpiryBanner) banners.push(ensExpiryBanner)
+      if (nameExpiryBanner) banners.push(nameExpiryBanner)
     }
 
     // DeFi positions banner
