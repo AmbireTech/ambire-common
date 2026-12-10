@@ -17,6 +17,8 @@ const RPC_BATCH_CONFIG: Record<string, number> = {
 }
 
 const viemClientByProvider = new WeakMap<RPCProvider, PublicClient>()
+// A second cache only for the CCIP read option is a bit dirty. It goes away once we finally
+// migrate from the ethers providers to viem ones.
 const viemClientWithoutCcipReadByProvider = new WeakMap<RPCProvider, PublicClient>()
 
 /** Some RPCs limit batching which causes immediate failures on our end, so configure the known ones */
