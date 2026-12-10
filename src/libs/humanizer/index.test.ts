@@ -31,6 +31,7 @@ import { HumanizerStructuredVisualization, HumanizerWarning } from './interfaces
 import {
   erc20TransferAbi,
   erc20TransferFromAbi,
+  morphoBorrowAbi,
   morphoRepayAbi,
   morphoWithdrawCollateralAbi,
   publicAllocatorReallocateToAbi
@@ -2347,7 +2348,7 @@ describe('ERC-7730 descriptors', () => {
       ]
     ])
   })
-  test('uses the Morpho Bundler3 ERC-7730 descriptor for Base multicall calldata', async () => {
+  test('humanizes a Base Bundler3 multicall with the Bundler3 module, as the bundled descriptor has no formats', async () => {
     const morphoBundler = '0x6BFd8137e702540E7A42B74178A4a49Ba43920C4'
     const generalAdapter = '0xb98c948cfa24072e58935bc004a8a7b376ae746a'
     const baseUsdc = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
@@ -2429,49 +2430,18 @@ describe('ERC-7730 descriptors', () => {
         }
       ]
     }
-    const registry: Erc7730Registry = {
-      calldataIndex: {
-        [`eip155:8453:${morphoBundler.toLowerCase()}`]: registryPath
-      },
-      eip712Index: {},
-      descriptors: {
-        [registryPath]: {
-          display: {
-            formats: {
-              'multicall((address to, bytes data, uint256 value, bool skipRevert, bytes32 callbackHash)[] bundle)':
-                {
-                  intent: 'Bundler3 Multicall',
-                  fields: [
-                    {
-                      path: '#.bundle.[].data',
-                      label: 'Action',
-                      format: 'calldata',
-                      params: {
-                        calleePath: '#.bundle.[].to',
-                        amountPath: '#.bundle.[].value'
-                      },
-                      visible: 'always'
-                    }
-                  ]
-                }
-            }
-          }
-        }
-      }
-    }
-
-    const descriptors = await getTestErc7730Descriptors(morphoAccountOp, registry)
+    const descriptors = await getTestErc7730Descriptors(morphoAccountOp, BUNDLED_ERC7730_REGISTRY)
     const { calls: irCalls, usedErc7730 } = humanizeAccountOp(morphoAccountOp, {
       erc7730Descriptors: descriptors
     })
 
-    expect(descriptors[0]?.path).toBe(registryPath)
-    expect(usedErc7730).toBe(true)
+    expect(descriptors[0]?.path).toBe(`ambire-change/${registryPath}`)
+    expect(usedErc7730).toBe(false)
     const visualization = irCalls[0]!.fullVisualization
     expect(visualization).toMatchObject({
-      intent: [expect.objectContaining({ content: 'Bundler3 Multicall' })]
+      intent: [expect.objectContaining({ content: 'Run Morpho actions' })]
     })
-    if (!visualization) throw new Error('Expected ERC-7730 visualization')
+    if (!visualization) throw new Error('Expected the Bundler3 module visualization')
 
     expect(visualization.fields).toHaveLength(5)
     expect(visualization.fields.every((row) => row.content.type === 'call')).toBe(true)
@@ -2501,7 +2471,7 @@ describe('ERC-7730 descriptors', () => {
     ).toBe(false)
   })
 
-  test('humanizes Morpho PublicAllocator reallocateTo in Bundler3 ERC-7730 calldata', () => {
+  test('humanizes Morpho PublicAllocator reallocateTo in a mainnet Bundler3 multicall', async () => {
     const morphoBundler = '0x6566194141eefa99Af43Bb5Aa71460Ca2Dc90245'
     const publicAllocator = '0xfd32fA2ca22c76dD6E550706Ad913FC6CE91c75D'
     const vault = '0xbeef01735c132ada46aa9aa4c54623caa92a64cb'
@@ -2549,41 +2519,17 @@ describe('ERC-7730 descriptors', () => {
         }
       ]
     }
-    const irCalls = humanizeAccountOp(morphoAccountOp, {
-      erc7730Descriptors: {
-        0: {
-          path: 'registry/morpho/calldata-MorphoBundlerV3.json',
-          descriptor: {
-            display: {
-              formats: {
-                'multicall((address to, bytes data, uint256 value, bool skipRevert, bytes32 callbackHash)[] bundle)':
-                  {
-                    intent: 'Bundler3 Multicall',
-                    fields: [
-                      {
-                        path: '#.bundle.[].data',
-                        label: 'Action',
-                        format: 'calldata',
-                        params: {
-                          calleePath: '#.bundle.[].to',
-                          amountPath: '#.bundle.[].value'
-                        },
-                        visible: 'always'
-                      }
-                    ]
-                  }
-              }
-            }
-          }
-        }
-      }
-    }).calls
+    const descriptors = await getTestErc7730Descriptors(morphoAccountOp, BUNDLED_ERC7730_REGISTRY)
+    const { calls: irCalls, usedErc7730 } = humanizeAccountOp(morphoAccountOp, {
+      erc7730Descriptors: descriptors
+    })
+    expect(usedErc7730).toBe(false)
     const visualization = irCalls[0]!.fullVisualization
 
     expect(visualization).toMatchObject({
-      intent: [expect.objectContaining({ content: 'Bundler3 Multicall' })]
+      intent: [expect.objectContaining({ content: 'Run Morpho actions' })]
     })
-    if (!visualization) throw new Error('Expected ERC-7730 visualization')
+    if (!visualization) throw new Error('Expected the Bundler3 module visualization')
 
     expect(visualization.fields).toHaveLength(1)
     expect(visualization.fields[0]!.content.type).toBe('call')
@@ -2601,6 +2547,100 @@ describe('ERC-7730 descriptors', () => {
         ['0x833947fd', 'reallocateTo'].includes(value.content || '')
       )
     ).toBe(false)
+  })
+
+  test('humanizes a Bundler3 multicall embedded in another descriptor with the Bundler3 module and keeps its warnings', async () => {
+    const morphoBundler = '0x6566194141eefa99Af43Bb5Aa71460Ca2Dc90245'
+    const generalAdapter = '0x4a6c312ec70e8747a587ee860a0353cd42be0ae0'
+    const executor = '0x00000000000000000000000000000000000e0ec0'
+    const otherReceiver = '0x000000000000000000000000000000000000dEaD'
+    const usdc = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
+    const executorPath = 'registry/test/calldata-Executor.json'
+    const bundler3Path = 'ambire-change/registry/morpho/calldata-MorphoBundlerV3.json'
+    const marketParams = {
+      loanToken: usdc,
+      collateralToken: '0x2260fac5e5542a773aa44fbcfedf7c193bc2c599',
+      oracle: '0x0000000000000000000000000000000000000001',
+      irm: '0x0000000000000000000000000000000000000002',
+      lltv: 86145408065551n
+    } as const
+    const multicallData = new ethers.Interface([
+      'function multicall((address to, bytes data, uint256 value, bool skipRevert, bytes32 callbackHash)[] bundle)'
+    ]).encodeFunctionData('multicall', [
+      [
+        {
+          to: generalAdapter,
+          data: encodeFunctionData({
+            abi: morphoBorrowAbi,
+            args: [marketParams, 10n ** 6n, 0n, 0n, otherReceiver]
+          }),
+          value: 0n,
+          skipRevert: false,
+          callbackHash: ethers.ZeroHash
+        }
+      ]
+    ])
+    const executorAccountOp: AccountOp = {
+      ...accountOp,
+      chainId: 1n,
+      calls: [
+        {
+          to: executor,
+          value: 0n,
+          data: new ethers.Interface([
+            'function execute(address target, bytes data)'
+          ]).encodeFunctionData('execute', [morphoBundler, multicallData])
+        }
+      ]
+    }
+    // a made-up contract whose descriptor embeds a call, next to the bundled Bundler3 descriptor
+    const registry: Erc7730Registry = {
+      calldataIndex: {
+        [`eip155:1:${executor}`]: executorPath,
+        [`eip155:1:${morphoBundler.toLowerCase()}`]: bundler3Path
+      },
+      eip712Index: {},
+      descriptors: {
+        [executorPath]: {
+          display: {
+            formats: {
+              'execute(address target, bytes data)': {
+                intent: 'Execute',
+                fields: [
+                  {
+                    path: 'data',
+                    label: 'Call',
+                    format: 'calldata',
+                    params: { calleePath: 'target' }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        [bundler3Path]: BUNDLED_ERC7730_REGISTRY.descriptors[bundler3Path]
+      }
+    }
+
+    const descriptors = await getTestErc7730Descriptors(executorAccountOp, registry)
+    const { calls: irCalls, usedErc7730 } = humanizeAccountOp(executorAccountOp, {
+      erc7730Descriptors: descriptors
+    })
+
+    expect(usedErc7730).toBe(true)
+    const [bundleRow] = irCalls[0]!.fullVisualization!.fields
+    if (bundleRow?.content.type !== 'call') throw new Error('Expected the embedded bundle row')
+    const bundle = bundleRow.content.call
+    expect(bundle.intent).toEqual([expect.objectContaining({ content: 'Run Morpho actions' })])
+    expect(bundle.fields).toHaveLength(1)
+    expect(getRowValues(bundle.fields[0]!)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'action', content: 'Borrow' }),
+        expect.objectContaining({ type: 'token', address: usdc, value: 10n ** 6n }),
+        expect.objectContaining({ type: 'address', address: otherReceiver.toLowerCase() })
+      ])
+    )
+    expect(irCalls[0]!.warnings?.map((warning) => warning.code)).toContain('Morpho_diff_addr')
   })
 
   test('uses standard ERC-7730 approval descriptors in a Permit2 + Universal Router batch', async () => {

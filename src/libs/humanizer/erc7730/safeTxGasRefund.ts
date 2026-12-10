@@ -9,7 +9,8 @@ import {
   getLabel,
   getText,
   getToken,
-  getWarning
+  getWarning,
+  toBigIntOrNull
 } from '../utils'
 import { SAFE_EXEC_TRANSACTION_SELECTOR } from './consts'
 
@@ -26,19 +27,6 @@ export type SafeTxGasRefund = {
   // (baseGas defaults to 0), in which case the real payment still happens, its size just isn't
   // predictable from calldata alone
   minAmount: bigint
-}
-
-const toBigIntOrNull = (value: unknown): bigint | null => {
-  if (typeof value === 'bigint') return value
-  if (typeof value === 'number' || typeof value === 'string') {
-    try {
-      return BigInt(value)
-    } catch {
-      return null
-    }
-  }
-
-  return null
 }
 
 /**
