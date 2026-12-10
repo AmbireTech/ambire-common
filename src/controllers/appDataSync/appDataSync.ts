@@ -152,15 +152,9 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
         seeds,
         ...(appSettings && {
           settings: {
-            featureFlags: {
-              ...Object.fromEntries(
-                FEATURE_FLAG_NAMES.map((flag) => [flag, this.#featureFlags.isFeatureEnabled(flag)])
-              ),
-              // Older versions on the other device read only the old name
-              keepEnsProfilesUpToDate: this.#featureFlags.isFeatureEnabled(
-                'domainsLookupAllAccounts'
-              )
-            },
+            featureFlags: Object.fromEntries(
+              FEATURE_FLAG_NAMES.map((flag) => [flag, this.#featureFlags.isFeatureEnabled(flag)])
+            ),
             maxPrivacy: this.#featureFlags.maxPrivacy,
             disabledSwapProviderIds: this.#swapAndBridge.getDisabledSwapProviderIds(),
             app: appSettings
@@ -253,16 +247,10 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
         // payload) starts off here, like a flag that isn't saved yet
         const baseFlags: Partial<FeatureFlags> =
           settings.maxPrivacy === true ? { ...maxPrivacyFeatureFlags } : {}
-        // A payload of an older version has only the old name of `domainsLookupAllAccounts`
-        const { keepEnsProfilesUpToDate, ...payloadFlags } = settings.featureFlags
-        const syncedFlags: Partial<FeatureFlags> = {
-          domainsLookupAllAccounts: keepEnsProfilesUpToDate,
-          ...payloadFlags
-        }
         const featureFlags = FEATURE_FLAG_NAMES.reduce<Partial<FeatureFlags>>(
           (flags, flag) =>
-            typeof syncedFlags[flag] === 'boolean'
-              ? { ...flags, [flag]: syncedFlags[flag] }
+            typeof settings.featureFlags[flag] === 'boolean'
+              ? { ...flags, [flag]: settings.featureFlags[flag] }
               : flags,
           baseFlags
         )

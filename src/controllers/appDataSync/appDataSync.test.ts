@@ -426,51 +426,7 @@ describe('AppDataSyncController', () => {
 
     const { settings } = parseAppDataSyncPayload(getBytes(payload))
 
-    expect(Object.keys(settings!.featureFlags).sort()).toEqual(
-      [...FEATURE_FLAG_NAMES, 'keepEnsProfilesUpToDate'].sort()
-    )
-  })
-
-  test('sends the renamed flags under their old names too, for older versions', async () => {
-    const exportingDevice = await makeExportingDevice()
-    await exportingDevice.featureFlags.setFeatureFlags({ domainsLookupAllAccounts: true })
-    const payload = await exportPayload(exportingDevice, [], {
-      includeSeeds: true,
-      appSettings: { themeType: 'dark' },
-      includeNetworks: false,
-      includeContacts: false
-    })
-
-    const { settings } = parseAppDataSyncPayload(getBytes(payload))
-
-    expect(settings!.featureFlags).toMatchObject({
-      keepEnsProfilesUpToDate: true,
-      domainsLookupAllAccounts: true
-    })
-  })
-
-  test('imports a renamed flag from the payload of an older version', async () => {
-    const exportingDevice = await makeExportingDevice()
-    const exported = parseAppDataSyncPayload(
-      getBytes(
-        await exportPayload(exportingDevice, [], {
-          includeSeeds: true,
-          appSettings: { themeType: 'dark' },
-          includeNetworks: false,
-          includeContacts: false
-        })
-      )
-    )
-    // As if the other device's version knew only the old name
-    delete exported.settings!.featureFlags.domainsLookupAllAccounts
-    exported.settings!.featureFlags.keepEnsProfilesUpToDate = true
-    const payload = serializeAppDataSyncPayload(exported)
-
-    const importingDevice = await makeImportingDevice({ withPassword: false })
-    expect(importingDevice.featureFlags.isFeatureEnabled('domainsLookupAllAccounts')).toBe(false)
-    await importingDevice.appDataSync.importData({ payload, password: EXPORTING_PASS })
-
-    expect(importingDevice.featureFlags.isFeatureEnabled('domainsLookupAllAccounts')).toBe(true)
+    expect(Object.keys(settings!.featureFlags).sort()).toEqual([...FEATURE_FLAG_NAMES].sort())
   })
 
   test('syncs whether the features added later start off', async () => {

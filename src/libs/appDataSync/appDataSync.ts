@@ -55,8 +55,7 @@ export class AppDataSyncNewerVersionError extends Error {
  * ones each app keeps on its own (like the theme), which the app applies itself.
  */
 export type AppDataSyncSettings = {
-  /** Holds `keepEnsProfilesUpToDate` too, the old name of `domainsLookupAllAccounts` that older versions read */
-  featureFlags: Partial<FeatureFlags> & { keepEnsProfilesUpToDate?: boolean }
+  featureFlags: Partial<FeatureFlags>
   /**
    * Whether the features added in later versions start off (`FeatureFlagsController.maxPrivacy`).
    * Missing in the payloads of the versions before it was synced
