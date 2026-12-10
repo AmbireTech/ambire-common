@@ -19,6 +19,7 @@ import {
   getToken,
   getWarning,
   isExactTypedData,
+  toBigIntOrNull,
   TypedDataField
 } from '../utils'
 
@@ -116,15 +117,9 @@ type SeaportConsiderationItem = SeaportItem & { recipient: string }
  * a bigint for the same value, so all of them are read. Null for any other value.
  */
 const toUintOrNull = (value: unknown): bigint | null => {
-  if (typeof value !== 'bigint' && typeof value !== 'number' && typeof value !== 'string')
-    return null
+  const uint = toBigIntOrNull(value)
 
-  try {
-    const uint = BigInt(value)
-    return uint >= 0n ? uint : null
-  } catch {
-    return null
-  }
+  return uint !== null && uint >= 0n ? uint : null
 }
 
 const getHigher = (first: bigint, second: bigint): bigint => (first > second ? first : second)
