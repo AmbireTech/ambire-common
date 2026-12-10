@@ -1280,7 +1280,7 @@ describe('Domains - name service opt-out', () => {
     await controller.resolveDomain({ domain: 'ross.wei' })
 
     expect(controller.resolveDomainsErrors['ross.wei']).toBe(
-      'WNS names are turned off. You can turn them on in Settings > Opt-outs.'
+      'WNS names are turned off. You can turn them on in Settings > General > Name services.'
     )
     expect(ens.resolve).not.toHaveBeenCalled()
     expect(wns.resolve).not.toHaveBeenCalled()
@@ -1369,7 +1369,7 @@ describe('Domains - name service opt-out', () => {
     expect(controller.domainToAddresses['ross.wei']).toBeUndefined()
     expect(controller.domains[ADDRESS]).toBeUndefined()
     expect(controller.resolveDomainsErrors['ross.wei']).toBe(
-      'WNS names are turned off. You can turn them on in Settings > Opt-outs.'
+      'WNS names are turned off. You can turn them on in Settings > General > Name services.'
     )
   })
 

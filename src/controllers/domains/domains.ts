@@ -244,7 +244,7 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
   #getNameServiceTurnedOffError(resolver: NameResolver) {
     return new EmittableError({
       level: 'silent',
-      message: `${resolver.label} names are turned off. You can turn them on in Settings > Opt-outs.`
+      message: `${resolver.label} names are turned off. You can turn them on in Settings > General > Name services.`
     })
   }
 
