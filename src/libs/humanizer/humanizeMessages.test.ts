@@ -10,6 +10,8 @@ import { HumanizerRow, HumanizerTypedMessage, HumanizerVisualization } from './i
 import { getTypedMessageHumanizer } from './messageModules'
 import {
   SEAPORT_CHANGING_AMOUNTS_WARNING_CODE,
+  SEAPORT_NOTHING_IN_RETURN_WARNING_CODE,
+  SEAPORT_OFFERER_NOT_ACCOUNT_WARNING_CODE,
   SEAPORT_OTHER_PARTY_CHOOSES_WARNING_CODE
 } from './messageModules/openseaModule'
 import { compareVisualizations, stripVisualizationIds } from './testHelpers'
@@ -1010,9 +1012,13 @@ describe('typed message tests', () => {
     ])
   })
 
-  test('opensea module shows a Seaport order where the account gets nothing', () => {
+  const getSeaportWarningCodes = ({ warnings }: ReturnType<typeof humanize>) =>
+    warnings?.map(({ code }) => code)
+
+  test('opensea module warns when the account gives Seaport items and gets nothing back', () => {
+    const [wethItem] = getSeaportOrder('1').consideration
     const humanization = humanizeSeaportOrder({
-      consideration: [{ ...getSeaportOrder('1').consideration[0], recipient: address2 }]
+      consideration: [{ ...wethItem, recipient: address2 }]
     })
     expectSeaportRows(humanization, [
       getSeaportRow('You give', getToken(NFT_ADDRESS, 1n)),
@@ -1020,12 +1026,56 @@ describe('typed message tests', () => {
       getSeaportRow('Recipient', getAddressVisualization(address2)),
       ...SEAPORT_ORDER_TIME_ROWS
     ])
+    expect(humanization.warnings).toEqual([
+      expect.objectContaining({
+        code: SEAPORT_NOTHING_IN_RETURN_WARNING_CODE,
+        promptBefore: ['sign']
+      })
+    ])
+    // An amount of 0 for the account is nothing too
+    expect(
+      getSeaportWarningCodes(
+        humanizeSeaportOrder({
+          consideration: [{ ...wethItem, startAmount: '0', endAmount: '0' }]
+        })
+      )
+    ).toEqual([SEAPORT_NOTHING_IN_RETURN_WARNING_CODE])
+    // Nothing is given, so there is nothing to warn about
+    expect(
+      getSeaportWarningCodes(
+        humanizeSeaportOrder({ offer: [], consideration: [{ ...wethItem, recipient: address2 }] })
+      )
+    ).toEqual([])
+  })
+
+  test('opensea module shows the offerer of a Seaport order and warns when it is not the account', () => {
+    const [wethItem] = getSeaportOrder('1').consideration
+    const humanization = humanizeSeaportOrder({
+      offerer: address3,
+      consideration: [{ ...wethItem, recipient: address3 }]
+    })
+    expectSeaportRows(humanization, [
+      getSeaportRow('Offerer', getAddressVisualization(address3)),
+      getSeaportRow('Offerer gives', getToken(NFT_ADDRESS, 1n)),
+      getSeaportRow('Others receive', getToken(WETH_ADDRESS, 1000n)),
+      getSeaportRow('Recipient', getAddressVisualization(address3)),
+      ...SEAPORT_ORDER_TIME_ROWS
+    ])
+    // The account gives nothing, so only the offerer warning is shown
+    expect(humanization.warnings).toEqual([
+      expect.objectContaining({
+        code: SEAPORT_OFFERER_NOT_ACCOUNT_WARNING_CODE,
+        address: address3,
+        promptBefore: ['sign']
+      })
+    ])
   })
 
   test('opensea module compares Seaport addresses in any letter case', () => {
     messageTemplate.accountAddr = `0x${address2.slice(2).toUpperCase()}`
     setSeaportMessage('OrderComponents', SEAPORT_ORDER_TYPES, {
       ...getSeaportOrder('1'),
+      offerer: address2,
       consideration: [{ ...getSeaportOrder('1').consideration[0], recipient: address2 }]
     })
     const content = messageTemplate.content as TypedMessageUserRequest['meta']['params']
@@ -1139,7 +1189,9 @@ describe('typed message tests', () => {
       getSeaportRow('Recipient', getAddressVisualization(address2)),
       ...SEAPORT_ORDER_TIME_ROWS
     ])
-    expect(humanization.warnings?.map(({ code }) => code)).toEqual([
+    // The account can get 0, which is nothing in return
+    expect(getSeaportWarningCodes(humanization)).toEqual([
+      SEAPORT_NOTHING_IN_RETURN_WARNING_CODE,
       SEAPORT_CHANGING_AMOUNTS_WARNING_CODE
     ])
   })
@@ -1179,7 +1231,8 @@ describe('typed message tests', () => {
       { consideration: [{ ...wethItem, endAmount: '-1' }] },
       { consideration: [{ ...wethItem, itemType: true }] },
       { consideration: [{ ...wethItem, recipient: 'not an address' }] },
-      { endTime: 'soon' }
+      { endTime: 'soon' },
+      { offerer: 'not an address' }
     ].forEach((changes) => {
       expect(humanizeSeaportOrder(changes).fullVisualization).toBeUndefined()
     })

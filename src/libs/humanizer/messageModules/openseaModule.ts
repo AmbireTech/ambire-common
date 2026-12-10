@@ -80,11 +80,22 @@ export const SEAPORT_CHANGING_AMOUNTS_WARNING_CODE = 'SEAPORT_CHANGING_AMOUNTS'
 /** The code of the warning shown when the other party chooses an item that the account gives */
 export const SEAPORT_OTHER_PARTY_CHOOSES_WARNING_CODE = 'SEAPORT_OTHER_PARTY_CHOOSES'
 
+/** The code of the warning shown when a Seaport order gives items of another address */
+export const SEAPORT_OFFERER_NOT_ACCOUNT_WARNING_CODE = 'SEAPORT_OFFERER_NOT_ACCOUNT'
+
+/** The code of the warning shown when the account gives items and gets nothing back */
+export const SEAPORT_NOTHING_IN_RETURN_WARNING_CODE = 'SEAPORT_NOTHING_IN_RETURN'
+
 /** The labels of the row of an item: one for an item the order names, one for a criteria item */
 type ItemLabels = { named: string; criteria: string }
 
 const OFFER_ITEM_LABELS: ItemLabels = {
   named: 'You give',
+  criteria: 'Other party can take any item from'
+}
+/** For the offer items of an order whose offerer is not the account */
+const OTHER_OFFERER_ITEM_LABELS: ItemLabels = {
+  named: 'Offerer gives',
   criteria: 'Other party can take any item from'
 }
 const ACCOUNT_ITEM_LABELS: ItemLabels = {
@@ -218,6 +229,33 @@ const getOtherPartyChoosesWarning = (token: string): HumanizerWarning => ({
   promptBefore: ['sign']
 })
 
+/**
+ * Warns that the order gives items of `offerer`, which is not the account. It has to be confirmed
+ * before signing.
+ */
+const getOffererNotAccountWarning = (offerer: string): HumanizerWarning => ({
+  ...getWarning(
+    'This order gives away items of another address, not of your account. Sign only if you control that address and trust this app.',
+    SEAPORT_OFFERER_NOT_ACCOUNT_WARNING_CODE,
+    false,
+    offerer.toLowerCase()
+  ),
+  title: 'The items are not from your account',
+  promptBefore: ['sign']
+})
+
+/**
+ * Warns that the account gives items and gets nothing back. It has to be confirmed before signing.
+ */
+const getNothingInReturnWarning = (): HumanizerWarning => ({
+  ...getWarning(
+    'You give items with this order and get nothing back. Scam sites use orders like this to take NFTs and tokens. Sign only if you want to give these items away.',
+    SEAPORT_NOTHING_IN_RETURN_WARNING_CODE
+  ),
+  title: 'You get nothing in return',
+  promptBefore: ['sign']
+})
+
 /** The date and time of a Unix timestamp in seconds, or the number when it is not a valid date */
 const getDateText = (seconds: bigint): string => {
   const date = new Date(Number(seconds) * 1000)
@@ -304,6 +342,7 @@ export const humanizeSeaportOrder: HumanizerTypedMessageFunction = (message) => 
   const startTime = toUintOrNull(order.startTime)
   const endTime = toUintOrNull(order.endTime)
   if (
+    !isAnyCaseAddress(order.offerer) ||
     !offerItems.every(isParsedItem) ||
     !considerationItems.every(isParsedItem) ||
     startTime === null ||
@@ -312,6 +351,7 @@ export const humanizeSeaportOrder: HumanizerTypedMessageFunction = (message) => 
     return null
 
   const accountAddress = message.accountAddr.toLowerCase()
+  const isOffererAccount = order.offerer.toLowerCase() === accountAddress
   const itemsToAccount = considerationItems.filter(
     ({ recipient }) => recipient.toLowerCase() === accountAddress
   )
@@ -321,6 +361,20 @@ export const humanizeSeaportOrder: HumanizerTypedMessageFunction = (message) => 
   const hasChangingAmount = [...offerItems, ...considerationItems].some(
     (item) => item.hasChangingAmount
   )
+  // An item counts only when it can be more than 0, e.g. not an amount that goes down to 0
+  const getsNothingInReturn =
+    isOffererAccount && offerItems.length > 0 && !itemsToAccount.some(({ amount }) => amount > 0n)
+  const offererRows: HumanizerRow[] = isOffererAccount
+    ? []
+    : [
+        {
+          content: {
+            type: 'single',
+            label: 'Offerer',
+            value: getAddressVisualization(order.offerer)
+          }
+        }
+      ]
   const criteriaOfferTokens = new Set(
     offerItems.filter(isCriteriaItem).map(({ token }) => token.toLowerCase())
   )
@@ -329,7 +383,10 @@ export const humanizeSeaportOrder: HumanizerTypedMessageFunction = (message) => 
     fullVisualization: getStructuredVisualization(
       [getAction('Make offer to swap')],
       [
-        ...offerItems.flatMap((item) => getItemRows(OFFER_ITEM_LABELS, item)),
+        ...offererRows,
+        ...offerItems.flatMap((item) =>
+          getItemRows(isOffererAccount ? OFFER_ITEM_LABELS : OTHER_OFFERER_ITEM_LABELS, item)
+        ),
         ...itemsToAccount.flatMap((item) => getItemRows(ACCOUNT_ITEM_LABELS, item)),
         ...itemsToOthers.flatMap((item) => getItemRows(OTHERS_ITEM_LABELS, item, item.recipient)),
         {
@@ -339,6 +396,8 @@ export const humanizeSeaportOrder: HumanizerTypedMessageFunction = (message) => 
       ]
     ),
     warnings: [
+      ...(isOffererAccount ? [] : [getOffererNotAccountWarning(order.offerer)]),
+      ...(getsNothingInReturn ? [getNothingInReturnWarning()] : []),
       ...[...criteriaOfferTokens].map(getOtherPartyChoosesWarning),
       ...(hasChangingAmount
         ? [
