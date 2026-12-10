@@ -55,7 +55,6 @@ import {
   readRelayedWithdrawal
 } from '../../libs/privacyPools/relayedWithdrawal'
 import { toPrivacyPoolsSdkError } from '../../libs/privacyPools/sdkError'
-import { isPrivacyPoolsTracing, tracePrivacyPoolsEvent } from '../../libs/privacyPools/trace'
 import { getRpcProvider } from '../../services/provider'
 import { generateUuid } from '../../utils/uuid'
 import { withTimeout } from '../../utils/with-timeout'
@@ -801,29 +800,9 @@ export class PrivacyPoolsWithdrawal implements PhraseScopedModule {
         'silent'
       )
       this.#ctx.emitUpdate()
-      if (pendingWithdrawal.broadcaster === '0xbow')
-        this.#traceRelayRefusal(pendingWithdrawal, operation).catch((traceError) =>
-          console.error('privacyPools: could not check the refused withdrawal', traceError)
-        )
 
       return { operation, isSent: false, blockNumber: null }
     }
-  }
-
-  /**
-   * Spike only, while tracing: runs a withdrawal the relayer refused on the latest block, to tell
-   * a withdrawal the chain would reject (and why) from a relayer that failed on its own.
-   */
-  async #traceRelayRefusal(pendingWithdrawal: PendingWithdrawal, operation: PrivacyPoolsOperation) {
-    if (!isPrivacyPoolsTracing()) return
-
-    const simulation = await this.#simulateWithdrawal(pendingWithdrawal, operation)
-    const cause = simulation.status === 'ran' ? undefined : simulation.error?.cause
-    tracePrivacyPoolsEvent('withdraw.relayRefused', {
-      simulation: simulation.status,
-      error: simulation.status === 'ran' ? undefined : simulation.error?.message,
-      revertData: typeof cause === 'string' ? cause : undefined
-    })
   }
 
   /**

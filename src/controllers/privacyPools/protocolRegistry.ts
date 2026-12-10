@@ -16,12 +16,6 @@ import {
 } from '../../libs/privacyPools/plugin'
 import { getPrivacyPoolsChainStateKey } from '../../libs/privacyPools/storeKeys'
 import {
-  traceKohakuNetwork,
-  traceKohakuProvider,
-  tracePrivacyPools,
-  tracePrivacyPoolsEvent
-} from '../../libs/privacyPools/trace'
-import {
   getChainConfig,
   getChainProvider,
   PhraseScopedModule,
@@ -92,11 +86,6 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
             error instanceof Error ? error : new Error('privacyPools: saga hydration unavailable')
         })
     })
-    tracePrivacyPoolsEvent('registry.pluginCreated', {
-      chainId,
-      isSagaHydrated: handle.isSagaHydrated
-    })
-
     this.#entries.set(key, { chainId, seedId, handle, provider })
 
     return handle.plugin
@@ -149,14 +138,12 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
     )
 
     return {
-      network: traceKohakuNetwork(
-        createKohakuNetwork(this.#ctx.fetch, PRIVACY_POOLS_READ_TIMEOUT, relayerQuoteUrls)
-      ),
+      network: createKohakuNetwork(this.#ctx.fetch, PRIVACY_POOLS_READ_TIMEOUT, relayerQuoteUrls),
       // Required by `Host`, but not read: the SDK stores nothing per account, and the chain's
       // state in `chainStorage`
       storage: this.#ctx.chainStorage,
       keystore: this.#getKohakuKeystore(seedId),
-      provider: traceKohakuProvider(createKohakuProvider(provider), BigInt(chainId))
+      provider: createKohakuProvider(provider)
     }
   }
 
@@ -164,11 +151,8 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
     const existing = this.#kohakuKeystores.get(seedId)
     if (existing) return existing
 
-    // Traced by time only: neither the path nor the key is reported
     const keystore = createKohakuKeystore((path) =>
-      tracePrivacyPools('keystore.deriveKey', () =>
-        this.#ctx.keystore.derivePrivacyKey(seedId, 'privacyPools', path)
-      )
+      this.#ctx.keystore.derivePrivacyKey(seedId, 'privacyPools', path)
     )
     this.#kohakuKeystores.set(seedId, keystore)
 

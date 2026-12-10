@@ -10,7 +10,6 @@ import { getPrivacyPoolsBundlerUrl, PRIVACY_POOLS_ACCOUNT_INDEX } from '../../co
 import { PrivacyPoolsChainConfig } from '../../interfaces/privacyPools'
 import { createPrivacyPoolsDataService } from './dataService'
 import { PrivacyPoolsProverFactory } from './prover'
-import { tracePrivacyPools } from './trace'
 
 /** The SDK's prover factory type, which it does not export. */
 type SdkProverFactory = NonNullable<
@@ -139,22 +138,13 @@ export const createInProcessPrivacyPoolsPluginFactory = ({
   merkleTreeBuilder?: MerkleTreeBuilder
 }): PrivacyPoolsPluginFactory => {
   return async ({ config, host, chainStorage, canUseSaga, onSagaUnavailable }) => {
-    const { dataService, isSagaHydrated } = await tracePrivacyPools(
-      'registry.createDataService',
-      () =>
-        createPrivacyPoolsDataService({
-          provider: host.provider,
-          chainId: config.chainId,
-          ...(canUseSaga && config.sagaSyncUrl
-            ? { saga: { sourceUrl: config.sagaSyncUrl, chainId: config.chainId } }
-            : {}),
-          onSagaUnavailable
-        }),
-      {
-        details: { chainId: config.chainId.toString(), canUseSaga },
-        describe: (result) => ({ isSagaHydrated: result.isSagaHydrated })
-      }
-    )
+    const { dataService, isSagaHydrated } = await createPrivacyPoolsDataService({
+      provider: host.provider,
+      ...(canUseSaga && config.sagaSyncUrl
+        ? { saga: { sourceUrl: config.sagaSyncUrl, chainId: config.chainId } }
+        : {}),
+      onSagaUnavailable
+    })
 
     return {
       plugin: createPrivacyPoolsPlugin({

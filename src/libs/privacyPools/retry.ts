@@ -1,5 +1,3 @@
-import { tracePrivacyPoolsEvent } from './trace'
-
 /** Attempts per request before it gives up. */
 const MAX_ATTEMPTS = 4
 
@@ -22,10 +20,6 @@ export const retryPrivacyPoolsRequest = async <Result>(
     try {
       return await request()
     } catch (error) {
-      tracePrivacyPoolsEvent('rpc.retry', {
-        attempt,
-        error: error instanceof Error ? error.message : String(error)
-      })
       if (attempt >= MAX_ATTEMPTS) throw error
 
       await sleep(BASE_BACKOFF_MS * 2 ** (attempt - 1))

@@ -8,11 +8,6 @@ import {
   readPrivacyPoolsPoolHistory
 } from '../../libs/privacyPools/poolStats'
 import { getPrivacyPoolsChainStateKey } from '../../libs/privacyPools/storeKeys'
-import {
-  describePrivacyPoolsAddress,
-  tracePrivacyPoolsEvent,
-  tracePrivacyPoolsSync
-} from '../../libs/privacyPools/trace'
 import { getChainConfig, PrivacyPoolsContext } from './context'
 
 /** A chain's pool covers by token address in lowercase. */
@@ -94,48 +89,29 @@ export class PrivacyPoolsPoolStatsReader {
     if (!storedState) return null
 
     // Parsed once for all the chain's pools, as it holds the whole chain's history
-    const state = tracePrivacyPoolsSync('poolStats.parseState', () => JSON.parse(storedState), {
-      details: { chainId, chars: storedState.length }
-    })
+    const state = JSON.parse(storedState)
     const pools: PrivacyPoolsChainPools = { statsByToken: {}, poolCovers: {} }
     for (const [poolAddress, tokenAddress] of Object.entries(config.pools)) {
-      const traceDetails = {
-        chainId,
-        pool: describePrivacyPoolsAddress(BigInt(chainId), poolAddress)
-      }
-      const history = tracePrivacyPoolsSync(
-        'poolStats.readHistory',
-        () => readPrivacyPoolsPoolHistory(state, poolAddress),
-        { details: traceDetails, describe: (read) => ({ deposits: read?.deposits.length ?? 0 }) }
-      )
+      const history = readPrivacyPoolsPoolHistory(state, poolAddress)
       if (!history) return null
 
-      const poolLabels = tracePrivacyPoolsSync(
-        'poolStats.labels',
-        () => this.#getLabels(`${chainId}:${poolAddress}`, history.scope, history.deposits.length),
-        { details: traceDetails }
+      const poolLabels = this.#getLabels(
+        `${chainId}:${poolAddress}`,
+        history.scope,
+        history.deposits.length
       )
       const tokenKey = tokenAddress.toLowerCase()
-      pools.poolCovers[tokenKey] = tracePrivacyPoolsSync(
-        'poolStats.cover',
-        () => ({
-          deposits: getPrivacyPoolsCoverDeposits(history, poolLabels),
-          coverWindowStartBlock:
-            history.lastSyncedBlock - PRIVACY_POOLS_COVER_WINDOW_DAYS * config.blocksPerDay,
-          dayAgoBlock: history.lastSyncedBlock - config.blocksPerDay
-        }),
-        { details: traceDetails }
-      )
-      pools.statsByToken[tokenKey] = tracePrivacyPoolsSync(
-        'poolStats.compute',
-        () =>
-          getPrivacyPoolsPoolStats({
-            history,
-            blocksPerDay: config.blocksPerDay,
-            poolLabels
-          }),
-        { details: traceDetails }
-      )
+      pools.poolCovers[tokenKey] = {
+        deposits: getPrivacyPoolsCoverDeposits(history, poolLabels),
+        coverWindowStartBlock:
+          history.lastSyncedBlock - PRIVACY_POOLS_COVER_WINDOW_DAYS * config.blocksPerDay,
+        dayAgoBlock: history.lastSyncedBlock - config.blocksPerDay
+      }
+      pools.statsByToken[tokenKey] = getPrivacyPoolsPoolStats({
+        history,
+        blocksPerDay: config.blocksPerDay,
+        poolLabels
+      })
     }
 
     return pools
@@ -145,11 +121,6 @@ export class PrivacyPoolsPoolStatsReader {
   #getLabels(poolKey: string, scope: bigint, depositsCount: number): bigint[] {
     const labels = this.#labels.get(poolKey) || []
     if (labels.length >= depositsCount) return labels
-
-    tracePrivacyPoolsEvent('poolStats.newLabels', {
-      pool: poolKey,
-      count: depositsCount - labels.length
-    })
 
     const allLabels = [
       ...labels,

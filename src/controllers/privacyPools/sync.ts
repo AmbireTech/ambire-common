@@ -9,12 +9,6 @@ import {
 } from '../../interfaces/privacyPools'
 import { toPrivacyPoolsHistoryEntries } from '../../libs/privacyPools/history'
 import { PrivacyPoolsPlugin } from '../../libs/privacyPools/plugin'
-import {
-  startPrivacyPoolsTrace,
-  tracePrivacyPools,
-  tracePrivacyPoolsEvent,
-  tracePrivacyPoolsSync
-} from '../../libs/privacyPools/trace'
 import { PhraseScopedModule, PrivacyPoolsContext } from './context'
 import { PrivacyPoolsProtocolRegistry } from './protocolRegistry'
 
@@ -310,21 +304,17 @@ export class PrivacyPoolsSync implements PhraseScopedModule {
     initialRead: InitialChainRead | null
   }): Promise<void> {
     let isChainCold = false
-    const endTrace = startPrivacyPoolsTrace('sync.run', { chainId })
 
     try {
       if (initialSyncDone) {
         // Rejects when that read failed, which fails this sync too
-        await tracePrivacyPools('sync.waitForFirstRead', () => initialSyncDone, {
-          details: { chainId }
-        })
+        await initialSyncDone
         // Locked while this waited
         if (!this.#ctx.lock.isCurrent(generation)) return
       }
 
       const config = getPrivacyPoolsChainConfig(BigInt(chainId))
       isChainCold = !!config && (await this.#registry.isChainCold(config))
-      tracePrivacyPoolsEvent('sync.start', { chainId, isChainCold })
       // Already on this device, so the chain's other syncs need not wait
       if (!isChainCold) initialRead?.resolve()
 
@@ -335,27 +325,17 @@ export class PrivacyPoolsSync implements PhraseScopedModule {
       this.#writeAccountState(seedId, chainId, generation, { syncStartedAt: startedAt })
       this.#ctx.emitUpdate()
 
-      const protocol = await tracePrivacyPools(
-        'sync.getProtocol',
-        () => this.#registry.getProtocol(chainId, seedId),
-        { details: { chainId } }
-      )
+      const protocol = await this.#registry.getProtocol(chainId, seedId)
 
       // The plugin syncs before every read, costing seconds even with no new blocks, so a
       // `sync()` first would pay twice
-      const allNotes = await tracePrivacyPools(
-        'sync.syncAndReadNotes',
-        () => readPrivacyPoolsNotes(protocol, true),
-        { details: { chainId } }
-      )
+      const allNotes = await readPrivacyPoolsNotes(protocol, true)
       const syncedNotes = allNotes.filter(({ amount }) => amount > 0n)
       this.#syncedProtocols.add(protocol)
       // The plugin has persisted the shared state by now
       initialRead?.resolve()
       // Even if locked since, as for the initial read below: the shared state is the chain's
-      await tracePrivacyPools('sync.poolStats', () => this.#onSharedStateSynced(chainId), {
-        details: { chainId }
-      })
+      await this.#onSharedStateSynced(chainId)
       const syncDuration = Date.now() - startedAt
 
       // Even if locked since: the shared state is the chain's, not the phrase's
@@ -374,14 +354,9 @@ export class PrivacyPoolsSync implements PhraseScopedModule {
         // Kept, as a stale list beats a blank one, until the history is read again
         isHistoryCurrent: false
       })
-      if (!isWritten) {
-        endTrace({ details: { isChainCold, outcome: 'locked or removed' } })
-        return
-      }
+      if (!isWritten) return
 
-      tracePrivacyPoolsSync('sync.onNotesSynced', () =>
-        this.#onNotesSynced(seedId, chainId, syncedNotes)
-      )
+      this.#onNotesSynced(seedId, chainId, syncedNotes)
 
       // A deposit may have landed, which moves the next one's precommitment on
       this.#syncEpochs[seedId] = {
@@ -395,23 +370,16 @@ export class PrivacyPoolsSync implements PhraseScopedModule {
       // were read from, without syncing again. The balances are shown meanwhile.
       if (this.#isHistoryWanted(seedId)) {
         this.#ctx.emitUpdate()
-        await tracePrivacyPools(
-          'sync.history',
-          () =>
-            this.#readHistory({
-              protocol,
-              chainId,
-              seedId,
-              generation,
-              notes: syncedNotes,
-              syncEpoch: this.getEpoch(chainId, seedId)
-            }),
-          { details: { chainId } }
-        )
+        await this.#readHistory({
+          protocol,
+          chainId,
+          seedId,
+          generation,
+          notes: syncedNotes,
+          syncEpoch: this.getEpoch(chainId, seedId)
+        })
       }
-      endTrace({ details: { isChainCold } })
     } catch (error: any) {
-      endTrace({ error, details: { isChainCold } })
       // Still not on this device: the next sync reads it again
       if (initialRead && isChainCold) {
         this.#writeInitialChainSync(chainId, { whenDone: undefined })
@@ -431,8 +399,6 @@ export class PrivacyPoolsSync implements PhraseScopedModule {
         error: 'Could not load your Privacy Pools balance on this network. Please try again.'
       })
     } finally {
-      // Ends it on the early returns, as a lock while waiting; a no-op once ended
-      endTrace({ details: { outcome: 'stopped early' } })
       // Settled on every path, as the chain's other syncs wait for it. A no-op once settled.
       initialRead?.resolve()
       this.#ctx.emitUpdate()
