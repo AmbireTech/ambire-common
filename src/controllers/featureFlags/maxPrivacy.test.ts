@@ -71,7 +71,7 @@ describe('FeatureFlagsController max privacy', () => {
   })
 
   test('turning it on turns every flag off and saves both', async () => {
-    const { ctrl, data } = await makeLoadedController({ flags: { keepEnsProfilesUpToDate: true } })
+    const { ctrl, data } = await makeLoadedController({ flags: { domainsLookupAllAccounts: true } })
 
     await ctrl.setMaxPrivacy(true)
 

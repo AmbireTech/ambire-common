@@ -198,20 +198,26 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
     this.emitUpdate()
   }
 
-  get #keepEnsProfilesUpToDate() {
-    return !!this.#featureFlags?.isFeatureEnabled('keepEnsProfilesUpToDate')
+  get #shouldLookupAllAccounts() {
+    return !!this.#featureFlags?.isFeatureEnabled('domainsLookupAllAccounts')
   }
 
   /** Standalone apps without privacy controls preserve their existing avatar behavior. */
   get #shouldResolveAvatars() {
-    return !this.#featureFlags || this.#keepEnsProfilesUpToDate
+    return !this.#featureFlags || this.#featureFlags.isFeatureEnabled('domainsAvatars')
+  }
+
+  /** Standalone apps without privacy controls keep resolving the names stored offchain. */
+  get #shouldUseCcipRead() {
+    return !this.#featureFlags || this.#featureFlags.isFeatureEnabled('domainsCcipRead')
   }
 
   #context(): ResolveContext {
     return {
       getProvider: (chainId: string) =>
         this.#isNetworkEnabled(BigInt(chainId)) ? this.#providers[chainId] : undefined,
-      networkMode: this.#defaultNetworksMode
+      networkMode: this.#defaultNetworksMode,
+      ccipRead: this.#shouldUseCcipRead
     }
   }
 
@@ -258,7 +264,8 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
     return {
       getProvider: (chainId: string) =>
         this.#verification?.getReadyProvider(BigInt(chainId)) ?? undefined,
-      networkMode: this.#defaultNetworksMode
+      networkMode: this.#defaultNetworksMode,
+      ccipRead: this.#shouldUseCcipRead
     }
   }
 
@@ -422,7 +429,8 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
         this.emitError({
           error: e,
           message: `${resolver.label} resolution failed for ${domain}: ${e?.message || e}`,
-          level: 'silent'
+          level: 'silent',
+          sendCrashReport: e instanceof EmittableError ? e.sendCrashReport : undefined
         })
         await this.#setResolveDomainFailure(domain, e)
       })
@@ -521,9 +529,9 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
   }
 
   #getAddressesToLookup(addresses: string[], opts?: ReverseLookupOptions) {
-    // The `keepEnsProfilesUpToDate` opt-out (off by default = privacy) forces TTL
+    // The `domainsLookupAllAccounts` flag (off by default = privacy) forces TTL
     // refreshes everywhere; otherwise the per-call mode decides, defaulting to `whenStale`.
-    const mode = this.#keepEnsProfilesUpToDate
+    const mode = this.#shouldLookupAllAccounts
       ? 'whenStale'
       : (opts?.privacyUpdateMode ?? 'whenStale')
 
