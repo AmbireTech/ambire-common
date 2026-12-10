@@ -1,4 +1,4 @@
-import { formatUnits, isAddress, parseUnits } from 'ethers'
+import { formatUnits, getAddress, isAddress, parseUnits } from 'ethers'
 
 import { BindedRelayerCall } from '@/libs/relayerCall/relayerCall'
 
@@ -1174,8 +1174,10 @@ export class TransferController extends EventEmitter implements ITransferControl
 
     if (this.#humanizerInfo) {
       // @TODO: could fetch address code
+      // The known addresses are keyed by their checksummed form, and a pasted address can be in
+      // any letter case
       this.isRecipientHumanizerKnownTokenOrSmartContract =
-        !!this.#humanizerInfo.knownAddresses[this.recipientAddress]?.isSC
+        !!this.#humanizerInfo.knownAddresses[getAddress(this.recipientAddress)]?.isSC
     }
 
     this.checkIsRecipientAddressViewOnly()
