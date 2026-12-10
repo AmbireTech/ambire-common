@@ -49,11 +49,15 @@ const swapTokensForExactTokensSelector = toFunctionSelector(swapTokensForExactTo
 /**
  * The Trader Joe (LFJ) Liquidity Book routers V2.1 and V2.2, which take the swap path as a struct.
  * Other contracts can have functions with the same selectors, so the module describes only calls to
- * these.
+ * these. From the Trader Joe SDK (`@traderjoe-xyz/sdk-v2`).
  */
 const TRADER_JOE_ROUTERS = [
-  '0xb4315e873dBcf96Ffd0acd8EA43f689D8c20fB30', // LBRouter V2.1
-  '0x18556DA13313f3532c54711497A8FedAC273220E' // LBRouter V2.2
+  '0xb4315e873dBcf96Ffd0acd8EA43f689D8c20fB30', // LBRouter V2.1 on Avalanche and BNB Chain
+  '0x9A93a421b74F1c5755b83dD2C211614dC419C44b', // LBRouter V2.1 on Ethereum
+  '0xA6598A0160f6392950C7759371b6daC8EeC4F6A2', // LBRouter V2.1 on Arbitrum
+  '0x18556DA13313f3532c54711497A8FedAC273220E', // LBRouter V2.2 on Avalanche and Monad
+  '0x013e138EF6008ae5FDFDE29700e3f2Bc61d21E3a', // LBRouter V2.2 on Arbitrum
+  '0xAFb85a12Babfafabfe1a518594492d5a830e782a' // LBRouter V2.2 on Mantle
 ]
 
 const traderJoeModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall) => {

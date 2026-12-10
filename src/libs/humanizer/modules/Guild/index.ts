@@ -13,7 +13,8 @@ const claimSelector = toFunctionSelector(claimAbi[0])
 
 /**
  * The Guild Pin contracts of each network. Other contracts can have functions with the same
- * selectors, so the module describes only calls to these.
+ * selectors, so the module describes only calls to these. From the deployment manifests of the
+ * guild-pin-contract repository.
  */
 const GUILD_PIN_CONTRACTS = [
   // Guild Pin on each network

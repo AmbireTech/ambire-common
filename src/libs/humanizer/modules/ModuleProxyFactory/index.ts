@@ -19,7 +19,7 @@ const deployModuleSelector = toFunctionSelector(deployModuleAbi[0])
 
 /**
  * The Zodiac module proxy factory versions. Other contracts can have functions with the same
- * selectors, so the module describes only calls to these.
+ * selectors, so the module describes only calls to these. From the Zodiac mastercopies.
  */
 const MODULE_PROXY_FACTORIES = [
   '0x00000000062c52e29e8029Dc2413172f6D619d85', // ModuleProxyFactory 1.0.0

@@ -22,7 +22,8 @@ const processRouteSelector = toFunctionSelector(processRouteAbi[0])
 
 /**
  * The SushiSwap route processors of each network, current and older versions. Other contracts can
- * have functions with the same selectors, so the module describes only calls to these.
+ * have functions with the same selectors, so the module describes only calls to these. From the
+ * route processor config of the Sushi repository and its history.
  */
 const SUSHISWAP_ROUTE_PROCESSORS = [
   // RouteProcessor 1
@@ -111,9 +112,12 @@ const SUSHISWAP_ROUTE_PROCESSORS = [
   '0xbA61F775730C0a3E3361717195ee86785ee33055',
   // RouteProcessor 5
   '0xf2614A233c7C3e7f08b1F887Ba133a13f1eb2c55',
+  '0x9e55e562D40FD01f38cD4057e632352fE0758F16',
   // RouteProcessor 6
   '0x85CD07Ea01423b1E937929B44E4Ad8c40BbB5E71',
   '0xE6fD46600A97CE06703b58333B9C2399F4bF6FEc',
+  '0xc55332b1d758e798a8dB1f255B029f045C4958b7',
+  '0x70487a4CB3e097B90699e4B5AA35D75f2b7ad160',
   // RouteProcessor 7
   '0x3Ced11c610556e5292fBC2e75D68c3899098C14C',
   '0xd7C94C8C61628911C41141289af1D0dE17d7aC8d',
@@ -122,7 +126,9 @@ const SUSHISWAP_ROUTE_PROCESSORS = [
   // RouteProcessor 9
   '0x3B0AA7d38Bf3C103bf02d1De2E37568cBED3D6e8',
   '0x861255aEf9aaD3E268Fb67a3c97aFD490BFf3d6B',
-  '0xFb7EeDd827C4BeD92b9b6C5159bee11301F3Da8c'
+  '0xFb7EeDd827C4BeD92b9b6C5159bee11301F3Da8c',
+  '0x81602EF321C46d73f5Ba7f476947AE1a862957dc',
+  '0xE2eFedE921B3114fdde3F9529bc682dBAf742058'
 ]
 
 export const sushiSwapModule: HumanizerCallModule = (accountOp: AccountOp, call: IrCall) => {

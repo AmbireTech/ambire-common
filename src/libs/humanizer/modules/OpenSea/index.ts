@@ -211,10 +211,12 @@ const fulfillAdvancedOrderSelector = toFunctionSelector(fulfillAdvancedOrderAbi[
 
 /**
  * The Seaport versions that OpenSea uses. Other contracts can have functions with the same
- * selectors, so the module describes only calls to these.
+ * selectors, so the module describes only calls to these. From the Seaport deployments page.
  */
 const SEAPORT_CONTRACTS = [
   '0x00000000006c3852cbEf3e08E8dF289169EdE581', // Seaport 1.1
+  '0x00000000000006c7676171937C444f6BDe3D6282', // Seaport 1.2
+  '0x0000000000000aD24e80fd803C6ac37206a45f15', // Seaport 1.3
   '0x00000000000001ad428e4906aE43D8F9852d0dD6', // Seaport 1.4
   '0x00000000000000ADc04C56Bf30aC9d3c0aAF14dC', // Seaport 1.5
   '0x0000000000000068F116a894984e2DB1123eB395' // Seaport 1.6

@@ -52,7 +52,7 @@ export const getSetAllowanceResetText = (call: IrCall): string | null => {
 
 /**
  * The Safe allowance module versions. Other contracts can have functions with the same selectors,
- * so the module describes only calls to these.
+ * so the module describes only calls to these. From safe-modules-deployments.
  */
 const ALLOWANCE_MODULES = [
   '0xCFbFaC74C26F8647cBDb8c5caf80BB5b32E43134', // AllowanceModule 0.1.0

@@ -35,13 +35,15 @@ const approveSelector = toFunctionSelector(approveAbi[0])
 
 /**
  * The Permit2 contracts of Uniswap and PancakeSwap. Other contracts can have functions with the
- * same selectors, so the module describes only calls to these.
+ * same selectors, so the module describes only calls to these. From the Uniswap and PancakeSwap
+ * Permit2 SDKs.
  */
 const PERMIT2_CONTRACTS = [
   '0x000000000022D473030F116dDEE9F6B43aC78BA3', // Permit2 (Uniswap)
   '0x31c2F6fcFf4F8759b3Bd5Bf0e1084A055615c768', // Permit2 (PancakeSwap)
   '0x0000000000225e31D15943971F47aD3022F714Fa', // Permit2 (Uniswap) on zkSync
-  '0x686FD50007EaA636F01154d660b96110B6bFe351' // Permit2 (PancakeSwap) on zkSync
+  '0x686FD50007EaA636F01154d660b96110B6bFe351', // Permit2 (PancakeSwap) on zkSync
+  '0xDca6Dd86A5E305dB99A15eaEB2a6ecfc7F579778' // Permit2 (PancakeSwap) on Monad
 ]
 
 const PancakeModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall) => {

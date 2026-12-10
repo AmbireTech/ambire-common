@@ -25,7 +25,7 @@ const swapSimpleModeSelector = toFunctionSelector(swapSimpleModeAbi[0])
 
 /**
  * The KyberSwap aggregator router. Other contracts can have functions with the same selectors, so
- * the module describes only calls to these.
+ * the module describes only calls to these. From the KyberSwap docs and their history.
  */
 const KYBERSWAP_ROUTERS = [
   '0x6131B5fae19EA4f9D964eAc0408E4408b66337b5', // MetaAggregationRouterV2
