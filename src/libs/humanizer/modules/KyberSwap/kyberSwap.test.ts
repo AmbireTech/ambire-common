@@ -71,4 +71,14 @@ describe('KyberSwap', () => {
     )
     irCalls.forEach((irCall) => expect(irCall.fullVisualization).toBeUndefined())
   })
+
+  test('describes the calls to the router on zkSync', () => {
+    const zkSyncRouters = ['0x3F95eF3f2eAca871858dbE20A93c01daF6C2e923']
+    zkSyncRouters.forEach((to) => {
+      const irCalls = transactions.map((call) =>
+        KyberModule(accountOp, { ...call, to }, humanizerInfo as HumanizerMeta)
+      )
+      irCalls.forEach((irCall) => expect(irCall.fullVisualization).toBeDefined())
+    })
+  })
 })

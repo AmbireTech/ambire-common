@@ -51,7 +51,9 @@ const swapWithPermitSelector = toFunctionSelector(swapWithPermitAbi[0])
  */
 const ONE_INCH_ROUTERS = [
   '0x111111125421cA6dc452d289314280a0f8842A65', // Aggregation Router V6
-  '0x1111111254EEB25477B68fb85Ed929f73A960582' // Aggregation Router V5
+  '0x1111111254EEB25477B68fb85Ed929f73A960582', // Aggregation Router V5
+  '0x6fd4383cB451173D5f9304F041C7BCBf27d561fF', // Aggregation Router V6 on zkSync
+  '0x6e2B76966cbD9cF4cC2Fa0D76d24d5241E0ABC2F' // Aggregation Router V5 on zkSync
 ]
 
 const OneInchModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall) => {

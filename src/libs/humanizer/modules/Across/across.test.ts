@@ -114,4 +114,23 @@ describe('Across', () => {
     )
     irCalls.forEach((irCall) => expect(irCall.fullVisualization).toBeUndefined())
   })
+
+  test('does not describe a verifier deposit when the spokePool is another contract', () => {
+    const verifierCall = transactions[2]!
+    expect(
+      AcrossModule(accountOp, verifierCall, humanizerInfo as HumanizerMeta).fullVisualization
+    ).toBeDefined()
+    const irCall = AcrossModule(
+      accountOp,
+      {
+        ...verifierCall,
+        data: verifierCall.data.replace(
+          '5c7bcd6e7de5423a257d81b442095a1a6ced35c5',
+          '1234567890123456789012345678901234567890'
+        )
+      },
+      humanizerInfo as HumanizerMeta
+    )
+    expect(irCall.fullVisualization).toBeUndefined()
+  })
 })

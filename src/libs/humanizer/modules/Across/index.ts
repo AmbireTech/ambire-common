@@ -108,7 +108,10 @@ const AcrossModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall) => {
     },
     [depositWithSpokePoolSelector]: (call) => {
       const { args } = decodeFunctionData({ abi: depositWithSpokePoolAbi, data: call.data })
-      const [, recipient, originToken, amount, destinationChainId] = args
+      const [spokePool, recipient, originToken, amount, destinationChainId] = args
+      // The SpokePoolVerifier sends the deposit to the spokePool argument, so the call is described
+      // only when that argument is also a known Across contract
+      if (!ACROSS_CONTRACTS.some((contract) => isSameAddr(contract, spokePool))) return null
 
       return [
         getAction('Bridge'),
@@ -121,7 +124,9 @@ const AcrossModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall) => {
   }
   const selector = call.data.slice(0, 10)
   if (call.fullVisualization || !isHexCall(call) || !matcher[selector]) return call
-  return { ...call, fullVisualization: getStructuredVisualization(matcher[selector](call)) }
+  const visualization = matcher[selector](call)
+  if (!visualization) return call
+  return { ...call, fullVisualization: getStructuredVisualization(visualization) }
 }
 
 export default AcrossModule

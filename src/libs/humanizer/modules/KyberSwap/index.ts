@@ -28,7 +28,8 @@ const swapSimpleModeSelector = toFunctionSelector(swapSimpleModeAbi[0])
  * the module describes only calls to these.
  */
 const KYBERSWAP_ROUTERS = [
-  '0x6131B5fae19EA4f9D964eAc0408E4408b66337b5' // MetaAggregationRouterV2
+  '0x6131B5fae19EA4f9D964eAc0408E4408b66337b5', // MetaAggregationRouterV2
+  '0x3F95eF3f2eAca871858dbE20A93c01daF6C2e923' // MetaAggregationRouterV2 on zkSync
 ]
 
 const KyberModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall) => {

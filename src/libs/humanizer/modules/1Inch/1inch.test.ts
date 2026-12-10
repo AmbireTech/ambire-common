@@ -113,4 +113,17 @@ describe('1Inch', () => {
     )
     irCalls.forEach((irCall) => expect(irCall.fullVisualization).toBeUndefined())
   })
+
+  test('describes the calls to the routers on zkSync', () => {
+    const zkSyncRouters = [
+      '0x6fd4383cB451173D5f9304F041C7BCBf27d561fF',
+      '0x6e2B76966cbD9cF4cC2Fa0D76d24d5241E0ABC2F'
+    ]
+    zkSyncRouters.forEach((to) => {
+      const irCalls = transactions.map((call) =>
+        OneInchModule(accountOp, { ...call, to }, humanizerInfo as HumanizerMeta)
+      )
+      irCalls.forEach((irCall) => expect(irCall.fullVisualization).toBeDefined())
+    })
+  })
 })
