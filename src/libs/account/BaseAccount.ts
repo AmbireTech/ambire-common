@@ -15,6 +15,7 @@ import {
 } from '../estimate/interfaces'
 import { TokenResult } from '../portfolio'
 import { UserOperation } from '../userOperation/types'
+import { UserOpSigningData, UserOpSigningDataParams } from './types'
 
 /**
  * Which gas prices the gasPrice controller should fetch for an account:
@@ -121,6 +122,13 @@ export abstract class BaseAccount {
   abstract canSetCustomGasPrices(feeOption: FeePaymentOption): boolean
 
   abstract canSetCustomGas(feeOption: FeePaymentOption, accountOp?: AccountOp): boolean
+
+  /**
+   * The typed data the account's key signs for a userOp, and how the signature is
+   * wrapped so the account contract accepts it. Accounts that never sign a userOp
+   * throw USER_OP_SIGNING_NOT_SUPPORTED_MESSAGE
+   */
+  abstract getUserOpSigningData(params: UserOpSigningDataParams): UserOpSigningData
 
   // this is specific for v2 accounts, hardcoding a false for all else
   shouldIncludeActivatorCall(paidBy?: string) {

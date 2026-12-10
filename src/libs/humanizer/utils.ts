@@ -3,8 +3,9 @@ import { getAddress, Hex, isAddress, isHex, zeroAddress } from 'viem'
 
 import { CALLDATA_SELECTOR_HEX_LENGTH } from '../decodeCall'
 import {
-  HumanizerErc7730Row,
   HumanizerMeta,
+  HumanizerRow,
+  HumanizerStructuredVisualization,
   HumanizerVisualization,
   HumanizerWarning,
   IrCall
@@ -273,6 +274,23 @@ export const getUnlimitedApprovalWarning = (spender: string): HumanizerWarning =
     spender.toLowerCase()
   )
 
+/**
+ * Reads a whole number written as a bigint, a number, or a decimal or hex string. Null for any other
+ * value, e.g. a fraction or text that is not a number.
+ */
+export const toBigIntOrNull = (value: unknown): bigint | null => {
+  if (typeof value === 'bigint') return value
+  if (typeof value === 'number' || typeof value === 'string') {
+    try {
+      return BigInt(value)
+    } catch {
+      return null
+    }
+  }
+
+  return null
+}
+
 export const randomId = (): number => Math.floor(Math.random() * Number.MAX_SAFE_INTEGER)
 
 export function getLabel(
@@ -331,28 +349,51 @@ export function getText(text: string, mlMi?: boolean): HumanizerVisualization {
   return { type: 'text', content: text, id: randomId(), mlMi }
 }
 
-/** The visualizations a row renders - a `call` row keeps its parts flat, every other row has one. */
-export function getErc7730RowValues(row: HumanizerErc7730Row): HumanizerVisualization[] {
-  return row.type === 'call' ? row.value : [row.value]
+/**
+ * The parts a row shows on one line: the intent of the call a `call` row holds, or the one value of
+ * any other row.
+ */
+export function getRowValues(row: HumanizerRow): HumanizerVisualization[] {
+  return row.content.type === 'call' ? row.content.call.intent : [row.content.value]
+}
+
+/** The visualization of the embedded call a `call` row holds, `undefined` for any other row. */
+export function getRowCall(row: HumanizerRow): HumanizerStructuredVisualization | undefined {
+  return row.content.type === 'call' ? row.content.call : undefined
 }
 
 /** A `call` row renders an embedded call inline and has no label of its own. */
-export function getErc7730RowLabel(row: HumanizerErc7730Row): string {
-  return row.type === 'call' ? '' : row.label
+export function getRowLabel(row: HumanizerRow): string {
+  return row.content.type === 'call' ? '' : row.content.label
 }
 
+/**
+ * Wraps the parts a humanizer module built into the one structure every humanized call and message
+ * has. The parts become the `intent`, and `fields` holds the labelled rows when the module has any.
+ */
+export function getStructuredVisualization(
+  intent: HumanizerVisualization[],
+  fields: HumanizerRow[] = [],
+  dapp?: IrCall['dapp']
+): HumanizerStructuredVisualization {
+  return { intent, excludedFieldPaths: [], fields, dapp, id: randomId() }
+}
+
+/**
+ * Builds the visualization of a call or a message from an ERC-7730 display format: the title and one
+ * row per field.
+ */
 export function getErc7730Visualization(
   intent: string | undefined,
-  rows: HumanizerErc7730Row[],
+  rows: HumanizerRow[],
   dapp?: IrCall['dapp'],
   // Present only when the format used an `interpolatedIntent` that fully
   // resolved: `parts` is the structured breakdown to render, `usedFieldPaths`
-  // is which fields (by `HumanizerErc7730Row.path`) it already rendered inline
-  // - see `excludedFieldPaths` on `HumanizerErc7730Visualization`.
+  // is which fields (by `HumanizerRow.path`) it already rendered inline
+  // - see `excludedFieldPaths` on `HumanizerStructuredVisualization`.
   interpolated?: { parts: HumanizerVisualization[]; usedFieldPaths: string[] }
-): HumanizerVisualization {
+): HumanizerStructuredVisualization {
   return {
-    type: 'erc7730',
     // When interpolation succeeded, show the rich breakdown and exclude
     // whatever fields it already rendered inline (that can legitimately be
     // every field, e.g. when the whole template referenced them all).
@@ -366,28 +407,24 @@ export function getErc7730Visualization(
   }
 }
 
+/**
+ * Every part of a visualization: its `intent` and the values of all its rows, including the rows of
+ * the calls nested in it. Uses `fields` (every field, not just the ones displayed as rows) so nested
+ * values that only show up inline in `intent` (e.g. a token amount) are still discovered here.
+ */
 export function flattenHumanizerVisualizations(
-  visualizations: HumanizerVisualization[] = []
+  visualization?: HumanizerStructuredVisualization
 ): HumanizerVisualization[] {
-  return visualizations.flatMap((visualization) => {
-    if (visualization.type !== 'erc7730') return [visualization]
+  if (!visualization) return []
 
-    return [
-      visualization,
-      // `fields` (every field, not just the ones displayed as rows) so nested
-      // values that only show up inline in `intent` (e.g. a token amount) are
-      // still discovered here.
-      ...flattenHumanizerVisualizations(visualization.fields.flatMap(getErc7730RowValues))
-    ]
-  })
-}
-
-export function hasErc7730Humanization(humanization?: IrCall[]): boolean {
-  return !!humanization?.some((call) =>
-    flattenHumanizerVisualizations(call.fullVisualization).some(
-      (visualization) => visualization.type === 'erc7730'
+  return [
+    ...visualization.intent,
+    ...visualization.fields.flatMap((row) =>
+      row.content.type === 'call'
+        ? flattenHumanizerVisualizations(row.content.call)
+        : [row.content.value]
     )
-  )
+  ]
 }
 
 export function getOnBehalfOf(onBehalfOf: string, sender: string): HumanizerVisualization[] {

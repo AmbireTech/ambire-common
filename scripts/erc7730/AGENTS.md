@@ -10,7 +10,9 @@ change here as a security change.
 - `npm run humanizer:update:erc7730Registry` builds `src/consts/erc7730/registry.json` from the
   newest commit of the upstream registry (https://github.com/ethereum/clear-signing-erc7730-registry)
   that is at least 14 days old and comes after the commit of the bundled registry (see
-  `commit.ts`), then applies Ambire's changes (see `amend.ts`). The indexes are built from the `deployments` of
+  `commit.ts`), then applies Ambire's changes (see `amend.ts`). When there is no such commit, it
+  builds the registry again from the commit of the bundled registry, so a change of Ambire's is
+  applied without waiting for upstream. The indexes are built from the `deployments` of
   the descriptors in `registry/<project>/` (`calldata-*.json`, `eip712-*.json`), not read from
   upstream's `index.*.json`, which a bot writes. The build fails if two descriptors claim the same
   contract (for typed messages: the same format of the same contract), or if a file of `registry/`
@@ -18,6 +20,11 @@ change here as a security change.
 - An update that passes is not reviewed: the checks of the build are what stops an unexpected
   upstream change. So the build fails on the slightest unexpected case, and a failed update is
   fixed by hand (see section 5). Never loosen a check only to make an update pass.
+- `.github/workflows/update-erc7730-registry.yml` runs the update every Thursday. When the
+  registry changed, it opens a PR, runs the unit tests and the lint and type check on it, and merges
+  it if they pass (if not, it tags the maintainers on the PR). When the update fails, it turns that
+  PR into a draft "update failed" PR (or opens one) and tags the maintainers. Run it again by hand
+  from the Actions tab after a fix.
 - There are three kinds of change:
   - **amend** (`amendCalldataDescriptors`, `amendEip712Descriptors`): changes an upstream
     descriptor. The result is bundled as `ambire-change/<descriptor path>`, so it is clear which

@@ -3,14 +3,15 @@ import { decodeFunctionData, parseAbi, toFunctionSelector } from 'viem'
 import { AccountOp } from '../../../accountOp/accountOp'
 import { HumanizerCallModule, IrCall } from '../../interfaces'
 import {
-  HexIrCall,
   getAction,
   getChain,
   getDeadline,
   getLabel,
   getRecipientText,
+  getStructuredVisualization,
   getToken,
   getTokenWithChain,
+  HexIrCall,
   isHexCall
 } from '../../utils'
 
@@ -81,7 +82,7 @@ const AcrossModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall) => {
   }
   const selector = call.data.slice(0, 10)
   if (call.fullVisualization || !isHexCall(call) || !matcher[selector]) return call
-  return { ...call, fullVisualization: matcher[selector](call) }
+  return { ...call, fullVisualization: getStructuredVisualization(matcher[selector](call)) }
 }
 
 export default AcrossModule

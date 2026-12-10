@@ -448,6 +448,8 @@ export async function fetchTxnId(
   }
 }
 
+const isSameTxnHash = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+
 export function updateOpStatus(
   // IMPORTANT: pass a reference to this.#accountsOps[accAddr][chainId][index]
   // so we could mutate it from inside this method
@@ -456,7 +458,21 @@ export function updateOpStatus(
   receipt?: TransactionReceipt
 ): SubmittedAccountOp | null {
   if (opReference.identifiedBy.type === 'MultipleTxns') {
-    const callIndex = getMultipleBroadcastUnconfirmedCallOrLast(opReference).callIndex
+    // A receipt goes to the call of its own txn. Activity looks the receipts of all the calls up
+    // on each check, the confirmed ones included, so putting a receipt on the first unconfirmed
+    // call would mark a call whose txn is still pending as done (e.g. a swap still waiting while
+    // its approval is confirmed). Without a matching receipt (e.g. a status with no receipt, or a
+    // replaced txn), the first unconfirmed call is updated, as before
+    const receiptHash = receipt?.hash
+    const receiptCallIndex = receiptHash
+      ? opReference.calls.findIndex(
+          (call) => !!call.txnId && isSameTxnHash(call.txnId, receiptHash)
+        )
+      : -1
+    const callIndex =
+      receiptCallIndex !== -1
+        ? receiptCallIndex
+        : getMultipleBroadcastUnconfirmedCallOrLast(opReference).callIndex
 
     opReference.calls[callIndex]!.status = status
 

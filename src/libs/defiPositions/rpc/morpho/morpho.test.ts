@@ -1,11 +1,12 @@
 import { Wallet } from 'ethers'
 import { isAddress, isHex } from 'viem'
 
-import { describe, expect, test } from '@jest/globals'
+import { afterEach, describe, expect, jest, test } from '@jest/globals'
 
 import { networks } from '../../../../consts/networks'
 import { Network } from '../../../../interfaces/network'
 import { getRpcProvider } from '../../../../services/provider'
+import { Deployless } from '../../../deployless/deployless'
 import { AssetType } from '../../types'
 import { MORPHO } from './addresses'
 import {
@@ -382,101 +383,172 @@ describe('Morpho positions', () => {
     })
   })
 
-  // If these tests fail because the accounts closed their positions, find other ones with
-  // https://api.morpho.org/graphql (marketPositions / vaultPositions on chain 8453)
-  describe('reading positions on-chain (Base)', () => {
-    const borrower = '0x3658D261247Dd37ADff2F3B925153A8401628B61'
-    const vaultDepositor = '0xB318c8880950e2058a2f1e11f2657987Ff9f7654'
-
-    const base = networks.find(({ chainId }) => chainId === 8453n)
-    if (!base) throw new Error('unable to find base network in consts')
-
+  describe('getMorphoPositions', () => {
+    const account = Wallet.createRandom().address
+    const base = networks.find(({ chainId }) => chainId === 8453n)!
     const providerBase = getRpcProvider(['https://invictus.ambire.com/base'], 8453n)
+    const listedVaults = getListedVaultAddrs('8453').map((addr) => addr.toLowerCase())
 
-    test('finds a borrow position in a listed market', async () => {
-      const result = await getMorphoPositions(borrower, providerBase, base, [])
+    const callResult = ({
+      markets = [],
+      vaults = []
+    }: {
+      markets?: MorphoMarketPositionResult[]
+      vaults?: MorphoVaultPositionResult[]
+    } = {}) => ({ blockTimestamp: 1000n, markets, vaults })
+
+    afterEach(() => {
+      jest.restoreAllMocks()
+    })
+
+    test('reads the listed markets and vaults of the network in a single call', async () => {
+      const callSpy = jest
+        .spyOn(Deployless.prototype, 'call')
+        .mockResolvedValue(callResult({ markets: [marketResult()] }))
+
+      await getMorphoPositions(account, providerBase, base, [])
+
+      expect(callSpy).toHaveBeenCalledTimes(1)
+      expect(callSpy).toHaveBeenCalledWith('getMorphoPositions', [
+        account,
+        MORPHO['8453']!.morphoAddr,
+        getListedMarketIds('8453'),
+        MORPHO['8453']!.metaMorphoFactoryAddrs,
+        MORPHO['8453']!.vaultV2FactoryAddrs,
+        listedVaults
+      ])
+    })
+
+    test('a borrow position makes it a lending provider', async () => {
+      jest
+        .spyOn(Deployless.prototype, 'call')
+        .mockResolvedValue(callResult({ markets: [marketResult()], vaults: [vaultResult()] }))
+
+      const result = await getMorphoPositions(account, providerBase, base, [])
       const position = result!.positions.find(({ id }) => id === BASE_CBBTC_USDC_MARKET)!
 
       expect(result!.providerName).toBe(MORPHO_PROVIDER_NAME)
       expect(result!.source).toBe('custom')
       expect(result!.type).toBe('lending')
+      expect(result!.positions.map(({ id }) => id)).toEqual([
+        BASE_CBBTC_USDC_MARKET,
+        BASE_STEAKHOUSE_USDC_VAULT.toLowerCase()
+      ])
       expect(position.additionalData.description).toBe('cbBTC / USDC')
-      expect(position.additionalData.healthRate).toBeGreaterThan(1)
+      expect(position.additionalData.healthRate).toBe(1.72)
       expect(position.assets.map(({ type }) => type)).toEqual([
         AssetType.Collateral,
         AssetType.Borrow
       ])
     })
 
-    test('finds a vault position from the tokens the account holds', async () => {
-      const result = await getMorphoPositions(vaultDepositor, providerBase, base, [
-        BASE_USDC,
-        BASE_STEAKHOUSE_USDC_VAULT
-      ])
-      const position = result!.positions.find(
-        ({ id }) => id === BASE_STEAKHOUSE_USDC_VAULT.toLowerCase()
-      )!
+    test('vault positions only are not a lending provider', async () => {
+      jest
+        .spyOn(Deployless.prototype, 'call')
+        .mockResolvedValue(callResult({ vaults: [vaultResult()] }))
+
+      const result = await getMorphoPositions(account, providerBase, base, [])
 
       expect(result!.type).toBe('common')
-      expect(position.assets[0]!.symbol).toBe('USDC')
-      expect(position.assets[0]!.amount).toBeGreaterThan(0n)
-      expect(position.additionalData.description).toBe('Steakhouse USDC')
+      expect(result!.positions[0]!.assets[0]!.symbol).toBe('USDC')
+      expect(result!.positions[0]!.additionalData.description).toBe('Steakhouse USDC')
     })
 
-    test('does not read tokens that were not deployed by Morpho as vaults', async () => {
-      // USDC and the Morpho contract itself are not vaults, whatever they return
-      const notVaults = [BASE_USDC.toLowerCase(), MORPHO['8453']!.morphoAddr.toLowerCase()]
-      const result = await getMorphoPositions(vaultDepositor, providerBase, base, notVaults)
+    test('reads the account tokens as vaults too, without malformed or duplicate addresses', async () => {
+      const callSpy = jest.spyOn(Deployless.prototype, 'call').mockResolvedValue(callResult())
 
-      expect(result!.positions.some(({ id }) => notVaults.includes(id))).toBe(false)
-    })
-
-    test('ignores malformed and duplicate token addresses', async () => {
-      const result = await getMorphoPositions(vaultDepositor, providerBase, base, [
+      await getMorphoPositions(account, providerBase, base, [
         'not-an-address',
-        BASE_STEAKHOUSE_USDC_VAULT,
-        BASE_STEAKHOUSE_USDC_VAULT.toLowerCase()
+        BASE_USDC,
+        BASE_USDC.toLowerCase(),
+        BASE_STEAKHOUSE_USDC_VAULT
       ])
-      const vaultIds = result!.positions.map(({ id }) => id)
+      const vaultCandidates: string[] = callSpy.mock.calls[0]![1][5]
 
-      expect(new Set(vaultIds).size).toBe(vaultIds.length)
-      expect(vaultIds).toContain(BASE_STEAKHOUSE_USDC_VAULT.toLowerCase())
+      expect(listedVaults).toContain(BASE_STEAKHOUSE_USDC_VAULT.toLowerCase())
+      expect(vaultCandidates).toEqual([...listedVaults, BASE_USDC.toLowerCase()])
     })
 
-    test('finds a listed vault position even if the account tokens are unknown', async () => {
-      const result = await getMorphoPositions(vaultDepositor, providerBase, base, [])
+    test('splits the call without state override and merges the results', async () => {
+      const withoutStateOverride: Network = { ...base, rpcNoStateOverride: true }
+      const callSpy = jest
+        .spyOn(Deployless.prototype, 'call')
+        .mockImplementation(async (_, [, , marketIds]) =>
+          callResult(marketIds.length ? { markets: [marketResult()] } : { vaults: [vaultResult()] })
+        )
 
-      expect(getListedVaultAddrs('8453').map((a) => a.toLowerCase())).toContain(
-        BASE_STEAKHOUSE_USDC_VAULT.toLowerCase()
-      )
+      const result = await getMorphoPositions(account, providerBase, withoutStateOverride, [])
+      const calledMarketIds = callSpy.mock.calls.flatMap(([, args]) => args[2])
+      const calledVaults = callSpy.mock.calls.flatMap(([, args]) => args[5])
+
+      expect(callSpy.mock.calls.length).toBeGreaterThan(1)
+      expect(calledMarketIds).toEqual(getListedMarketIds('8453'))
+      expect(calledVaults).toEqual(listedVaults)
+      expect(result!.type).toBe('lending')
+      expect(result!.positions.map(({ id }) => id)).toContain(BASE_CBBTC_USDC_MARKET)
       expect(result!.positions.map(({ id }) => id)).toContain(
         BASE_STEAKHOUSE_USDC_VAULT.toLowerCase()
       )
     })
 
-    test('reads the same positions when the RPC has no state override', async () => {
-      const withoutStateOverride: Network = { ...base, rpcNoStateOverride: true }
-      const [withOverride, withoutOverride] = await Promise.all([
-        getMorphoPositions(borrower, providerBase, base, []),
-        getMorphoPositions(borrower, providerBase, withoutStateOverride, [])
-      ])
-
-      expect(withoutOverride!.positions.map(({ id }) => id).sort()).toEqual(
-        withOverride!.positions.map(({ id }) => id).sort()
+    test('returns null when the positions hold nothing', async () => {
+      jest.spyOn(Deployless.prototype, 'call').mockResolvedValue(
+        callResult({
+          markets: [marketResult({ supplyShares: 0n, borrowShares: 0n, collateral: 0n })],
+          vaults: [vaultResult({ assets: 0n })]
+        })
       )
+
+      expect(await getMorphoPositions(account, providerBase, base, [])).toBeNull()
     })
 
     test('returns null for an account without positions', async () => {
+      jest.spyOn(Deployless.prototype, 'call').mockResolvedValue(callResult())
+
+      expect(await getMorphoPositions(account, providerBase, base, [])).toBeNull()
+    })
+
+    test('reads nothing on networks without Morpho', async () => {
+      const callSpy = jest.spyOn(Deployless.prototype, 'call')
+      const networkWithoutMorpho: Network = { ...base, chainId: 534352n }
+
+      expect(await getMorphoPositions(account, providerBase, networkWithoutMorpho, [])).toBeNull()
+      expect(callSpy).not.toHaveBeenCalled()
+    })
+  })
+
+  // Every listed market and vault of Base is read, so a change of their interface fails these
+  // tests. They use no account with positions, as one can close them at any time
+  describe('reading positions on-chain (Base)', () => {
+    const base = networks.find(({ chainId }) => chainId === 8453n)
+    if (!base) throw new Error('unable to find base network in consts')
+
+    const providerBase = getRpcProvider(['https://invictus.ambire.com/base'], 8453n)
+
+    test.each([
+      ['an RPC that supports state override', false],
+      ['an RPC without state override', true]
+    ])('returns null for an account without positions on %s', async (_, rpcNoStateOverride) => {
+      const network: Network = { ...base, rpcNoStateOverride }
       // A random address, as known ones (e.g. 0x...dEaD) are used to seed new Morpho markets
-      const result = await getMorphoPositions(Wallet.createRandom().address, providerBase, base, [])
+      const result = await getMorphoPositions(
+        Wallet.createRandom().address,
+        providerBase,
+        network,
+        [BASE_USDC, BASE_STEAKHOUSE_USDC_VAULT]
+      )
 
       expect(result).toBeNull()
     })
 
-    test('returns null on networks without Morpho', async () => {
-      const networkWithoutMorpho: Network = { ...base, chainId: 534352n }
+    test('does not read tokens that were not deployed by Morpho as vaults', async () => {
+      // USDC and the Morpho contract itself are not vaults, whatever they return. The Morpho
+      // contract holds the tokens of all its markets, so it has a balance of both
+      const morphoAddr = MORPHO['8453']!.morphoAddr
+      const notVaults = [BASE_USDC.toLowerCase(), morphoAddr.toLowerCase()]
+      const result = await getMorphoPositions(morphoAddr, providerBase, base, notVaults)
 
-      expect(await getMorphoPositions(borrower, providerBase, networkWithoutMorpho, [])).toBeNull()
+      expect(result?.positions.some(({ id }) => notVaults.includes(id)) ?? false).toBe(false)
     })
   })
 })

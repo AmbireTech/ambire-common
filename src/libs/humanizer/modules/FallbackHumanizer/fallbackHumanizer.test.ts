@@ -5,6 +5,7 @@ import { describe, expect, test } from '@jest/globals'
 import humanizerInfo from '../../../../consts/humanizer/humanizerInfo.json'
 import { AccountOp } from '../../../accountOp/accountOp'
 import { HumanizerMeta, IrCall } from '../../interfaces'
+import { getStructuredVisualization } from '../../utils'
 import { fallbackHumanizer } from './fallBackHumanizer'
 
 const accountOp: AccountOp = {
@@ -126,7 +127,7 @@ const fallbackCases: Array<{
       to: TO,
       value: 0n,
       data: DATA,
-      fullVisualization: [{ type: 'action', content: 'Swap', id: 1 }]
+      fullVisualization: getStructuredVisualization([{ type: 'action', content: 'Swap', id: 1 }])
     } as IrCall,
     expected: [{ type: 'action', content: 'Swap' }]
   },
@@ -137,10 +138,10 @@ const fallbackCases: Array<{
       value: ETH,
       data: DATA,
       showsCallValue: true,
-      fullVisualization: [
+      fullVisualization: getStructuredVisualization([
         { type: 'action', content: 'Send', id: 1 },
         { type: 'token', address: ZERO, value: ETH, id: 2 }
-      ]
+      ])
     } as IrCall,
     expected: [
       { type: 'action', content: 'Send' },
@@ -153,10 +154,10 @@ const fallbackCases: Array<{
       to: TO,
       value: ETH,
       data: DATA,
-      fullVisualization: [
+      fullVisualization: getStructuredVisualization([
         { type: 'action', content: 'Send', id: 1 },
         { type: 'token', address: TO, value: 1n, id: 2 }
-      ]
+      ])
     } as IrCall,
     expected: [
       { type: 'action', content: 'Send' },
@@ -174,7 +175,9 @@ const fallbackCases: Array<{
       to: TO,
       value: 0n,
       data: '0x',
-      fullVisualization: [{ type: 'action', content: 'Cancel transaction with nonce 5', id: 1 }]
+      fullVisualization: getStructuredVisualization([
+        { type: 'action', content: 'Cancel transaction with nonce 5', id: 1 }
+      ])
     } as IrCall,
     expected: [{ type: 'action', content: 'Cancel transaction with nonce 5' }]
   }
@@ -184,8 +187,8 @@ describe('fallbackHumanizer', () => {
   test('all switch cases', () => {
     fallbackCases.forEach(({ call, expected }) => {
       const result = fallbackHumanizer(accountOp, call, humanizerInfo as HumanizerMeta)
-      expect(result!.fullVisualization).toHaveLength(expected.length)
-      result!.fullVisualization!.forEach((item, i) => {
+      expect(result!.fullVisualization!.intent).toHaveLength(expected.length)
+      result!.fullVisualization!.intent.forEach((item, i) => {
         expect(item).toMatchObject(expected[i]!)
       })
     })
