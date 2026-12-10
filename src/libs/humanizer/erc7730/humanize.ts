@@ -38,6 +38,7 @@ import {
   getText,
   getToken,
   getWarning,
+  toBigIntOrNull,
   uintToAddress
 } from '../utils'
 import {
@@ -116,19 +117,6 @@ const isMapDefinition = (value: unknown): value is Erc7730Map =>
 
 /** Addresses match in any letter case, as a descriptor and a transaction can write them differently */
 const toComparableMapKey = (key: string): string => (isAddress(key) ? key.toLowerCase() : key)
-
-const toBigIntOrNull = (value: unknown): bigint | null => {
-  if (typeof value === 'bigint') return value
-  if (typeof value === 'number' || typeof value === 'string') {
-    try {
-      return BigInt(value)
-    } catch {
-      return null
-    }
-  }
-
-  return null
-}
 
 /**
  * Numbers are compared as text, since a decoded transaction holds them as a `bigint` while a
