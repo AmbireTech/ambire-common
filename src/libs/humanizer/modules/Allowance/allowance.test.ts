@@ -33,6 +33,11 @@ const accountOp: AccountOp = {
   gasFeePayment: null
 }
 
+const addDelegateData = encodeFunctionData({
+  abi: parseAbi(['function addDelegate(address delegate)']),
+  args: [delegate]
+})
+
 const DAI = '0x6B175474E89094C44Da98b954EedeAC495271d0F'
 
 const getTransferCall = (
@@ -106,5 +111,26 @@ describe('Safe allowance module: executeAllowanceTransfer', () => {
       humanizerInfo as HumanizerMeta
     )
     compareHumanizerVisualizations([irCall], [getExpectedVisualization(otherAddress)])
+  })
+})
+
+describe('Safe allowance module', () => {
+  test('describes a call to the allowance module', () => {
+    const call: IrCall = { to: ALLOWANCE_MODULE, value: 0n, data: addDelegateData }
+    const irCall = AllowanceModule(accountOp, call, humanizerInfo as HumanizerMeta)
+    compareHumanizerVisualizations(
+      [irCall],
+      [[getAction('Add delegate'), getAddressVisualization(delegate)]]
+    )
+  })
+
+  test('does not describe the same call when it goes to another contract', () => {
+    const call: IrCall = {
+      to: '0x1234567890123456789012345678901234567890',
+      value: 0n,
+      data: addDelegateData
+    }
+    const irCall = AllowanceModule(accountOp, call, humanizerInfo as HumanizerMeta)
+    expect(irCall.fullVisualization).toBeUndefined()
   })
 })

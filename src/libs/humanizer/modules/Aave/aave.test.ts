@@ -101,4 +101,31 @@ describe('AAVE', () => {
     irCalls = irCalls.map((c) => aaveHumanizer(accountOp, c, humanizerInfo as HumanizerMeta))
     compareHumanizerVisualizations(irCalls, expectedHumanization)
   })
+
+  test('does not describe the calls when they go to another contract', () => {
+    const irCalls = Object.values(transactions)
+      .flat()
+      .map((call) =>
+        aaveHumanizer(
+          accountOp,
+          { ...call, to: '0x1234567890123456789012345678901234567890' },
+          humanizerInfo as HumanizerMeta
+        )
+      )
+    irCalls.forEach((irCall) => expect(irCall.fullVisualization).toBeUndefined())
+  })
+
+  test('describes the calls to the Aave V2 AMM pool and the older V2 gateways', () => {
+    const aaveV2Contracts = [
+      '0x7937D4799803FbBe595ed57278Bc4cA21f3bFfCB',
+      '0xbEadf48d62aCC944a06EEaE0A9054A90E5A7dc97',
+      '0x8a47F74d1eE0e2edEB4F3A7e64EF3bD8e11D27C8'
+    ]
+    aaveV2Contracts.forEach((to) => {
+      const irCalls = Object.values(transactions)
+        .flat()
+        .map((call) => aaveHumanizer(accountOp, { ...call, to }, humanizerInfo as HumanizerMeta))
+      irCalls.forEach((irCall) => expect(irCall.fullVisualization).toBeDefined())
+    })
+  })
 })

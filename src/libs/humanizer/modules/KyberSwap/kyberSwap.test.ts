@@ -125,4 +125,25 @@ describe('KyberSwap', () => {
       ]
     )
   })
+
+  test('does not describe the calls when they go to another contract', () => {
+    const irCalls = transactions.map((call) =>
+      KyberModule(
+        accountOp,
+        { ...call, to: '0x1234567890123456789012345678901234567890' },
+        humanizerInfo as HumanizerMeta
+      )
+    )
+    irCalls.forEach((irCall) => expect(irCall.fullVisualization).toBeUndefined())
+  })
+
+  test('describes the calls to the router on zkSync', () => {
+    const zkSyncRouters = ['0x3F95eF3f2eAca871858dbE20A93c01daF6C2e923']
+    zkSyncRouters.forEach((to) => {
+      const irCalls = transactions.map((call) =>
+        KyberModule(accountOp, { ...call, to }, humanizerInfo as HumanizerMeta)
+      )
+      irCalls.forEach((irCall) => expect(irCall.fullVisualization).toBeDefined())
+    })
+  })
 })
