@@ -480,3 +480,87 @@ describe('selectEip712DescriptorPath', () => {
     expect(selectEip712DescriptorPath(candidates, 'Order', null)).toBe(null)
   })
 })
+
+describe('descriptor domain check', () => {
+  const contract = '0x2222222222222222222222222222222222222222'
+  const registryPath = 'registry/test/eip712-order.json'
+  const format = 'Order(address maker,uint256 amount)'
+  const getRegistry = (domain?: Record<string, string>): Erc7730Registry => ({
+    calldataIndex: {},
+    eip712Index: { [`eip155:1:${contract}`]: [registryPath] },
+    descriptors: {
+      [registryPath]: {
+        ...(domain ? { context: { eip712: { domain } } } : {}),
+        display: { formats: { [format]: { intent: 'Order', fields: [] } } }
+      }
+    }
+  })
+  const getMessage = (
+    domainTypes: { name: string; type: string }[],
+    domain: Record<string, unknown>
+  ) =>
+    ({
+      fromRequestId: 1,
+      accountAddr: '0x3333333333333333333333333333333333333333',
+      content: {
+        kind: 'typedMessage',
+        types: {
+          EIP712Domain: domainTypes,
+          Order: [
+            { name: 'maker', type: 'address' },
+            { name: 'amount', type: 'uint256' }
+          ]
+        },
+        domain: { verifyingContract: contract, chainId: 1, ...domain },
+        message: { maker: '0x3333333333333333333333333333333333333333', amount: '1' },
+        primaryType: 'Order'
+      },
+      signature: null,
+      chainId: 1n
+    }) as any
+  const signedDomainTypes = [
+    { name: 'name', type: 'string' },
+    { name: 'version', type: 'string' },
+    { name: 'chainId', type: 'uint256' },
+    { name: 'verifyingContract', type: 'address' }
+  ]
+
+  test('applies the descriptor when the signed name and version match', async () => {
+    const descriptor = await getTestErc7730MessageDescriptor(
+      getMessage(signedDomainTypes, { name: 'Test', version: '1' }),
+      getRegistry({ name: 'Test', version: '1' })
+    )
+
+    expect(descriptor?.path).toBe(registryPath)
+  })
+
+  test('does not apply the descriptor when the signed version differs', async () => {
+    const descriptor = await getTestErc7730MessageDescriptor(
+      getMessage(signedDomainTypes, { name: 'Test', version: '2' }),
+      getRegistry({ name: 'Test', version: '1' })
+    )
+
+    expect(descriptor).toBe(null)
+  })
+
+  test('does not apply the descriptor when the message does not sign the name it needs', async () => {
+    const descriptor = await getTestErc7730MessageDescriptor(
+      getMessage(
+        signedDomainTypes.filter(({ name }) => name !== 'name'),
+        { name: 'Test', version: '1' }
+      ),
+      getRegistry({ name: 'Test', version: '1' })
+    )
+
+    expect(descriptor).toBe(null)
+  })
+
+  test('applies a descriptor that names no domain to any signed domain', async () => {
+    const descriptor = await getTestErc7730MessageDescriptor(
+      getMessage(signedDomainTypes, { name: 'Other', version: '9' }),
+      getRegistry()
+    )
+
+    expect(descriptor?.path).toBe(registryPath)
+  })
+})
