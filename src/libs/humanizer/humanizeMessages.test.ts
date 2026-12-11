@@ -6,7 +6,13 @@ import { Message, TypedMessageUserRequest } from '../../interfaces/userRequest'
 import { ENTRY_POINT_AUTHORIZATION_REQUEST_ID } from '../userOperation/userOperation'
 import { suppressConsole } from '../../../test/helpers/console'
 import { humanizeMessage } from './index'
-import { HumanizerRow, HumanizerTypedMessage, HumanizerVisualization } from './interfaces'
+import { PANCAKE_SWAP_PERMIT_2_ADDRESS } from '../../consts/addresses'
+import {
+  HumanizerRow,
+  HumanizerStructuredVisualization,
+  HumanizerTypedMessage,
+  HumanizerVisualization
+} from './interfaces'
 import { getTypedMessageHumanizer } from './messageModules'
 import {
   SEAPORT_CHANGING_AMOUNTS_WARNING_CODE,
@@ -20,8 +26,10 @@ import {
   getAction,
   getAddressVisualization,
   getDeadline,
+  getDeadlineText,
   getLabel,
   getDeclaredDomain,
+  getRowValues,
   getText,
   getToken,
   isExactTypedData
@@ -435,6 +443,27 @@ describe('typed message tests', () => {
     expect(fullVisualization).toBeTruthy()
     compareVisualizations(fullVisualization!, expectedVisualization)
   })
+  const getRow = (label: string, value: HumanizerVisualization): HumanizerRow => ({
+    content: { type: 'single', label, value }
+  })
+  /** Checks the title and the rows of a visualization that a module built with rows */
+  const expectRows = (
+    fullVisualization: HumanizerStructuredVisualization | undefined,
+    action: string,
+    expectedRows: HumanizerRow[]
+  ) => {
+    expect(stripVisualizationIds(fullVisualization?.intent)).toEqual(
+      stripVisualizationIds([getAction(action)])
+    )
+    expect(stripVisualizationIds(fullVisualization?.fields)).toEqual(
+      stripVisualizationIds(expectedRows)
+    )
+  }
+  const DAI_GRANT_ROWS = [
+    getRow('Spender', getAddressVisualization(address2)),
+    getRow('Amount', getToken(DAI_ADDRESS, MaxUint256))
+  ]
+
   const setDaiPermitMessage = (message: Record<string, any>) => {
     ;(messageTemplate.content as TypedMessageUserRequest['meta']['params']).types = {
       EIP712Domain: EIP712_DOMAIN_FIELDS,
@@ -444,65 +473,59 @@ describe('typed message tests', () => {
   }
 
   test('erc20 module with DAI-style permit (grant)', () => {
-    const expectedVisualization = [
-      getAction('Grant approval'),
-      getLabel('for'),
-      getToken(DAI_ADDRESS, MaxUint256),
-      getLabel('to'),
-      getAddressVisualization(address2),
-      getDeadline(968187600n)
-    ]
-
     setDaiPermitMessage(typedMessages.daiPermit[0]!)
     ;(
       messageTemplate.content as TypedMessageUserRequest['meta']['params']
     ).domain.verifyingContract = DAI_ADDRESS
-    const { fullVisualization } = humanize(messageTemplate)
-    expect(fullVisualization).toBeTruthy()
-    compareVisualizations(fullVisualization!, expectedVisualization)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', [
+      ...DAI_GRANT_ROWS,
+      getRow('Approval expiration', getDeadline(968187600n))
+    ])
   })
   test('erc20 module with DAI-style permit (grant, no expiry)', () => {
-    const expectedVisualization = [
-      getAction('Grant approval'),
-      getLabel('for'),
-      getToken(DAI_ADDRESS, MaxUint256),
-      getLabel('to'),
-      getAddressVisualization(address2)
-    ]
-
     setDaiPermitMessage(typedMessages.daiPermit[1]!)
     ;(
       messageTemplate.content as TypedMessageUserRequest['meta']['params']
     ).domain.verifyingContract = DAI_ADDRESS
-    const { fullVisualization } = humanize(messageTemplate)
-    expect(fullVisualization).toBeTruthy()
-    compareVisualizations(fullVisualization!, expectedVisualization)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', [
+      ...DAI_GRANT_ROWS,
+      getRow('Approval expiration', getText('No expiration date'))
+    ])
+  })
+  test('erc20 module with DAI-style permit (grant, no expiry written as a string)', () => {
+    // Apps send the numbers of a typed message as strings, also as hex
+    ;['0', '0x0'].forEach((expiry) => {
+      setDaiPermitMessage({ ...typedMessages.daiPermit[1]!, expiry })
+      ;(
+        messageTemplate.content as TypedMessageUserRequest['meta']['params']
+      ).domain.verifyingContract = DAI_ADDRESS
+      expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', [
+        ...DAI_GRANT_ROWS,
+        getRow('Approval expiration', getText('No expiration date'))
+      ])
+    })
+  })
+  test('erc20 module with DAI-style permit (grant, already expired)', () => {
+    setDaiPermitMessage({ ...typedMessages.daiPermit[0]!, expiry: 1n })
+    ;(
+      messageTemplate.content as TypedMessageUserRequest['meta']['params']
+    ).domain.verifyingContract = DAI_ADDRESS
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', [
+      ...DAI_GRANT_ROWS,
+      getRow('Approval expiration', getDeadline(1n))
+    ])
   })
   test('erc20 module with DAI-style permit (revoke)', () => {
-    const expectedVisualization = [
-      getAction('Revoke approval'),
-      getToken(DAI_ADDRESS, 0n),
-      getLabel('for'),
-      getAddressVisualization(address2)
-    ]
-
     setDaiPermitMessage(typedMessages.daiPermit[2]!)
     ;(
       messageTemplate.content as TypedMessageUserRequest['meta']['params']
     ).domain.verifyingContract = DAI_ADDRESS
-    const { fullVisualization } = humanize(messageTemplate)
-    expect(fullVisualization).toBeTruthy()
-    compareVisualizations(fullVisualization!, expectedVisualization)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Revoke approval', [
+      getRow('Spender', getAddressVisualization(address2)),
+      getRow('Token', getToken(DAI_ADDRESS, 0n))
+    ])
   })
   test('erc20 module shows a DAI-style permit with unsigned EIP-2612 keys as unlimited', () => {
-    const expectedVisualization = [
-      getAction('Grant approval'),
-      getLabel('for'),
-      getToken(DAI_ADDRESS, MaxUint256),
-      getLabel('to'),
-      getAddressVisualization(address2)
-    ]
-
     // `owner`, `value` and `deadline` are not in the DAI Permit type, so they are not signed
     setDaiPermitMessage({
       ...typedMessages.daiPermit[1]!,
@@ -513,7 +536,10 @@ describe('typed message tests', () => {
     ;(
       messageTemplate.content as TypedMessageUserRequest['meta']['params']
     ).domain.verifyingContract = DAI_ADDRESS
-    compareVisualizations(humanize(messageTemplate).fullVisualization, expectedVisualization)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', [
+      ...DAI_GRANT_ROWS,
+      getRow('Approval expiration', getText('No expiration date'))
+    ])
   })
   test('erc721 module', () => {
     const expectedVisualization = [
@@ -561,14 +587,24 @@ describe('typed message tests', () => {
     expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
   })
 
+  // `typedMessages.permit2[0]`: one token, its approval and the signature end at 968187600
+  const PERMIT2_SINGLE_ROWS = [
+    getRow('Spender', getAddressVisualization(address2)),
+    getRow('Amount', getToken(WETH_ADDRESS, 1000000000000000000n)),
+    getRow('Approval expiration', getDeadline(968187600n)),
+    getRow('Signature expiration', getDeadline(968187600n))
+  ]
+  // `typedMessages.permit2[1]`: each token is followed by the expiration of its own approval
+  const PERMIT2_BATCH_ROWS = [
+    getRow('Spender', getAddressVisualization(address2)),
+    getRow('Amount', getToken(WETH_ADDRESS, 1000000000000000000n)),
+    getRow('Approval expiration', getDeadline(968187600n)),
+    getRow('Amount', getToken(WETH_ADDRESS, 500000000000000000n)),
+    getRow('Approval expiration', getDeadline(969187600n)),
+    getRow('Signature expiration', getDeadline(968187600n))
+  ]
+
   test('permit2 single module', () => {
-    const expectedSingleVisualization = [
-      getAction('Approve'),
-      getAddressVisualization(address2),
-      getLabel('to use'),
-      getToken(WETH_ADDRESS, 1000000000000000000n),
-      getDeadline(968187600n)
-    ]
     ;(messageTemplate.content as TypedMessageUserRequest['meta']['params']).types = {
       EIP712Domain: EIP712_DOMAIN_FIELDS,
       ...PERMIT2_PERMIT_SINGLE_TYPES
@@ -579,23 +615,10 @@ describe('typed message tests', () => {
       messageTemplate.content as TypedMessageUserRequest['meta']['params']
     ).domain.verifyingContract = '0x000000000022d473030f116ddee9f6b43ac78ba3'
     messageTemplate.content.message = typedMessages.permit2[0]!
-    const { fullVisualization } = humanize(messageTemplate)
-    expect(fullVisualization).toBeTruthy()
-    compareVisualizations(fullVisualization!, expectedSingleVisualization)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', PERMIT2_SINGLE_ROWS)
   })
 
   test('permit2 module batch permit', () => {
-    const expectedBatchVisualization = [
-      getAction('Approve'),
-      getAddressVisualization(address2),
-      getLabel('to use'),
-      getToken(WETH_ADDRESS, 1000000000000000000n),
-      getLabel('and'),
-      getAddressVisualization(address2),
-      getLabel('to use'),
-      getToken(WETH_ADDRESS, 500000000000000000n),
-      getDeadline(968187600n)
-    ]
     ;(messageTemplate.content as TypedMessageUserRequest['meta']['params']).types = {
       EIP712Domain: EIP712_DOMAIN_FIELDS,
       ...PERMIT2_PERMIT_BATCH_TYPES
@@ -606,9 +629,7 @@ describe('typed message tests', () => {
       messageTemplate.content as TypedMessageUserRequest['meta']['params']
     ).domain.verifyingContract = '0x000000000022d473030f116ddee9f6b43ac78ba3'
     messageTemplate.content.message = typedMessages.permit2[1]!
-    const { fullVisualization } = humanize(messageTemplate)
-    expect(fullVisualization).toBeTruthy()
-    compareVisualizations(fullVisualization!, expectedBatchVisualization)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', PERMIT2_BATCH_ROWS)
   })
 
   test('permit2 module permit transfer from', () => {
@@ -796,13 +817,6 @@ describe('typed message tests', () => {
   })
 
   test('permit2 single with a type that it does not use is humanized, because that type is not signed', () => {
-    const expectedVisualization = [
-      getAction('Approve'),
-      getAddressVisualization(address2),
-      getLabel('to use'),
-      getToken(WETH_ADDRESS, 1000000000000000000n),
-      getDeadline(968187600n)
-    ]
     setPermit2WitnessMessage(
       {
         ...PERMIT2_PERMIT_SINGLE_TYPES,
@@ -810,27 +824,83 @@ describe('typed message tests', () => {
       },
       typedMessages.permit2[0]!
     )
-    compareVisualizations(humanize(messageTemplate).fullVisualization, expectedVisualization)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', PERMIT2_SINGLE_ROWS)
   })
 
-  const PERMIT2_SINGLE_VISUALIZATION = [
-    getAction('Approve'),
-    getAddressVisualization(address2),
-    getLabel('to use'),
-    getToken(WETH_ADDRESS, 1000000000000000000n),
-    getDeadline(968187600n)
+  /** The rows of `typedMessages.permit2[0]` with other details of its one token */
+  const getPermit2SingleRows = (amount: bigint, approvalExpiration: HumanizerVisualization) => [
+    getRow('Spender', getAddressVisualization(address2)),
+    getRow('Amount', getToken(WETH_ADDRESS, amount)),
+    getRow('Approval expiration', approvalExpiration),
+    getRow('Signature expiration', getDeadline(968187600n))
   ]
-  const PERMIT2_BATCH_VISUALIZATION = [
-    getAction('Approve'),
-    getAddressVisualization(address2),
-    getLabel('to use'),
-    getToken(WETH_ADDRESS, 1000000000000000000n),
-    getLabel('and'),
-    getAddressVisualization(address2),
-    getLabel('to use'),
-    getToken(WETH_ADDRESS, 500000000000000000n),
-    getDeadline(968187600n)
-  ]
+  const setPermit2SingleDetails = (details: Record<string, unknown>) =>
+    setPermit2WitnessMessage(PERMIT2_PERMIT_SINGLE_TYPES, {
+      ...typedMessages.permit2[0]!,
+      details: { ...(typedMessages.permit2[0]!.details as object), ...details }
+    })
+
+  test('permit2 single with an expiration of 0 ends the approval right after it is used', () => {
+    // Permit2 stores an expiration of 0 as the time of the transaction that uses the permit
+    ;[0n, 0, '0', '0x0'].forEach((expiration) => {
+      setPermit2SingleDetails({ expiration })
+      expectRows(
+        humanize(messageTemplate).fullVisualization,
+        'Grant approval',
+        getPermit2SingleRows(1000000000000000000n, getText('Right after it is used'))
+      )
+    })
+  })
+
+  test('permit2 single with the largest expiration and amount shows no expiration date and no limit', () => {
+    const maxUint48 = 2n ** 48n - 1n
+    const maxUint160 = 2n ** 160n - 1n
+    setPermit2SingleDetails({ amount: maxUint160, expiration: maxUint48 })
+    const { fullVisualization } = humanize(messageTemplate)
+
+    expectRows(
+      fullVisualization,
+      'Grant approval',
+      getPermit2SingleRows(maxUint160, getDeadline(maxUint48))
+    )
+    // The UI shows the text of the deadline, which must not be a date in the far future
+    const approvalExpiration = getRowValues(fullVisualization!.fields[2]!)[0]!
+    expect(approvalExpiration.type).toBe('deadline')
+    expect(getDeadlineText(approvalExpiration.value as bigint)).toBe('No expiration date')
+  })
+
+  test('permit2 single with an expired approval shows that it already expired', () => {
+    setPermit2SingleDetails({ expiration: 1n })
+    expectRows(
+      humanize(messageTemplate).fullVisualization,
+      'Grant approval',
+      getPermit2SingleRows(1000000000000000000n, getDeadline(1n))
+    )
+  })
+
+  test('permit2 single for the PancakeSwap Permit2 contract is humanized the same way', () => {
+    setPermit2WitnessMessage(PERMIT2_PERMIT_SINGLE_TYPES, typedMessages.permit2[0]!)
+    ;(
+      messageTemplate.content as TypedMessageUserRequest['meta']['params']
+    ).domain.verifyingContract = PANCAKE_SWAP_PERMIT_2_ADDRESS
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', PERMIT2_SINGLE_ROWS)
+  })
+
+  test('permit2 single for a contract that is not Permit2 is not humanized', () => {
+    setPermit2WitnessMessage(PERMIT2_PERMIT_SINGLE_TYPES, typedMessages.permit2[0]!)
+    ;(
+      messageTemplate.content as TypedMessageUserRequest['meta']['params']
+    ).domain.verifyingContract = address3
+    expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
+  })
+
+  test('permit2 batch with no tokens is not humanized', () => {
+    setPermit2WitnessMessage(PERMIT2_PERMIT_BATCH_TYPES, {
+      ...typedMessages.permit2[1]!,
+      details: []
+    })
+    expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
+  })
 
   test('permit2 single with unsigned keys shows only the signed values', () => {
     // `permitted`, `nonce` and `deadline` are not part of PermitSingle, so they are not signed
@@ -840,7 +910,7 @@ describe('typed message tests', () => {
       nonce: 1n,
       deadline: 1n
     })
-    compareVisualizations(humanize(messageTemplate).fullVisualization, PERMIT2_SINGLE_VISUALIZATION)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', PERMIT2_SINGLE_ROWS)
   })
 
   test('permit2 single with an unsigned key in a nested struct shows only the signed values', () => {
@@ -848,7 +918,7 @@ describe('typed message tests', () => {
       ...typedMessages.permit2[0]!,
       details: { ...(typedMessages.permit2[0]!.details as object), recipient: address3 }
     })
-    compareVisualizations(humanize(messageTemplate).fullVisualization, PERMIT2_SINGLE_VISUALIZATION)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', PERMIT2_SINGLE_ROWS)
   })
 
   test('permit2 batch with an unsigned key in one array item shows only the signed values', () => {
@@ -857,7 +927,7 @@ describe('typed message tests', () => {
       ...typedMessages.permit2[1]!,
       details: [firstDetails, { ...secondDetails, recipient: address3 }]
     })
-    compareVisualizations(humanize(messageTemplate).fullVisualization, PERMIT2_BATCH_VISUALIZATION)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', PERMIT2_BATCH_ROWS)
   })
 
   test('permit2 single without a declared field is not humanized', () => {
@@ -1478,13 +1548,6 @@ describe('typed message tests', () => {
   })
 
   test('permit2 single with an unused witness type and unsigned keys shows the signed details', () => {
-    const expectedVisualization = [
-      getAction('Approve'),
-      getAddressVisualization(address2),
-      getLabel('to use'),
-      getToken(WETH_ADDRESS, 1000000000000000000n),
-      getDeadline(968187600n)
-    ]
     // PermitWitnessTransferFrom, `permitted` and `deadline` are not part of PermitSingle,
     // so they are not signed and must not change what is shown
     setPermit2WitnessMessage(
@@ -1499,8 +1562,7 @@ describe('typed message tests', () => {
         deadline: 1n
       }
     )
-    const { fullVisualization } = humanize(messageTemplate)
-    compareVisualizations(fullVisualization!, expectedVisualization)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', PERMIT2_SINGLE_ROWS)
   })
 
   const withoutDomainField = (fieldName: string) =>
