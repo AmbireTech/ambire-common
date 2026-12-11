@@ -1,11 +1,12 @@
 import { ZeroAddress } from 'ethers'
+import { decodeFunctionData, encodeFunctionData, isHex, parseAbi, zeroAddress } from 'viem'
 
 import KyberModule from '.'
 import humanizerInfo from '../../../../consts/humanizer/humanizerInfo.json'
 import { AccountOp } from '../../../accountOp/accountOp'
 import { HumanizerMeta } from '../../interfaces'
 import { compareHumanizerVisualizations } from '../../testHelpers'
-import { getAction, getLabel, getToken } from '../../utils'
+import { getAction, getLabel, getRecipientText, getToken } from '../../utils'
 
 const transactions = [
   // swap eth for shib
@@ -46,7 +47,8 @@ describe('KyberSwap', () => {
         getAction('Swap'),
         getToken(ZeroAddress, 40000000000000000000n),
         getLabel('for'),
-        getToken('0x95ad61b0a150d79219dcf64e1e6cc01f0b64c4ce', 7503793600473780810135445176n)
+        getToken('0x95ad61b0a150d79219dcf64e1e6cc01f0b64c4ce', 7503793600473780810135445176n),
+        ...getRecipientText(accountOp.accountAddr, '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045')
       ],
       [
         getAction('Swap'),
@@ -59,5 +61,89 @@ describe('KyberSwap', () => {
       KyberModule(accountOp, c, humanizerInfo as HumanizerMeta)
     )
     compareHumanizerVisualizations(irCalls, expectedVisualization)
+  })
+
+  describe('swapSimpleMode receiver', () => {
+    const swapSimpleMode = transactions[1]!
+    const accountHex = accountOp.accountAddr.slice(2).toLowerCase()
+    const swapOnly = [
+      getAction('Swap'),
+      getToken('0xaf88d065e77c8cc2239327c5edb3a432268e5831', 499910n),
+      getLabel('for'),
+      getToken('0x912ce59144191c1204e64559fe8253a0e49e6548', 629898941662428755n)
+    ]
+
+    test('shows the receiver when it is another address', () => {
+      const call = {
+        ...swapSimpleMode,
+        data: swapSimpleMode.data.replace(accountHex, '1234567890123456789012345678901234567890')
+      }
+      const irCall = KyberModule(accountOp, call, humanizerInfo as HumanizerMeta)
+      compareHumanizerVisualizations(
+        [irCall],
+        [
+          [
+            ...swapOnly,
+            ...getRecipientText(accountOp.accountAddr, '0x1234567890123456789012345678901234567890')
+          ]
+        ]
+      )
+    })
+
+    test('does not show a receiver when it is the zero address, because the router then pays the caller', () => {
+      const call = {
+        ...swapSimpleMode,
+        data: swapSimpleMode.data.replace(accountHex, '0'.repeat(40))
+      }
+      const irCall = KyberModule(accountOp, call, humanizerInfo as HumanizerMeta)
+      compareHumanizerVisualizations([irCall], [swapOnly])
+    })
+  })
+
+  test('does not show a receiver for swap when it is the zero address, because the router then pays the caller', () => {
+    const swapAbi = parseAbi([
+      'function swap((address callTarget,address approveTarget,bytes targetData,(address srcToken,address dstToken,address[] srcReceivers,uint256[] srcAmounts,address[] feeReceivers,uint256[] feeAmounts,address dstReceiver,uint256 amount,uint256 minReturnAmount,uint256 flags,bytes permit) desc,bytes clientData) execution) payable returns (uint256,uint256)'
+    ])
+    const swap = transactions[0]!
+    if (!isHex(swap.data)) throw new Error('The swap fixture is not hex data')
+    const { args } = decodeFunctionData({ abi: swapAbi, data: swap.data })
+    const [execution] = args
+    const data = encodeFunctionData({
+      abi: swapAbi,
+      args: [{ ...execution, desc: { ...execution.desc, dstReceiver: zeroAddress } }]
+    })
+    const irCall = KyberModule(accountOp, { ...swap, data }, humanizerInfo as HumanizerMeta)
+    compareHumanizerVisualizations(
+      [irCall],
+      [
+        [
+          getAction('Swap'),
+          getToken(ZeroAddress, 40000000000000000000n),
+          getLabel('for'),
+          getToken('0x95ad61b0a150d79219dcf64e1e6cc01f0b64c4ce', 7503793600473780810135445176n)
+        ]
+      ]
+    )
+  })
+
+  test('does not describe the calls when they go to another contract', () => {
+    const irCalls = transactions.map((call) =>
+      KyberModule(
+        accountOp,
+        { ...call, to: '0x1234567890123456789012345678901234567890' },
+        humanizerInfo as HumanizerMeta
+      )
+    )
+    irCalls.forEach((irCall) => expect(irCall.fullVisualization).toBeUndefined())
+  })
+
+  test('describes the calls to the router on zkSync', () => {
+    const zkSyncRouters = ['0x3F95eF3f2eAca871858dbE20A93c01daF6C2e923']
+    zkSyncRouters.forEach((to) => {
+      const irCalls = transactions.map((call) =>
+        KyberModule(accountOp, { ...call, to }, humanizerInfo as HumanizerMeta)
+      )
+      irCalls.forEach((irCall) => expect(irCall.fullVisualization).toBeDefined())
+    })
   })
 })

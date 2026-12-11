@@ -113,6 +113,31 @@ const fallbackCases: Array<{
     ]
   },
   {
+    label:
+      'has-to:has-value:has-data — Send ETH added before a Deposit name taken from the function',
+    call: { to: TO, value: ETH, data: '0xd0e30db0' } as IrCall,
+    expected: [
+      { type: 'action', content: 'Send' },
+      { type: 'token', address: ZERO, value: ETH },
+      { type: 'label', content: 'and' },
+      { type: 'action', content: 'Deposit' },
+      { type: 'label', content: 'on' },
+      { type: 'address', address: TO }
+    ]
+  },
+  {
+    label: 'has-to:has-value:has-data — Send ETH added before a Swap name taken from the function',
+    call: { to: TO, value: ETH, data: '0x12aa3caf' } as IrCall,
+    expected: [
+      { type: 'action', content: 'Send' },
+      { type: 'token', address: ZERO, value: ETH },
+      { type: 'label', content: 'and' },
+      { type: 'action', content: 'Swap' },
+      { type: 'label', content: 'on' },
+      { type: 'address', address: TO }
+    ]
+  },
+  {
     label: 'has-to:no-value:has-data — falls back to Interacting with when selector is unknown',
     call: { to: TO, value: 0n, data: '0xdeadbeef' } as IrCall,
     expected: [
@@ -145,6 +170,22 @@ const fallbackCases: Array<{
     } as IrCall,
     expected: [
       { type: 'action', content: 'Send' },
+      { type: 'token', address: ZERO, value: ETH }
+    ]
+  },
+  {
+    label: 'has-to:has-value:has-data — no extra Send when a module wrote a Swap action',
+    call: {
+      to: TO,
+      value: ETH,
+      data: DATA,
+      fullVisualization: getStructuredVisualization([
+        { type: 'action', content: 'Swap', id: 1 },
+        { type: 'token', address: ZERO, value: ETH, id: 2 }
+      ])
+    } as IrCall,
+    expected: [
+      { type: 'action', content: 'Swap' },
       { type: 'token', address: ZERO, value: ETH }
     ]
   },

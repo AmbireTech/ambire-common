@@ -100,4 +100,28 @@ describe('Pancake', () => {
     )
     expect(irCall.warnings).toEqual([getUnlimitedApprovalWarning(spender)])
   })
+
+  test('does not describe the calls when they go to another contract', () => {
+    const irCalls = transactions.map((call) =>
+      OneInchModule(
+        accountOp,
+        { ...call, to: '0x1234567890123456789012345678901234567890' },
+        humanizerInfo as HumanizerMeta
+      )
+    )
+    irCalls.forEach((irCall) => expect(irCall.fullVisualization).toBeUndefined())
+  })
+
+  test('describes the calls to Permit2 on zkSync', () => {
+    const zkSyncPermit2Contracts = [
+      '0x0000000000225e31D15943971F47aD3022F714Fa',
+      '0x686FD50007EaA636F01154d660b96110B6bFe351'
+    ]
+    zkSyncPermit2Contracts.forEach((to) => {
+      const irCalls = transactions.map((call) =>
+        OneInchModule(accountOp, { ...call, to }, humanizerInfo as HumanizerMeta)
+      )
+      irCalls.forEach((irCall) => expect(irCall.fullVisualization).toBeDefined())
+    })
+  })
 })

@@ -9,8 +9,10 @@ import {
   getStructuredVisualization,
   getToken,
   HexIrCall,
-  isHexCall
+  isHexCall,
+  RECIPIENT_LABEL
 } from '../../utils'
+import isSameAddr from '../../../../utils/isSameAddr'
 
 const setAllowanceAbi = parseAbi([
   'function setAllowance(address delegate, address token, uint96 allowanceAmount, uint16 resetTimeMin, uint32 resetBaseMin)'
@@ -49,7 +51,19 @@ export const getSetAllowanceResetText = (call: IrCall): string | null => {
   return getAllowanceResetText(BigInt(resetTimeMin))
 }
 
+/**
+ * The Safe allowance module versions. Other contracts can have functions with the same selectors,
+ * so the module describes only calls to these. From safe-modules-deployments.
+ */
+const ALLOWANCE_MODULES = [
+  '0xCFbFaC74C26F8647cBDb8c5caf80BB5b32E43134', // AllowanceModule 0.1.0
+  '0x1Fb403834C911eB98d56E74F5182b0d64C3b3b4D', // AllowanceModule 0.1.0
+  '0xAA46724893dedD72658219405185Fb0Fc91e091C' // AllowanceModule 0.1.1
+]
+
 const AllowanceModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall): IrCall => {
+  const { to } = call
+  if (!to || !ALLOWANCE_MODULES.some((contract) => isSameAddr(contract, to))) return call
   const matcher: Record<string, (call: HexIrCall) => IrCall | undefined> = {
     [setAllowanceSelector]: (call) => {
       const { args } = decodeFunctionData({ abi: setAllowanceAbi, data: call.data })
@@ -99,14 +113,27 @@ const AllowanceModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall): I
         abi: executeAllowanceTransferAbi,
         data: call.data
       })
-      const [, token, , amount, , , delegate] = args
+      const [safe, token, to, amount, paymentToken, payment, delegate] = args
 
       const fullVisualization = [
         getAction('Execute allowance for'),
         getAddressVisualization(delegate),
         getLabel('for'),
-        getToken(token, amount)
+        getToken(token, amount),
+        getLabel('from'),
+        getAddressVisualization(safe),
+        // The tokens leave the Safe, not the account that sends this call, so the receiver is
+        // always shown
+        getLabel(RECIPIENT_LABEL),
+        getAddressVisualization(to)
       ]
+      // The module pays the fee from the Safe to the wallet that submits the transaction (`tx.origin`)
+      if (payment > 0n)
+        fullVisualization.push(
+          getLabel('and pay a fee of'),
+          getToken(paymentToken, payment),
+          getLabel('to the wallet that submits this transaction')
+        )
 
       return { ...call, fullVisualization: getStructuredVisualization(fullVisualization) }
     }

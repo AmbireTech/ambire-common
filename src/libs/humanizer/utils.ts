@@ -274,6 +274,23 @@ export const getUnlimitedApprovalWarning = (spender: string): HumanizerWarning =
     spender.toLowerCase()
   )
 
+/**
+ * Reads a whole number written as a bigint, a number, or a decimal or hex string. Null for any other
+ * value, e.g. a fraction or text that is not a number.
+ */
+export const toBigIntOrNull = (value: unknown): bigint | null => {
+  if (typeof value === 'bigint') return value
+  if (typeof value === 'number' || typeof value === 'string') {
+    try {
+      return BigInt(value)
+    } catch {
+      return null
+    }
+  }
+
+  return null
+}
+
 export const randomId = (): number => Math.floor(Math.random() * Number.MAX_SAFE_INTEGER)
 
 export function getLabel(
