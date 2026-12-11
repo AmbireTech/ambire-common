@@ -1,4 +1,5 @@
 import { ZeroAddress } from 'ethers'
+import { encodeFunctionData, parseAbi } from 'viem'
 
 import OneInchModule from '.'
 import humanizerInfo from '../../../../consts/humanizer/humanizerInfo.json'
@@ -53,8 +54,11 @@ const transactions = [
     data: '0x193674720000000000000000000000008f3cf7ad23cd3cadbd9735aff958023239c6a06300000000000000000000000000000000000000000000001ab9bfd7f95b940000000000000000000000000000000000000000000000000001fecab348d039673748000300031000100a0000001d8b86e3d88cdb2d34688e87e72f388cb541b7c82000000000000000000000006b75f2189f0e11c52e814e09e280eb1a9a8a094a2080000000000000000000000a28c2f5e0e8463e047c203f00f649812ae67e4fddc5239b'
   }
 ]
+const ZERO = '0x0000000000000000000000000000000000000000'
+const OTHER = '0x1234567890123456789012345678901234567890'
+const ACCOUNT = '0x6969174FD72466430a46e18234D0b530c9FD5f49'
 const accountOp: AccountOp = {
-  accountAddr: '0x6969174FD72466430a46e18234D0b530c9FD5f49',
+  accountAddr: ACCOUNT,
   chainId: 42161n,
   // this may not be defined, in case the user has not picked a key yet
   signingKeyAddr: null,
@@ -91,7 +95,11 @@ describe('1Inch', () => {
         getAction('Swap'),
         getToken('0x8f3cf7ad23cd3cadbd9735aff958023239c6a063', 27486600031185057n)
       ],
-      [getAction('Swap'), getToken('0xc2132d05d31c914a87c6611c10748aeb04b58e8f', 2000000n)],
+      [
+        getAction('Swap'),
+        getToken('0xc2132d05d31c914a87c6611c10748aeb04b58e8f', 2000000n),
+        ...getRecipientText(accountOp.accountAddr, '0x75dca6377c1a3365c98e8c63abe36ced51546723')
+      ],
       [
         getAction('Swap'),
         getToken('0x8f3cf7ad23cd3cadbd9735aff958023239c6a063', 493000000000000000000n)
@@ -101,6 +109,230 @@ describe('1Inch', () => {
       OneInchModule(accountOp, c, humanizerInfo as HumanizerMeta)
     )
     compareHumanizerVisualizations(irCalls, expectedVisualization)
+  })
+
+  describe('unoswapTo', () => {
+    const unoswapTo = transactions[5]!
+    const receiverWord = '00000000000000000000000075dca6377c1a3365c98e8c63abe36ced51546723'
+    const accountHex = accountOp.accountAddr.slice(2).toLowerCase()
+    const swapOnly = [
+      getAction('Swap'),
+      getToken('0xc2132d05d31c914a87c6611c10748aeb04b58e8f', 2000000n)
+    ]
+
+    test('does not show a receiver when the account gets the tokens', () => {
+      const call = {
+        ...unoswapTo,
+        data: unoswapTo.data.replace(receiverWord, `${'0'.repeat(24)}${accountHex}`)
+      }
+      const irCall = OneInchModule(accountOp, call, humanizerInfo as HumanizerMeta)
+      compareHumanizerVisualizations([irCall], [swapOnly])
+    })
+
+    test('reads the receiver only from the last 20 bytes of its argument, as the router does', () => {
+      const call = {
+        ...unoswapTo,
+        data: unoswapTo.data.replace(receiverWord, `ff${'0'.repeat(22)}${accountHex}`)
+      }
+      const irCall = OneInchModule(accountOp, call, humanizerInfo as HumanizerMeta)
+      compareHumanizerVisualizations([irCall], [swapOnly])
+    })
+  })
+
+  describe('swap with the zero address as receiver', () => {
+    test('does not show a receiver for a V6 swap, because the router then pays the caller', () => {
+      const swap = transactions[2]!
+      const call = {
+        ...swap,
+        data: swap.data.replace('d8da6bf26964af9d7eed9e03e53415d37aa96045', '0'.repeat(40))
+      }
+      const irCall = OneInchModule(accountOp, call, humanizerInfo as HumanizerMeta)
+      compareHumanizerVisualizations(
+        [irCall],
+        [
+          [
+            getAction('Swap'),
+            getToken(ZeroAddress, 11021000000000000000n),
+            getLabel('for'),
+            getToken('0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270', 10965895000000000000n)
+          ]
+        ]
+      )
+    })
+
+    describe('V5 swap', () => {
+      const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
+      const DAI = '0x6B175474E89094C44Da98b954EedeAC495271d0F'
+      const getV5SwapCall = (dstReceiver: `0x${string}`) => ({
+        to: '0x1111111254EEB25477B68fb85Ed929f73A960582',
+        value: 0n,
+        data: encodeFunctionData({
+          abi: parseAbi([
+            'function swap(address executor, (address srcToken, address dstToken, address srcReceiver, address dstReceiver, uint256 amount, uint256 minReturnAmount, uint256 flags) desc, bytes permit, bytes data) payable returns (uint256 returnAmount, uint256 spentAmount)'
+          ]),
+          args: [
+            '0x1234567890123456789012345678901234567890',
+            {
+              srcToken: USDC,
+              dstToken: DAI,
+              srcReceiver: '0x1234567890123456789012345678901234567890',
+              dstReceiver,
+              amount: 1000000n,
+              minReturnAmount: 990000000000000000n,
+              flags: 0n
+            },
+            '0x',
+            '0x'
+          ]
+        })
+      })
+      const swapOnly = [
+        getAction('Swap'),
+        getToken(USDC, 1000000n),
+        getLabel('for'),
+        getToken(DAI, 990000000000000000n)
+      ]
+
+      test('does not show a receiver when it is the zero address', () => {
+        const irCall = OneInchModule(accountOp, getV5SwapCall(ZERO), humanizerInfo as HumanizerMeta)
+        compareHumanizerVisualizations([irCall], [swapOnly])
+      })
+
+      test('shows the receiver when it is another address', () => {
+        const irCall = OneInchModule(
+          accountOp,
+          getV5SwapCall(OTHER),
+          humanizerInfo as HumanizerMeta
+        )
+        compareHumanizerVisualizations(
+          [irCall],
+          [[...swapOnly, ...getRecipientText(accountOp.accountAddr, OTHER)]]
+        )
+      })
+    })
+  })
+
+  describe('unoswapTo2, unoswapTo3, ethUnoswapTo, ethUnoswapTo2 and ethUnoswapTo3', () => {
+    const ROUTER = '0x111111125421cA6dc452d289314280a0f8842A65'
+    const USDT = '0xc2132d05d31c914a87c6611c10748aeb04b58e8f'
+    const dex = 1n
+    const unoswapTo2 = (to: bigint) =>
+      encodeFunctionData({
+        abi: parseAbi(['function unoswapTo2(uint256,uint256,uint256,uint256,uint256,uint256)']),
+        args: [to, BigInt(USDT), 2000000n, 1n, dex, dex]
+      })
+    const unoswapTo3 = (to: bigint) =>
+      encodeFunctionData({
+        abi: parseAbi([
+          'function unoswapTo3(uint256,uint256,uint256,uint256,uint256,uint256,uint256)'
+        ]),
+        args: [to, BigInt(USDT), 2000000n, 1n, dex, dex, dex]
+      })
+    const ethUnoswapTo = (to: bigint) =>
+      encodeFunctionData({
+        abi: parseAbi(['function ethUnoswapTo(uint256,uint256,uint256)']),
+        args: [to, 1n, dex]
+      })
+    const ethUnoswapTo2 = (to: bigint) =>
+      encodeFunctionData({
+        abi: parseAbi(['function ethUnoswapTo2(uint256,uint256,uint256,uint256)']),
+        args: [to, 1n, dex, dex]
+      })
+    const ethUnoswapTo3 = (to: bigint) =>
+      encodeFunctionData({
+        abi: parseAbi(['function ethUnoswapTo3(uint256,uint256,uint256,uint256,uint256)']),
+        args: [to, 1n, dex, dex, dex]
+      })
+    const encoders = [unoswapTo2, unoswapTo3, ethUnoswapTo, ethUnoswapTo2, ethUnoswapTo3]
+    const usdtSwap = [getAction('Swap'), getToken(USDT, 2000000n)]
+    const ethSwap = [getAction('Swap'), getToken(ZeroAddress, 5n)]
+    const highBitsAccount = (1n << 200n) | BigInt(accountOp.accountAddr)
+
+    test('show the receiver when it is another address', () => {
+      const irCalls = encoders.map((getData) =>
+        OneInchModule(
+          accountOp,
+          { to: ROUTER, value: 5n, data: getData(BigInt(OTHER)) },
+          humanizerInfo as HumanizerMeta
+        )
+      )
+      const recipient = getRecipientText(accountOp.accountAddr, OTHER)
+      compareHumanizerVisualizations(irCalls, [
+        [...usdtSwap, ...recipient],
+        [...usdtSwap, ...recipient],
+        [...ethSwap, ...recipient],
+        [...ethSwap, ...recipient],
+        [...ethSwap, ...recipient]
+      ])
+    })
+
+    test('do not show a receiver when the last 20 bytes of the argument are the account', () => {
+      const irCalls = encoders.map((getData) =>
+        OneInchModule(
+          accountOp,
+          { to: ROUTER, value: 5n, data: getData(highBitsAccount) },
+          humanizerInfo as HumanizerMeta
+        )
+      )
+      compareHumanizerVisualizations(irCalls, [usdtSwap, usdtSwap, ethSwap, ethSwap, ethSwap])
+    })
+  })
+
+  describe('V5 unoswapTo and clipperSwapTo', () => {
+    const ROUTER_V5 = '0x1111111254EEB25477B68fb85Ed929f73A960582'
+    const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
+    const DAI = '0x6B175474E89094C44Da98b954EedeAC495271d0F'
+    const unoswapTo = (recipient: `0x${string}`) =>
+      encodeFunctionData({
+        abi: parseAbi([
+          'function unoswapTo(address recipient,address srcToken,uint256 amount,uint256 minReturn,uint256[] pools) payable returns (uint256)'
+        ]),
+        args: [recipient, USDC, 1000000n, 1n, [1n]]
+      })
+    const clipperSwapTo = (recipient: `0x${string}`) =>
+      encodeFunctionData({
+        abi: parseAbi([
+          'function clipperSwapTo(address clipperExchange,address recipient,address srcToken,address dstToken,uint256 inputAmount,uint256 outputAmount,uint256 goodUntil,bytes32 r,bytes32 vs) payable returns (uint256)'
+        ]),
+        args: [
+          OTHER,
+          recipient,
+          USDC,
+          DAI,
+          1000000n,
+          990000000000000000n,
+          1n,
+          `0x${'0'.repeat(64)}`,
+          `0x${'0'.repeat(64)}`
+        ]
+      })
+    const unoswapOnly = [getAction('Swap'), getToken(USDC, 1000000n)]
+    const clipperOnly = [
+      getAction('Swap'),
+      getToken(USDC, 1000000n),
+      getLabel('for'),
+      getToken(DAI, 990000000000000000n)
+    ]
+    const humanize = (data: `0x${string}`) =>
+      OneInchModule(accountOp, { to: ROUTER_V5, value: 0n, data }, humanizerInfo as HumanizerMeta)
+
+    test('show the receiver when it is another address', () => {
+      const recipient = getRecipientText(accountOp.accountAddr, OTHER)
+      compareHumanizerVisualizations(
+        [humanize(unoswapTo(OTHER)), humanize(clipperSwapTo(OTHER))],
+        [
+          [...unoswapOnly, ...recipient],
+          [...clipperOnly, ...recipient]
+        ]
+      )
+    })
+
+    test('do not show a receiver when it is the account', () => {
+      compareHumanizerVisualizations(
+        [humanize(unoswapTo(ACCOUNT)), humanize(clipperSwapTo(ACCOUNT))],
+        [unoswapOnly, clipperOnly]
+      )
+    })
   })
 
   test('does not describe the calls when they go to another contract', () => {
