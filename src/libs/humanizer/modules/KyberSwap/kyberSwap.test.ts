@@ -1,4 +1,5 @@
 import { ZeroAddress } from 'ethers'
+import { decodeFunctionData, encodeFunctionData, isHex, parseAbi, zeroAddress } from 'viem'
 
 import KyberModule from '.'
 import humanizerInfo from '../../../../consts/humanizer/humanizerInfo.json'
@@ -97,5 +98,31 @@ describe('KyberSwap', () => {
       const irCall = KyberModule(accountOp, call, humanizerInfo as HumanizerMeta)
       compareHumanizerVisualizations([irCall], [swapOnly])
     })
+  })
+
+  test('does not show a receiver for swap when it is the zero address, because the router then pays the caller', () => {
+    const swapAbi = parseAbi([
+      'function swap((address callTarget,address approveTarget,bytes targetData,(address srcToken,address dstToken,address[] srcReceivers,uint256[] srcAmounts,address[] feeReceivers,uint256[] feeAmounts,address dstReceiver,uint256 amount,uint256 minReturnAmount,uint256 flags,bytes permit) desc,bytes clientData) execution) payable returns (uint256,uint256)'
+    ])
+    const swap = transactions[0]!
+    if (!isHex(swap.data)) throw new Error('The swap fixture is not hex data')
+    const { args } = decodeFunctionData({ abi: swapAbi, data: swap.data })
+    const [execution] = args
+    const data = encodeFunctionData({
+      abi: swapAbi,
+      args: [{ ...execution, desc: { ...execution.desc, dstReceiver: zeroAddress } }]
+    })
+    const irCall = KyberModule(accountOp, { ...swap, data }, humanizerInfo as HumanizerMeta)
+    compareHumanizerVisualizations(
+      [irCall],
+      [
+        [
+          getAction('Swap'),
+          getToken(ZeroAddress, 40000000000000000000n),
+          getLabel('for'),
+          getToken('0x95ad61b0a150d79219dcf64e1e6cc01f0b64c4ce', 7503793600473780810135445176n)
+        ]
+      ]
+    )
   })
 })

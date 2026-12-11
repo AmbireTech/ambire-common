@@ -100,18 +100,27 @@ const AllowanceModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall): I
         abi: executeAllowanceTransferAbi,
         data: call.data
       })
-      const [, token, to, amount, , , delegate] = args
+      const [safe, token, to, amount, paymentToken, payment, delegate] = args
 
       const fullVisualization = [
         getAction('Execute allowance for'),
         getAddressVisualization(delegate),
         getLabel('for'),
         getToken(token, amount),
+        getLabel('from'),
+        getAddressVisualization(safe),
         // The tokens leave the Safe, not the account that sends this call, so the receiver is
         // always shown
         getLabel(RECIPIENT_LABEL),
         getAddressVisualization(to)
       ]
+      // The module pays the fee from the Safe to the wallet that submits the transaction (`tx.origin`)
+      if (payment > 0n)
+        fullVisualization.push(
+          getLabel('and pay a fee of'),
+          getToken(paymentToken, payment),
+          getLabel('to the wallet that submits this transaction')
+        )
 
       return { ...call, fullVisualization: getStructuredVisualization(fullVisualization) }
     }

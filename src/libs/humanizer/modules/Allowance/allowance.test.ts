@@ -33,14 +33,20 @@ const accountOp: AccountOp = {
   gasFeePayment: null
 }
 
-const getTransferCall = (to: `0x${string}`): IrCall => ({
+const DAI = '0x6B175474E89094C44Da98b954EedeAC495271d0F'
+
+const getTransferCall = (
+  to: `0x${string}`,
+  paymentToken: `0x${string}` = USDC,
+  payment = 0n
+): IrCall => ({
   to: ALLOWANCE_MODULE,
   value: 0n,
   data: encodeFunctionData({
     abi: parseAbi([
       'function executeAllowanceTransfer(address safe, address token, address to, uint96 amount, address paymentToken, uint96 payment, address delegate, bytes memory signature)'
     ]),
-    args: [safe, USDC, to, 1000000n, USDC, 0n, delegate, '0x']
+    args: [safe, USDC, to, 1000000n, paymentToken, payment, delegate, '0x']
   })
 })
 
@@ -49,6 +55,8 @@ const getExpectedVisualization = (to: string) => [
   getAddressVisualization(delegate),
   getLabel('for'),
   getToken(USDC, 1000000n),
+  getLabel('from'),
+  getAddressVisualization(safe),
   getLabel(RECIPIENT_LABEL),
   getAddressVisualization(to)
 ]
@@ -70,5 +78,33 @@ describe('Safe allowance module: executeAllowanceTransfer', () => {
       humanizerInfo as HumanizerMeta
     )
     compareHumanizerVisualizations([irCall], [getExpectedVisualization(account)])
+  })
+
+  test('shows the fee and that the wallet that submits the transaction gets it', () => {
+    const irCall = AllowanceModule(
+      accountOp,
+      getTransferCall(otherAddress, DAI, 50000000000000000n),
+      humanizerInfo as HumanizerMeta
+    )
+    compareHumanizerVisualizations(
+      [irCall],
+      [
+        [
+          ...getExpectedVisualization(otherAddress),
+          getLabel('and pay a fee of'),
+          getToken(DAI, 50000000000000000n),
+          getLabel('to the wallet that submits this transaction')
+        ]
+      ]
+    )
+  })
+
+  test('does not show a fee when it is 0, whatever the fee token', () => {
+    const irCall = AllowanceModule(
+      accountOp,
+      getTransferCall(otherAddress, DAI, 0n),
+      humanizerInfo as HumanizerMeta
+    )
+    compareHumanizerVisualizations([irCall], [getExpectedVisualization(otherAddress)])
   })
 })

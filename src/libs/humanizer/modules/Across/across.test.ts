@@ -1,8 +1,9 @@
 import { ZeroAddress } from 'ethers'
+import { encodeFunctionData, parseAbi } from 'viem'
 
 import humanizerInfo from '../../../../consts/humanizer/humanizerInfo.json'
 import { AccountOp } from '../../../accountOp/accountOp'
-import { HumanizerMeta } from '../../interfaces'
+import { HumanizerMeta, IrCall } from '../../interfaces'
 import { compareHumanizerVisualizations } from '../../testHelpers'
 import {
   getAction,
@@ -62,6 +63,11 @@ const accountOp: AccountOp = {
   // humanizerMeta: {}
 }
 const ARBITRUM_CHAIN_ID = 42161n
+const getDepositorText = (depositor: string) => [
+  getLabel('and let'),
+  getAddressVisualization(depositor),
+  getLabel('change the receiver and the amount, or get the tokens back if the bridge fails')
+]
 describe('Across', () => {
   test('basic', () => {
     const expectedVisualization = [
@@ -97,8 +103,7 @@ describe('Across', () => {
         getChain(1n),
         getDeadline(1780252247n),
         ...getRecipientText(accountOp.accountAddr, '0xae376B42699fDB0D80e9ceE068A4f75ae6d70d85'),
-        getLabel('if the bridge fails, refund to'),
-        getAddressVisualization('0xae376B42699fDB0D80e9ceE068A4f75ae6d70d85')
+        ...getDepositorText('0xae376B42699fDB0D80e9ceE068A4f75ae6d70d85')
       ]
     ]
     const irCalls = transactions.map((c) =>
@@ -107,7 +112,7 @@ describe('Across', () => {
     compareHumanizerVisualizations(irCalls, expectedVisualization)
   })
 
-  describe('depositV3 refund address', () => {
+  describe('depositV3 depositor', () => {
     const depositV3 = transactions[0]!
     const bridgeOnly = [
       getAction('Bridge'),
@@ -119,7 +124,7 @@ describe('Across', () => {
       getDeadline(1718657594n)
     ]
 
-    test('shows the refund address when it is not the account', () => {
+    test('shows what the depositor can do when it is not the account', () => {
       // The depositor is the first argument, so this replaces only the depositor, not the recipient
       const call = {
         ...depositV3,
@@ -131,20 +136,80 @@ describe('Across', () => {
       const irCall = AcrossModule(accountOp, call, humanizerInfo as HumanizerMeta)
       compareHumanizerVisualizations(
         [irCall],
+        [[...bridgeOnly, ...getDepositorText('0x1234567890123456789012345678901234567890')]]
+      )
+    })
+
+    test('does not show the depositor when it is the account written in another letter case', () => {
+      const lowerCaseAccountOp = { ...accountOp, accountAddr: accountOp.accountAddr.toLowerCase() }
+      const irCall = AcrossModule(lowerCaseAccountOp, depositV3, humanizerInfo as HumanizerMeta)
+      compareHumanizerVisualizations([irCall], [bridgeOnly])
+    })
+  })
+
+  describe('deposit with bytes32 arguments', () => {
+    const SPOKE_POOL = '0x5c7BCd6E7De5423a257D81B442095A1a6ced35C5'
+    const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
+    const OTHER = '0x1234567890123456789012345678901234567890'
+    const toBytes32 = (address: string): `0x${string}` =>
+      `0x${address.slice(2).toLowerCase().padStart(64, '0')}`
+    const getDepositCall = (depositor: `0x${string}`, recipient: `0x${string}`) => ({
+      to: SPOKE_POOL,
+      value: 0n,
+      data: encodeFunctionData({
+        abi: parseAbi([
+          'function deposit(bytes32 depositor,bytes32 recipient,bytes32 inputToken,bytes32 outputToken,uint256 inputAmount,uint256 outputAmount,uint256 destinationChainId,bytes32 exclusiveRelayer,uint32 quoteTimestamp,uint32 fillDeadline,uint32 exclusivityParameter,bytes message) payable'
+        ]),
+        args: [
+          depositor,
+          recipient,
+          toBytes32(USDC),
+          toBytes32('0xaf88d065e77c8cC2239327C5EDb3A432268e5831'),
+          1000000n,
+          990000n,
+          ARBITRUM_CHAIN_ID,
+          toBytes32(ZeroAddress),
+          1718650000,
+          1718657594,
+          0,
+          '0x'
+        ]
+      })
+    })
+    const bridgeOnly = [
+      getAction('Bridge'),
+      getToken(USDC, 1000000n),
+      getLabel('for'),
+      getTokenWithChain('0xaf88d065e77c8cC2239327C5EDb3A432268e5831', 990000n, ARBITRUM_CHAIN_ID),
+      getLabel('to'),
+      getChain(ARBITRUM_CHAIN_ID),
+      getDeadline(1718657594n)
+    ]
+    const humanize = (call: IrCall) => AcrossModule(accountOp, call, humanizerInfo as HumanizerMeta)
+
+    test('describes the deposit like depositV3 when the account is the depositor and receiver', () => {
+      const account = toBytes32(accountOp.accountAddr)
+      compareHumanizerVisualizations([humanize(getDepositCall(account, account))], [bridgeOnly])
+    })
+
+    test('shows another receiver and another depositor', () => {
+      const other = toBytes32(OTHER)
+      compareHumanizerVisualizations(
+        [humanize(getDepositCall(other, other))],
         [
           [
             ...bridgeOnly,
-            getLabel('if the bridge fails, refund to'),
-            getAddressVisualization('0x1234567890123456789012345678901234567890')
+            ...getRecipientText(accountOp.accountAddr, OTHER),
+            ...getDepositorText(OTHER)
           ]
         ]
       )
     })
 
-    test('does not show the refund address when it is the account written in another letter case', () => {
-      const lowerCaseAccountOp = { ...accountOp, accountAddr: accountOp.accountAddr.toLowerCase() }
-      const irCall = AcrossModule(lowerCaseAccountOp, depositV3, humanizerInfo as HumanizerMeta)
-      compareHumanizerVisualizations([irCall], [bridgeOnly])
+    test('is not described when the receiver is not an EVM address, so no wrong address is shown', () => {
+      const account = toBytes32(accountOp.accountAddr)
+      const call = getDepositCall(account, `0xff${account.slice(4)}`)
+      expect(humanize(call).fullVisualization).toBeUndefined()
     })
   })
 })
