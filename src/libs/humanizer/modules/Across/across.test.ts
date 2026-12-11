@@ -6,6 +6,7 @@ import { HumanizerMeta } from '../../interfaces'
 import { compareHumanizerVisualizations } from '../../testHelpers'
 import {
   getAction,
+  getAddressVisualization,
   getChain,
   getDeadline,
   getLabel,
@@ -95,12 +96,55 @@ describe('Across', () => {
         getLabel('to'),
         getChain(1n),
         getDeadline(1780252247n),
-        ...getRecipientText(accountOp.accountAddr, '0xae376B42699fDB0D80e9ceE068A4f75ae6d70d85')
+        ...getRecipientText(accountOp.accountAddr, '0xae376B42699fDB0D80e9ceE068A4f75ae6d70d85'),
+        getLabel('if the bridge fails, refund to'),
+        getAddressVisualization('0xae376B42699fDB0D80e9ceE068A4f75ae6d70d85')
       ]
     ]
     const irCalls = transactions.map((c) =>
       AcrossModule(accountOp, c, humanizerInfo as HumanizerMeta)
     )
     compareHumanizerVisualizations(irCalls, expectedVisualization)
+  })
+
+  describe('depositV3 refund address', () => {
+    const depositV3 = transactions[0]!
+    const bridgeOnly = [
+      getAction('Bridge'),
+      getToken('0x3c499c542cef5e3811e1192ce70d8cc03d5c3359', 130592n),
+      getLabel('for'),
+      getTokenWithChain('0xaf88d065e77c8cC2239327C5EDb3A432268e5831', 107647n, ARBITRUM_CHAIN_ID),
+      getLabel('to'),
+      getChain(ARBITRUM_CHAIN_ID),
+      getDeadline(1718657594n)
+    ]
+
+    test('shows the refund address when it is not the account', () => {
+      // The depositor is the first argument, so this replaces only the depositor, not the recipient
+      const call = {
+        ...depositV3,
+        data: depositV3.data.replace(
+          '6969174fd72466430a46e18234d0b530c9fd5f49',
+          '1234567890123456789012345678901234567890'
+        )
+      }
+      const irCall = AcrossModule(accountOp, call, humanizerInfo as HumanizerMeta)
+      compareHumanizerVisualizations(
+        [irCall],
+        [
+          [
+            ...bridgeOnly,
+            getLabel('if the bridge fails, refund to'),
+            getAddressVisualization('0x1234567890123456789012345678901234567890')
+          ]
+        ]
+      )
+    })
+
+    test('does not show the refund address when it is the account written in another letter case', () => {
+      const lowerCaseAccountOp = { ...accountOp, accountAddr: accountOp.accountAddr.toLowerCase() }
+      const irCall = AcrossModule(lowerCaseAccountOp, depositV3, humanizerInfo as HumanizerMeta)
+      compareHumanizerVisualizations([irCall], [bridgeOnly])
+    })
   })
 })

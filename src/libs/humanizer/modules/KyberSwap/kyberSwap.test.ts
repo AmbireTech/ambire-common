@@ -5,7 +5,7 @@ import humanizerInfo from '../../../../consts/humanizer/humanizerInfo.json'
 import { AccountOp } from '../../../accountOp/accountOp'
 import { HumanizerMeta } from '../../interfaces'
 import { compareHumanizerVisualizations } from '../../testHelpers'
-import { getAction, getLabel, getToken } from '../../utils'
+import { getAction, getLabel, getRecipientText, getToken } from '../../utils'
 
 const transactions = [
   // swap eth for shib
@@ -46,7 +46,8 @@ describe('KyberSwap', () => {
         getAction('Swap'),
         getToken(ZeroAddress, 40000000000000000000n),
         getLabel('for'),
-        getToken('0x95ad61b0a150d79219dcf64e1e6cc01f0b64c4ce', 7503793600473780810135445176n)
+        getToken('0x95ad61b0a150d79219dcf64e1e6cc01f0b64c4ce', 7503793600473780810135445176n),
+        ...getRecipientText(accountOp.accountAddr, '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045')
       ],
       [
         getAction('Swap'),
@@ -59,5 +60,42 @@ describe('KyberSwap', () => {
       KyberModule(accountOp, c, humanizerInfo as HumanizerMeta)
     )
     compareHumanizerVisualizations(irCalls, expectedVisualization)
+  })
+
+  describe('swapSimpleMode receiver', () => {
+    const swapSimpleMode = transactions[1]!
+    const accountHex = accountOp.accountAddr.slice(2).toLowerCase()
+    const swapOnly = [
+      getAction('Swap'),
+      getToken('0xaf88d065e77c8cc2239327c5edb3a432268e5831', 499910n),
+      getLabel('for'),
+      getToken('0x912ce59144191c1204e64559fe8253a0e49e6548', 629898941662428755n)
+    ]
+
+    test('shows the receiver when it is another address', () => {
+      const call = {
+        ...swapSimpleMode,
+        data: swapSimpleMode.data.replace(accountHex, '1234567890123456789012345678901234567890')
+      }
+      const irCall = KyberModule(accountOp, call, humanizerInfo as HumanizerMeta)
+      compareHumanizerVisualizations(
+        [irCall],
+        [
+          [
+            ...swapOnly,
+            ...getRecipientText(accountOp.accountAddr, '0x1234567890123456789012345678901234567890')
+          ]
+        ]
+      )
+    })
+
+    test('does not show a receiver when it is the zero address, because the router then pays the caller', () => {
+      const call = {
+        ...swapSimpleMode,
+        data: swapSimpleMode.data.replace(accountHex, '0'.repeat(40))
+      }
+      const irCall = KyberModule(accountOp, call, humanizerInfo as HumanizerMeta)
+      compareHumanizerVisualizations([irCall], [swapOnly])
+    })
   })
 })

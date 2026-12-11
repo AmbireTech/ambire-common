@@ -83,9 +83,13 @@ const OneInchModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall) => {
     },
     [unoswapToSelector]: (call) => {
       const { args } = decodeFunctionData({ abi: unoswapToAbi, data: call.data })
-      const [, tokenArg, amount] = args
+      const [toArg, tokenArg, amount] = args
       const token = uintToAddress(tokenArg)
-      return [getAction('Swap'), getToken(eToNative(token), amount)]
+      return [
+        getAction('Swap'),
+        getToken(eToNative(token), amount),
+        ...getRecipientText(accOp.accountAddr, uintToAddress(toArg))
+      ]
     },
     [unoswap3Selector]: (call) => {
       const { args } = decodeFunctionData({ abi: unoswap3Abi, data: call.data })

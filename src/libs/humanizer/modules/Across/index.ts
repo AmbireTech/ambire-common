@@ -1,9 +1,11 @@
 import { decodeFunctionData, parseAbi, toFunctionSelector } from 'viem'
 
+import isSameAddr from '../../../../utils/isSameAddr'
 import { AccountOp } from '../../../accountOp/accountOp'
 import { HumanizerCallModule, IrCall } from '../../interfaces'
 import {
   getAction,
+  getAddressVisualization,
   getChain,
   getDeadline,
   getLabel,
@@ -34,7 +36,7 @@ const AcrossModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall) => {
     [depositV3Selector]: (call) => {
       const { args } = decodeFunctionData({ abi: depositV3Abi, data: call.data })
       const [
-        ,
+        depositor,
         recipient,
         inputToken,
         outputToken,
@@ -53,7 +55,11 @@ const AcrossModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall) => {
         getLabel('to'),
         getChain(destinationChainId),
         getDeadline(fillDeadline),
-        ...getRecipientText(accOp.accountAddr, recipient)
+        ...getRecipientText(accOp.accountAddr, recipient),
+        // The depositor gets the tokens back when the bridge does not complete before the deadline
+        ...(isSameAddr(depositor, accOp.accountAddr)
+          ? []
+          : [getLabel('if the bridge fails, refund to'), getAddressVisualization(depositor)])
       ]
     },
     [depositSelector]: (call) => {

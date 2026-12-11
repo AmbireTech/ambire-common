@@ -1,4 +1,4 @@
-import { decodeFunctionData, parseAbi, toFunctionSelector } from 'viem'
+import { decodeFunctionData, parseAbi, toFunctionSelector, zeroAddress } from 'viem'
 
 import { AccountOp } from '../../../accountOp/accountOp'
 import { HumanizerCallModule, IrCall } from '../../interfaces'
@@ -6,6 +6,7 @@ import {
   eToNative,
   getAction,
   getLabel,
+  getRecipientText,
   getStructuredVisualization,
   getToken,
   HexIrCall,
@@ -27,23 +28,27 @@ const KyberModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall) => {
     [swapSelector]: (call) => {
       const { args } = decodeFunctionData({ abi: swapAbi, data: call.data })
       const [execution] = args
-      const { srcToken, dstToken, amount, minReturnAmount } = execution.desc
+      const { srcToken, dstToken, dstReceiver, amount, minReturnAmount } = execution.desc
       return [
         getAction('Swap'),
         getToken(eToNative(srcToken), amount),
         getLabel('for'),
-        getToken(eToNative(dstToken), minReturnAmount)
+        getToken(eToNative(dstToken), minReturnAmount),
+        // The router sends the tokens to the caller when the receiver is the zero address
+        ...(dstReceiver === zeroAddress ? [] : getRecipientText(accOp.accountAddr, dstReceiver))
       ]
     },
     [swapSimpleModeSelector]: (call) => {
       const { args } = decodeFunctionData({ abi: swapSimpleModeAbi, data: call.data })
       const [, desc] = args
-      const { srcToken, dstToken, amount, minReturnAmount } = desc
+      const { srcToken, dstToken, dstReceiver, amount, minReturnAmount } = desc
       return [
         getAction('Swap'),
         getToken(eToNative(srcToken), amount),
         getLabel('for'),
-        getToken(eToNative(dstToken), minReturnAmount)
+        getToken(eToNative(dstToken), minReturnAmount),
+        // The router sends the tokens to the caller when the receiver is the zero address
+        ...(dstReceiver === zeroAddress ? [] : getRecipientText(accOp.accountAddr, dstReceiver))
       ]
     }
   }

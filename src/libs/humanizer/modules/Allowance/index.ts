@@ -9,7 +9,8 @@ import {
   getStructuredVisualization,
   getToken,
   HexIrCall,
-  isHexCall
+  isHexCall,
+  RECIPIENT_LABEL
 } from '../../utils'
 
 const setAllowanceAbi = parseAbi([
@@ -99,13 +100,17 @@ const AllowanceModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall): I
         abi: executeAllowanceTransferAbi,
         data: call.data
       })
-      const [, token, , amount, , , delegate] = args
+      const [, token, to, amount, , , delegate] = args
 
       const fullVisualization = [
         getAction('Execute allowance for'),
         getAddressVisualization(delegate),
         getLabel('for'),
-        getToken(token, amount)
+        getToken(token, amount),
+        // The tokens leave the Safe, not the account that sends this call, so the receiver is
+        // always shown
+        getLabel(RECIPIENT_LABEL),
+        getAddressVisualization(to)
       ]
 
       return { ...call, fullVisualization: getStructuredVisualization(fullVisualization) }

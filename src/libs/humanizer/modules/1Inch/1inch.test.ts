@@ -91,7 +91,11 @@ describe('1Inch', () => {
         getAction('Swap'),
         getToken('0x8f3cf7ad23cd3cadbd9735aff958023239c6a063', 27486600031185057n)
       ],
-      [getAction('Swap'), getToken('0xc2132d05d31c914a87c6611c10748aeb04b58e8f', 2000000n)],
+      [
+        getAction('Swap'),
+        getToken('0xc2132d05d31c914a87c6611c10748aeb04b58e8f', 2000000n),
+        ...getRecipientText(accountOp.accountAddr, '0x75dca6377c1a3365c98e8c63abe36ced51546723')
+      ],
       [
         getAction('Swap'),
         getToken('0x8f3cf7ad23cd3cadbd9735aff958023239c6a063', 493000000000000000000n)
@@ -101,5 +105,33 @@ describe('1Inch', () => {
       OneInchModule(accountOp, c, humanizerInfo as HumanizerMeta)
     )
     compareHumanizerVisualizations(irCalls, expectedVisualization)
+  })
+
+  describe('unoswapTo', () => {
+    const unoswapTo = transactions[5]!
+    const receiverWord = '00000000000000000000000075dca6377c1a3365c98e8c63abe36ced51546723'
+    const accountHex = accountOp.accountAddr.slice(2).toLowerCase()
+    const swapOnly = [
+      getAction('Swap'),
+      getToken('0xc2132d05d31c914a87c6611c10748aeb04b58e8f', 2000000n)
+    ]
+
+    test('does not show a receiver when the account gets the tokens', () => {
+      const call = {
+        ...unoswapTo,
+        data: unoswapTo.data.replace(receiverWord, `${'0'.repeat(24)}${accountHex}`)
+      }
+      const irCall = OneInchModule(accountOp, call, humanizerInfo as HumanizerMeta)
+      compareHumanizerVisualizations([irCall], [swapOnly])
+    })
+
+    test('reads the receiver only from the last 20 bytes of its argument, as the router does', () => {
+      const call = {
+        ...unoswapTo,
+        data: unoswapTo.data.replace(receiverWord, `ff${'0'.repeat(22)}${accountHex}`)
+      }
+      const irCall = OneInchModule(accountOp, call, humanizerInfo as HumanizerMeta)
+      compareHumanizerVisualizations([irCall], [swapOnly])
+    })
   })
 })
