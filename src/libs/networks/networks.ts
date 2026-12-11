@@ -533,13 +533,29 @@ export function getValidNetworks(networksInStorage: { [key: string]: Network }):
  * Whether the user has picked an RPC for this network that differs from the one Ambire suggested.
  * Networks with no Ambire suggestion (custom networks) always count as user-picked.
  */
-export const hasUserSelectedRpcUrl = (network: Network): boolean => {
+const hasUserSelectedRpcUrl = (network: Network): boolean => {
   const ambireSuggestedRpcUrl =
     network.suggestedRpcUrl ??
     predefinedNetworks.find((n) => n.chainId === network.chainId)?.selectedRpcUrl
 
   return network.selectedRpcUrl !== ambireSuggestedRpcUrl
 }
+
+/**
+ * The properties that describe the network's selected RPC rather than the chain. The relayer
+ * sets them only together with its own RPC, so they stay as they are while the user's RPC is in use.
+ */
+const getSelectedRpcProperties = (
+  network: Network
+): Pick<
+  Network,
+  'selectedRpcUrl' | 'suggestedRpcUrl' | 'suggestedRpcBatchCount' | 'rpcNoStateOverride'
+> => ({
+  selectedRpcUrl: network.selectedRpcUrl,
+  suggestedRpcUrl: network.suggestedRpcUrl,
+  suggestedRpcBatchCount: network.suggestedRpcBatchCount,
+  rpcNoStateOverride: network.rpcNoStateOverride
+})
 
 /**
  * Updates the currently stored networks with the networks coming from the relayer.
@@ -590,30 +606,19 @@ export const getNetworksUpdatedWithRelayerNetworks = (
         ...currentNetwork,
         ...relayerNetwork,
         rpcUrls: [...new Set([...relayerNetwork.rpcUrls, ...currentNetwork.rpcUrls])],
-        // The relayer switches the RPC (including on disabledByDefault networks, where it can
+        // The relayer switches the RPC and its settings (including on disabledByDefault networks, where it can
         // determine better which RPC is the best) only if the user hasn't picked their own
-        selectedRpcUrl: isUserSelectedRpc
-          ? currentNetwork.selectedRpcUrl
-          : relayerNetwork.selectedRpcUrl
+        ...(isUserSelectedRpc ? getSelectedRpcProperties(currentNetwork) : {})
       }
     } else {
-      // Until a predefinedConfigVersion bump switches the RPC, keep the suggested RPC equal to the
-      // one in use, otherwise the network would look as if the user picked a custom RPC
-      const shouldKeepSuggestedRpc =
-        !isUserSelectedRpc && relayerNetwork.suggestedRpcUrl !== currentNetwork.selectedRpcUrl
-
       // No need to add this network to the updated list
       // as the selectedRpcUrl is not changed and the network is
-      // already in the extension
+      // already in the extension.
+      // The suggested RPC changes only with a predefinedConfigVersion bump, so a sync
+      // can't make the user's RPC look like the one Ambire suggested
       networks[chainId.toString()] = {
         ...currentNetwork,
         rpcUrls: [...new Set([...relayerNetwork.rpcUrls, ...currentNetwork.rpcUrls])],
-        suggestedRpcUrl: shouldKeepSuggestedRpc
-          ? currentNetwork.selectedRpcUrl
-          : relayerNetwork.suggestedRpcUrl,
-        suggestedRpcBatchCount: shouldKeepSuggestedRpc
-          ? currentNetwork.suggestedRpcBatchCount
-          : relayerNetwork.suggestedRpcBatchCount,
         refreshInterval: relayerNetwork.refreshInterval,
         iconUrls: relayerNetwork.iconUrls,
         predefined: relayerNetwork.predefined

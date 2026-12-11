@@ -15,7 +15,6 @@ import {
   getLoadingNetworkInfo,
   getNetworkInfo,
   getNetworksUpdatedWithRelayerNetworks,
-  hasUserSelectedRpcUrl,
   getSupportedNetworks,
   getStateOverrideSupport,
   isNetworkInfoPending
@@ -416,72 +415,114 @@ describe('Networks lib', () => {
       expect(network999.rpcUrls).toEqual(['https://custom-rpc.com'])
     })
     describe('the relayer never replaces an RPC the user picked', () => {
+      const AMBIRE_RPC_URL = 'https://invictus.ambire.com/ethereum'
       const USER_RPC_URL = 'https://user-picked-rpc.com'
       const RELAYER_RPC_URL = 'https://new-relayer-rpc.com'
+      // Ethereum's predefinedConfigVersion in MOCK_RELAYER_NETWORKS
+      const CURRENT_CONFIG_VERSION = 3
 
-      const getRelayerNetworksWithBumpedEthereum = () => {
-        const relayerNetworksClone = structuredClone(MOCK_RELAYER_NETWORKS)
-        const relayerNetwork1 = getByKey(relayerNetworksClone, '1')
-        relayerNetwork1.predefinedConfigVersion = 4
-        relayerNetwork1.selectedRpcUrl = RELAYER_RPC_URL
-        relayerNetwork1.rpcUrls = [RELAYER_RPC_URL]
+      const sync = (
+        networks: Record<string, Network>,
+        relayerNetworks: Record<string, RelayerNetwork>
+      ) => getNetworksUpdatedWithRelayerNetworks(networks, relayerNetworks).mergedNetworks
 
-        return relayerNetworksClone
+      /** The relayer config with `rpcUrl` as Ethereum's RPC, bumped to `predefinedConfigVersion` */
+      const getRelayerConfig = (
+        rpcUrl: string,
+        predefinedConfigVersion: number,
+        rpcSettings: Pick<RelayerNetwork, 'rpcNoStateOverride' | 'selectedRpcBatchCount'> = {}
+      ) => {
+        const relayerNetworks = structuredClone(MOCK_RELAYER_NETWORKS)
+        const ethereum = getByKey(relayerNetworks, '1')
+        ethereum.predefinedConfigVersion = predefinedConfigVersion
+        ethereum.selectedRpcUrl = rpcUrl
+        ethereum.rpcUrls = [rpcUrl]
+        Object.assign(ethereum, rpcSettings)
+
+        return relayerNetworks
       }
 
-      it('a predefinedConfigVersion bump keeps the RPC the user picked', () => {
-        const { mergedNetworks: result1 } = getNetworksUpdatedWithRelayerNetworks(
-          networksObj,
-          MOCK_RELAYER_NETWORKS
-        )
-        getByKey(result1, '1').selectedRpcUrl = USER_RPC_URL
+      /** The stored networks after the first sync, with the user on `rpcUrl` for Ethereum */
+      const getNetworksWithRpc = (rpcUrl: string) => {
+        const networks = sync(networksObj, MOCK_RELAYER_NETWORKS)
+        getByKey(networks, '1').selectedRpcUrl = rpcUrl
 
-        const { mergedNetworks: result2 } = getNetworksUpdatedWithRelayerNetworks(
-          result1,
-          getRelayerNetworksWithBumpedEthereum()
-        )
-        const network1 = getByKey(result2, '1')
+        return networks
+      }
 
-        expect(network1.predefinedConfigVersion).toBe(4)
-        expect(network1.selectedRpcUrl).toBe(USER_RPC_URL)
-        expect(network1.rpcUrls).toContain(RELAYER_RPC_URL)
+      it('a version bump keeps the RPC the user picked and the settings measured on it', () => {
+        const networks = getNetworksWithRpc(USER_RPC_URL)
+        // The user's RPC can't override state, unlike the relayer's
+        getByKey(networks, '1').rpcNoStateOverride = true
+
+        const ethereum = getByKey(
+          sync(
+            networks,
+            getRelayerConfig(RELAYER_RPC_URL, CURRENT_CONFIG_VERSION + 1, {
+              rpcNoStateOverride: false
+            })
+          ),
+          '1'
+        )
+
+        expect(ethereum.predefinedConfigVersion).toBe(CURRENT_CONFIG_VERSION + 1)
+        expect(ethereum.selectedRpcUrl).toBe(USER_RPC_URL)
+        expect(ethereum.rpcNoStateOverride).toBe(true)
+        expect(ethereum.rpcUrls).toContain(RELAYER_RPC_URL)
       })
-      it('a predefinedConfigVersion bump switches the RPC if the user kept the suggested one', () => {
-        const { mergedNetworks: result1 } = getNetworksUpdatedWithRelayerNetworks(
-          networksObj,
-          MOCK_RELAYER_NETWORKS
+      it("a version bump switches the RPC and its settings when the user is on Ambire's RPC", () => {
+        const ethereum = getByKey(
+          sync(
+            getNetworksWithRpc(AMBIRE_RPC_URL),
+            getRelayerConfig(RELAYER_RPC_URL, CURRENT_CONFIG_VERSION + 1, {
+              rpcNoStateOverride: true,
+              selectedRpcBatchCount: 5
+            })
+          ),
+          '1'
         )
 
-        const { mergedNetworks: result2 } = getNetworksUpdatedWithRelayerNetworks(
-          result1,
-          getRelayerNetworksWithBumpedEthereum()
-        )
-
-        expect(getByKey(result2, '1').selectedRpcUrl).toBe(RELAYER_RPC_URL)
+        expect(ethereum.selectedRpcUrl).toBe(RELAYER_RPC_URL)
+        expect(ethereum.suggestedRpcUrl).toBe(RELAYER_RPC_URL)
+        expect(ethereum.rpcNoStateOverride).toBe(true)
+        expect(ethereum.suggestedRpcBatchCount).toBe(5)
       })
-      it('a suggested RPC change without a version bump does not mark the RPC in use as user-picked', () => {
-        const { mergedNetworks: result1 } = getNetworksUpdatedWithRelayerNetworks(
-          networksObj,
-          MOCK_RELAYER_NETWORKS
+      it("a sync that suggests the user's RPC doesn't let the next version bump replace it", () => {
+        const suggestedUserRpc = sync(
+          getNetworksWithRpc(USER_RPC_URL),
+          getRelayerConfig(USER_RPC_URL, CURRENT_CONFIG_VERSION)
         )
-        const rpcUrlInUse = getByKey(result1, '1').selectedRpcUrl
-
-        const relayerNetworksClone = structuredClone(MOCK_RELAYER_NETWORKS)
-        getByKey(relayerNetworksClone, '1').selectedRpcUrl = RELAYER_RPC_URL
-        const { mergedNetworks: result2 } = getNetworksUpdatedWithRelayerNetworks(
-          result1,
-          relayerNetworksClone
+        const bumped = sync(
+          suggestedUserRpc,
+          getRelayerConfig(RELAYER_RPC_URL, CURRENT_CONFIG_VERSION + 1)
         )
-        const network1 = getByKey(result2, '1')
 
-        expect(network1.selectedRpcUrl).toBe(rpcUrlInUse)
-        expect(hasUserSelectedRpcUrl(network1)).toBe(false)
-
-        const { mergedNetworks: result3 } = getNetworksUpdatedWithRelayerNetworks(
-          result2,
-          getRelayerNetworksWithBumpedEthereum()
+        expect(getByKey(bumped, '1').selectedRpcUrl).toBe(USER_RPC_URL)
+      })
+      it("a version bump that suggests the user's RPC doesn't let the next one replace it", () => {
+        const suggestedUserRpc = sync(
+          getNetworksWithRpc(USER_RPC_URL),
+          getRelayerConfig(USER_RPC_URL, CURRENT_CONFIG_VERSION + 1)
         )
-        expect(getByKey(result3, '1').selectedRpcUrl).toBe(RELAYER_RPC_URL)
+        const bumpedAgain = sync(
+          suggestedUserRpc,
+          getRelayerConfig(RELAYER_RPC_URL, CURRENT_CONFIG_VERSION + 2)
+        )
+
+        expect(getByKey(bumpedAgain, '1').selectedRpcUrl).toBe(USER_RPC_URL)
+      })
+      it("a new RPC without a version bump doesn't make Ambire's RPC look picked by the user", () => {
+        const syncedWithoutBump = sync(
+          getNetworksWithRpc(AMBIRE_RPC_URL),
+          getRelayerConfig(RELAYER_RPC_URL, CURRENT_CONFIG_VERSION)
+        )
+        expect(getByKey(syncedWithoutBump, '1').selectedRpcUrl).toBe(AMBIRE_RPC_URL)
+
+        const bumped = sync(
+          syncedWithoutBump,
+          getRelayerConfig(RELAYER_RPC_URL, CURRENT_CONFIG_VERSION + 1)
+        )
+        expect(getByKey(bumped, '1').selectedRpcUrl).toBe(RELAYER_RPC_URL)
       })
       it('the RPC of a custom network is kept when the relayer starts supporting it', () => {
         const relayerNetworksClone = structuredClone(MOCK_RELAYER_NETWORKS)
