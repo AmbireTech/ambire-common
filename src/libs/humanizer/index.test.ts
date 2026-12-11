@@ -318,7 +318,8 @@ describe('Humanizer main function', () => {
 
     accountOp.calls = [
       {
-        to: '0x9641d764fc13c8b624c04430c7356c1c7c8102e2',
+        // the Safe allowance module 0.1.1
+        to: '0xAA46724893dedD72658219405185Fb0Fc91e091C',
         value: 0n,
         data: allowanceInterface.encodeFunctionData('setAllowance', [
           delegate,

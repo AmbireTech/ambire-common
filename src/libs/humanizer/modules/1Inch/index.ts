@@ -13,6 +13,7 @@ import {
   isHexCall,
   uintToAddress
 } from '../../utils'
+import isSameAddr from '../../../../utils/isSameAddr'
 
 const cancelOrderAbi = parseAbi(['function cancelOrder(uint256 makerTraits, bytes32 orderHash)'])
 const unoswap2Abi = parseAbi([
@@ -44,7 +45,23 @@ const unoswapToSelector = toFunctionSelector(unoswapToAbi[0])
 const unoswap3Selector = toFunctionSelector(unoswap3Abi[0])
 const swapWithPermitSelector = toFunctionSelector(swapWithPermitAbi[0])
 
+/**
+ * The 1inch Aggregation Routers. Other contracts can have functions with the same selectors, so the
+ * module describes only calls to these. From the 1inch limit-order-protocol README and SDKs.
+ */
+const ONE_INCH_ROUTERS = [
+  '0x111111125421cA6dc452d289314280a0f8842A65', // Aggregation Router V6
+  '0x1111111254EEB25477B68fb85Ed929f73A960582', // Aggregation Router V5
+  '0x6fd4383cB451173D5f9304F041C7BCBf27d561fF', // Aggregation Router V6 on zkSync
+  '0x6e2B76966cbD9cF4cC2Fa0D76d24d5241E0ABC2F', // Aggregation Router V5 on zkSync
+  '0x5281602aDc446A94eb48D055f514A6d8D5bee176', // Aggregation Router V6 on HyperEVM
+  '0x5A705DE8982235a7fa45bB83dCaCf03a211389C7', // Aggregation Router V6 on Robinhood Chain
+  '0xE08CAb0828a67291EC4Af1FB3e7f867e206A6bdA' // Aggregation Router V6 on Arc
+]
+
 const OneInchModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall) => {
+  const { to } = call
+  if (!to || !ONE_INCH_ROUTERS.some((contract) => isSameAddr(contract, to))) return call
   const matcher: Record<string, (call: HexIrCall) => any> = {
     [cancelOrderSelector]: (call) => {
       const { args } = decodeFunctionData({ abi: cancelOrderAbi, data: call.data })
