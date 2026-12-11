@@ -201,7 +201,8 @@ export class PortfolioController
   /**
    * The account's invite key for the Ambire Mobile app, returned by the relayer's
    * `portfolio-additional` endpoint. Present only for accounts the relayer has generated
-   * one for; used to let the user activate the same account in the mobile app.
+   * one for. It used to let the user activate the same account in the mobile app, which no
+   * longer needs an invite code, so the app doesn't read it anymore.
    */
   #mobileInviteKeys: { [accountAddr: string]: string } = {}
 
