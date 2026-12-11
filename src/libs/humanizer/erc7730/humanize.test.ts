@@ -3,6 +3,7 @@ import { describe, expect, test } from '@jest/globals'
 import { encodeFunctionData, getAddress, maxUint256, parseAbi } from 'viem'
 
 import { AccountOp } from '../../accountOp/accountOp'
+import { Message } from '../../../interfaces/userRequest'
 import { Call } from '../../accountOp/types'
 import {
   getRowLabel,
@@ -10,7 +11,7 @@ import {
   getUnlimitedApprovalWarning,
   UNLIMITED_APPROVAL_WARNING_CODE
 } from '../utils'
-import { humanizeCallWithErc7730 } from './humanize'
+import { humanizeCallWithErc7730, humanizeMessageWithErc7730 } from './humanize'
 import { MULTICALL_DESCRIPTOR } from './multicall'
 import { Erc7730Descriptor, Erc7730Field } from './types'
 
@@ -202,6 +203,93 @@ describe('warnings from nested calls', () => {
     expect(humanizedCall?.warnings?.some((w) => w.code === UNLIMITED_APPROVAL_WARNING_CODE)).toBe(
       false
     )
+  })
+})
+
+describe('warnings from the inner calls of a SafeTx message', () => {
+  const safeAddr = '0x714fd3db837e72bd49b8eda02b8f4d53dfdde5ce'
+  const token = '0xdac17f958d2ee523a2206206994597c13d831ec7'
+  const spender = '0x46705dfff24256421a05d056c29e81bdc09723b8'
+  const approveAbi = parseAbi(['function approve(address spender, uint256 amount)'])
+  const safeTxSignature =
+    'SafeTx(address to,uint256 value,bytes data,uint8 operation,uint256 safeTxGas,uint256 baseGas,uint256 gasPrice,address gasToken,address refundReceiver,uint256 nonce)'
+
+  const safeTxDescriptor: Erc7730Descriptor = {
+    display: {
+      formats: {
+        [safeTxSignature]: {
+          intent: 'Safe',
+          // No `data` field: a calldata field would collect the warnings of the call while it is
+          // formatted, so the inner call rows added after it are the only source in this test
+          fields: [{ path: 'operation', label: 'Operation type' }]
+        }
+      }
+    }
+  }
+
+  const getSafeTxMessage = (approvalAmount: bigint): Message =>
+    ({
+      fromRequestId: 1,
+      accountAddr: safeAddr,
+      chainId: 1n,
+      signature: null,
+      content: {
+        kind: 'typedMessage',
+        types: {
+          EIP712Domain: [
+            { name: 'chainId', type: 'uint256' },
+            { name: 'verifyingContract', type: 'address' }
+          ],
+          SafeTx: [
+            { type: 'address', name: 'to' },
+            { type: 'uint256', name: 'value' },
+            { type: 'bytes', name: 'data' },
+            { type: 'uint8', name: 'operation' },
+            { type: 'uint256', name: 'safeTxGas' },
+            { type: 'uint256', name: 'baseGas' },
+            { type: 'uint256', name: 'gasPrice' },
+            { type: 'address', name: 'gasToken' },
+            { type: 'address', name: 'refundReceiver' },
+            { type: 'uint256', name: 'nonce' }
+          ]
+        },
+        domain: { verifyingContract: safeAddr, chainId: 1 },
+        message: {
+          to: token,
+          value: '0',
+          data: encodeFunctionData({
+            abi: approveAbi,
+            args: [spender as `0x${string}`, approvalAmount]
+          }),
+          operation: 0,
+          baseGas: '0',
+          gasPrice: '0',
+          gasToken: '0x0000000000000000000000000000000000000000',
+          refundReceiver: '0x0000000000000000000000000000000000000000',
+          nonce: 1,
+          safeTxGas: '0'
+        },
+        primaryType: 'SafeTx'
+      }
+    }) as Message
+
+  // The inner call has no descriptor of its own, so the humanizer modules describe it. Unlike the
+  // delegatecall and gas refund warnings of the SafeTx itself, only that humanization finds the
+  // unlimited approval.
+  test('reports an unlimited approval in the inner call', () => {
+    const irMessage = humanizeMessageWithErc7730(getSafeTxMessage(maxUint256), {
+      descriptor: safeTxDescriptor
+    })
+
+    expect(irMessage?.warnings).toEqual([getUnlimitedApprovalWarning(spender)])
+  })
+
+  test('stays quiet when the approval in the inner call has a limit', () => {
+    const irMessage = humanizeMessageWithErc7730(getSafeTxMessage(10n ** 18n), {
+      descriptor: safeTxDescriptor
+    })
+
+    expect(irMessage?.warnings).toEqual([])
   })
 })
 
