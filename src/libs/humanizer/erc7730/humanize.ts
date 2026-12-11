@@ -1535,7 +1535,8 @@ const getInnerCallRows = (
 const getSafeTxCallRows = (
   message: Message,
   chainId: bigint,
-  resolvedDescriptor: Erc7730ResolvedDescriptor
+  resolvedDescriptor: Erc7730ResolvedDescriptor,
+  collectedWarnings?: HumanizerWarning[]
 ): HumanizerRow[] | null => {
   // Covers a plain `call` too - it reads as a batch of exactly one - so there is no separate
   // single-call path to keep in step with this one.
@@ -1551,7 +1552,13 @@ const getSafeTxCallRows = (
     typeof verifyingContract === 'string' && isAddress(verifyingContract)
       ? verifyingContract
       : message.accountAddr
-  const innerCallRows = getInnerCallRows(safeTxCalls, chainId, safeAddr, resolvedDescriptor)
+  const innerCallRows = getInnerCallRows(
+    safeTxCalls,
+    chainId,
+    safeAddr,
+    resolvedDescriptor,
+    collectedWarnings
+  )
 
   return innerCallRows.length ? innerCallRows : null
 }
@@ -1560,9 +1567,10 @@ const replaceSafeTxTransactionRow = (
   fullVisualization: HumanizerStructuredVisualization,
   message: Message,
   chainId: bigint,
-  resolvedDescriptor: Erc7730ResolvedDescriptor
+  resolvedDescriptor: Erc7730ResolvedDescriptor,
+  collectedWarnings?: HumanizerWarning[]
 ): HumanizerStructuredVisualization => {
-  const safeTxCallRows = getSafeTxCallRows(message, chainId, resolvedDescriptor)
+  const safeTxCallRows = getSafeTxCallRows(message, chainId, resolvedDescriptor, collectedWarnings)
   if (!safeTxCallRows) return fullVisualization
 
   // Computed independently per row list below (not shared), since the placeholder row could in
@@ -1730,7 +1738,13 @@ export const humanizeMessageWithErc7730 = (
   const safeTxVisualization =
     fullVisualization && message.content.primaryType === SAFE_TX_PRIMARY_TYPE
       ? appendGasRefundRow(
-          replaceSafeTxTransactionRow(fullVisualization, message, chainId, resolvedDescriptor),
+          replaceSafeTxTransactionRow(
+            fullVisualization,
+            message,
+            chainId,
+            resolvedDescriptor,
+            context.collectedWarnings
+          ),
           getSafeTxGasRefund(message)
         )
       : fullVisualization
