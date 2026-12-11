@@ -27,7 +27,12 @@ import {
 } from './erc7730'
 import { getSafeTxCallsFromMessage } from './erc7730/utils'
 import { humanizeAccountOp, humanizeMessage } from './index'
-import { HumanizerStructuredVisualization, HumanizerWarning } from './interfaces'
+import {
+  HumanizerRow,
+  HumanizerStructuredVisualization,
+  HumanizerVisualization,
+  HumanizerWarning
+} from './interfaces'
 import {
   erc20TransferAbi,
   erc20TransferFromAbi,
@@ -41,7 +46,7 @@ import {
   compareHumanizerVisualizations,
   compareStructuredVisualization,
   compareStructuredVisualizations,
-  compareVisualizations
+  stripVisualizationIds
 } from './testHelpers'
 import {
   getAction,
@@ -499,20 +504,26 @@ describe('TypedMessages', () => {
       chainId: 1n
     }
 
-    const expectedVisualizations = [
-      getAction('Approve'),
-      getAddressVisualization(address2),
-      getLabel('to use'),
-      getToken('0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2', 1000000000000000000n),
-      getLabel('and'),
-      getAddressVisualization(address2),
-      getLabel('to use'),
-      getToken('0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2', 500000000000000000n),
-      getDeadline(968187600n)
-    ]
+    const getRow = (label: string, value: HumanizerVisualization): HumanizerRow => ({
+      content: { type: 'single', label, value }
+    })
+    // Each token is followed by the expiration of its own approval
+    const expectedVisualization = getStructuredVisualization(
+      [getAction('Grant approval')],
+      [
+        getRow('Spender', getAddressVisualization(address2)),
+        getRow('Amount', getToken(WETH_ADDRESS, 1000000000000000000n)),
+        getRow('Approval expiration', getDeadline(968187600n)),
+        getRow('Amount', getToken(WETH_ADDRESS, 500000000000000000n)),
+        getRow('Approval expiration', getDeadline(969187600n)),
+        getRow('Signature expiration', getDeadline(968187600n))
+      ]
+    )
 
     const irMessage = humanizeMessage(fullMessage)
-    compareVisualizations(irMessage.fullVisualization, expectedVisualizations)
+    expect(stripVisualizationIds(irMessage.fullVisualization)).toEqual(
+      stripVisualizationIds(expectedVisualization)
+    )
   })
 })
 
@@ -3788,6 +3799,161 @@ describe('ERC-7730 descriptors', () => {
     const descriptor = await getTestErc7730MessageDescriptor(permitMessage as any, registry)
 
     expect(descriptor?.path).toBe(registryPath)
+  })
+
+  describe('message modules that are preferred over the ERC-7730 descriptor', () => {
+    const PERMIT2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3'
+    const DAI = '0x6B175474E89094C44Da98b954EedeAC495271d0F'
+    const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
+    const PERMIT2_DOMAIN_TYPES = [
+      { name: 'name', type: 'string' },
+      { name: 'chainId', type: 'uint256' },
+      { name: 'verifyingContract', type: 'address' }
+    ]
+    const PERMIT_DETAILS_TYPES = [
+      { name: 'token', type: 'address' },
+      { name: 'amount', type: 'uint160' },
+      { name: 'expiration', type: 'uint48' },
+      { name: 'nonce', type: 'uint48' }
+    ]
+    const getTypedMessage = (content: Record<string, unknown>) =>
+      ({
+        fromRequestId: 1,
+        accountAddr: accountOp.accountAddr,
+        content: { kind: 'typedMessage', ...content },
+        signature: null,
+        chainId: 1n
+      }) as any
+    const getPermit2Message = (primaryType: 'PermitSingle' | 'PermitBatch', details: unknown) =>
+      getTypedMessage({
+        domain: { name: 'Permit2', chainId: '1', verifyingContract: PERMIT2 },
+        types: {
+          EIP712Domain: PERMIT2_DOMAIN_TYPES,
+          [primaryType]: [
+            {
+              name: 'details',
+              type: primaryType === 'PermitBatch' ? 'PermitDetails[]' : 'PermitDetails'
+            },
+            { name: 'spender', type: 'address' },
+            { name: 'sigDeadline', type: 'uint256' }
+          ],
+          PermitDetails: PERMIT_DETAILS_TYPES
+        },
+        primaryType,
+        message: { details, spender: address2, sigDeadline: '1781335603' }
+      })
+    const getDaiPermitMessage = (expiry: string, allowed: boolean) =>
+      getTypedMessage({
+        domain: { name: 'Dai Stablecoin', version: '1', chainId: '1', verifyingContract: DAI },
+        types: {
+          EIP712Domain: [
+            { name: 'name', type: 'string' },
+            { name: 'version', type: 'string' },
+            { name: 'chainId', type: 'uint256' },
+            { name: 'verifyingContract', type: 'address' }
+          ],
+          Permit: [
+            { name: 'holder', type: 'address' },
+            { name: 'spender', type: 'address' },
+            { name: 'nonce', type: 'uint256' },
+            { name: 'expiry', type: 'uint256' },
+            { name: 'allowed', type: 'bool' }
+          ]
+        },
+        primaryType: 'Permit',
+        message: { holder: accountOp.accountAddr, spender: address2, nonce: '0', expiry, allowed }
+      })
+    const usdcDetails = { token: USDC, amount: '1000000', expiration: '0', nonce: '0' }
+    const daiDetails = {
+      token: DAI,
+      amount: '1461501637330902918203684832716283019655932542975',
+      expiration: '281474976710655',
+      nonce: '0'
+    }
+
+    const cases = [
+      {
+        name: 'Permit2 PermitSingle',
+        message: getPermit2Message('PermitSingle', usdcDetails),
+        descriptorPath: 'registry/uniswap/eip712-uniswap-permit2.json',
+        action: 'Grant approval'
+      },
+      {
+        name: 'Permit2 PermitBatch',
+        message: getPermit2Message('PermitBatch', [usdcDetails, daiDetails]),
+        descriptorPath: 'registry/uniswap/eip712-uniswap-permit2.json',
+        action: 'Grant approval'
+      },
+      {
+        name: 'DAI permit that grants an approval with no expiration date',
+        message: getDaiPermitMessage('0', true),
+        descriptorPath: 'registry/permit/eip712-permit-ethereum-dai.json',
+        action: 'Grant approval'
+      },
+      {
+        name: 'DAI permit that revokes an approval',
+        message: getDaiPermitMessage('1781335603', false),
+        descriptorPath: 'registry/permit/eip712-permit-ethereum-dai.json',
+        action: 'Revoke approval'
+      }
+    ]
+
+    cases.forEach(({ name, message, descriptorPath, action }) => {
+      test(`shows the module visualization of a ${name}, not the ERC-7730 descriptor`, async () => {
+        const descriptor = await getTestErc7730MessageDescriptor(message, BUNDLED_ERC7730_REGISTRY)
+        // The bundled registry has a descriptor for this message, so it is passed to the humanizer
+        expect(descriptor?.path).toBe(descriptorPath)
+
+        const withDescriptor = humanizeMessage(message, { erc7730Descriptor: descriptor! })
+        const withModulesOnly = humanizeMessage(message)
+
+        expect(withDescriptor.fullVisualization?.intent[0]?.content).toBe(action)
+        expect(stripVisualizationIds(withDescriptor.fullVisualization)).toEqual(
+          stripVisualizationIds(withModulesOnly.fullVisualization)
+        )
+        expect(withDescriptor.warnings).toEqual(withModulesOnly.warnings)
+        // The flag only chooses the humanization, it is not part of the humanized message
+        expect(withDescriptor).not.toHaveProperty('preferredOverErc7730')
+      })
+    })
+
+    test('shows the ERC-7730 descriptor of a message whose module is not preferred over it', async () => {
+      const message = getTypedMessage({
+        domain: { name: 'USD Coin', version: '2', chainId: '1', verifyingContract: USDC },
+        types: {
+          EIP712Domain: [
+            { name: 'name', type: 'string' },
+            { name: 'version', type: 'string' },
+            { name: 'chainId', type: 'uint256' },
+            { name: 'verifyingContract', type: 'address' }
+          ],
+          Permit: [
+            { name: 'owner', type: 'address' },
+            { name: 'spender', type: 'address' },
+            { name: 'value', type: 'uint256' },
+            { name: 'nonce', type: 'uint256' },
+            { name: 'deadline', type: 'uint256' }
+          ]
+        },
+        primaryType: 'Permit',
+        message: {
+          owner: accountOp.accountAddr,
+          spender: address2,
+          value: '1',
+          nonce: '0',
+          deadline: '1781335603'
+        }
+      })
+      const descriptor = await getTestErc7730MessageDescriptor(message, BUNDLED_ERC7730_REGISTRY)
+      expect(descriptor).toBeTruthy()
+
+      const withDescriptor = humanizeMessage(message, { erc7730Descriptor: descriptor! })
+
+      expect(humanizeMessage(message).fullVisualization?.intent[0]?.content).toBe('Grant approval')
+      expect(withDescriptor.fullVisualization?.intent[0]?.content).toBe(
+        'Authorize spending of tokens'
+      )
+    })
   })
 
   test('uses the standard ERC-2612 Permit descriptor for an unregistered Monerium token', async () => {

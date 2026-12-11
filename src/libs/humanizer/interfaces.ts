@@ -193,7 +193,13 @@ export interface HumanizerCallModule {
 }
 
 /** What a message humanizer adds to a message: the visualization, warnings and display flags */
-export type HumanizerMessageResult = Omit<IrMessage, keyof Message>
+export type HumanizerMessageResult = Omit<IrMessage, keyof Message> & {
+  /**
+   * Show this result even when an ERC-7730 descriptor matches the message. For messages that the
+   * module shows better than the descriptors (e.g. Permit2 and DAI permits)
+   */
+  preferredOverErc7730?: boolean
+}
 
 /** A message whose content has the given `kind` */
 type MessageOfKind<Kind extends Message['content']['kind']> = Message & {
