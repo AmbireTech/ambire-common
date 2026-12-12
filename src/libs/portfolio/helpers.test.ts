@@ -14,6 +14,7 @@ import {
   getTokenAmount,
   getTotal,
   getVisibleCollectibles,
+  isNegligibleSimulationReceive,
   learnedErc721sToHints,
   mergeCollectionHints,
   mergeERC721s,
@@ -1003,5 +1004,60 @@ describe('getTokenAmount', () => {
     expect(
       getTokenAmount({ ...token, amountPostSimulation: 400n, pendingDeliveryAmount: 500n }, true)
     ).toBe(1000n)
+  })
+})
+
+describe('isNegligibleSimulationReceive', () => {
+  const ONE_TOKEN = 10n ** 18n
+  // stkWALLET grows a little when a WALLET staking pool is entered or left
+  const stkWallet = {
+    symbol: 'stkWALLET',
+    name: 'Staked WALLET',
+    decimals: 18,
+    address: '0xE575cC6EC0B5d176127ac61aD2D3d9d19d1aa4a0',
+    chainId: 1n,
+    amount: 1000n * ONE_TOKEN,
+    priceIn: [{ baseCurrency: 'usd', price: 0.015 }],
+    marketDataIn: [],
+    flags: { onGasTank: false, rewardsType: null, canTopUpGasTank: false, isFeeToken: false }
+  }
+
+  test('a tiny share of the held balance is negligible', () => {
+    expect(isNegligibleSimulationReceive({ ...stkWallet, simulationAmount: 3000000n })).toBe(true)
+  })
+
+  test('an amount above the share but worth less than a cent is negligible', () => {
+    // 0.5 stkWALLET = $0.0075, above 0.0001% of 1000 stkWALLET
+    expect(isNegligibleSimulationReceive({ ...stkWallet, simulationAmount: ONE_TOKEN / 2n })).toBe(
+      true
+    )
+  })
+
+  test('an amount worth a cent or more is not negligible', () => {
+    expect(isNegligibleSimulationReceive({ ...stkWallet, simulationAmount: ONE_TOKEN })).toBe(false)
+  })
+
+  test('without a price, only the share of the balance decides', () => {
+    expect(
+      isNegligibleSimulationReceive({ ...stkWallet, priceIn: [], simulationAmount: ONE_TOKEN / 2n })
+    ).toBe(false)
+    expect(
+      isNegligibleSimulationReceive({ ...stkWallet, priceIn: [], simulationAmount: 3000000n })
+    ).toBe(true)
+  })
+
+  test('a token the account does not hold yet is never negligible', () => {
+    expect(isNegligibleSimulationReceive({ ...stkWallet, amount: 0n, simulationAmount: 1n })).toBe(
+      false
+    )
+  })
+
+  test('a sent amount is never negligible', () => {
+    expect(isNegligibleSimulationReceive({ ...stkWallet, simulationAmount: -1n })).toBe(false)
+  })
+
+  test('a token without a simulation change is not negligible', () => {
+    expect(isNegligibleSimulationReceive(stkWallet)).toBe(false)
+    expect(isNegligibleSimulationReceive({ ...stkWallet, simulationAmount: 0n })).toBe(false)
   })
 })
