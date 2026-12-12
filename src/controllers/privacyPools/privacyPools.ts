@@ -56,6 +56,10 @@ import {
   findPrivacyPoolsDepositLabel,
   getPrivacyPoolsSendableDeposits
 } from '../../libs/privacyPools/notes'
+import {
+  createInProcessPrivacyPoolsPluginFactory,
+  PrivacyPoolsPluginFactory
+} from '../../libs/privacyPools/plugin'
 import { fetchPrivacyPoolsPrices, getPrivacyPoolsPriceKey } from '../../libs/privacyPools/prices'
 import {
   createProverFactory,
@@ -207,6 +211,7 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
     circuitsBaseUrl,
     proverFactory,
     merkleTreeBuilder,
+    pluginFactory,
     onAccountsRemoved,
     getPendingAccountOps,
     eventEmitterRegistry,
@@ -233,6 +238,12 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
      * trees per builder.
      */
     merkleTreeBuilder?: MerkleTreeBuilder
+    /**
+     * Builds the plugins outside this context (the mobile app's hidden WebView), which then prove
+     * and build their trees there too, so `proverFactory` and `merkleTreeBuilder` are not used.
+     * Absent, the plugins run here.
+     */
+    pluginFactory?: PrivacyPoolsPluginFactory
     onAccountsRemoved: (seedIds: string[]) => Promise<void>
     /** The transactions broadcast but not confirmed, and the current request batch. */
     getPendingAccountOps: () => PendingAccountOp[]
@@ -287,8 +298,11 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
 
     this.#registry = new PrivacyPoolsProtocolRegistry(
       ctx,
-      cancellableProverFactory,
-      merkleTreeBuilder
+      pluginFactory ??
+        createInProcessPrivacyPoolsPluginFactory({
+          proverFactory: cancellableProverFactory,
+          merkleTreeBuilder
+        })
     )
     this.#sync = new PrivacyPoolsSync(
       ctx,

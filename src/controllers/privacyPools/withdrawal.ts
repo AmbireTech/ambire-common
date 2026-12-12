@@ -48,6 +48,7 @@ import {
   PrivacyPoolsPaymasterWithdrawal,
   readPaymasterWithdrawal
 } from '../../libs/privacyPools/paymasterWithdrawal'
+import { PrivacyPoolsPlugin } from '../../libs/privacyPools/plugin'
 import {
   PrivacyPoolsRelayedWithdrawal,
   PrivacyPoolsRelayedWithdrawalError,
@@ -1012,7 +1013,7 @@ export class PrivacyPoolsWithdrawal implements PhraseScopedModule {
    * so the least amount it can send. Null when it cannot be priced.
    */
   async #estimatePaymasterFee(
-    protocol: PrivacyPoolsV1Protocol,
+    protocol: PrivacyPoolsPlugin,
     assetAmount: Parameters<PrivacyPoolsV1Protocol['estimateUnshield']>[0],
     recipient: Hex
   ): Promise<bigint | null> {

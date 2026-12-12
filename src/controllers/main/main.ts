@@ -120,6 +120,7 @@ import { HumanizerMeta } from '@/libs/humanizer/interfaces'
 import { KeyIterator, MAX_BULK_PRIVATE_KEYS } from '@/libs/keyIterator/keyIterator'
 import { getAccountKeysCount, getAccountRemovalKeys } from '@/libs/keys/keys'
 import { getEnabledResolvers } from '@/libs/main/main'
+import { PrivacyPoolsPluginFactory } from '@/libs/privacyPools/plugin'
 import { PrivacyPoolsProverFactory } from '@/libs/privacyPools/prover'
 import { BindedRelayerCall, relayerCall } from '@/libs/relayerCall/relayerCall'
 import { SafeResults, toCallsUserRequest, toSigMessageUserRequests } from '@/libs/safe/safe'
@@ -283,6 +284,7 @@ export class MainController extends EventEmitter implements IMainController {
     privacyPoolsCircuitsBaseUrl,
     privacyPoolsProverFactory,
     privacyPoolsMerkleTreeBuilder,
+    privacyPoolsPluginFactory,
     idb,
     options
   }: {
@@ -306,6 +308,8 @@ export class MainController extends EventEmitter implements IMainController {
     privacyPoolsProverFactory?: PrivacyPoolsProverFactory
     /** Where to build Privacy Pools' large Merkle trees if not here - see `PrivacyPoolsController`. */
     privacyPoolsMerkleTreeBuilder?: MerkleTreeBuilder
+    /** Where to run the Privacy Pools plugins if not here - see `PrivacyPoolsController`. */
+    privacyPoolsPluginFactory?: PrivacyPoolsPluginFactory
     idb?: AmbireIdbDatabase
     /** Overrides `DEFAULT_MAIN_CONTROLLER_OPTIONS` */
     options?: Partial<MainControllerOptions>
@@ -545,6 +549,7 @@ export class MainController extends EventEmitter implements IMainController {
       circuitsBaseUrl: privacyPoolsCircuitsBaseUrl,
       proverFactory: privacyPoolsProverFactory,
       merkleTreeBuilder: privacyPoolsMerkleTreeBuilder,
+      pluginFactory: privacyPoolsPluginFactory,
       onAccountsRemoved: (seedIds) => this.#onPrivacyPoolsAccountsRemoved(seedIds),
       getPendingAccountOps: () => this.getPendingAccountOps(),
       tokenPrices
