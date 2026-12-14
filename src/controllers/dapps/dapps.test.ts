@@ -128,8 +128,8 @@ const prepareTest = async (
       if (storageInit) {
         await storageInit(storageCtrl)
       }
-      // makeMainController stubs the list download, so without a stored list every check stays
-      // LOADING. A test with its own fetch controls the list itself.
+      // Tests never download the scam list, so store a small one here. Without any list, no site
+      // is ever marked safe. Skipped when the test stores its own list or passes its own fetch.
       const hasOwnPhishingList = !!(await storageCtrl.get('phishing', null))
       if (!getMockFetchImplementation && !hasOwnPhishingList) {
         await storageCtrl.set('phishing', PLACEHOLDER_PHISHING_LIST)
