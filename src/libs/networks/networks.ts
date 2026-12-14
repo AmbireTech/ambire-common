@@ -21,6 +21,7 @@ import { fetchRpcChainId } from '../../services/provider/getRpcProvider'
 import { fetchWithTimeout } from '../../utils/fetch'
 import { mapRelayerNetworkConfigToAmbireNetwork } from '../../utils/networks'
 import { getSASupport } from '../deployless/simulateDeployCall'
+import { isBundlerAvailable } from './bundlerAvailability'
 
 const STATE_OVERRIDE_TEST_ADDRESS = '0x0000000000000000000000000000000000696969'
 const STATE_OVERRIDE_TEST_CODE_RETURNING_ONE = '0x600160005260206000f3'
@@ -28,16 +29,6 @@ const STATE_OVERRIDE_TEST_RESULT = toBeHex(1, 32)
 
 /** How long to wait for our price API to return the price ids of a network. */
 export const NETWORK_PRICE_IDS_TIMEOUT_MS = 10000
-
-/**
- * Whether a bundler is available on the network, which smart accounts need to pay the fee
- * by themselves (ERC-4337). Without one, another account of the user pays it.
- * Custom networks saved before `hasBundlerSupport` existed don't have it, and the ones with
- * smart account support never get it filled in (see `#updateNetworkFeatures`), so `enabled`
- * decides for them, as it did before.
- */
-export const isBundlerAvailable = (erc4337: Erc4337settings): boolean =>
-  erc4337.hasBundlerSupport ?? erc4337.enabled
 
 // 4337 network support
 // if it is supported on the network (hasBundlerSupport),
@@ -390,7 +381,10 @@ export function getFeaturesByNetworkProperties(
 
   if ([isSAEnabled, areContractsDeployed, erc4337, hasSingleton].every((p) => p !== 'LOADING')) {
     // Smart Accounts can be used without a bundler too, only another account pays the fee then
-    const hasBundler = isBundlerAvailable(erc4337 as Erc4337settings)
+    const hasBundler = isBundlerAvailable({
+      erc4337: erc4337 as Erc4337settings,
+      customBundlerUrl: network?.customBundlerUrl
+    })
 
     if (!isSAEnabled) {
       updateFeature('saSupport', {

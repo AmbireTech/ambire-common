@@ -138,26 +138,40 @@ describe('getBaseAccount for an Ambire v2 smart account', () => {
     expect(getV2(networkWithoutBundlerList, true).canBroadcastByItself()).toBe(true)
   })
 
-  test('does not pay the fee by itself through a custom bundler the estimation skips', () => {
+  test('pays the fee by itself through a bundler URL the user set, where our bundlers do not support the network', () => {
     const networkWithCustomBundler = {
       ...networkWithoutBundler,
       customBundlerUrl: 'https://bundler.example.com'
     } as Network
 
-    expect(getV2(networkWithCustomBundler, true).canBroadcastByItself()).toBe(false)
+    expect(getV2(networkWithCustomBundler, true).canBroadcastByItself()).toBe(true)
   })
 
-  test('needs another account to pay the fee on a network without a bundler', () => {
-    const networkSavedWithoutBundlerSupport = {
+  test('decides by `enabled` on a network saved without the bundler support', () => {
+    const savedWithBundler = {
       ...network,
       erc4337: { enabled: true, hasPaymaster: false }
     } as Network
+    const savedWithoutBundler = {
+      ...network,
+      erc4337: { enabled: false, hasPaymaster: false }
+    } as Network
 
+    expect(getV2(savedWithBundler, true).canBroadcastByItself()).toBe(true)
+    expect(getV2(savedWithoutBundler, true).canBroadcastByItself()).toBe(false)
+  })
+
+  test('needs another account to pay the fee on a network without a bundler', () => {
     expect(getV2(networkWithoutBundler, true).canBroadcastByItself()).toBe(false)
-    expect(getV2(networkSavedWithoutBundlerSupport, true).canBroadcastByItself()).toBe(false)
   })
 
   test('needs another account to pay the fee when ERC-4337 is turned off', () => {
+    const networkWithCustomBundler = {
+      ...networkWithBundler,
+      customBundlerUrl: 'https://bundler.example.com'
+    } as Network
+
     expect(getV2(networkWithBundler, false).canBroadcastByItself()).toBe(false)
+    expect(getV2(networkWithCustomBundler, false).canBroadcastByItself()).toBe(false)
   })
 })

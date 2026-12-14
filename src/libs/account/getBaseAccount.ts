@@ -1,5 +1,6 @@
 import { Account, AccountOnchainState } from '../../interfaces/account'
 import { Network } from '../../interfaces/network'
+import { canUseBundler } from '../networks/bundlerAvailability'
 import { canBecomeSmarterOnChain, shouldBecomeSmarterAutomatically } from './account'
 import { BaseAccount } from './BaseAccount'
 import { EOA } from './EOA'
@@ -36,8 +37,5 @@ export function getBaseAccount(
 
   // A v2 account pays the fee by itself only through a bundler. On a network without one,
   // it sends as it does with ERC-4337 turned off: another account of the user pays the fee.
-  // The same check as the estimation, which asks the bundler only on these networks
-  const canUseErc4337OnNetwork = isErc4337Enabled && !!network.erc4337.hasBundlerSupport
-
-  return new V2(account, network, accountState, canUseErc4337OnNetwork)
+  return new V2(account, network, accountState, canUseBundler(network, isErc4337Enabled))
 }
