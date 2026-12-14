@@ -34,6 +34,7 @@ import {
 import { relayerCall } from '../../libs/relayerCall/relayerCall'
 import { Bundler } from '../../services/bundlers/bundler'
 import EventEmitter from '../eventEmitter/eventEmitter'
+import { onFeatureFlagChange } from '../featureFlags/onFeatureFlagChange'
 
 export const STATUS_WRAPPED_METHODS = {
   addNetwork: 'INITIAL',
@@ -76,13 +77,7 @@ export class NetworksController extends EventEmitter implements INetworksControl
 
   #featureFlags?: IFeatureFlagsController
 
-  // The last known value of the `tokenPrices` opt-out, to react only when it flips
-  #areTokenPricesEnabled: boolean
-
-  // The last known value of the `erc4337` opt-out, to react only when it flips
-  #wasErc4337Enabled: boolean
-
-  #unsubscribeFromFeatureFlags?: () => void
+  #featureFlagChangeUnsubscribes: (() => void)[] = []
 
   // Prevents race conditions in #refetchMissingPriceIds
   #priceIdsRefetchId = 0
@@ -159,12 +154,16 @@ export class NetworksController extends EventEmitter implements INetworksControl
     this.#onAddOrUpdateNetworks = onAddOrUpdateNetworks
     this.#onReady = onReady
     this.#featureFlags = featureFlags
-    this.#areTokenPricesEnabled = this.#isTokenPricesEnabled()
-    this.#wasErc4337Enabled = this.#isErc4337Enabled()
-    this.#unsubscribeFromFeatureFlags = this.#featureFlags?.onUpdate(
-      () => this.#onFeatureFlagsUpdate(),
-      'networks'
-    )
+    if (featureFlags) {
+      this.#featureFlagChangeUnsubscribes = [
+        onFeatureFlagChange(featureFlags, 'tokenPrices', (isEnabled) =>
+          this.#onTokenPricesFlagChange(isEnabled)
+        ),
+        onFeatureFlagChange(featureFlags, 'erc4337', (isEnabled) =>
+          this.#onErc4337FlagChange(isEnabled)
+        )
+      ]
+    }
 
     this.initialLoadPromise = this.#load().finally(() => {
       this.initialLoadPromise = undefined
@@ -195,16 +194,7 @@ export class NetworksController extends EventEmitter implements INetworksControl
     return this.#featureFlags?.isFeatureEnabled('erc4337') !== false
   }
 
-  #onFeatureFlagsUpdate() {
-    this.#onTokenPricesFlagUpdate()
-    this.#onErc4337FlagUpdate()
-  }
-
-  #onTokenPricesFlagUpdate() {
-    const areTokenPricesEnabled = this.#isTokenPricesEnabled()
-    if (areTokenPricesEnabled === this.#areTokenPricesEnabled) return
-
-    this.#areTokenPricesEnabled = areTokenPricesEnabled
+  #onTokenPricesFlagChange(areTokenPricesEnabled: boolean) {
     // The "Token prices" feature of every network depends on the opt-out
     this.emitUpdate()
 
@@ -219,11 +209,7 @@ export class NetworksController extends EventEmitter implements INetworksControl
     )
   }
 
-  #onErc4337FlagUpdate() {
-    const isErc4337Enabled = this.#isErc4337Enabled()
-    if (isErc4337Enabled === this.#wasErc4337Enabled) return
-
-    this.#wasErc4337Enabled = isErc4337Enabled
+  #onErc4337FlagChange(isErc4337Enabled: boolean) {
     if (!isErc4337Enabled) return
 
     this.#refetchMissingBundlerSupport().catch((error) =>
@@ -365,6 +351,9 @@ export class NetworksController extends EventEmitter implements INetworksControl
       .sort((a, b) => +b.predefined - +a.predefined) // first predefined
       .filter((item, index, self) => self.findIndex((i) => i.chainId === item.chainId) === index) // unique by chainId (predefined with priority)
 
+    // Read after the flags are loaded from storage, as `#load` awaits them before any network is set
+    const areTokenPricesEnabled = this.#isTokenPricesEnabled()
+
     return uniqueNetworksByChainId.map((network) => {
       network.features = getFeaturesByNetworkProperties(
         {
@@ -381,7 +370,7 @@ export class NetworksController extends EventEmitter implements INetworksControl
           hasSingleton: network.hasSingleton
         },
         network,
-        this.#areTokenPricesEnabled
+        areTokenPricesEnabled
       )
       return network
     })
@@ -916,7 +905,8 @@ export class NetworksController extends EventEmitter implements INetworksControl
 
   destroy() {
     super.destroy()
-    this.#unsubscribeFromFeatureFlags?.()
+    this.#featureFlagChangeUnsubscribes.forEach((unsubscribe) => unsubscribe())
+    this.#featureFlagChangeUnsubscribes = []
   }
 
   toJSON() {
