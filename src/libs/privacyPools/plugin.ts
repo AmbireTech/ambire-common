@@ -9,6 +9,7 @@ import type { Host, Storage } from '@kohaku-eth/plugins'
 import { getPrivacyPoolsBundlerUrl, PRIVACY_POOLS_ACCOUNT_INDEX } from '../../consts/privacyPools'
 import { PrivacyPoolsChainConfig } from '../../interfaces/privacyPools'
 import { createPrivacyPoolsDataService } from './dataService'
+import type { PrivacyPoolsChainPools } from './poolStats'
 import { PrivacyPoolsProverFactory } from './prover'
 
 /** The SDK's prover factory type, which it does not export. */
@@ -74,6 +75,12 @@ export type PrivacyPoolsPluginFactory = ((
    * page whose memory still holds the keys they derived.
    */
   clear?: () => void
+  /**
+   * Reads the numbers and the covers of a chain's pools where the plugins run, from the chain's
+   * state there, so this context never parses the whole state (megabytes) nor derives the pools'
+   * labels. Null before the chain's first sync. Absent, they are read in this context.
+   */
+  readPoolStats?: (chainId: string) => Promise<PrivacyPoolsChainPools | null>
 }
 
 /**

@@ -51,6 +51,7 @@ import {
   checkKohakuFingerprints,
   getUncheckedDepositors
 } from '../../libs/privacyPools/kohakuFingerprints'
+import { PrivacyPoolsPoolCoversByToken } from '../../libs/privacyPools/poolStats'
 import { getPrivacyPoolsDepositPrivacy } from '../../libs/privacyPools/leaks/leaks'
 import {
   findPrivacyPoolsDepositLabel,
@@ -84,7 +85,7 @@ import { PrivacyPoolsDepositParams, PrivacyPoolsDeposits } from './deposits'
 import { privacyPoolsErrors } from './errors'
 import { PrivacyPoolsExpectedChanges } from './expectedChanges'
 import { PrivacyPoolsHistory } from './history'
-import { PrivacyPoolsPoolCoversByToken, PrivacyPoolsPoolStatsReader } from './poolStats'
+import { PrivacyPoolsPoolStatsReader } from './poolStats'
 import { PrivacyPoolsProtocolRegistry } from './protocolRegistry'
 import { PrivacyPoolsRagequit } from './ragequit'
 import { PrivacyPoolsSendFormState } from './sendForm'
@@ -321,7 +322,8 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
       this.#builtCalls,
       this.#expectedChanges
     )
-    this.#poolStatsReader = new PrivacyPoolsPoolStatsReader(ctx)
+    // Where the plugins run, if the platform runs them elsewhere: they hold the chain's state
+    this.#poolStatsReader = new PrivacyPoolsPoolStatsReader(ctx, pluginFactory?.readPoolStats)
     this.#withdrawal = new PrivacyPoolsWithdrawal(
       ctx,
       this.#registry,
