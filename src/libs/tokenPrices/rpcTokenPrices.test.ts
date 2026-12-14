@@ -558,6 +558,32 @@ describe('getRpcTokenPrices', () => {
       expect(callSpy.mock.calls.map(([, [, , tokens]]) => tokens)).toEqual([[STK_WALLET]])
     })
 
+    test("prices EURe on Ethereum, one of our fee tokens, although the old address it's priced as has thin pools", async () => {
+      const EURE = '0x39b8B6385416f4cA36a20319F70D28621895279D'
+      const OLD_EURE = '0x3231Cb76718CDeF2155FC47b5286d82e6eDA273f'
+      // Worth $1, with only $961 of stablecoins in its pool, which is below the liquidity floor
+      mockContract({
+        rateOf: () => ({
+          rateToNative: 5n * 10n ** 14n,
+          decimals: 18,
+          nativeReserve: 0n,
+          stableReserve: 961n * 10n ** 18n
+        })
+      })
+
+      const { prices } = await getRpcTokenPrices({
+        provider,
+        network: ethereum,
+        tokenAddresses: [EURE, OLD_EURE]
+      })
+
+      expect(prices.get(EURE.toLowerCase())).toBe(1)
+      expect(prices.get(OLD_EURE.toLowerCase())).toBe(1)
+      const [, , tokens, , , checksLiquidity] = callSpy.mock.calls[0]![1]
+      expect(tokens).toEqual([OLD_EURE])
+      expect(checksLiquidity).toEqual([false])
+    })
+
     test('prices only the native token on a network without the price aggregator', async () => {
       mockContract({ rateOf: () => ({ rateToNative: 10n ** 15n, decimals: 18 }) })
 
@@ -583,17 +609,21 @@ describe('getRpcTokenPrices', () => {
   })
 
   describe('against the live RPC', () => {
-    test('prices the native token, a stablecoin, and no price for an address without pools', async () => {
+    test('prices the native token, a stablecoin, a token outside our lists, and no price for an address without pools', async () => {
       const provider = getRpcProvider(ethereum.rpcUrls, ethereum.chainId)
       const DEAD = '0x000000000000000000000000000000000000dEaD'
       const USDE = '0x4c9EDD5852cd905f086C759E8383e09bff1E68B3'
+      const UNI = '0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984'
 
       try {
         const { prices } = await getRpcTokenPrices({
           provider,
           network: ethereum,
-          tokenAddresses: [ZeroAddress, WETH, USDC, USDE, DEAD]
+          tokenAddresses: [ZeroAddress, WETH, USDC, USDE, UNI, DEAD]
         })
+
+        // Priced only because its pools are deep enough
+        expect(prices.get(UNI.toLowerCase())).toBeGreaterThan(0)
 
         expect(prices.get(ZeroAddress)).toBeGreaterThan(0)
         expect(prices.get(WETH.toLowerCase())).toBe(prices.get(ZeroAddress))
@@ -682,7 +712,7 @@ describe('getRpcTokenPrices', () => {
       }
     })
 
-    test("prices EURe's current address on Ethereum, which the aggregator can't price, the same as its old one", async () => {
+    test("prices EURe's current address on Ethereum, which the aggregator can't price, the same as its old one, whose pools are thin", async () => {
       const provider = getRpcProvider(ethereum.rpcUrls, ethereum.chainId)
       const EURE = '0x39b8B6385416f4cA36a20319F70D28621895279D'
       const OLD_EURE = '0x3231Cb76718CDeF2155FC47b5286d82e6eDA273f'
