@@ -3514,15 +3514,12 @@ describe('DappsController', () => {
     })
 
     test('still warns about unsafe apps while the catalog is off', async () => {
-      const { controller } = await prepareTest(
-        async (storageCtrl) => {
-          await seedStorage({ lastDappsUpdateVersion: '1.0.0', flags: { dappCatalog: false } })(
-            storageCtrl
-          )
-          await storageCtrl.set('dappsV2', [blacklistedDapp])
-        },
-        makeCatalogFetch([])
-      )
+      const { controller } = await prepareTest(async (storageCtrl) => {
+        await seedStorage({ lastDappsUpdateVersion: '1.0.0', flags: { dappCatalog: false } })(
+          storageCtrl
+        )
+        await storageCtrl.set('dappsV2', [blacklistedDapp])
+      }, makeCatalogFetch([]))
       await controller.init()
 
       expect(controller.getDappVerificationBanner([blacklistedDapp.url])?.id).toBe(
@@ -3561,16 +3558,13 @@ describe('DappsController', () => {
         })
 
       try {
-        const { controller } = await prepareTest(
-          async (storageCtrl) => {
-            await seedStorage({
-              lastDappsUpdateVersion: OLD_APP_VERSION,
-              flags: { dappCatalog: false }
-            })(storageCtrl)
-            await storageCtrl.set('dappsV2', [{ ...ownConnectedDapp, blacklisted: 'LOADING' }])
-          },
-          makeCatalogFetch([])
-        )
+        const { controller } = await prepareTest(async (storageCtrl) => {
+          await seedStorage({
+            lastDappsUpdateVersion: OLD_APP_VERSION,
+            flags: { dappCatalog: false }
+          })(storageCtrl)
+          await storageCtrl.set('dappsV2', [{ ...ownConnectedDapp, blacklisted: 'LOADING' }])
+        }, makeCatalogFetch([]))
         await controller.init()
         // The re-check yields to the main thread between slices
         await wait(50)
