@@ -3198,6 +3198,74 @@ describe('DappsController', () => {
       expect(controller.trendingTokens).toEqual([seeded])
     })
 
+    describe('while swap and bridge token info is off', () => {
+      const storedToken = {
+        id: 'solana',
+        name: 'Solana',
+        symbol: 'SOL',
+        icon: 'https://example.com/sol.png',
+        priceUSD: 150,
+        priceChange24hUSD: 5,
+        marketCapRank: 5,
+        description: null,
+        address: null,
+        platformId: null,
+        decimals: null,
+        marketCapUSD: null,
+        totalVolumeUSD: null,
+        fullyDilutedValuationUSD: null,
+        totalSupply: null,
+        website: null,
+        exchangeIds: []
+      }
+      const seedStoredTrending =
+        (flags?: Record<string, boolean>) => async (storageCtrl: IStorageController) => {
+          await seedStorage(storageCtrl)
+          await storageCtrl.set('trending', { updatedAt: Date.now(), tokens: [storedToken] })
+          if (flags) await storageCtrl.set('flags', flags)
+        }
+
+      test('hides the stored trending tokens, and keeps them stored', async () => {
+        const { controller, mainCtrl } = await prepareTest(
+          seedStoredTrending({ swapAndBridgeTokenInfo: false })
+        )
+        await controller.init()
+
+        expect(controller.trendingTokens).toEqual([])
+        expect(controller.toJSON().trendingTokens).toEqual([])
+        const stored = await mainCtrl.storage.get('trending', { updatedAt: 0, tokens: [] })
+        expect(stored.tokens).toEqual([storedToken])
+      })
+
+      test('hides and shows them again as the option is turned off and on', async () => {
+        const { controller, mainCtrl } = await prepareTest(seedStoredTrending())
+        await controller.init()
+        expect(controller.trendingTokens).toEqual([storedToken])
+        const onUpdate = jest.fn()
+        const unsubscribe = controller.onUpdate(onUpdate)
+
+        await mainCtrl.featureFlags.setFeatureFlag('swapAndBridgeTokenInfo', false)
+        expect(onUpdate).toHaveBeenCalled()
+        expect(controller.trendingTokens).toEqual([])
+
+        onUpdate.mockClear()
+        await mainCtrl.featureFlags.setFeatureFlag('swapAndBridgeTokenInfo', true)
+        expect(onUpdate).toHaveBeenCalled()
+        expect(controller.trendingTokens).toEqual([storedToken])
+        unsubscribe()
+      })
+
+      test('hides them under max privacy when the option was never saved', async () => {
+        const { controller } = await prepareTest(async (storageCtrl) => {
+          await seedStoredTrending({})(storageCtrl)
+          await storageCtrl.set('maxPrivacy', true)
+        })
+        await controller.init()
+
+        expect(controller.trendingTokens).toEqual([])
+      })
+    })
+
     test('keeps trending empty and throws when the fetch fails', async () => {
       const { restore } = suppressConsole()
       const { controller } = await prepareTest(seedStorage, async (url: string, ...args: any) => {
@@ -3257,6 +3325,456 @@ describe('DappsController', () => {
       )
       expect(missingMarketDataFields).toEqual([])
     }, 40000)
+  })
+  describe('app catalog opt-out', () => {
+    // Not the app version of the tests, so the catalog is due for a download
+    const OLD_APP_VERSION = 'old-version'
+    const ownConnectedDapp = makeDapp({
+      id: 'own-connected.xyz',
+      name: 'Own Connected',
+      url: 'https://own-connected.xyz',
+      isConnected: true,
+      connectedSources: ['injected']
+    })
+    const ownCustomDapp = makeDapp({
+      id: 'own-custom.xyz',
+      name: 'Own Custom',
+      url: 'https://own-custom.xyz',
+      isCustom: true
+    })
+    // A TVL high enough to pass the catalog filters, which apply to starred apps too
+    const ownStarredDapp = makeDapp({
+      id: 'own-starred.xyz',
+      name: 'Own Starred',
+      url: 'https://own-starred.xyz',
+      favorite: true,
+      tvl: 20_000_000
+    })
+    const OWN_DAPP_IDS = [ownConnectedDapp.id, ownCustomDapp.id, ownStarredDapp.id].sort()
+
+    const seedStorage =
+      ({
+        lastDappsUpdateVersion,
+        flags,
+        maxPrivacy
+      }: {
+        lastDappsUpdateVersion: string
+        flags?: Record<string, boolean>
+        maxPrivacy?: boolean
+      }) =>
+      async (storageCtrl: IStorageController) => {
+        await storageCtrl.set('dappsV2', [
+          ...predefinedDapps,
+          ownConnectedDapp,
+          ownCustomDapp,
+          ownStarredDapp
+        ])
+        await storageCtrl.set('lastDappsUpdateVersion', lastDappsUpdateVersion)
+        if (flags) await storageCtrl.set('flags', flags)
+        if (maxPrivacy) await storageCtrl.set('maxPrivacy', true)
+      }
+
+    const makeCatalogFetch = (catalogRequests: string[], shouldFail = false) => {
+      return async (url: string, ...args: any) => {
+        if (url === 'https://api.llama.fi/protocols' || url === 'https://api.llama.fi/v2/chains') {
+          catalogRequests.push(url)
+          if (shouldFail) return { ok: false, status: 500, json: async () => ({}) }
+
+          const body = url === 'https://api.llama.fi/protocols' ? mockDapps : mockChains
+          return { ok: true, status: 200, json: async () => body }
+        }
+
+        return fetch(url, ...args)
+      }
+    }
+
+    const getSortedDappIds = (dapps: Dapp[]) => dapps.map((d) => d.id).sort()
+
+    test('does not download the catalog when the user opted out', async () => {
+      const catalogRequests: string[] = []
+      const { controller } = await prepareTest(
+        seedStorage({ lastDappsUpdateVersion: OLD_APP_VERSION, flags: { dappCatalog: false } }),
+        makeCatalogFetch(catalogRequests)
+      )
+      await controller.init()
+      await wait(1)
+
+      expect(catalogRequests).toEqual([])
+      expect(controller.fetchAndUpdatePromise).toBeUndefined()
+      expect(controller.isReadyToDisplayDapps).toBe(true)
+      // Only the apps of the user are listed, not the predefined ones of the catalog
+      expect(getSortedDappIds(controller.dapps)).toEqual(OWN_DAPP_IDS)
+      expect(controller.categories).toEqual([])
+    })
+
+    test('does not download the catalog under max privacy when the setting was never saved', async () => {
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage({ lastDappsUpdateVersion: OLD_APP_VERSION, flags: {}, maxPrivacy: true }),
+        makeCatalogFetch(catalogRequests)
+      )
+      await controller.init()
+      await wait(1)
+
+      expect(mainCtrl.featureFlags.isFeatureEnabled('dappCatalog')).toBe(false)
+      expect(catalogRequests).toEqual([])
+      expect(getSortedDappIds(controller.dapps)).toEqual(OWN_DAPP_IDS)
+    })
+
+    test('downloads the catalog right away when turned back on', async () => {
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage({ lastDappsUpdateVersion: OLD_APP_VERSION, flags: { dappCatalog: false } }),
+        makeCatalogFetch(catalogRequests)
+      )
+      await controller.init()
+
+      await mainCtrl.featureFlags.setFeatureFlag('dappCatalog', true)
+      await controller.fetchAndUpdatePromise
+
+      expect(catalogRequests.sort()).toEqual([
+        'https://api.llama.fi/protocols',
+        'https://api.llama.fi/v2/chains'
+      ])
+      expect(controller.isReadyToDisplayDapps).toBe(true)
+      expect(controller.dapps.some((d) => d.name === 'Lido')).toBe(true)
+      // The own apps stay through the catalog rebuild
+      OWN_DAPP_IDS.forEach((id) => expect(controller.dapps.some((d) => d.id === id)).toBe(true))
+      expect(await mainCtrl.storage.get('lastDappsUpdateVersion', null)).toBe('1.0.0')
+    })
+
+    test('lists the stored catalog again without downloading it when it is up to date', async () => {
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage({ lastDappsUpdateVersion: '1.0.0', flags: { dappCatalog: false } }),
+        makeCatalogFetch(catalogRequests)
+      )
+      await controller.init()
+      expect(getSortedDappIds(controller.dapps)).toEqual(OWN_DAPP_IDS)
+
+      await mainCtrl.featureFlags.setFeatureFlag('dappCatalog', true)
+      await controller.fetchAndUpdatePromise
+
+      expect(catalogRequests).toEqual([])
+      expect(controller.dapps.length).toBe(predefinedDapps.length + OWN_DAPP_IDS.length)
+    })
+
+    test('hides the catalog apps when turned off, but keeps them stored', async () => {
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage({ lastDappsUpdateVersion: '1.0.0' }),
+        makeCatalogFetch(catalogRequests)
+      )
+      await controller.init()
+      expect(controller.dapps.length).toBe(predefinedDapps.length + OWN_DAPP_IDS.length)
+      const onUpdate = jest.fn()
+      const unsubscribe = controller.onUpdate(onUpdate)
+
+      await mainCtrl.featureFlags.setFeatureFlag('dappCatalog', false)
+
+      expect(onUpdate).toHaveBeenCalled()
+      expect(getSortedDappIds(controller.dapps)).toEqual(OWN_DAPP_IDS)
+      // An own app stays reachable, e.g. for its connection and permissions
+      expect(controller.getDapp(ownConnectedDapp.id)?.isConnected).toBe(true)
+      const storedDapps = await mainCtrl.storage.get('dappsV2', [])
+      expect(storedDapps.length).toBe(predefinedDapps.length + OWN_DAPP_IDS.length)
+      expect(catalogRequests).toEqual([])
+      unsubscribe()
+    })
+
+    test('a request to download the catalog does nothing while it is off', async () => {
+      const catalogRequests: string[] = []
+      const { controller } = await prepareTest(
+        seedStorage({ lastDappsUpdateVersion: OLD_APP_VERSION, flags: { dappCatalog: false } }),
+        makeCatalogFetch(catalogRequests)
+      )
+      await controller.init()
+
+      await controller.fetchAndUpdateDapps()
+
+      expect(catalogRequests).toEqual([])
+      expect(controller.isReadyToDisplayDapps).toBe(true)
+    })
+
+    test('shows no not-in-catalog warning while the catalog is off', async () => {
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage({ lastDappsUpdateVersion: '1.0.0' }),
+        makeCatalogFetch([])
+      )
+      await controller.init()
+      // Stored as verified, and outside the catalog as the user added it
+      const ownCustomDappUrl = controller.getDapp(ownCustomDapp.id)!.url
+      expect(controller.getDappVerificationBanner([ownCustomDappUrl])?.id).toBe(
+        DAPP_VERIFICATION_BANNER_IDS.NOT_IN_CATALOG
+      )
+
+      await mainCtrl.featureFlags.setFeatureFlag('dappCatalog', false)
+
+      expect(controller.getDappVerificationBanner([ownCustomDappUrl])).toBeNull()
+    })
+
+    test('still warns about unsafe apps while the catalog is off', async () => {
+      const { controller } = await prepareTest(
+        async (storageCtrl) => {
+          await seedStorage({ lastDappsUpdateVersion: '1.0.0', flags: { dappCatalog: false } })(
+            storageCtrl
+          )
+          await storageCtrl.set('dappsV2', [blacklistedDapp])
+        },
+        makeCatalogFetch([])
+      )
+      await controller.init()
+
+      expect(controller.getDappVerificationBanner([blacklistedDapp.url])?.id).toBe(
+        DAPP_VERIFICATION_BANNER_IDS.BLACKLISTED
+      )
+    })
+
+    test('turning it on before the stored apps load keeps them, and the load brings the catalog', async () => {
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage({ lastDappsUpdateVersion: OLD_APP_VERSION, flags: { dappCatalog: false } }),
+        makeCatalogFetch(catalogRequests),
+        true
+      )
+
+      await mainCtrl.featureFlags.setFeatureFlag('dappCatalog', true)
+
+      expect(controller.isReady).toBe(false)
+      expect(controller.fetchAndUpdatePromise).toBeUndefined()
+      expect(catalogRequests).toEqual([])
+
+      await controller.init()
+      await controller.fetchAndUpdatePromise
+
+      expect(catalogRequests.length).toBe(2)
+      expect(controller.dapps.some((d) => d.name === 'Lido')).toBe(true)
+      const storedDapps = await mainCtrl.storage.get('dappsV2', [])
+      OWN_DAPP_IDS.forEach((id) => expect(storedDapps.some((d) => d.id === id)).toBe(true))
+    })
+
+    test('still checks the scam status of the stored apps while it is off', async () => {
+      const updateDomainsSpy = jest
+        .spyOn(PhishingController.prototype, 'updateDomainsBlacklistedStatus')
+        .mockImplementation(async (_urls, callback) => {
+          callback({ 'own-connected.xyz': 'VERIFIED' } as { [key: string]: BlacklistedStatus })
+        })
+
+      try {
+        const { controller } = await prepareTest(
+          async (storageCtrl) => {
+            await seedStorage({
+              lastDappsUpdateVersion: OLD_APP_VERSION,
+              flags: { dappCatalog: false }
+            })(storageCtrl)
+            await storageCtrl.set('dappsV2', [{ ...ownConnectedDapp, blacklisted: 'LOADING' }])
+          },
+          makeCatalogFetch([])
+        )
+        await controller.init()
+        // The re-check yields to the main thread between slices
+        await wait(50)
+
+        expect(updateDomainsSpy).toHaveBeenCalledWith([ownConnectedDapp.url], expect.any(Function))
+        expect(controller.getDapp(ownConnectedDapp.id)?.blacklisted).toBe('VERIFIED')
+      } finally {
+        updateDomainsSpy.mockRestore()
+      }
+    })
+
+    describe('icons of the hidden catalog apps', () => {
+      const CATALOG_ICON = 'https://icons.llama.fi/catalog-app.png'
+      const catalogDapp = makeDapp({
+        id: 'catalog-app.xyz',
+        name: 'Catalog App',
+        url: 'https://catalog-app.xyz',
+        icon: CATALOG_ICON
+      })
+      const ownStarredCatalogDapp = makeDapp({
+        id: 'starred-catalog-app.xyz',
+        name: 'Starred Catalog App',
+        url: 'https://starred-catalog-app.xyz',
+        icon: 'https://icons.llama.fi/starred-catalog-app.png',
+        favorite: true,
+        tvl: 20_000_000
+      })
+
+      const prepareWithCatalogApps = async (isDappCatalogEnabled: boolean) => {
+        const { controller, mainCtrl } = await prepareTest(async (storageCtrl) => {
+          await storageCtrl.set('dappsV2', [...predefinedDapps, catalogDapp, ownStarredCatalogDapp])
+          await storageCtrl.set('lastDappsUpdateVersion', '1.0.0')
+          await storageCtrl.set('flags', { dappCatalog: isDappCatalogEnabled })
+          await storageCtrl.set('recentDapps', [
+            { id: catalogDapp.id, openedAt: 2 },
+            { id: ownStarredCatalogDapp.id, openedAt: 1 }
+          ])
+        }, makeCatalogFetch([]))
+        await controller.init()
+
+        return { controller, mainCtrl }
+      }
+
+      test('are left out of the recent apps and lookups while the catalog is off', async () => {
+        const { controller } = await prepareWithCatalogApps(false)
+
+        const [recentCatalogDapp, recentOwnDapp] = controller.recentDapps
+        expect(recentCatalogDapp?.id).toBe(catalogDapp.id)
+        expect(recentCatalogDapp?.icon).toBeNull()
+        // The user's own apps keep theirs
+        expect(recentOwnDapp?.icon).toBe(ownStarredCatalogDapp.icon)
+        expect(controller.getDapp(catalogDapp.id)?.icon).toBeNull()
+        expect(controller.getDappByDomain(catalogDapp.url)?.icon).toBeNull()
+        expect(controller.getDapp(ownStarredCatalogDapp.id)?.icon).toBe(ownStarredCatalogDapp.icon)
+      })
+
+      test('are kept while the catalog is on', async () => {
+        const { controller } = await prepareWithCatalogApps(true)
+
+        expect(controller.recentDapps[0]?.icon).toBe(CATALOG_ICON)
+        expect(controller.getDapp(catalogDapp.id)?.icon).toBe(CATALOG_ICON)
+      })
+
+      test('are left out of the app of the current tab while the catalog is off', async () => {
+        const { controller, mainCtrl } = await prepareWithCatalogApps(false)
+        const sendUiMessageSpy = jest.spyOn(mainCtrl.ui.message, 'sendUiMessage')
+
+        await controller.getCurrentDappAndSendResToUi({
+          requestId: 'current-app',
+          dappId: catalogDapp.id
+        })
+
+        expect(sendUiMessageSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            requestId: 'current-app',
+            res: expect.objectContaining({ id: catalogDapp.id, icon: null })
+          })
+        )
+        sendUiMessageSpy.mockRestore()
+      })
+
+      test('connecting stores the site own icon, not the catalog one, while the catalog is off', async () => {
+        const { controller } = await prepareWithCatalogApps(false)
+
+        await controller.addDappFromIdentity(
+          {
+            id: catalogDapp.id,
+            name: catalogDapp.name,
+            url: catalogDapp.url,
+            icon: 'https://catalog-app.xyz/logo.png'
+          },
+          'wc'
+        )
+
+        const connected = controller.getDapp(catalogDapp.id)!
+        expect(connected.isConnected).toBe(true)
+        expect(connected.icon).toBe('https://catalog-app.xyz/logo.png')
+        expect(controller.dapps.find((d) => d.id === catalogDapp.id)?.icon).toBe(
+          'https://catalog-app.xyz/logo.png'
+        )
+      })
+
+      test('connecting does not load an icon from another host while the catalog is off', async () => {
+        const { controller } = await prepareWithCatalogApps(false)
+
+        await controller.addDappFromIdentity(
+          {
+            id: catalogDapp.id,
+            name: catalogDapp.name,
+            url: catalogDapp.url,
+            icon: 'https://cdn.other-host.xyz/logo.png'
+          },
+          'wc'
+        )
+
+        expect(controller.getDapp(catalogDapp.id)?.icon).toBe('')
+      })
+
+      test('adding a catalog record from the UI does not store its catalog icon while the catalog is off', async () => {
+        const { controller } = await prepareWithCatalogApps(false)
+        const uiRecord = makeDapp({
+          id: 'other-catalog-app.xyz',
+          name: 'Other Catalog App',
+          url: 'https://other-catalog-app.xyz',
+          icon: 'https://icons.llama.fi/other-catalog-app.png',
+          isConnected: true
+        })
+
+        await controller.addDapp(uiRecord)
+
+        expect(controller.getDapp(uiRecord.id)?.icon).toBe('')
+      })
+
+      test('a site of a hidden catalog app gets its own icon for its requests', async () => {
+        const { controller } = await prepareWithCatalogApps(false)
+        const session = await controller.getOrCreateDappSession({
+          url: 'https://app.catalog-app.xyz',
+          tabId: 1
+        })
+        // What the extension sends on check-in: the stored app's icon, else the declared one
+        const storedApp =
+          controller.getDapp(session.id) || controller.getDappByDomain(session.origin)
+        const declaredIcon = 'https://app.catalog-app.xyz/favicon.ico'
+
+        controller.setSessionProp(session.sessionId, {
+          name: 'Catalog App',
+          icon: storedApp?.icon || declaredIcon
+        })
+
+        expect(session.icon).toBe(declaredIcon)
+      })
+
+      test("the user's own catalog apps keep their catalog icon for their requests", async () => {
+        const { controller } = await prepareWithCatalogApps(false)
+        const session = await controller.getOrCreateDappSession({
+          url: ownStarredCatalogDapp.url,
+          tabId: 2
+        })
+
+        controller.setSessionProp(session.sessionId, {
+          name: ownStarredCatalogDapp.name,
+          icon: controller.getDapp(session.id)?.icon || undefined
+        })
+
+        expect(session.icon).toBe(ownStarredCatalogDapp.icon)
+      })
+
+      test('a new app on the domain of a hidden catalog app does not take its icon', async () => {
+        const { controller } = await prepareWithCatalogApps(false)
+
+        await controller.addDappFromIdentity(
+          {
+            id: 'app.catalog-app.xyz',
+            name: 'Catalog App Subdomain',
+            url: 'https://app.catalog-app.xyz',
+            icon: null
+          },
+          'wc'
+        )
+
+        expect(controller.getDapp('app.catalog-app.xyz')?.icon).toBe('')
+      })
+    })
+
+    test('stops retrying a failed download when turned off', async () => {
+      const { restore } = suppressConsole()
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage({ lastDappsUpdateVersion: OLD_APP_VERSION }),
+        makeCatalogFetch(catalogRequests, true)
+      )
+      await controller.init()
+      await controller.fetchAndUpdatePromise?.catch(() => {})
+      await wait(1)
+      expect(controller.shouldRetryFetchAndUpdate).toBe(true)
+      expect(controller.retryFetchAndUpdateInterval.running).toBe(true)
+
+      await mainCtrl.featureFlags.setFeatureFlag('dappCatalog', false)
+
+      expect(controller.shouldRetryFetchAndUpdate).toBe(false)
+      expect(controller.retryFetchAndUpdateAttempts).toBe(0)
+      expect(controller.retryFetchAndUpdateInterval.running).toBe(false)
+      restore()
+    })
   })
   describe('deferred init', () => {
     const seedAave = async (storageCtrl: IStorageController) => {
