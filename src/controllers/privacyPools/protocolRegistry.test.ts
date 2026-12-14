@@ -140,4 +140,40 @@ describe('PrivacyPoolsProtocolRegistry', () => {
     expect(handles[0]!.dispose).toHaveBeenCalledTimes(1)
     expect(await registry.getProtocol(CHAIN_ID, SEED_ID)).not.toBe(hydrated)
   })
+
+  test('builds one plugin for callers that ask at once', async () => {
+    const { ctx } = createContext()
+    const { factory } = createFactory()
+    const registry = new PrivacyPoolsProtocolRegistry(ctx, factory)
+
+    const [first, second] = await Promise.all([
+      registry.getProtocol(CHAIN_ID, SEED_ID),
+      registry.getProtocol(CHAIN_ID, SEED_ID)
+    ])
+
+    expect(second).toBe(first)
+    expect(factory).toHaveBeenCalledTimes(1)
+  })
+
+  test('frees a plugin whose phrase is forgotten or locked while it is built', async () => {
+    const { ctx } = createContext()
+    const { factory, handles } = createFactory()
+    const registry = new PrivacyPoolsProtocolRegistry(ctx, factory)
+
+    const forgotten = registry.getProtocol(CHAIN_ID, SEED_ID)
+    registry.forgetSeed(SEED_ID)
+    await expect(forgotten).rejects.toThrow('dropped while it was built')
+    expect(handles[0]!.dispose).toHaveBeenCalledTimes(1)
+
+    const locked = registry.getProtocol(CHAIN_ID, SEED_ID)
+    registry.clear()
+    await expect(locked).rejects.toThrow('dropped while it was built')
+    expect(handles[1]!.dispose).toHaveBeenCalledTimes(1)
+    expect(registry.hasPhraseDerivedState()).toBe(false)
+
+    // The next caller builds it anew
+    await registry.getProtocol(CHAIN_ID, SEED_ID)
+    expect(factory).toHaveBeenCalledTimes(3)
+    expect(handles[2]!.dispose).not.toHaveBeenCalled()
+  })
 })

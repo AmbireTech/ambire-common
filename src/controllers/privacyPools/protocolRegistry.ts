@@ -31,6 +31,14 @@ type ProtocolEntry = {
   provider: JsonRpcProvider
 }
 
+/** A plugin being built, so a second caller waits for it instead of building another. */
+type PendingBuild = {
+  seedId: string
+  promise: Promise<PrivacyPoolsPlugin>
+  /** Set when its phrase is forgotten or the wallet locks while it builds: it is then freed. */
+  isDropped: boolean
+}
+
 const toEntryKey = (chainId: string, seedId: string) => `${chainId}:${seedId}`
 
 /** The Privacy Pools plugins, one per chain and recovery phrase, and what they are built from. */
@@ -42,6 +50,9 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
 
   /** Per `${chainId}:${seedId}`. */
   #entries = new Map<string, ProtocolEntry>()
+
+  /** Per `${chainId}:${seedId}`, the plugin being built. */
+  #pendingBuilds = new Map<string, PendingBuild>()
 
   /** Per phrase, outliving its plugins, so a rebuilt plugin skips re-deriving keys (pbkdf2). */
   #kohakuKeystores = new Map<string, Keystore>()
@@ -66,6 +77,21 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
     if (existing && existing.handle.isUsable?.() !== false) return existing.handle.plugin
     if (existing) this.#dropWhere((entry) => entry === existing)
 
+    // Another caller is building it: a second plugin would be kept by the engine, unused
+    const pendingBuild = this.#pendingBuilds.get(key)
+    if (pendingBuild) return pendingBuild.promise
+
+    // Its promise is set right below, as the build needs the object to see a drop
+    const build = { seedId, isDropped: false } as PendingBuild
+    build.promise = this.#build(chainId, seedId, build).finally(() => {
+      if (this.#pendingBuilds.get(key) === build) this.#pendingBuilds.delete(key)
+    })
+    this.#pendingBuilds.set(key, build)
+
+    return build.promise
+  }
+
+  async #build(chainId: string, seedId: string, build: PendingBuild): Promise<PrivacyPoolsPlugin> {
     const config = getChainConfig(chainId)
     const provider = getChainProvider(this.#ctx.providers, chainId)
     const host = this.#createHost(chainId, provider, seedId)
@@ -86,7 +112,12 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
             error instanceof Error ? error : new Error('privacyPools: saga hydration unavailable')
         })
     })
-    this.#entries.set(key, { chainId, seedId, handle, provider })
+    // Nothing derived from the phrase may outlive a lock or its account
+    if (build.isDropped) {
+      handle.dispose?.()
+      throw new Error('privacyPools: the plugin was dropped while it was built')
+    }
+    this.#entries.set(toEntryKey(chainId, seedId), { chainId, seedId, handle, provider })
 
     return handle.plugin
   }
@@ -117,15 +148,17 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
   }
 
   hasPhraseDerivedState(): boolean {
-    return !!this.#entries.size || !!this.#kohakuKeystores.size
+    return !!this.#entries.size || !!this.#pendingBuilds.size || !!this.#kohakuKeystores.size
   }
 
   forgetSeed(seedId: string) {
+    this.#dropPendingBuildsWhere((build) => build.seedId === seedId)
     this.#dropWhere((entry) => entry.seedId === seedId)
     this.#kohakuKeystores.delete(seedId)
   }
 
   clear() {
+    this.#dropPendingBuildsWhere(() => true)
     this.#dropWhere(() => true)
     this.#kohakuKeystores.clear()
   }
@@ -157,6 +190,16 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
     this.#kohakuKeystores.set(seedId, keystore)
 
     return keystore
+  }
+
+  /** The builds still running free their plugin once built, and the next caller builds anew. */
+  #dropPendingBuildsWhere(shouldDrop: (build: PendingBuild) => boolean) {
+    this.#pendingBuilds.forEach((build, key) => {
+      if (!shouldDrop(build)) return
+
+      build.isDropped = true
+      this.#pendingBuilds.delete(key)
+    })
   }
 
   #dropWhere(shouldDrop: (entry: ProtocolEntry) => boolean) {
