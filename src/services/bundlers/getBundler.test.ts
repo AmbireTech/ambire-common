@@ -23,9 +23,9 @@ describe('getAvailableBundlerNames', () => {
   })
 
   test('lists the default bundler when the network lists none', () => {
-    expect(getAvailableBundlerNames(withErc4337({ enabled: true, hasBundlerSupport: true }))).toEqual(
-      [PIMLICO]
-    )
+    expect(
+      getAvailableBundlerNames(withErc4337({ enabled: true, hasBundlerSupport: true }))
+    ).toEqual([PIMLICO])
   })
 
   test('lists none on a network our bundlers do not support', () => {
@@ -39,7 +39,10 @@ describe('getAvailableBundlerNames', () => {
   test('lists only the bundler URL set by the user, even where our bundlers do not support the network', () => {
     expect(
       getAvailableBundlerNames(
-        withErc4337({ hasBundlerSupport: false, bundlers: [PIMLICO] }, 'https://bundler.example.com')
+        withErc4337(
+          { hasBundlerSupport: false, bundlers: [PIMLICO] },
+          'https://bundler.example.com'
+        )
       )
     ).toEqual([CUSTOM])
   })
