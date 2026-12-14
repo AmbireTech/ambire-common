@@ -95,6 +95,7 @@ export abstract class EnsCompatibleResolver implements NameResolver {
       domain,
       options: {
         resolveAvatar: options?.resolveAvatar,
+        ccipRead: ctx.ccipRead,
         universalResolverAddress: this.universalResolver,
         expiry: this.expiryConfig
           ? {
@@ -114,7 +115,8 @@ export abstract class EnsCompatibleResolver implements NameResolver {
       return Object.fromEntries(addresses.map((a) => [a, { name: null, failed: true }]))
 
     return reverseLookupEns(addresses, provider, {
-      universalResolverAddress: this.universalResolver
+      universalResolverAddress: this.universalResolver,
+      ccipRead: ctx.ccipRead
     })
   }
 
@@ -122,7 +124,10 @@ export abstract class EnsCompatibleResolver implements NameResolver {
     const provider = this.providerFor(ctx)
     if (!provider) return null
 
-    return getEnsAvatar(name, provider, { universalResolverAddress: this.universalResolver })
+    return getEnsAvatar(name, provider, {
+      universalResolverAddress: this.universalResolver,
+      ccipRead: ctx.ccipRead
+    })
   }
 
   async getExpiry(name: string, ctx: ResolveContext): Promise<NameExpiry | null> {

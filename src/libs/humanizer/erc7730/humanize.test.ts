@@ -5,8 +5,8 @@ import { encodeFunctionData, getAddress, maxUint256, parseAbi } from 'viem'
 import { AccountOp } from '../../accountOp/accountOp'
 import { Call } from '../../accountOp/types'
 import {
-  getErc7730RowLabel,
-  getErc7730RowValues,
+  getRowLabel,
+  getRowValues,
   getUnlimitedApprovalWarning,
   UNLIMITED_APPROVAL_WARNING_CODE
 } from '../utils'
@@ -76,10 +76,10 @@ describe('ERC-7730 descriptor path values', () => {
       },
       'ETH'
     )
-    const rows = humanizedCall?.fullVisualization?.[0].fields
+    const rows = humanizedCall?.fullVisualization?.fields
 
-    expect(getErc7730RowLabel(rows![1]!)).toBe('Share ticker')
-    expect(getErc7730RowValues(rows![1]!)[0]).toMatchObject({ type: 'text', content: 'steakUSDC' })
+    expect(getRowLabel(rows![1]!)).toBe('Share ticker')
+    expect(getRowValues(rows![1]!)[0]).toMatchObject({ type: 'text', content: 'steakUSDC' })
   })
 
   test('keeps a literal field value as it is', () => {
@@ -101,9 +101,9 @@ describe('ERC-7730 descriptor path values', () => {
       { descriptor: descriptorWithLiteralValue },
       'ETH'
     )
-    const rows = humanizedCall?.fullVisualization?.[0].fields
+    const rows = humanizedCall?.fullVisualization?.fields
 
-    expect(getErc7730RowValues(rows![0]!)[0]).toMatchObject({ type: 'text', content: 'steakUSDC' })
+    expect(getRowValues(rows![0]!)[0]).toMatchObject({ type: 'text', content: 'steakUSDC' })
   })
 })
 
@@ -170,13 +170,13 @@ describe('warnings from nested calls', () => {
 
   test('still shows the nested approval itself', () => {
     const humanizedCall = humanizeMulticall([{ amount: maxUint256 }])
-    const multicallVisualization = humanizedCall?.fullVisualization?.[0]
-    if (multicallVisualization?.type !== 'erc7730') throw new Error('expected an ERC-7730 result')
+    const multicallVisualization = humanizedCall?.fullVisualization
+    if (!multicallVisualization) throw new Error('expected an ERC-7730 result')
 
     // The nested approval has no descriptor of its own, so the legacy module humanizes it and its
     // parts stay flat on a `call` row instead of becoming a nested visualization with its own rows.
-    expect(multicallVisualization.fields[0]).toMatchObject({ type: 'call' })
-    expect(getErc7730RowValues(multicallVisualization.fields[0]!)).toEqual(
+    expect(multicallVisualization.fields[0]).toMatchObject({ content: { type: 'call' } })
+    expect(getRowValues(multicallVisualization.fields[0]!)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ type: 'action', content: 'Grant approval' })
       ])
@@ -249,7 +249,7 @@ describe('encrypted values', () => {
   const humanizeConfidentialTransfer = (fallbackLabel?: string) =>
     humanizeCallWithErc7730(confidentialTransferCall, 1n as AccountOp['chainId'], RECEIVER, {
       descriptor: getConfidentialWrapperDescriptor(fallbackLabel)
-    })?.fullVisualization?.[0]
+    })?.fullVisualization
 
   test('shows the fallback text in place of the encrypted amount in the interpolated intent', () => {
     const intent = humanizeConfidentialTransfer('[Encrypted Amount]')?.intent
@@ -263,8 +263,7 @@ describe('encrypted values', () => {
     const fields = humanizeConfidentialTransfer('[Encrypted Amount]')?.fields
 
     expect(fields?.[0]).toMatchObject({
-      type: 'single-value',
-      value: { type: 'text', content: '[Encrypted Amount]' }
+      content: { type: 'single', value: { type: 'text', content: '[Encrypted Amount]' } }
     })
   })
 
@@ -304,9 +303,9 @@ describe('conditional visibility rules', () => {
       'ETH'
     )
 
-    const visualization = humanizedCall?.fullVisualization?.[0]
+    const visualization = humanizedCall?.fullVisualization
 
-    return visualization?.type === 'erc7730' ? visualization.fields.map(getErc7730RowLabel) : null
+    return visualization ? visualization.fields.map(getRowLabel) : null
   }
 
   const APPLIES = ['Send shares to']
@@ -408,9 +407,9 @@ describe('token tickers', () => {
       8453n as AccountOp['chainId'],
       RECEIVER,
       { descriptor }
-    )?.fullVisualization?.[0]
+    )?.fullVisualization
 
-    return visualization?.type === 'erc7730' ? visualization : undefined
+    return visualization
   }
 
   test('shows a token address as the token alone, with no amount', () => {
@@ -419,7 +418,7 @@ describe('token tickers', () => {
       getDescriptor([{ path: 'token', label: 'Token', format: 'tokenTicker' }])
     )
 
-    expect(getErc7730RowValues(visualization!.fields![0]!)[0]).toMatchObject({
+    expect(getRowValues(visualization!.fields![0]!)[0]).toMatchObject({
       type: 'token',
       address: USDC_ON_BASE.toLowerCase(),
       value: 0n,
@@ -436,7 +435,7 @@ describe('token tickers', () => {
       ])
     )
 
-    expect(getErc7730RowValues(visualization!.fields![0]!)[0]).toMatchObject({
+    expect(getRowValues(visualization!.fields![0]!)[0]).toMatchObject({
       type: 'token',
       address: ZERO_ADDRESS,
       chainId: 56n,
@@ -480,6 +479,81 @@ describe('token tickers', () => {
 
     // The plain intent is shown instead, and the value as text
     expect(visualization?.intent).toEqual([expect.objectContaining({ content: 'Bridge' })])
-    expect(getErc7730RowValues(visualization!.fields![0]!)[0]).toMatchObject({ type: 'text' })
+    expect(getRowValues(visualization!.fields![0]!)[0]).toMatchObject({ type: 'text' })
+  })
+})
+
+describe('ERC-7730 token maps', () => {
+  const SPOKE = '0x94e7A5dCbE816e498b89aB752661904E2F56c485'
+  const ACCOUNT = '0x1111111111111111111111111111111111111111'
+  const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
+  const borrowAbi = parseAbi([
+    'function borrow(uint256 reserveId, uint256 amount, address onBehalfOf)'
+  ])
+
+  const getBorrowDescriptor = (keyPath: string, values: Record<string, string>) => ({
+    metadata: { maps: { reserveToken: { $keyType: 'Reserve ID', values } } },
+    display: {
+      formats: {
+        'borrow(uint256 reserveId,uint256 amount,address onBehalfOf)': {
+          intent: 'Borrow',
+          interpolatedIntent: 'Borrow {amount}',
+          fields: [
+            {
+              path: 'amount',
+              label: 'Amount to borrow',
+              format: 'tokenAmount',
+              params: { token: { map: '$.metadata.maps.reserveToken', keyPath } }
+            }
+          ]
+        }
+      }
+    }
+  })
+
+  const humanizeBorrow = (descriptor: Erc7730Descriptor, to: string = SPOKE) => {
+    const data = encodeFunctionData({
+      abi: borrowAbi,
+      functionName: 'borrow',
+      args: [7n, 22000000n, ACCOUNT]
+    })
+
+    return humanizeCallWithErc7730({ to, data, value: 0n }, 1n as AccountOp['chainId'], ACCOUNT, {
+      descriptor
+    })?.fullVisualization
+  }
+
+  const getShownToken = (descriptor: Erc7730Descriptor, to?: string) =>
+    humanizeBorrow(descriptor, to)?.intent?.find((item) => item.type === 'token')
+
+  test('takes the token from the values of the map', () => {
+    const token = getShownToken(getBorrowDescriptor('reserveId', { '7': USDC }))
+
+    expect(token).toMatchObject({ address: USDC.toLowerCase(), value: 22000000n })
+  })
+
+  test('matches an address key in any letter case', () => {
+    const descriptor = getBorrowDescriptor('@.to', { [SPOKE]: USDC })
+    const token = getShownToken(descriptor, SPOKE.toLowerCase())
+
+    expect(token).toMatchObject({ address: USDC.toLowerCase(), value: 22000000n })
+  })
+
+  test('shows the native token when the map entry is the zero address', () => {
+    const token = getShownToken(
+      getBorrowDescriptor('reserveId', { '7': '0x0000000000000000000000000000000000000000' })
+    )
+
+    expect(token).toMatchObject({ address: '0x0000000000000000000000000000000000000000' })
+  })
+
+  test('does not show a token when the map does not have the key', () => {
+    const visualization = humanizeBorrow(getBorrowDescriptor('reserveId', { '1': USDC }))
+
+    // the interpolated intent needs a token, so there is none and the amount stays a plain number
+    expect(visualization?.intent?.some((item) => item.type === 'token')).toBeFalsy()
+    expect(getRowValues(visualization!.fields[0]!)).toEqual([
+      expect.objectContaining({ type: 'text', content: '22000000' })
+    ])
   })
 })

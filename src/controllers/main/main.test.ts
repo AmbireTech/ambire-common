@@ -2,7 +2,7 @@ import { toBeHex, Wallet } from 'ethers'
 
 import EmittableError from '@/classes/EmittableError'
 import { Session } from '@/classes/session'
-import { DEFAULT_ACCOUNT_LABEL } from '@/consts/account'
+import { ACCOUNT_DATA_REFRESH_AGE, DEFAULT_ACCOUNT_LABEL } from '@/consts/account'
 import {
   BIP44_STANDARD_DERIVATION_TEMPLATE,
   LEGACY_POPULAR_DERIVATION_TEMPLATE
@@ -302,6 +302,43 @@ describe('Main Controller ', () => {
     fetchSafeTxnsSpy.mockRestore()
   })
 
+  test('a forced Safe fetch waits for the running one instead of taking its result', async () => {
+    // Each fetch starts by reading the flags' initialLoadPromise, so the reads count the fetches
+    let finishFirstFetch = () => {}
+    const firstFetchLoading = new Promise<void>((resolve) => {
+      finishFirstFetch = resolve
+    })
+    let fetchesStarted = 0
+    const { featureFlags } = controller
+    const originalDescriptor = Object.getOwnPropertyDescriptor(featureFlags, 'initialLoadPromise')
+    Object.defineProperty(featureFlags, 'initialLoadPromise', {
+      configurable: true,
+      get: () => {
+        fetchesStarted++
+        return fetchesStarted === 1 ? firstFetchLoading : Promise.resolve()
+      }
+    })
+
+    try {
+      const regularFetch = controller.fetchSafeTxns()
+      const forcedFetch = controller.fetchSafeTxns([], true)
+      await Promise.resolve()
+      expect(fetchesStarted).toBe(1)
+
+      finishFirstFetch()
+      await Promise.all([regularFetch, forcedFetch])
+      expect(fetchesStarted).toBe(2)
+
+      // a regular fetch still takes the result of the running one
+      await Promise.all([controller.fetchSafeTxns(), controller.fetchSafeTxns()])
+      expect(fetchesStarted).toBe(3)
+    } finally {
+      if (originalDescriptor)
+        Object.defineProperty(featureFlags, 'initialLoadPromise', originalDescriptor)
+      else delete (featureFlags as { initialLoadPromise?: Promise<void> }).initialLoadPromise
+    }
+  })
+
   test('refetches the Safe transactions only on the chains a reload is filtered by', async () => {
     const fetchSafeTxnsSpy = jest.spyOn(controller, 'fetchSafeTxns').mockResolvedValue()
     const updateAccountStateSpy = jest
@@ -472,7 +509,12 @@ describe('Main Controller ', () => {
 
       controller.ui.uiEvent.emit('viewFocus', { id: 'focus-mobile', type: 'mobile' } as any)
       await wait(0)
-      expect(updateAccountStateSpy).toHaveBeenCalledWith(controller.selectedAccount.account!.addr)
+      expect(updateAccountStateSpy).toHaveBeenCalledWith(
+        controller.selectedAccount.account!.addr,
+        'latest',
+        [],
+        { maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE }
+      )
     } finally {
       jest.restoreAllMocks()
     }
@@ -1399,7 +1441,7 @@ describe('Main Controller ', () => {
       expect(mainCtrl.keystore.keys).toHaveLength(0)
       expect(sendUiMessage).toHaveBeenCalledWith({ requestId: 'request-1', ok: true, res: true })
       expect(updateAccountState).toHaveBeenCalledTimes(1)
-      expect(updateAccountState).toHaveBeenCalledWith(wallet.address, 'latest', [], true)
+      expect(updateAccountState).toHaveBeenCalledWith(wallet.address, 'latest', [], { force: true })
     })
 
     test('replies false and reloads nothing when the key does not exist', async () => {
@@ -1413,6 +1455,79 @@ describe('Main Controller ', () => {
       expect(mainCtrl.keystore.keys).toHaveLength(1)
       expect(sendUiMessage).toHaveBeenCalledWith({ requestId: 'request-2', ok: true, res: false })
       expect(updateAccountState).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('removing an account removes the keys only it signs with', () => {
+    const wallet = Wallet.createRandom()
+    const smartAccountAddr = '0x2222222222222222222222222222222222222222'
+    const safeAddr = '0x3333333333333333333333333333333333333333'
+
+    const getAccount = (addr: string, associatedKeys: string[]) => ({
+      addr,
+      associatedKeys,
+      initialPrivileges: [],
+      creation: accounts[0]!.creation,
+      preferences: { label: DEFAULT_ACCOUNT_LABEL, pfp: addr }
+    })
+    const smartAccount = getAccount(smartAccountAddr, [wallet.address])
+    const basicAccount = getAccount(wallet.address, [wallet.address])
+
+    const makeWithAccounts = async (storedAccounts: ReturnType<typeof getAccount>[]) => {
+      const { mainCtrl } = await makeMainController(async (storageCtrl) => {
+        await storageCtrl.set('accounts', storedAccounts)
+      })
+      await mainCtrl.initialLoadPromise
+      await mainCtrl.keystore.addSecret('password', 'password', '', true)
+      await mainCtrl.keystore.addKeys([
+        {
+          addr: wallet.address,
+          label: 'Key 1',
+          type: 'internal',
+          privateKey: wallet.privateKey,
+          dedicatedToOneSA: true,
+          meta: { createdAt: Date.now() }
+        }
+      ])
+
+      return mainCtrl
+    }
+
+    test('removes the key of a smart account that no other account signs with', async () => {
+      const mainCtrl = await makeWithAccounts([smartAccount])
+
+      await mainCtrl.removeAccount(smartAccountAddr)
+
+      expect(mainCtrl.accounts.accounts).toHaveLength(0)
+      expect(mainCtrl.keystore.keys).toHaveLength(0)
+    })
+
+    test('keeps a key that a Safe signs with, even when only its on-chain owners list it', async () => {
+      const mainCtrl = await makeWithAccounts([smartAccount, getAccount(safeAddr, [])])
+      mainCtrl.accounts.accountStates = {
+        [safeAddr]: {
+          '1': {
+            associatedKeys: [wallet.address.toLowerCase()]
+          } as unknown as AccountOnchainState
+        }
+      }
+
+      await mainCtrl.removeAccount(smartAccountAddr)
+
+      expect(mainCtrl.accounts.accounts.map(({ addr }) => addr)).toEqual([safeAddr])
+      expect(mainCtrl.keystore.keys.map(({ addr }) => addr)).toEqual([wallet.address])
+    })
+
+    test('keeps the key an account added in the same update signs with', async () => {
+      const mainCtrl = await makeWithAccounts([smartAccount])
+
+      await mainCtrl.updateAccounts({
+        accountsToAdd: [basicAccount],
+        accountAddressesToRemove: [smartAccountAddr]
+      })
+
+      expect(mainCtrl.accounts.accounts.map(({ addr }) => addr)).toEqual([wallet.address])
+      expect(mainCtrl.keystore.keys.map(({ addr }) => addr)).toEqual([wallet.address])
     })
   })
 
@@ -1631,7 +1746,7 @@ describe('Main Controller ', () => {
     expect(saSupport).not.toBe(null)
     expect(saSupport).not.toBe(undefined)
     expect(saSupport!.level).toBe('success')
-    expect(saSupport!.title).toBe('Ambire Smart Accounts')
+    expect(saSupport!.title).toBe('Ambire Smart Accounts via ERC-4337 (Account Abstraction)')
 
     const simulation = eth?.features.find((feat) => feat.id === 'simulation')
     expect(simulation).not.toBe(null)
@@ -1764,6 +1879,47 @@ describe('Main Controller ', () => {
       expect(finalizedOnPrivacyPoolsSpy.mock.calls).toEqual([[[finalizedOp, failedOp]]])
     })
 
+    test('gives the subscribers the ops that are no longer pending, with their status', async () => {
+      const mainCtrl = await setupController()
+      const confirmedOp = {
+        accountAddr: senderAccount,
+        chainId: 1n,
+        status: AccountOpStatus.Success,
+        calls: []
+      } as any
+      const stuckOp = { ...confirmedOp, status: AccountOpStatus.BroadcastButStuck }
+      const pendingOp = { ...confirmedOp, status: AccountOpStatus.BroadcastedButNotConfirmed }
+      jest.spyOn(mainCtrl.privacyPools, 'onAccountOpsFinalized').mockResolvedValue(undefined)
+      jest
+        .spyOn(mainCtrl.activity, 'broadcastedButNotConfirmed', 'get')
+        .mockReturnValue({ [senderAccount]: [{ id: 'pending-op', calls: [] } as any] })
+      jest.spyOn(mainCtrl.activity, 'updateAccountsOpsStatuses').mockResolvedValue({
+        [senderAccount]: {
+          shouldEmitUpdate: true,
+          chainsToUpdate: [],
+          portfoliosToUpdate: {},
+          shouldFetchSafeTxns: false,
+          newestOpTimestamp: Date.now(),
+          updatedAccountsOps: [confirmedOp, pendingOp, stuckOp]
+        }
+      })
+      const failingListener = jest.fn(() => {
+        throw new Error('listener failed')
+      })
+      const listener = jest.fn()
+      const unsubscribedListener = jest.fn()
+      mainCtrl.onAccountOpsFinalized(failingListener)
+      mainCtrl.onAccountOpsFinalized(listener)
+      mainCtrl.onAccountOpsFinalized(unsubscribedListener)()
+
+      await mainCtrl.updateAccountsOpsStatuses()
+      await flushAsyncUpdates()
+
+      // A failing subscriber doesn't keep the others from hearing about them
+      expect(listener.mock.calls).toEqual([[[confirmedOp, stuckOp]]])
+      expect(unsubscribedListener).not.toHaveBeenCalled()
+    })
+
     test('removes the safs of the Safe on the same chain when an internal deployment fails', async () => {
       const mainCtrl = await setupController()
       const rejectSafRequestsSpy = jest
@@ -1847,7 +2003,9 @@ describe('Main Controller ', () => {
       await mainCtrl.updateAccountsOpsStatuses()
       await flushAsyncUpdates()
 
-      expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n], true)
+      expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n], {
+        force: true
+      })
       expect(discardSimulationSpy).toHaveBeenCalledWith([finalizedAccountOp])
       // A cache-busting update is scheduled for the updated chain.
       expect(scheduleUpdateSpy).toHaveBeenCalledTimes(1)
@@ -2037,8 +2195,12 @@ describe('Main Controller ', () => {
         await flushAsyncUpdates()
 
         expect(blockNumberReadsBeforeRefresh).toEqual([3, 3])
-        expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n], true)
-        expect(updateAccountStateSpy).toHaveBeenCalledWith(recipientAccount, 'latest', [1n], true)
+        expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n], {
+          force: true
+        })
+        expect(updateAccountStateSpy).toHaveBeenCalledWith(recipientAccount, 'latest', [1n], {
+          force: true
+        })
         expect(discardSimulationSpy).toHaveBeenCalledWith([confirmedAccountOp])
         expect(updateSelectedAccountSpy).toHaveBeenCalledWith(
           recipientAccount,
@@ -2128,7 +2290,9 @@ describe('Main Controller ', () => {
       await flushAsyncUpdates()
 
       expect(mainCtrl.selectedAccount.account?.addr).toBe(selectedAccountAddr)
-      expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n], true)
+      expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n], {
+        force: true
+      })
       expect(discardSimulationSpy).toHaveBeenCalledWith([finalizedAccountOp])
       // Scheduling targets the tx account, not the selected one.
       expect(scheduleUpdateSpy).toHaveBeenCalledWith({
@@ -2175,7 +2339,9 @@ describe('Main Controller ', () => {
       await mainCtrl.updateAccountsOpsStatuses()
       await flushAsyncUpdates()
 
-      expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n, 10n], true)
+      expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n, 10n], {
+        force: true
+      })
       expect(scheduleUpdateSpy).toHaveBeenCalledTimes(2)
       expect(scheduleUpdateSpy).toHaveBeenCalledWith({
         accountId: senderAccount,

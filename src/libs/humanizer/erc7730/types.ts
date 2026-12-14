@@ -74,6 +74,12 @@ export type Erc7730MapReference = {
   keyPath: string
 }
 
+/** An entry of the descriptor's `metadata.maps`, which an `Erc7730MapReference` points to */
+export type Erc7730Map = {
+  $keyType?: string
+  values: Record<string, unknown>
+}
+
 export type Erc7730Field = {
   path?: string
   value?: Erc7730Primitive

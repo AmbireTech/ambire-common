@@ -471,6 +471,19 @@ describe('appDataSync payload', () => {
       expect(() => serializeAndParse(payload)).toThrow('invalid feature flags')
     })
 
+    it('rejects a max privacy that is not a boolean', () => {
+      const payload: any = buildFullPayload()
+      payload.settings.maxPrivacy = 'yes'
+
+      expect(() => serializeAndParse(payload)).toThrow('invalid max privacy')
+    })
+
+    it('accepts the settings of an older version, without max privacy', () => {
+      const payload = buildFullPayload()
+
+      expect(serializeAndParse(payload).settings?.maxPrivacy).toBeUndefined()
+    })
+
     it('rejects disabled swap providers that are not ids', () => {
       const payload: any = buildFullPayload()
       payload.settings.disabledSwapProviderIds = [{ id: 'lifi' }]

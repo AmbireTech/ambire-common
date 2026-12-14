@@ -102,7 +102,7 @@ jobs:
 
       - name: Upload the list 📦
         if: steps.changes.outputs.changed == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ env.ARTIFACT_NAME }}
           # A single directory, so that the files are at the root of the artifact
@@ -134,7 +134,7 @@ jobs:
 
       - name: Download the list 📦
         if: needs.generate.outputs.changed == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: ${{ env.ARTIFACT_NAME }}
           path: ${{ runner.temp }}/morpho-listed

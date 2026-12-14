@@ -1,6 +1,11 @@
 /**
  * The privacy and feature opt-outs the user toggles in the settings. They are saved and synced
  * between products. Options that a product sets for itself are `MainControllerOptions`, not flags.
+ *
+ * Adding a feature that sends requests to another service (Ambire's or anyone else's): it must
+ * start off for the users with max privacy on (`FeatureFlagsController.maxPrivacy`). A new flag
+ * does that on its own, as the flags those users haven't saved yet start off. A feature that is
+ * not behind a flag must check `maxPrivacy` itself and stay off while it is on.
  */
 export interface FeatureFlags {
   tokenAndDefiAutoDiscovery: boolean
@@ -23,11 +28,21 @@ export interface FeatureFlags {
    */
   eip7702: boolean
   /**
-   * Off by default for privacy: passively bulk-resolving ENS/Namoshi for all
-   * accounts links them together. When enabled, the wallet keeps every account's
-   * ENS profile fresh in the background (the pre-privacy behaviour).
+   * When enabled, the wallet looks up the names (ENS, Namoshi) of all accounts together in the
+   * background and keeps them fresh. Off by default for privacy, because one batch with all
+   * addresses lets the name services link the accounts together.
    */
-  keepEnsProfilesUpToDate: boolean
+  domainsLookupAllAccounts: boolean
+  /**
+   * Load the profile pictures (avatars) of names. This can mean requests to the servers or
+   * IPFS gateways that the picture is stored on.
+   */
+  domainsAvatars: boolean
+  /**
+   * Let the names that are stored offchain resolve by contacting the servers they
+   * point to (EIP-3668). When disabled, those names don't resolve.
+   */
+  domainsCcipRead: boolean
   /**
    * Fetch the price movement and the exchanges of the tokens in the Swap & Bridge
    * receive list. Requires sending their addresses to our price API, so the user
@@ -79,7 +94,9 @@ export const defaultFeatureFlags: FeatureFlags = {
   tokenPrices: true,
   erc4337: true,
   eip7702: true,
-  keepEnsProfilesUpToDate: false,
+  domainsLookupAllAccounts: false,
+  domainsAvatars: true,
+  domainsCcipRead: true,
   swapAndBridgeTokenInfo: true,
   ledgerSigningReports: false,
   walletStakingWithdrawalsLookup: true,
@@ -90,3 +107,13 @@ export const defaultFeatureFlags: FeatureFlags = {
 
 /** The names of all feature flags */
 export const FEATURE_FLAG_NAMES = Object.keys(defaultFeatureFlags) as (keyof FeatureFlags)[]
+
+/** The flags of max privacy: every feature that needs another service is off */
+export const maxPrivacyFeatureFlags = FEATURE_FLAG_NAMES.reduce<FeatureFlags>(
+  (flags, flag) => ({ ...flags, [flag]: false }),
+  { ...defaultFeatureFlags }
+)
+
+/** Whether every feature flag has the same value in both */
+export const areFeatureFlagsEqual = (flags: FeatureFlags, otherFlags: FeatureFlags) =>
+  FEATURE_FLAG_NAMES.every((flag) => flags[flag] === otherFlags[flag])

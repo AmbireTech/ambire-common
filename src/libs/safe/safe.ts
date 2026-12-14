@@ -28,7 +28,7 @@ import SafeAbi from '../../../contracts/compiled/Safe.json'
 import { SAFE_API_TIMEOUT_MS, SAFE_SENTINEL_OWNER, SAFE_V1_4_1 } from '../../consts/safe'
 import { Account, SafeAccountCreation } from '../../interfaces/account'
 import { Hex } from '../../interfaces/hex'
-import { Key } from '../../interfaces/keystore'
+import { IKeystoreController, Key } from '../../interfaces/keystore'
 import { RPCProvider } from '../../interfaces/provider'
 import { SafeAccountByOwner, SafeTx } from '../../interfaces/safe'
 import { CallsUserRequest, TypedMessageUserRequest } from '../../interfaces/userRequest'
@@ -219,6 +219,17 @@ const safeSetupInterface = new Interface([
  * Whether Safe accepts the address as an owner. Its `setup` reverts for the zero address and
  * the sentinel address, so a Safe with either one as an owner could never be activated.
  */
+/**
+ * Whether the account is a Safe with an owner key imported in the wallet, so the wallet signs
+ * for it and checks its pending requests
+ */
+export function isSafeWithImportedOwner(
+  account: Account,
+  keystore: Pick<IKeystoreController, 'getAccountKeys'>
+): boolean {
+  return !!account.safeCreation && !!keystore.getAccountKeys(account).length
+}
+
 export function isAllowedSafeOwner(owner: string): boolean {
   const normalizedOwner = owner.toLowerCase()
 
@@ -1091,7 +1102,10 @@ function recoverEcdsaSigner(sig: string, safeTxHash: string, v: number): string 
  * - an approved hash signature counts only if the owner approved the hash onchain
  * - an ECDSA signature counts only if it's signed by the owner
  * - a contract signature counts if it's for the owner, the Safe checks it onchain (EIP-1271).
- *   One with more than its 65 bytes counts only where they're accepted, if the owner is a contract
+ *   It counts only with the signature the owner contract checks after its 65 bytes, only where
+ *   those are accepted, and only if the owner is a contract. A contract signature of just 65
+ *   bytes is left out, as the Safe never accepts one: it has nothing for the owner contract
+ *   to check
  * Any other signature that isn't a single Safe signature is left out, as Safe transactions read
  * signatures 65 bytes at a time (see getSigs)
  */
@@ -1132,8 +1146,7 @@ async function isSafeConfirmationVerified(
     })
   }
 
-  if (v === SAFE_CONTRACT_SIGNATURE_V) return isSameAddr(getOwnerInSignature(signature), owner)
-
+  // A 65-byte contract signature (`v` = 0) isn't an ECDSA one, so no signer is recovered from it
   const signer = recoverEcdsaSigner(signature, safeTxHash, v)
   return !!signer && isSameAddr(signer, owner)
 }
@@ -1142,7 +1155,8 @@ async function isSafeConfirmationVerified(
  * The confirmations of a Safe transaction or message from the Safe Transaction Service whose
  * owners really confirmed it (see isSafeConfirmationVerified). A confirmation that can't be
  * checked, e.g. because the RPC fails or doesn't answer in time (see SAFE_API_TIMEOUT_MS), is
- * left out, and gets checked again with the next fetch
+ * left out, and gets checked again with the next fetch. Each owner counts once: only the first
+ * verified confirmation of an owner is kept, as the Safe accepts one signature per owner
  *
  * @param safeTxHash the Safe transaction hash, or the Safe message hash of a message
  * @param checks the Safe's owners, and whether contract signatures count (see SafeConfirmationChecks)
@@ -1165,7 +1179,16 @@ export async function getVerifiedSafeConfirmations<T extends SafeConfirmation>(
     )
   )
 
-  return confirmations.filter((_, i) => verifications[i])
+  const verifiedOwners = new Set<string>()
+  return confirmations.filter(({ owner }, i) => {
+    if (!verifications[i]) return false
+
+    const normalizedOwner = owner.toLowerCase()
+    if (verifiedOwners.has(normalizedOwner)) return false
+
+    verifiedOwners.add(normalizedOwner)
+    return true
+  })
 }
 
 /**
@@ -1247,8 +1270,11 @@ function recoverOwner(
   const safeOwner = getOwnerFromSafeTx(sig, confirmations)
   if (safeOwner) return safeOwner
 
-  // an ambire sig is always ecdsa
-  return recoverAddress(hash, sig)
+  // an ambire sig is always ecdsa. Other owners may sign through the Safe app with `eth_sign`
+  // (v + 4), and the confirmations passed may not have their signature yet, so it's recovered
+  // the way the Safe does. Any other v is left to recoverAddress, which rejects it
+  const signer = recoverEcdsaSigner(sig, hash, getBytes(sig)[SAFE_SIGNATURE_LENGTH - 1]!)
+  return signer ?? recoverAddress(hash, sig)
 }
 
 // the signature is 130 x number_of_sigs + 2 (0x) symbols long

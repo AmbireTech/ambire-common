@@ -99,6 +99,22 @@ describe("Ambire's changes to the bundled ERC-7730 registry", () => {
     ).toEqual([])
   })
 
+  // The Bundler3 humanizer module shows every step of a bundle and warns when a step acts for another
+  // address. A descriptor for Bundler3 would replace that, so the amend removes its formats (see
+  // `amendments.ts`), and the update fails when upstream changes them
+  test('leaves Morpho Bundler3 bundles to the Bundler3 humanizer module', () => {
+    const amendedBundler3 = 'ambire-change/registry/morpho/calldata-MorphoBundlerV3.json'
+    expect(getMergedDescriptor(amendedBundler3).display?.formats).toEqual({})
+    expect(
+      Object.keys(calldataIndex)
+        .filter((key) => calldataIndex[key] === amendedBundler3)
+        .sort()
+    ).toEqual([
+      'eip155:1:0x6566194141eefa99af43bb5aa71460ca2dc90245',
+      'eip155:8453:0x6bfd8137e702540e7a42b74178a4a49ba43920c4'
+    ])
+  })
+
   test('shows the destination network of LiFi by its name', () => {
     const lifi = getMergedDescriptor('ambire-change/registry/lifi/calldata-LIFIDiamond.json')
     const chainIdFields = getFields(lifi).filter((field) =>

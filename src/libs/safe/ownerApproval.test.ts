@@ -4,14 +4,14 @@ import { afterEach, describe, expect, jest, test } from '@jest/globals'
 
 import { Account } from '../../interfaces/account'
 import { RPCProvider } from '../../interfaces/provider'
-import { AccountOpStatus } from '../../libs/accountOp/types'
-import * as safeLib from '../../libs/safe/safe'
+import { AccountOpStatus } from '../accountOp/types'
+import * as safeLib from './safe'
 import {
   getSafeOwnerApprovalAccountOp,
   getSafeOwnerApprovalFailureMessage,
   getSafeSmartAccountOwners,
   waitForSafeOwnerApproval
-} from './safeOwnerApproval'
+} from './ownerApproval'
 
 const SAFE_ADDR = '0x68939cCbcb96433480bD168a09BD164aF9fac8A2'
 const AMBIRE_OWNER = '0xae376B42699fDB0D80e9ceE068A4f75ae6d70d85'

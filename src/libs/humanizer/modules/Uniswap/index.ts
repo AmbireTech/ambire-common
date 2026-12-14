@@ -2,7 +2,7 @@ import { Hex, getAddress, isAddress } from 'viem'
 
 import { AccountOp } from '../../../accountOp/accountOp'
 import { HumanizerCallModule, IrCall } from '../../interfaces'
-import { getAction, isHexCall, mergeWarnings } from '../../utils'
+import { getAction, getStructuredVisualization, isHexCall, mergeWarnings } from '../../utils'
 import { summarizeLegacyRouterCall } from './summarize'
 import { UniswapSummaryMatcher } from './interfaces'
 import { uniSwapProxy } from './uniSwapProxy'
@@ -162,7 +162,7 @@ export const uniswapHumanizer: HumanizerCallModule = (accountOp: AccountOp, call
   if (!isHexCall(call))
     return call.fullVisualization
       ? call
-      : { ...call, fullVisualization: [getAction('Uniswap action')] }
+      : { ...call, fullVisualization: getStructuredVisualization([getAction('Uniswap action')]) }
 
   const sigHash = call.data.substring(0, 10)
 
@@ -190,15 +190,16 @@ export const uniswapHumanizer: HumanizerCallModule = (accountOp: AccountOp, call
   if (summary) {
     return {
       ...call,
-      fullVisualization: summary.visualization,
+      fullVisualization: getStructuredVisualization(summary.visualization),
       warnings: mergeWarnings(call.warnings, summary.warnings)
     }
   }
 
   const textFunction = uniswapTextMapping[sigHash]
-  if (textFunction) return { ...call, fullVisualization: textFunction(accountOp, call) }
+  if (textFunction)
+    return { ...call, fullVisualization: getStructuredVisualization(textFunction(accountOp, call)) }
 
   return call.fullVisualization
     ? call
-    : { ...call, fullVisualization: [getAction('Uniswap action')] }
+    : { ...call, fullVisualization: getStructuredVisualization([getAction('Uniswap action')]) }
 }

@@ -9,7 +9,7 @@ import {
 } from '@/consts/derivation'
 import { HARDWARE_WALLET_DEVICE_NAMES } from '@/consts/hardwareWallets'
 import humanizerInfo from '@/consts/humanizer/humanizerInfo.json'
-import { LOCKED_EXTENSION_PORTFOLIO_UPDATE_INTERVAL } from '@/consts/intervals'
+import { ACCOUNT_DATA_DISPLAY_MAX_AGE, ACCOUNT_DATA_REFRESH_AGE } from '@/consts/account'
 import { DEFAULT_MAIN_CONTROLLER_OPTIONS } from '@/consts/mainControllerOptions'
 import { PRIVACY_POOLS_RAGEQUIT_DEPOSITOR_STATE_TIMEOUT_MS } from '@/consts/privacyPools'
 import {
@@ -47,17 +47,17 @@ import { RequestsController } from '@/controllers/requests/requests'
 import { SafeController } from '@/controllers/safe/safe'
 import { SelectedAccountController } from '@/controllers/selectedAccount/selectedAccount'
 import { SignAccountOpType } from '@/controllers/signAccountOp/helper'
-import { OnboardingSuccessProps } from '@/controllers/signAccountOp/signAccountOp'
+import { OnBroadcastSuccessProps } from '@/controllers/signAccountOp/types'
 import { SignAccountOpPreferenceController } from '@/controllers/signAccountOp/signAccountOpPreference'
 import { SignMessageController } from '@/controllers/signMessage/signMessage'
 import { StorageController } from '@/controllers/storage/storage'
 import { SurveyController } from '@/controllers/survey/survey'
 import { SwapAndBridgeController } from '@/controllers/swapAndBridge/swapAndBridge'
+import { TokenPricesController } from '@/controllers/tokenPrices/tokenPrices'
 import { TransactionManagerController } from '@/controllers/transaction/transactionManager'
 import { TransferController } from '@/controllers/transfer/transfer'
 import { TransfersScannerController } from '@/controllers/transfersScanner/transfersScanner'
 import { UiController } from '@/controllers/ui/ui'
-import { TokenPricesController } from '@/controllers/tokenPrices/tokenPrices'
 import { VerificationController } from '@/controllers/verification/verification'
 import { WalletTokenController } from '@/controllers/walletToken/walletToken'
 import { Account, IAccountsController } from '@/interfaces/account'
@@ -118,11 +118,10 @@ import {
 import { AccountOpStatus } from '@/libs/accountOp/types'
 import { HumanizerMeta } from '@/libs/humanizer/interfaces'
 import { KeyIterator, MAX_BULK_PRIVATE_KEYS } from '@/libs/keyIterator/keyIterator'
-import { getAccountKeysCount } from '@/libs/keys/keys'
+import { getAccountKeysCount, getAccountRemovalKeys } from '@/libs/keys/keys'
 import { getEnabledResolvers } from '@/libs/main/main'
 import { PrivacyPoolsPluginFactory } from '@/libs/privacyPools/plugin'
 import { PrivacyPoolsProverFactory } from '@/libs/privacyPools/prover'
-import type { MerkleTreeBuilder } from '@kohaku-eth/privacy-pools'
 import { BindedRelayerCall, relayerCall } from '@/libs/relayerCall/relayerCall'
 import { SafeResults, toCallsUserRequest, toSigMessageUserRequests } from '@/libs/safe/safe'
 import { isNetworkReady } from '@/libs/selectedAccount/selectedAccount'
@@ -140,6 +139,8 @@ import { generateUuid } from '@/utils/uuid'
 import wait from '@/utils/wait'
 import { waitForBlockNumber } from '@/utils/waitForBlockNumber'
 import { withTimeout } from '@/utils/with-timeout'
+
+import type { MerkleTreeBuilder } from '@kohaku-eth/privacy-pools'
 
 type AccountsUpdate = {
   accountsToAdd: Account[]
@@ -255,6 +256,9 @@ export class MainController extends EventEmitter implements IMainController {
 
   /** Stop the listeners to the feature flags changes, see `destroy` */
   #featureFlagChangeUnsubscribes: (() => void)[] = []
+
+  /** See `onAccountOpsFinalized` */
+  #accountOpsFinalizedListeners = new Set<(accountOps: SubmittedAccountOp[]) => void>()
 
   safe: ISafeController
 
@@ -948,7 +952,11 @@ export class MainController extends EventEmitter implements IMainController {
         // eslint-disable-next-line @typescript-eslint/no-floating-promises
         this.#fetchAllSafesPending()
       }
-      if (isExtensionOverlayView(view)) await this.onPopupOpen(view.id)
+      if (isExtensionOverlayView(view)) {
+        await this.onPopupOpen(view.id)
+        return
+      }
+      this.#refreshSelectedAccountOnOpen()
     })
 
     this.ui.uiEvent.on('viewFocus', (view: View) => {
@@ -975,19 +983,19 @@ export class MainController extends EventEmitter implements IMainController {
   }
 
   /**
-   * Refreshes what the user sees first when the wallet opens: the selected account's account
-   * state, portfolio and defi positions, and the account names. Cheap to repeat, see onPopupOpen.
+   * Refreshes what the user sees first when the wallet opens or an account is selected: the
+   * selected account's account state, portfolio and defi positions, and the account names. Only
+   * data older than ACCOUNT_DATA_REFRESH_AGE is fetched, so it's cheap to repeat. Runs also while
+   * the wallet is locked, as the user opened it.
    */
   #refreshSelectedAccountOnOpen() {
     const selectedAccountAddr = this.selectedAccount.account?.addr
 
     if (selectedAccountAddr) {
-      const FIVE_MINUTES = 1000 * 60 * 5
-      const ONE_HOUR = 1000 * 60 * 60
       // Passively bulk-resolving ENS for all accounts links them together, so we
-      // only do it when the user opts out of privacy. Otherwise accounts are
+      // only do it when the user turns on `domainsLookupAllAccounts`. Otherwise accounts are
       // refreshed on interaction (see DomainsController).
-      if (this.featureFlags.isFeatureEnabled('keepEnsProfilesUpToDate')) {
+      if (this.featureFlags.isFeatureEnabled('domainsLookupAllAccounts')) {
         this.domains.batchReverseLookup(
           this.accounts.accounts.map((a) => a.addr),
           this.selectedAccount.account ? [this.selectedAccount.account.addr] : []
@@ -1000,15 +1008,15 @@ export class MainController extends EventEmitter implements IMainController {
       }
       const THIRTY_MINUTES = 1000 * 60 * 30
 
-      if (!(this.activity.broadcastedButNotConfirmed[selectedAccountAddr] || []).length) {
-        this.updateSelectedAccountPortfolio({
-          maxDataAgeMs: FIVE_MINUTES,
-          maxDataAgeMsUnused: ONE_HOUR,
-          defiMaxDataAgeMs: THIRTY_MINUTES
-        })
-      }
+      this.updateSelectedAccountPortfolio({
+        maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE,
+        maxDataAgeMsUnused: ACCOUNT_DATA_DISPLAY_MAX_AGE,
+        defiMaxDataAgeMs: THIRTY_MINUTES
+      })
 
-      this.accounts.updateAccountState(selectedAccountAddr)
+      this.accounts.updateAccountState(selectedAccountAddr, 'latest', [], {
+        maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE
+      })
     }
   }
 
@@ -1039,9 +1047,9 @@ export class MainController extends EventEmitter implements IMainController {
     await this.domains.init(this.addressBook.contacts)
 
     this.updateSelectedAccountPortfolio()
-    // Only passively bulk-resolve ENS for all accounts when the user opts out of
-    // privacy (see onPopupOpen and DomainsController for the default behaviour).
-    if (this.featureFlags.isFeatureEnabled('keepEnsProfilesUpToDate')) {
+    // Only passively bulk-resolve ENS for all accounts when the user turns on
+    // `domainsLookupAllAccounts` (see onPopupOpen and DomainsController for the default behaviour).
+    if (this.featureFlags.isFeatureEnabled('domainsLookupAllAccounts')) {
       this.domains.batchReverseLookup(
         this.accounts.accounts.map((a) => a.addr),
         this.selectedAccount.account ? [this.selectedAccount.account.addr] : []
@@ -1080,9 +1088,6 @@ export class MainController extends EventEmitter implements IMainController {
     void this.ui.syncViewRoutes()
     this.emailVault?.cleanMagicAndSessionKeys()
     this.selectedAccount.setDashboardNetworkFilter(null)
-    this.continuousUpdates?.updatePortfolioInterval.restart({
-      timeout: LOCKED_EXTENSION_PORTFOLIO_UPDATE_INTERVAL
-    })
   }
 
   async selectAccount(toAccountAddr: string) {
@@ -1103,27 +1108,16 @@ export class MainController extends EventEmitter implements IMainController {
     // approved - so it stays open and the user can pick the account to connect with.
     await this.#leaveSelectedAccount({ keepsDappConnectRequest: true })
     await this.selectedAccount.select({ account: accountToSelect })
-    // Update reverse lookup data and ENS expiry
-    // eslint-disable-next-line @typescript-eslint/no-floating-promises
-    this.domains.reverseLookup(toAccountAddr, true, {
-      privacyUpdateMode: 'whenStale',
-      updateExpiry: true
-    })
-    this.#continuousUpdates?.updatePortfolioInterval.restart()
-    this.#continuousUpdates?.accountStateLatestInterval.restart()
-    this.#continuousUpdates?.restartAccountsOpsStatusesInterval({ runImmediately: true })
+    this.#continuousUpdates?.onAccountSwitch()
     this.swapAndBridge.updateActiveRoutesInterval.restart({ runImmediately: true })
     this.swapAndBridge.reset()
     this.transfer.reset({ destroyAccountOp: true })
 
-    // Don't await this as it's not critical for the account selection
+    // Don't await these as they're not critical for the account selection
     // and if the user decides to quickly change to another account withStatus
     // will block the UI until these are resolved.
-    // eslint-disable-next-line @typescript-eslint/no-floating-promises
-    this.reloadSelectedAccount({
-      maxDataAgeMs: 5 * 60 * 1000,
-      maxDataAgeMsUnused: 60 * 60 * 1000
-    })
+    this.#refreshSelectedAccountOnOpen()
+    this.fetchSafeTxns([], true).catch((e) => e) // we catch the error inside
 
     await this.#forceEmitSelectedAccountUpdates(toAccountAddr)
   }
@@ -1434,7 +1428,7 @@ export class MainController extends EventEmitter implements IMainController {
   async commonHandlerForBroadcastSuccess({
     submittedAccountOp,
     accountOp
-  }: OnboardingSuccessProps) {
+  }: OnBroadcastSuccessProps) {
     // add the txnIds from each transaction to each Call from the accountOp
     // if identifiedBy is MultipleTxns
     const isBasicAccountBroadcastingMultiple =
@@ -1520,11 +1514,11 @@ export class MainController extends EventEmitter implements IMainController {
     } else if (
       type === 'safe-owner-approval' &&
       this.requests.currentUserRequest?.kind === 'calls' &&
-      this.requests.currentUserRequest.signAccountOp.safeOwnerApproval?.fromRequestId ===
+      this.requests.currentUserRequest.signAccountOp.safeOwnerApprovals.approval?.fromRequestId ===
         fromRequestId
     ) {
       safeOwnerApprovalParent = this.requests.currentUserRequest.signAccountOp
-      signAccountOp = safeOwnerApprovalParent.safeOwnerApproval
+      signAccountOp = safeOwnerApprovalParent.safeOwnerApprovals.approval
     } else if (
       this.requests.currentUserRequest?.kind === 'calls' &&
       this.requests.currentUserRequest.signAccountOp.fromRequestId === fromRequestId
@@ -2087,6 +2081,32 @@ export class MainController extends EventEmitter implements IMainController {
     ]
   }
 
+  /**
+   * Calls `listener` with the account ops that are no longer pending, each with its final status
+   * (confirmed, failed, replaced, stuck...), e.g. to tell the user how they went. Returns the
+   * function that unsubscribes it.
+   */
+  onAccountOpsFinalized(listener: (accountOps: SubmittedAccountOp[]) => void): () => void {
+    this.#accountOpsFinalizedListeners.add(listener)
+    return () => {
+      this.#accountOpsFinalizedListeners.delete(listener)
+    }
+  }
+
+  #emitAccountOpsFinalized(accountOps: SubmittedAccountOp[]) {
+    this.#accountOpsFinalizedListeners.forEach((listener) => {
+      try {
+        listener(accountOps)
+      } catch (error: any) {
+        this.emitError({
+          level: 'silent',
+          message: 'Failed to handle the finished transactions.',
+          error
+        })
+      }
+    })
+  }
+
   async updateAccountsOpsStatuses() {
     await this.initialLoadPromise
 
@@ -2150,6 +2170,7 @@ export class MainController extends EventEmitter implements IMainController {
               op.status !== AccountOpStatus.Pending &&
               op.status !== AccountOpStatus.BroadcastedButNotConfirmed
           )
+          if (finalizedAccountOps.length) this.#emitAccountOpsFinalized(finalizedAccountOps)
           const blockNumberByChainId = getReceiptBlockNumberByChainId(finalizedAccountOps)
 
           const networks = this.networks.networks.filter((n) => chainsToUpdate.includes(n.chainId))
@@ -2174,7 +2195,7 @@ export class MainController extends EventEmitter implements IMainController {
                 accountAddr,
                 'latest',
                 networks.map((net) => net.chainId),
-                true
+                { force: true }
               )
 
               // Schedule an update that will refetch new defi positions (if any)
@@ -2205,12 +2226,9 @@ export class MainController extends EventEmitter implements IMainController {
               ...otherAccountsToUpdate.map(async ([portfolioAccountAddr, chainIds]) => {
                 // A fee payer has a new nonce and a recipient a new balance, and the
                 // account state goes first for the same reason as above
-                await this.accounts.updateAccountState(
-                  portfolioAccountAddr,
-                  'latest',
-                  chainIds,
-                  true
-                )
+                await this.accounts.updateAccountState(portfolioAccountAddr, 'latest', chainIds, {
+                  force: true
+                })
                 await this.portfolio.updateSelectedAccount(
                   portfolioAccountAddr,
                   this.networks.networks.filter((n) => chainIds.includes(n.chainId))
@@ -2255,19 +2273,24 @@ export class MainController extends EventEmitter implements IMainController {
     await this.networks.updateNetwork({ areContractsDeployed: true }, network.chainId)
   }
 
-  // remove all keys that have this addr, including the ones this device can't sign with
-  #removeAccountKeyData(address: Account['addr']) {
-    ;[...this.keystore.keys, ...this.keystore.unsupportedKeys]
-      .filter((key) => key.addr === address)
-      .forEach((key) => {
-        this.keystore.removeKey(key.addr, key.type).catch((e) => {
-          throw new EmittableError({
-            level: 'major',
-            message: 'Failed to remove account key',
-            error: e
-          })
-        })
-      })
+  // remove the keys no other account signs with, including the ones this device can't sign with
+  async #removeAccountKeyData(address: Account['addr'], accountsToAdd: Account[]) {
+    const account = this.accounts.accounts.find((acc) => acc.addr === address)
+    if (!account) return
+
+    const { keysToRemove } = getAccountRemovalKeys({
+      account,
+      // The accounts about to be added need their keys too
+      accounts: [...this.accounts.accounts, ...accountsToAdd],
+      accountStates: this.accounts.accountStates,
+      keys: [...this.keystore.keys, ...this.keystore.unsupportedKeys]
+    })
+    if (!keysToRemove.length) return
+
+    // One at a time, as each removal writes all keys to the storage
+    for (const key of keysToRemove) {
+      await this.keystore.removeKey(key.addr, key.type)
+    }
     // the keystore doesn't update after key removals so we
     // force update it here. Main controller updates don't propagate
     // to the keystore
@@ -2275,9 +2298,9 @@ export class MainController extends EventEmitter implements IMainController {
     this.keystore.forceEmitUpdate()
   }
 
-  async #removeAccount(address: Account['addr']) {
+  async #removeAccount(address: Account['addr'], accountsToAdd: Account[] = []) {
     try {
-      this.#removeAccountKeyData(address)
+      await this.#removeAccountKeyData(address, accountsToAdd)
       // Remove account data from sub-controllers
       this.accounts.removeAccountData(address)
       this.portfolio.removeAccountData(address)
@@ -2332,7 +2355,7 @@ export class MainController extends EventEmitter implements IMainController {
     await Promise.all(
       // Forced, as a fetch that started before the removal would still count the key
       accountsWithKey.map((account) =>
-        this.accounts.updateAccountState(account.addr, 'latest', [], true)
+        this.accounts.updateAccountState(account.addr, 'latest', [], { force: true })
       )
     )
 
@@ -2352,7 +2375,7 @@ export class MainController extends EventEmitter implements IMainController {
       const normalizedAddress = address.toLowerCase()
       if (!importedAddresses.has(normalizedAddress) || addressesToAdd.has(normalizedAddress))
         continue
-      await this.#removeAccount(address)
+      await this.#removeAccount(address, accountsToAdd)
     }
 
     // Add accounts as a final step, because some of the next steps check if accounts have keys.
@@ -2411,6 +2434,9 @@ export class MainController extends EventEmitter implements IMainController {
    * if the selected account is a safe
    */
   async fetchSafeTxns(chainIds: bigint[] = [], forceRefetch = false) {
+    // A forced fetch waits for the running one instead of taking its result, as that one may
+    // have skipped the Safe API because the last fetch was recent
+    if (this.#fetchSafeTxnsPromise && forceRefetch) await this.#fetchSafeTxnsPromise
     if (this.#fetchSafeTxnsPromise) return this.#fetchSafeTxnsPromise
 
     this.#fetchSafeTxnsPromise = this.#fetchSafeTxns(chainIds, forceRefetch).finally(() => {
@@ -2955,10 +2981,39 @@ export class MainController extends EventEmitter implements IMainController {
     )
   }
 
+  /**
+   * Turns max privacy on or off as a whole: the feature flags, the networks and the swap
+   * providers. On leaves only Ethereum on and turns off every swap provider. Off turns on every
+   * swap provider, but no network: a network that is off stays off until the user turns it on,
+   * like any other. The RPCs the user picked stay as they are.
+   */
+  async setMaxPrivacy(isEnabled: boolean) {
+    // Concurrent, as it changes nothing the other actions work with, so another action in
+    // progress must not keep the user from changing their privacy
+    await this.withStatus('setMaxPrivacy', () => this.#setMaxPrivacy(isEnabled), true)
+  }
+
+  async #setMaxPrivacy(isEnabled: boolean) {
+    await this.swapAndBridge.initialLoadPromise
+
+    const disabledSwapProviderIds = isEnabled
+      ? this.swapAndBridge.swapProviders.map(({ id }) => id)
+      : []
+    // Without waiting for Swap & Bridge to refetch its chains, tokens and quote for the providers,
+    // which is slow and is not part of changing the privacy
+    await this.swapAndBridge.setDisabledSwapProviderIds(disabledSwapProviderIds, {
+      shouldWaitForRefresh: false
+    })
+    if (isEnabled) await this.networks.disableAllNetworksExceptEthereum()
+    // Last, so the UI sees max privacy on only once everything else is off
+    await this.featureFlags.setMaxPrivacy(isEnabled)
+  }
+
   destroy() {
     super.destroy()
     // Emptied as they're called, so a second call can't remove other listeners of the flags
     this.#featureFlagChangeUnsubscribes.splice(0).forEach((unsubscribe) => unsubscribe())
+    this.#accountOpsFinalizedListeners.clear()
   }
 
   // includes the getters in the stringified instance

@@ -3906,15 +3906,15 @@ describe('PrivacyPoolsController', () => {
 
     /** The proved transfer's clear-signing card, without the ids the humanizer draws at random. */
     const describeHumanization = (humanization: IrCall | null | undefined) => {
-      const card = humanization?.fullVisualization?.[0]
-      if (card?.type !== 'erc7730') return card
+      const card = humanization?.fullVisualization
+      if (!card) return card
 
       return {
         intent: card.intent.map(({ type, content }) => ({ type, content })),
-        rows: card.fields.map((row) =>
-          row.type === 'single-value'
-            ? { label: row.label, address: row.value.address, value: row.value.value }
-            : row
+        rows: card.fields.map(({ content }) =>
+          content.type === 'single'
+            ? { label: content.label, address: content.value.address, value: content.value.value }
+            : content
         )
       }
     }

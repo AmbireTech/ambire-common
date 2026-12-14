@@ -2,6 +2,7 @@ import { parseUnits, ZeroAddress } from 'ethers'
 import { getAddress, isHex } from 'viem'
 
 import { AccountId } from '../../interfaces/account'
+import { ErrorRef } from '../../interfaces/eventEmitter'
 import { RPCProviders } from '../../interfaces/provider'
 import {
   numberToDecimalString,
@@ -167,14 +168,24 @@ const getNewDefiState = (
 
 /**
  * Formats the response from Debank in a format that is expected by the extension.
- * Invalid positions are excluded from the formatted response and passed to
- * `onInvalidPosition`, so that the caller can report them.
+ * Invalid positions and apps without a name are excluded from the formatted response
+ * and reported as silent errors through `emitError`.
  */
 const getFormattedApiPositions = (
   result: Omit<PositionsByProvider, 'source'>[],
-  onInvalidPosition?: (error: unknown, providerName: string, positionName?: string) => void
+  emitError?: (error: ErrorRef) => void
 ) => {
-  return result.map((p) => ({
+  const namedResult = result.filter((provider) => {
+    if (provider.providerName) return true
+
+    const message = `A DeFi app on chain ${provider.chainId}${
+      provider.siteUrl ? ` (${provider.siteUrl})` : ''
+    } came without a name and is hidden.`
+    emitError?.({ level: 'silent', message, error: new Error(message) })
+    return false
+  })
+
+  return namedResult.map((p) => ({
     ...p,
     source: 'debank' as const,
     chainId: !p.chainId ? undefined : BigInt(p.chainId),
@@ -230,7 +241,11 @@ const getFormattedApiPositions = (
           }
         } catch (error) {
           console.error('DeFi error when mapping positions: ', error, 'position', pos)
-          onInvalidPosition?.(error, p.providerName, pos.additionalData?.name)
+          const positionName = pos.additionalData?.name
+          const message = `A DeFi position from ${p.providerName}${
+            positionName ? ` (${positionName})` : ''
+          } could not be read and is hidden.`
+          emitError?.({ level: 'silent', message, error: new Error(message, { cause: error }) })
           return null
         }
       })

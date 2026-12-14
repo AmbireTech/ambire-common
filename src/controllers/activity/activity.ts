@@ -17,7 +17,11 @@ import { AmbireIdbDatabase } from '@/services/storage/idbDatabase'
 
 import { ACCOUNT_OP_PENDING_TIMEOUT_MINS } from '../../consts/activity'
 import { Account, AccountId, IAccountsController } from '../../interfaces/account'
-import { IActivityController, InternalAccountsOps } from '../../interfaces/activity'
+import {
+  IActivityController,
+  InternalAccountsOps,
+  StoredAccountOpKey
+} from '../../interfaces/activity'
 import { Banner } from '../../interfaces/banner'
 import { IEventEmitterRegistryController } from '../../interfaces/eventEmitter'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
@@ -41,6 +45,7 @@ import {
   fetchTxnId,
   getAccountOpRecipients,
   getMultipleBroadcastUnconfirmedCallOrLast,
+  hasBundlerNonceAsSafeNonce,
   hasTimePassedSinceBroadcast,
   isIdentifiedByMultipleTxn,
   isIdentifiedByRelayer,
@@ -297,7 +302,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
 
   #persistence: AccountOpsPersistence
 
-  #initialLoadPromise?: Promise<void>
+  initialLoadPromise?: Promise<void>
 
   #accounts: IAccountsController
 
@@ -411,8 +416,8 @@ export class ActivityController extends EventEmitter implements IActivityControl
     this.#safe = safe
     this.#featureFlags = featureFlags
     this.#onContractsDeployed = onContractsDeployed
-    this.#initialLoadPromise = this.#load().finally(() => {
-      this.#initialLoadPromise = undefined
+    this.initialLoadPromise = this.#load().finally(() => {
+      this.initialLoadPromise = undefined
     })
   }
 
@@ -446,7 +451,58 @@ export class ActivityController extends EventEmitter implements IActivityControl
 
     // After the update on purpose — nothing here is rendered.
     await this.#persistence.finalizeInit(accountsOps)
+    await this.#deleteSafeOpsWithBundlerNonce()
     await this.#backfillFeePayersHistory()
+  }
+
+  /**
+   * Deletes, once, the finalized Safe ops that were sent through a bundler and stored with the
+   * bundler's nonce instead of the Safe nonce, before `getSubmittedAccountOpNonce` existed. That
+   * nonce is far above any real Safe nonce, so `RequestsController` read every new Safe nonce as
+   * used and hid the account's pending Safe transactions. Pending ops are left alone, as a status
+   * update would write them back. Runs here rather than as a storage migration because those
+   * cannot read IDB, where the history lives on the extension.
+   *
+   * The flag is set only after a successful read and delete, so a failed pass is retried on the
+   * next start. Never rejects: it runs inside #load, and a throw there would break the
+   * controller for the whole session.
+   */
+  async #deleteSafeOpsWithBundlerNonce() {
+    try {
+      if (await this.#storage.get('safeOpsWithBundlerNonceDeleted', false)) return
+
+      const opsToDelete: StoredAccountOpKey[] = []
+      const hasReadEveryOp = await this.#persistence.forEachStoredOp((accountAddr, op) => {
+        if (op.status === AccountOpStatus.BroadcastedButNotConfirmed) return
+        if (op.status === AccountOpStatus.Pending) return
+        // A Safe deploy has no Safe nonce, so it is still stored with the bundler's. It doesn't
+        // hide anything, as RequestsController skips deploys when it checks the used nonces
+        if (op.meta?.isSafeDeploy) return
+        if (!hasBundlerNonceAsSafeNonce(op)) return
+
+        // Other smart accounts store the bundler nonce on purpose
+        const account = this.#accounts.accounts.find((acc) => isSameAddr(acc.addr, accountAddr))
+        if (!account?.safeCreation) return
+
+        opsToDelete.push({ accountAddr, chainId: op.chainId, id: op.id })
+      })
+      if (!hasReadEveryOp) return
+
+      if (opsToDelete.length) {
+        const hasDeleted = await this.#persistence.deleteOps(opsToDelete)
+        await this.syncFilteredAccountsOps()
+        this.emitUpdate()
+        if (!hasDeleted) return
+      }
+
+      await this.#storage.set('safeOpsWithBundlerNonceDeleted', true)
+    } catch (error: any) {
+      this.emitError({
+        level: 'silent',
+        message: 'Some old Safe transactions could not be removed from your history.',
+        error
+      })
+    }
   }
 
   /**
@@ -500,7 +556,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
     lastTransactionDate: Date | null
     addressPoisoningMatch: AddressPoisoningMatch | null
   }> {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
     // Both are required. Answering without an account would have to fall back to every
     // account, reporting another one's recipients as this user's own history.
     if (!toAddress || !accountId)
@@ -580,7 +636,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
     filters: Filters,
     pagination: Pagination = { fromPage: 0, itemsPerPage: 10 }
   ) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
     this.#externalAccountOps = await this.#storage.get(
       'externalAccountOps',
       this.#externalAccountOps
@@ -875,7 +931,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
     filters: Filters,
     pagination: Pagination = { fromPage: 0, itemsPerPage: 10 }
   ) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     const messagesKey = getAccountOpsAccountKey(this.#signedMessages, filters.account)
     const filteredItems = (messagesKey && this.#signedMessages[messagesKey]) || []
@@ -914,7 +970,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
 
   /** Returns the account ops that the account submitted from this device on one network. */
   async getInternalAccountOps(accountAddr: string, chainId: bigint): Promise<SubmittedAccountOp[]> {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     return this.#accountsOps[accountAddr]?.[chainId.toString()] || []
   }
@@ -935,7 +991,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
   }
 
   async addAccountOp(accountOp: SubmittedAccountOp) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     const { accountAddr, chainId } = accountOp
 
@@ -1085,7 +1141,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
     callId,
     shouldLearnTokens = false
   }: AddExternalAccountOpParams): Promise<void> {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     // a duplication guard
     const chainIdString = chainId.toString()
@@ -1229,7 +1285,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
     balanceChanges: BalanceChange[] | Error,
     nftBalanceChanges: NftBalanceChange[] = []
   ) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     // get the latest instance just in case
     const accountOp = this.findByIdentifiedBy(identifiedBy, accountAddr, chainId)
@@ -1269,7 +1325,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
    * end of an operation
    */
   async backfillAccountOpBalanceChanges(accountOp: AccountOpBalanceChangesBackfillReference) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     // take the latest #accountOp, not a stale one from the UI
     const currentAccountOp = this.findByIdentifiedBy(
@@ -1329,7 +1385,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
     accountOp: SubmittedAccountOp,
     taskId: string
   ): Promise<SubmittedAccountOp | null> {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     // take the latest #accountOp, not a stale one from the UI
     const currentAccountOp = this.findByIdentifiedBy(
@@ -1613,7 +1669,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
     portfoliosToUpdate: PortfoliosToUpdate
     shouldFetchSafeTxns: boolean
   }> {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     if (!this.#accountsOps[accountAddr])
       return {
@@ -2045,7 +2101,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
     receipts?: BalanceChangesReceipt[],
     nftBalanceChanges: NftBalanceChange[] = []
   ) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     try {
       if (accountOp.chainId !== network.chainId) {
@@ -2092,7 +2148,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
   }
 
   async addSignedMessage(signedMessage: SignedMessage, account: string) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     if (!this.#signedMessages[account]) this.#signedMessages[account] = []
 
@@ -2114,7 +2170,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
    * the switch does not resolve while the history is still short.
    */
   async onSelectedAccountChange(accountAddr: Account['addr']) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     // Never rejects: it reports its own read failures and leaves the short window in place.
     await this.#persistence.ensureRecentLoaded(
@@ -2131,7 +2187,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
   }
 
   async removeAccountData(address: Account['addr']) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     // Resolved before the deletes: a key differing only in casing would otherwise survive
     // both here and in the backend, leaving the removed account's history in place.
@@ -2222,7 +2278,7 @@ export class ActivityController extends EventEmitter implements IActivityControl
   }
 
   async findMessage(account: string, filter: (item: SignedMessage) => boolean) {
-    await this.#initialLoadPromise
+    await this.initialLoadPromise
 
     if (!this.#signedMessages[account]) return null
 

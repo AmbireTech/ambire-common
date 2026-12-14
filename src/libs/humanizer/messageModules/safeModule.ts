@@ -9,6 +9,7 @@ import {
 } from '../modules/Safe'
 import { genericErc20Humanizer } from '../modules/Tokens'
 import {
+  getStructuredVisualization,
   dedupeWarnings,
   ExpectedTypedData,
   getAction,
@@ -71,7 +72,7 @@ export const humanizeSafeTx: HumanizerTypedMessageFunction = (message) => {
       : [])
   )
   if (humanizedCall.fullVisualization) {
-    fullVisualization.push(...humanizedCall.fullVisualization)
+    fullVisualization.push(...humanizedCall.fullVisualization.intent)
   }
   const delegateCallWarnings = operation !== undefined ? getDelegateCallWarning(operation, to) : []
   // Also for a delegate call to a contract Safe doesn't list, next to its own warning: this is the
@@ -83,7 +84,7 @@ export const humanizeSafeTx: HumanizerTypedMessageFunction = (message) => {
 
   // a delegate call warning must not hide what the call itself changes (e.g. the account's owners)
   return {
-    fullVisualization,
+    fullVisualization: getStructuredVisualization(fullVisualization),
     warnings: dedupeWarnings([
       ...delegateCallWarnings,
       ...notBrokenDownWarnings,

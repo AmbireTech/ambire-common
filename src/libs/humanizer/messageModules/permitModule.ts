@@ -2,15 +2,18 @@ import { MaxUint256 } from 'ethers'
 
 import {
   HumanizerMessageResult,
+  HumanizerRow,
   HumanizerTypedMessageFunction,
   HumanizerVisualization
 } from '../interfaces'
 import {
+  getStructuredVisualization,
   ExpectedTypedData,
   getAction,
   getAddressVisualization,
   getDeadline,
   getLabel,
+  getText,
   getToken,
   isExactTypedData,
   TypedDataField
@@ -45,39 +48,47 @@ const ERC4494_PERMIT_FIELDS: TypedDataField[] = [
 type PermitHumanizer = (token: string, permit: Record<string, any>) => HumanizerMessageResult | null
 
 const humanizeErc2612Permit: PermitHumanizer = (token, permit) => ({
-  fullVisualization: [
+  fullVisualization: getStructuredVisualization([
     getAction('Grant approval'),
     getLabel('for'),
     getToken(token, permit.value),
     getLabel('to'),
     getAddressVisualization(permit.spender),
     ...(permit.deadline ? [getDeadline(permit.deadline)] : [])
-  ]
+  ])
 })
 
 // DAI-style permit (pre EIP-2612): no `value`, only a boolean `allowed` that
 // grants an unlimited allowance when true and revokes it when false.
-// `expiry` of 0 means the permit never expires
+// `expiry` of 0 means the permit never expires.
+// Preferred over the ERC-7730 descriptor, which does not show the token, shows a
+// revoke as an approval and hides an `expiry` of 0
 const humanizeDaiPermit: PermitHumanizer = (token, permit) => {
+  const spenderRow: HumanizerRow = {
+    content: { type: 'single', label: 'Spender', value: getAddressVisualization(permit.spender) }
+  }
   const isGranting = Boolean(permit.allowed)
   if (!isGranting)
     return {
-      fullVisualization: [
-        getAction('Revoke approval'),
-        getToken(token, 0n),
-        getLabel('for'),
-        getAddressVisualization(permit.spender)
-      ]
+      fullVisualization: getStructuredVisualization(
+        [getAction('Revoke approval')],
+        [spenderRow, { content: { type: 'single', label: 'Token', value: getToken(token, 0n) } }]
+      ),
+      preferredOverErc7730: true
     }
+
+  const expiration =
+    BigInt(permit.expiry) === 0n ? getText('No expiration date') : getDeadline(permit.expiry)
   return {
-    fullVisualization: [
-      getAction('Grant approval'),
-      getLabel('for'),
-      getToken(token, MaxUint256),
-      getLabel('to'),
-      getAddressVisualization(permit.spender),
-      ...(permit.expiry ? [getDeadline(permit.expiry)] : [])
-    ]
+    fullVisualization: getStructuredVisualization(
+      [getAction('Grant approval')],
+      [
+        spenderRow,
+        { content: { type: 'single', label: 'Amount', value: getToken(token, MaxUint256) } },
+        { content: { type: 'single', label: 'Approval expiration', value: expiration } }
+      ]
+    ),
+    preferredOverErc7730: true
   }
 }
 
@@ -89,7 +100,7 @@ const humanizeNftPermit: PermitHumanizer = (contract, permit) => {
     getAddressVisualization(permit.spender),
     getDeadline(permit.deadline)
   ]
-  return { fullVisualization }
+  return { fullVisualization: getStructuredVisualization(fullVisualization) }
 }
 
 const getPermitTypedData = (fields: TypedDataField[]): ExpectedTypedData => ({

@@ -1,3 +1,5 @@
+import { AccountOpStatus } from '../libs/accountOp/types'
+
 /**
  * A non-exclusive list of networks that Safe accounts are supported on.
  * We will use this list to know where to search for Safe accounts
@@ -89,12 +91,33 @@ export const multiSendAddr = '0x9641d764fc13c8B624c04430C7356C1C7C8102e2'
 
 export const safeNullOwner = '0x0000000000000000000000000000000000000002'
 
+/**
+ * Safe's own batch contracts (MultiSend and MultiSendCallOnly), every deployment listed in
+ * `@safe-global/safe-deployments`. A Safe delegate calls one of them to run several calls at
+ * once, so a delegate call to one of them is expected and doesn't need a warning
+ */
 export const allowedMulticallContracts = [
+  // v1.4.1 MultiSendCallOnly (canonical)
   multiSendAddr,
+  // v1.5.0 MultiSendCallOnly (canonical)
   '0xA83c336B20401Af773B6219BA5027174338D1836',
+  // v1.3.0 MultiSendCallOnly (canonical, eip155, zksync)
   '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D',
   '0xA1dabEF33b3B82c7814B6D82A79e50F4AC44102B',
-  '0x8D29bE29923b68abfDD21e541b9374737B49cdAD'
+  '0xf220D3b4DFb23C4ade8C88E526C1353AbAcbC38F',
+  // v1.4.1 MultiSendCallOnly (zksync)
+  '0x0408EF011960d02349d50286D20531229BCef773',
+  // v1.1.1 MultiSend (canonical)
+  '0x8D29bE29923b68abfDD21e541b9374737B49cdAD',
+  // v1.3.0 MultiSend (canonical, eip155, zksync)
+  '0xA238CBeb142c10Ef7Ad8442C6D1f9E89e07e7761',
+  '0x998739BFdAAdde7C933B942a68053933098f9EDa',
+  '0x0dFcccB95225ffB03c6FBB2559B530C2B7C8A912',
+  // v1.4.1 MultiSend (canonical, zksync)
+  '0x38869bf66a61cF6bDB996A6aE40D5853Fd43B526',
+  '0x309D0B190FeCCa8e1D5D8309a16F7e3CB133E885',
+  // v1.5.0 MultiSend (canonical)
+  '0x218543288004CD07832472D464648173c77D7eB7'
 ]
 
 /**
@@ -135,3 +158,18 @@ export const SAFE_V1_4_1 = {
   proxyCreationCode:
     '0x608060405234801561001057600080fd5b506040516101e63803806101e68339818101604052602081101561003357600080fd5b8101908080519060200190929190505050600073ffffffffffffffffffffffffffffffffffffffff168173ffffffffffffffffffffffffffffffffffffffff1614156100ca576040517f08c379a00000000000000000000000000000000000000000000000000000000081526004018080602001828103825260228152602001806101c46022913960400191505060405180910390fd5b806000806101000a81548173ffffffffffffffffffffffffffffffffffffffff021916908373ffffffffffffffffffffffffffffffffffffffff1602179055505060ab806101196000396000f3fe608060405273ffffffffffffffffffffffffffffffffffffffff600054167fa619486e0000000000000000000000000000000000000000000000000000000060003514156050578060005260206000f35b3660008037600080366000845af43d6000803e60008114156070573d6000fd5b3d6000f3fea264697066735822122003d1488ee65e08fa41e58e888a9865554c535f2c77126a82cb4c0f917f31441364736f6c63430007060033496e76616c69642073696e676c65746f6e20616464726573732070726f7669646564'
 } as const
+
+/** How often to check the Safe for the onchain approval of a smart account owner */
+export const SAFE_OWNER_APPROVAL_CHECK_INTERVAL_MS = 3000
+
+/** Time limit for one check of the Safe, so a stuck RPC can't hold up the next one */
+export const SAFE_OWNER_APPROVAL_CHECK_TIMEOUT_MS = 15000
+
+/** How long to wait for a sent approval of a smart account owner to be onchain */
+export const SAFE_OWNER_APPROVAL_CONFIRMATION_TIMEOUT_MS = 3 * 60 * 1000
+
+/** Statuses of a sent approval after which it will never be onchain */
+export const FAILED_SAFE_OWNER_APPROVAL_STATUSES = [
+  AccountOpStatus.Failure,
+  AccountOpStatus.Rejected
+]

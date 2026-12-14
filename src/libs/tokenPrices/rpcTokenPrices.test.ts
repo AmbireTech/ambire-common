@@ -682,6 +682,25 @@ describe('getRpcTokenPrices', () => {
       }
     })
 
+    test("prices EURe's current address on Ethereum, which the aggregator can't price, the same as its old one", async () => {
+      const provider = getRpcProvider(ethereum.rpcUrls, ethereum.chainId)
+      const EURE = '0x39b8B6385416f4cA36a20319F70D28621895279D'
+      const OLD_EURE = '0x3231Cb76718CDeF2155FC47b5286d82e6eDA273f'
+
+      try {
+        const { prices } = await getRpcTokenPrices({
+          provider,
+          network: ethereum,
+          tokenAddresses: [EURE, OLD_EURE]
+        })
+
+        expect(prices.get(OLD_EURE.toLowerCase())).toBeGreaterThan(0)
+        expect(prices.get(EURE.toLowerCase())).toBe(prices.get(OLD_EURE.toLowerCase()))
+      } finally {
+        provider.destroy()
+      }
+    })
+
     test('prices USDT0 on Polygon, whose pools take the aggregator about 18.8M gas to walk', async () => {
       const polygon = networks.find(({ chainId }) => chainId === 137n)!
       const provider = getRpcProvider(polygon.rpcUrls, polygon.chainId)

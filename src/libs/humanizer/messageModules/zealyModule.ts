@@ -2,7 +2,7 @@ import { isHexString, toUtf8String } from 'ethers'
 
 import { Hex } from '../../../interfaces/hex'
 import { HumanizerPlainTextMessageModule } from '../interfaces'
-import { getAction, getLabel } from '../utils'
+import { getStructuredVisualization, getAction, getLabel } from '../utils'
 
 /** Humanizes the Zealy log in message */
 export const zealyMessageModule: HumanizerPlainTextMessageModule = (message) => {
@@ -18,6 +18,12 @@ export const zealyMessageModule: HumanizerPlainTextMessageModule = (message) => 
   }
 
   if (messageAsText.startsWith('zealy.io wants you to sign in with your Ethereum account'))
-    return { fullVisualization: [getAction('Login'), getLabel('in'), getLabel('Zealy', true)] }
+    return {
+      fullVisualization: getStructuredVisualization([
+        getAction('Login'),
+        getLabel('in'),
+        getLabel('Zealy', true)
+      ])
+    }
   return null
 }

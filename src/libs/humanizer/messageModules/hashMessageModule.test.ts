@@ -65,7 +65,7 @@ describe('humanizeMessage with a 32-byte message', () => {
   test('shows that the message cannot be verified and its warning', () => {
     const irMessage = humanizeMessage(buildPlainMessage(SAFE_TX_HASH))
 
-    expect(irMessage.fullVisualization?.[0]?.content).toBe(HASH_MESSAGE_TITLE)
+    expect(irMessage.fullVisualization?.intent[0]?.content).toBe(HASH_MESSAGE_TITLE)
     expect(hasHashWarning(irMessage.warnings)).toBe(true)
   })
 
@@ -73,7 +73,7 @@ describe('humanizeMessage with a 32-byte message', () => {
     const textHex = hexlify(toUtf8Bytes('Sign in to Example at 12:00 UTC!'))
     const irMessage = humanizeMessage(buildPlainMessage(textHex))
 
-    expect(irMessage.fullVisualization?.[0]?.content).toBe(HASH_MESSAGE_TITLE)
+    expect(irMessage.fullVisualization?.intent[0]?.content).toBe(HASH_MESSAGE_TITLE)
     expect(hasHashWarning(irMessage.warnings)).toBe(true)
   })
 
@@ -86,7 +86,7 @@ describe('humanizeMessage with a 32-byte message', () => {
   test('a regular short text message is still shown by the other plain text modules', () => {
     const irMessage = humanizeMessage(buildPlainMessage(hexlify(toUtf8Bytes('Sign in to Example'))))
 
-    expect(irMessage.fullVisualization?.[0]?.content).toBe('Message: ')
+    expect(irMessage.fullVisualization?.intent[0]?.content).toBe('Message: ')
   })
 
   test('a typed message that holds a 32-byte hash does not use the plain text hash warning', () => {

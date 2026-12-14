@@ -8,7 +8,7 @@ import {
   humanizeCallWithErc7730,
   humanizeMessageWithErc7730
 } from './erc7730'
-import { HumanizerMessageResult, IrCall, IrMessage } from './interfaces'
+import { HumanizedAccountOp, HumanizerMessageResult, IrCall, IrMessage } from './interfaces'
 import {
   eip7702AuthorizationModule,
   getFirstHumanization,
@@ -62,7 +62,10 @@ type HumanizeMessageOptions = {
   erc7730Descriptor?: Erc7730ResolvedDescriptor
 }
 
-const humanizeAccountOp = (_accountOp: AccountOp, options?: HumanizeAccountOpOptions): IrCall[] => {
+const humanizeAccountOp = (
+  _accountOp: AccountOp,
+  options?: HumanizeAccountOpOptions
+): HumanizedAccountOp => {
   const accountOp = parse(stringify(_accountOp))
 
   let currentCalls: IrCall[] = accountOp.calls.map((originalCall: IrCall, index: number) =>
@@ -70,6 +73,8 @@ const humanizeAccountOp = (_accountOp: AccountOp, options?: HumanizeAccountOpOpt
       privacyPoolsAccountName: options?.privacyPoolsAccountNames?.[index]
     })
   )
+
+  let usedErc7730 = false
 
   if (options?.erc7730Descriptors) {
     currentCalls = currentCalls.map((call, index) => {
@@ -89,6 +94,7 @@ const humanizeAccountOp = (_accountOp: AccountOp, options?: HumanizeAccountOpOpt
         )
         if (!erc7730Call) return call
 
+        usedErc7730 = true
         // The descriptor builds its result from the raw call, so it starts with no warnings. The
         // warnings the modules found are still about the same call, so keep them both.
         return {
@@ -102,7 +108,7 @@ const humanizeAccountOp = (_accountOp: AccountOp, options?: HumanizeAccountOpOpt
     })
   }
 
-  return currentCalls
+  return { calls: currentCalls, usedErc7730 }
 }
 
 const humanizeMessage = (_message: Message, options?: HumanizeMessageOptions): IrMessage => {
@@ -111,10 +117,10 @@ const humanizeMessage = (_message: Message, options?: HumanizeMessageOptions): I
   try {
     // Null means no module could humanize the message, so it has no visualization
     // and the UI shows the raw message
-    const { fullVisualization, warnings, canHideDropdownArrow } =
+    const { fullVisualization, warnings, canHideDropdownArrow, preferredOverErc7730 } =
       humanizeMessageWithModules(message) ?? {}
 
-    if (options?.erc7730Descriptor) {
+    if (options?.erc7730Descriptor && !preferredOverErc7730) {
       const erc7730Message = humanizeMessageWithErc7730(message, options.erc7730Descriptor)
       if (erc7730Message) {
         // The descriptor builds its result from the raw message, so it starts with no warnings.

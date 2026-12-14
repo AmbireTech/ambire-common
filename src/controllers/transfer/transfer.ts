@@ -1,4 +1,4 @@
-import { formatUnits, isAddress, parseUnits } from 'ethers'
+import { formatUnits, getAddress, isAddress, parseUnits } from 'ethers'
 
 import { BindedRelayerCall } from '@/libs/relayerCall/relayerCall'
 
@@ -81,7 +81,8 @@ import {
 } from '../../utils/numbers/formatters'
 import { generateUuid } from '../../utils/uuid'
 import EventEmitter from '../eventEmitter/eventEmitter'
-import { OnBroadcastSuccess, SignAccountOpController } from '../signAccountOp/signAccountOp'
+import { SignAccountOpController } from '../signAccountOp/signAccountOp'
+import { OnBroadcastSuccess } from '../signAccountOp/types'
 import { SignAccountOpPreferenceController } from '../signAccountOp/signAccountOpPreference'
 
 const DEFAULT_ADDRESS_STATE: AddressState = {
@@ -562,7 +563,7 @@ export class TransferController extends EventEmitter implements ITransferControl
         return (
           hasAmount &&
           isVisible &&
-          tokenNetwork?.hasRelayer &&
+          tokenNetwork?.erc4337.hasPaymaster &&
           token.flags.canTopUpGasTank &&
           !token.flags.onGasTank
         )
@@ -1173,8 +1174,10 @@ export class TransferController extends EventEmitter implements ITransferControl
 
     if (this.#humanizerInfo) {
       // @TODO: could fetch address code
+      // The known addresses are keyed by their checksummed form, and a pasted address can be in
+      // any letter case
       this.isRecipientHumanizerKnownTokenOrSmartContract =
-        !!this.#humanizerInfo.knownAddresses[this.recipientAddress]?.isSC
+        !!this.#humanizerInfo.knownAddresses[getAddress(this.recipientAddress)]?.isSC
     }
 
     this.checkIsRecipientAddressViewOnly()

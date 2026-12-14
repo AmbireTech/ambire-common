@@ -107,7 +107,7 @@ describe('Hidden ambire operations', () => {
         // i+1 is just arbitrary value at the end
         expect(call.data).toBe(iface.encodeFunctionData('transfer', [ZeroAddress, i]))
       } else {
-        compareVisualizations(call.fullVisualization!, [
+        compareVisualizations(call.fullVisualization!.intent, [
           getAction('Execute calls'),
           getLabel('from'),
           getAddressVisualization(accountAddr2)
