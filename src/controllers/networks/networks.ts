@@ -27,10 +27,12 @@ import {
   getNetworkInfo,
   getNetworksUpdatedWithRelayerNetworks,
   getValidNetworks,
+  is4337Enabled,
   isNetworkInfoPending,
   omitInvalidExplorerUrl
 } from '../../libs/networks/networks'
 import { relayerCall } from '../../libs/relayerCall/relayerCall'
+import { Bundler } from '../../services/bundlers/bundler'
 import EventEmitter from '../eventEmitter/eventEmitter'
 
 export const STATUS_WRAPPED_METHODS = {
@@ -77,10 +79,16 @@ export class NetworksController extends EventEmitter implements INetworksControl
   // The last known value of the `tokenPrices` opt-out, to react only when it flips
   #areTokenPricesEnabled: boolean
 
+  // The last known value of the `erc4337` opt-out, to react only when it flips
+  #wasErc4337Enabled: boolean
+
   #unsubscribeFromFeatureFlags?: () => void
 
   // Prevents race conditions in #refetchMissingPriceIds
   #priceIdsRefetchId = 0
+
+  // Prevents race conditions in #refetchMissingBundlerSupport
+  #bundlerSupportRefetchId = 0
 
   #networks: { [key: string]: Network } = {}
 
@@ -152,6 +160,7 @@ export class NetworksController extends EventEmitter implements INetworksControl
     this.#onReady = onReady
     this.#featureFlags = featureFlags
     this.#areTokenPricesEnabled = this.#isTokenPricesEnabled()
+    this.#wasErc4337Enabled = this.#isErc4337Enabled()
     this.#unsubscribeFromFeatureFlags = this.#featureFlags?.onUpdate(
       () => this.#onFeatureFlagsUpdate(),
       'networks'
@@ -182,7 +191,16 @@ export class NetworksController extends EventEmitter implements INetworksControl
     return this.#featureFlags?.isFeatureEnabled('tokenPrices') !== false
   }
 
+  #isErc4337Enabled(): boolean {
+    return this.#featureFlags?.isFeatureEnabled('erc4337') !== false
+  }
+
   #onFeatureFlagsUpdate() {
+    this.#onTokenPricesFlagUpdate()
+    this.#onErc4337FlagUpdate()
+  }
+
+  #onTokenPricesFlagUpdate() {
     const areTokenPricesEnabled = this.#isTokenPricesEnabled()
     if (areTokenPricesEnabled === this.#areTokenPricesEnabled) return
 
@@ -199,6 +217,88 @@ export class NetworksController extends EventEmitter implements INetworksControl
         error
       })
     )
+  }
+
+  #onErc4337FlagUpdate() {
+    const isErc4337Enabled = this.#isErc4337Enabled()
+    if (isErc4337Enabled === this.#wasErc4337Enabled) return
+
+    this.#wasErc4337Enabled = isErc4337Enabled
+    if (!isErc4337Enabled) return
+
+    this.#refetchMissingBundlerSupport().catch((error) =>
+      this.emitError({
+        level: 'silent',
+        message: 'Failed to check the bundler support of the custom networks.',
+        error
+      })
+    )
+  }
+
+  /**
+   * Custom networks added (or refreshed) while the user had opted out of ERC-4337 are left
+   * without knowing whether a bundler supports them, as the bundler isn't asked then (see
+   * `getNetworkInfo`). Asks it once the user opts back in, so that smart accounts can pay their
+   * fees by themselves on these networks without having to re-add them.
+   * Custom networks saved before bundler support was stored are asked too.
+   */
+  async #refetchMissingBundlerSupport() {
+    await this.initialLoadPromise
+
+    this.#bundlerSupportRefetchId += 1
+    const refetchId = this.#bundlerSupportRefetchId
+
+    // Predefined networks get it from the network config instead
+    const networksWithoutBundlerSupport = Object.values(this.#networks).filter(
+      (network) => !network.predefined && network.erc4337.hasBundlerSupport === undefined
+    )
+    if (!networksWithoutBundlerSupport.length) return
+
+    const results = await Promise.all(
+      networksWithoutBundlerSupport.map(async ({ chainId }) => ({
+        chainId,
+        hasBundlerSupport: await Bundler.isNetworkSupported(this.#fetch, chainId).catch((error) => {
+          this.emitError({
+            level: 'silent',
+            message: `Failed to check the bundler support of network ${chainId}.`,
+            error
+          })
+          return null
+        })
+      }))
+    )
+
+    // Opted out again or a newer refetch has started in the meantime
+    if (refetchId !== this.#bundlerSupportRefetchId || !this.#isErc4337Enabled()) return
+
+    const updatedNetworks = results.flatMap(({ chainId, hasBundlerSupport }) => {
+      const stringChainId = chainId.toString()
+      const storedNetwork = this.#networks[stringChainId]
+      // The request failed, the network got removed or it got its bundler support meanwhile
+      // (e.g. its RPC was checked)
+      if (
+        hasBundlerSupport === null ||
+        !storedNetwork ||
+        storedNetwork.erc4337.hasBundlerSupport !== undefined
+      )
+        return []
+
+      const updatedNetwork: Network = {
+        ...storedNetwork,
+        erc4337: {
+          ...storedNetwork.erc4337,
+          enabled: is4337Enabled(hasBundlerSupport, storedNetwork),
+          hasBundlerSupport
+        }
+      }
+      this.#networks[stringChainId] = updatedNetwork
+
+      return [updatedNetwork]
+    })
+    if (!updatedNetworks.length) return
+
+    this.emitUpdate()
+    await this.#storage.set('networks', this.#networks)
   }
 
   /**
@@ -510,7 +610,8 @@ export class NetworksController extends EventEmitter implements INetworksControl
               this.emitUpdate()
             },
             network,
-            this.#isTokenPricesEnabled()
+            this.#isTokenPricesEnabled(),
+            this.#isErc4337Enabled()
           )
         }
       )
@@ -559,7 +660,8 @@ export class NetworksController extends EventEmitter implements INetworksControl
             this.emitUpdate()
           },
           this.#networks[networkToAddOrUpdate.chainId.toString()],
-          this.#isTokenPricesEnabled()
+          this.#isTokenPricesEnabled(),
+          this.#isErc4337Enabled()
         )
       }
     )
@@ -716,7 +818,8 @@ export class NetworksController extends EventEmitter implements INetworksControl
                 this.emitUpdate()
               },
               this.#networks[stringChainId],
-              this.#isTokenPricesEnabled()
+              this.#isTokenPricesEnabled(),
+              this.#isErc4337Enabled()
             )
           }
         )

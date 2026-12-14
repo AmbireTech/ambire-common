@@ -32,7 +32,12 @@ export function getBaseAccount(
     return new EOA(account, network, accountState, isErc4337Enabled)
   }
 
-  return accountState.isV2
-    ? new V2(account, network, accountState, isErc4337Enabled)
-    : new V1(account, network, accountState, isErc4337Enabled)
+  if (!accountState.isV2) return new V1(account, network, accountState, isErc4337Enabled)
+
+  // A v2 account pays the fee by itself only through a bundler. On a network without one,
+  // it sends as it does with ERC-4337 turned off: another account of the user pays the fee.
+  // The same check as the estimation, which asks the bundler only on these networks
+  const canUseErc4337OnNetwork = isErc4337Enabled && !!network.erc4337.hasBundlerSupport
+
+  return new V2(account, network, accountState, canUseErc4337OnNetwork)
 }

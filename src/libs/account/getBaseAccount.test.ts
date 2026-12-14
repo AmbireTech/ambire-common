@@ -5,6 +5,7 @@ import { Network } from '../../interfaces/network'
 import { EOA } from './EOA'
 import { EOA7702 } from './EOA7702'
 import { getBaseAccount } from './getBaseAccount'
+import { V2 } from './V2'
 
 const accountAddr = '0x1111111111111111111111111111111111111111'
 
@@ -92,5 +93,71 @@ describe('getBaseAccount', () => {
     expect(getBaseAccount(account, accountState, networkWithout7702, true, true)).toBeInstanceOf(
       EOA
     )
+  })
+})
+
+describe('getBaseAccount for an Ambire v2 smart account', () => {
+  const v2AccountState = {
+    isEOA: false,
+    isV2: true,
+    isDeployed: true,
+    isErc4337Enabled: true
+  } as AccountOnchainState
+
+  const getV2 = (erc4337Network: Network, isErc4337Enabled: boolean) => {
+    const baseAccount = getBaseAccount(
+      account,
+      v2AccountState,
+      erc4337Network,
+      isErc4337Enabled,
+      true
+    )
+    expect(baseAccount).toBeInstanceOf(V2)
+    return baseAccount
+  }
+
+  const networkWithBundler = {
+    ...network,
+    erc4337: { enabled: true, hasPaymaster: true, hasBundlerSupport: true }
+  } as Network
+  const networkWithoutBundler = {
+    ...network,
+    erc4337: { enabled: false, hasPaymaster: false, hasBundlerSupport: false }
+  } as Network
+
+  test('pays the fee by itself where a bundler is available', () => {
+    expect(getV2(networkWithBundler, true).canBroadcastByItself()).toBe(true)
+  })
+
+  test('pays the fee by itself with the default bundler when the network lists none', () => {
+    const networkWithoutBundlerList = {
+      ...network,
+      erc4337: { ...networkWithBundler.erc4337, bundlers: [] }
+    } as Network
+
+    expect(getV2(networkWithoutBundlerList, true).canBroadcastByItself()).toBe(true)
+  })
+
+  test('does not pay the fee by itself through a custom bundler the estimation skips', () => {
+    const networkWithCustomBundler = {
+      ...networkWithoutBundler,
+      customBundlerUrl: 'https://bundler.example.com'
+    } as Network
+
+    expect(getV2(networkWithCustomBundler, true).canBroadcastByItself()).toBe(false)
+  })
+
+  test('needs another account to pay the fee on a network without a bundler', () => {
+    const networkSavedWithoutBundlerSupport = {
+      ...network,
+      erc4337: { enabled: true, hasPaymaster: false }
+    } as Network
+
+    expect(getV2(networkWithoutBundler, true).canBroadcastByItself()).toBe(false)
+    expect(getV2(networkSavedWithoutBundlerSupport, true).canBroadcastByItself()).toBe(false)
+  })
+
+  test('needs another account to pay the fee when ERC-4337 is turned off', () => {
+    expect(getV2(networkWithBundler, false).canBroadcastByItself()).toBe(false)
   })
 })
