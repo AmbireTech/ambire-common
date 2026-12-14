@@ -161,6 +161,7 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
     this.#dropPendingBuildsWhere(() => true)
     this.#dropWhere(() => true)
     this.#kohakuKeystores.clear()
+    this.#pluginFactory.clear?.()
   }
 
   #createHost(chainId: string, provider: JsonRpcProvider, seedId: string): Host {

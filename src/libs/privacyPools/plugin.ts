@@ -66,9 +66,15 @@ export type PrivacyPoolsPluginHandle = {
 }
 
 /** Builds the plugins. Each platform may run them elsewhere - see `PrivacyPoolsPlugin`. */
-export type PrivacyPoolsPluginFactory = (
+export type PrivacyPoolsPluginFactory = ((
   params: PrivacyPoolsPluginParams
-) => Promise<PrivacyPoolsPluginHandle>
+) => Promise<PrivacyPoolsPluginHandle>) & {
+  /**
+   * Called on lock, once every plugin is disposed: frees what is left where they ran, e.g. the
+   * page whose memory still holds the keys they derived.
+   */
+  clear?: () => void
+}
 
 /**
  * A plugin of the Privacy Pools SDK for one chain, with the wallet's choices for it. The same

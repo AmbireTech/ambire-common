@@ -176,4 +176,22 @@ describe('PrivacyPoolsProtocolRegistry', () => {
     expect(factory).toHaveBeenCalledTimes(3)
     expect(handles[2]!.dispose).not.toHaveBeenCalled()
   })
+
+  test('lets the factory free what its plugins left once they are all dropped on a lock', async () => {
+    const { ctx } = createContext()
+    const { factory, handles } = createFactory()
+    const clear = jest.fn(() => {
+      // Called after the plugins are freed
+      expect(handles[1]!.dispose).toHaveBeenCalledTimes(1)
+    })
+    const registry = new PrivacyPoolsProtocolRegistry(ctx, Object.assign(factory, { clear }))
+
+    await registry.getProtocol(CHAIN_ID, SEED_ID)
+    registry.forgetSeed(SEED_ID)
+    expect(clear).not.toHaveBeenCalled()
+
+    await registry.getProtocol(CHAIN_ID, SEED_ID)
+    registry.clear()
+    expect(clear).toHaveBeenCalledTimes(1)
+  })
 })
