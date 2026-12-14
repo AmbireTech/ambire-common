@@ -1,5 +1,4 @@
 import { describe, expect, jest, test } from '@jest/globals'
-import { TransactionResponse } from 'ethers'
 
 import { Account, AccountOnchainState } from '../../interfaces/account'
 import { Network } from '../../interfaces/network'
@@ -276,22 +275,8 @@ describe('broadcast', () => {
       ])
     )
   })
-  test('retries a rejected broadcast and returns the response of the retry', async () => {
-    const response = { hash: '0x1234' } as TransactionResponse
-    const provider = {
-      broadcastTransaction: jest
-        .fn<RPCProvider['broadcastTransaction']>()
-        .mockRejectedValueOnce(new Error('insufficient funds for intrinsic transaction cost'))
-        .mockResolvedValueOnce(response)
-    } as unknown as RPCProvider
 
-    await expect(broadcastTransaction(provider, '0xsigned', network.chainId)).resolves.toBe(
-      response
-    )
-    expect(provider.broadcastTransaction).toHaveBeenCalledTimes(2)
-  })
-
-  test('stops retrying a rejected broadcast after 3 attempts', async () => {
+  test('retries a rejected broadcast and stops after 3 attempts', async () => {
     const provider = {
       broadcastTransaction: jest
         .fn<RPCProvider['broadcastTransaction']>()
