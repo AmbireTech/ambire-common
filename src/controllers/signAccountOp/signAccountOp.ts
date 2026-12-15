@@ -109,7 +109,8 @@ import { getScamDetectedText } from '../../libs/banners/banners'
 import {
   BROADCAST_OPTIONS,
   broadcastTransaction,
-  buildRawTransaction
+  buildRawTransaction,
+  isTxnAlreadyKnown
 } from '../../libs/broadcast/broadcast'
 import { getUnauthenticatedDapps, isSigningAuthPlatform } from '../../libs/dapps/helpers'
 import { withDecodedCalls } from '../../libs/decodeCall'
@@ -212,7 +213,6 @@ import {
   getUnknownTokenWarning,
   isNonceTooLow,
   isReplacementRefused,
-  isTxnAlreadyKnown,
   isUnderpriced,
   SignAccountOpType,
   toMevProtectionError
