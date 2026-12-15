@@ -1458,6 +1458,79 @@ describe('Main Controller ', () => {
     })
   })
 
+  describe('removing an account removes the keys only it signs with', () => {
+    const wallet = Wallet.createRandom()
+    const smartAccountAddr = '0x2222222222222222222222222222222222222222'
+    const safeAddr = '0x3333333333333333333333333333333333333333'
+
+    const getAccount = (addr: string, associatedKeys: string[]) => ({
+      addr,
+      associatedKeys,
+      initialPrivileges: [],
+      creation: accounts[0]!.creation,
+      preferences: { label: DEFAULT_ACCOUNT_LABEL, pfp: addr }
+    })
+    const smartAccount = getAccount(smartAccountAddr, [wallet.address])
+    const basicAccount = getAccount(wallet.address, [wallet.address])
+
+    const makeWithAccounts = async (storedAccounts: ReturnType<typeof getAccount>[]) => {
+      const { mainCtrl } = await makeMainController(async (storageCtrl) => {
+        await storageCtrl.set('accounts', storedAccounts)
+      })
+      await mainCtrl.initialLoadPromise
+      await mainCtrl.keystore.addSecret('password', 'password', '', true)
+      await mainCtrl.keystore.addKeys([
+        {
+          addr: wallet.address,
+          label: 'Key 1',
+          type: 'internal',
+          privateKey: wallet.privateKey,
+          dedicatedToOneSA: true,
+          meta: { createdAt: Date.now() }
+        }
+      ])
+
+      return mainCtrl
+    }
+
+    test('removes the key of a smart account that no other account signs with', async () => {
+      const mainCtrl = await makeWithAccounts([smartAccount])
+
+      await mainCtrl.removeAccount(smartAccountAddr)
+
+      expect(mainCtrl.accounts.accounts).toHaveLength(0)
+      expect(mainCtrl.keystore.keys).toHaveLength(0)
+    })
+
+    test('keeps a key that a Safe signs with, even when only its on-chain owners list it', async () => {
+      const mainCtrl = await makeWithAccounts([smartAccount, getAccount(safeAddr, [])])
+      mainCtrl.accounts.accountStates = {
+        [safeAddr]: {
+          '1': {
+            associatedKeys: [wallet.address.toLowerCase()]
+          } as unknown as AccountOnchainState
+        }
+      }
+
+      await mainCtrl.removeAccount(smartAccountAddr)
+
+      expect(mainCtrl.accounts.accounts.map(({ addr }) => addr)).toEqual([safeAddr])
+      expect(mainCtrl.keystore.keys.map(({ addr }) => addr)).toEqual([wallet.address])
+    })
+
+    test('keeps the key an account added in the same update signs with', async () => {
+      const mainCtrl = await makeWithAccounts([smartAccount])
+
+      await mainCtrl.updateAccounts({
+        accountsToAdd: [basicAccount],
+        accountAddressesToRemove: [smartAccountAddr]
+      })
+
+      expect(mainCtrl.accounts.accounts.map(({ addr }) => addr)).toEqual([wallet.address])
+      expect(mainCtrl.keystore.keys.map(({ addr }) => addr)).toEqual([wallet.address])
+    })
+  })
+
   describe('accountPickerSetInitParamsFromSavedSeed', () => {
     const PASSPHRASE = 'extra word'
 

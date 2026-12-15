@@ -4,7 +4,7 @@ import { Account, AccountOnchainState } from '../../interfaces/account'
 import { Network } from '../../interfaces/network'
 import { RPCProvider } from '../../interfaces/provider'
 import { AccountOp } from '../accountOp/accountOp'
-import { BROADCAST_OPTIONS, buildRawTransaction } from './broadcast'
+import { BROADCAST_OPTIONS, broadcastTransaction, buildRawTransaction } from './broadcast'
 
 jest.mock('../../utils/wait', () => jest.fn(async () => undefined))
 
@@ -274,5 +274,18 @@ describe('broadcast', () => {
         })
       ])
     )
+  })
+
+  test('retries a rejected broadcast and stops after 3 attempts', async () => {
+    const provider = {
+      broadcastTransaction: jest
+        .fn<RPCProvider['broadcastTransaction']>()
+        .mockRejectedValue(new Error('insufficient funds for intrinsic transaction cost'))
+    } as unknown as RPCProvider
+
+    await expect(broadcastTransaction(provider, '0xsigned', network.chainId)).rejects.toThrow(
+      'broadcast failed'
+    )
+    expect(provider.broadcastTransaction).toHaveBeenCalledTimes(3)
   })
 })

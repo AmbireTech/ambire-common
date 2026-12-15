@@ -1,4 +1,4 @@
-import { getAddress, Interface, isAddress, isHexString, ZeroAddress } from 'ethers'
+import { getAddress, Interface, isAddress, isHexString, TypedDataDomain, ZeroAddress } from 'ethers'
 
 import {
   ERC20_APPROVE_SELECTOR,
@@ -15,7 +15,12 @@ import { AccountOp } from '../../accountOp/accountOp'
 import { Call } from '../../accountOp/types'
 import { CALLDATA_SELECTOR_HEX_LENGTH } from '../../decodeCall'
 import { getExactSafeTxCalls } from '../../safe/helpers'
-import { ABI_WORD_HEX_LENGTH, getAbiWordAsAddressHex, getAbiWordAsBigInt } from '../utils'
+import {
+  ABI_WORD_HEX_LENGTH,
+  getAbiWordAsAddressHex,
+  getAbiWordAsBigInt,
+  getDeclaredDomain
+} from '../utils'
 import { getEip712FormatPrimaryType, getIncludes, mergeDescriptors } from './descriptor'
 import { getEip712EncodeTypeHash, getEip712EncodeTypeHashFromString } from './eip712'
 import { humanizeCallWithErc7730 } from './humanize'
@@ -30,7 +35,12 @@ import {
   Erc7730TypedDataTypes,
   Erc7730Want
 } from './types'
-import { getRegistryKey, getSafeSingletonKey, getSafeTxCallsFromMessage } from './utils'
+import {
+  getRegistryKey,
+  getSafeSingletonKey,
+  getSafeTxCallsFromMessage,
+  isPlainObject
+} from './utils'
 
 /** How deep `includes` chains and nested calls are followed before giving up. */
 export const ERC7730_MAX_RESOLUTION_DEPTH = 5
@@ -426,6 +436,35 @@ export const selectEip712DescriptorPath = (
 const getEip712Key = (chainId: bigint, verifyingContract: string, primaryType: string): string =>
   `${getRegistryKey(chainId, verifyingContract)}:${primaryType}`
 
+const DESCRIPTOR_DOMAIN_FIELDS = ['name', 'version', 'salt'] as const
+
+/**
+ * Whether a typed message is signed for the domain its descriptor was written for. Each of `name`,
+ * `version` and `salt` that the descriptor names must be signed by the message (declared in its
+ * `EIP712Domain`) with the same value. The chain and the contract are not compared here: the
+ * lookup key already matched them, and a Safe proxy is described by its singleton on purpose.
+ */
+const isDescriptorDomainSigned = (
+  descriptor: Erc7730Descriptor,
+  declaredDomain: TypedDataDomain
+): boolean => {
+  const eip712 = descriptor.context?.eip712
+  if (!isPlainObject(eip712) || !isPlainObject(eip712.domain)) return true
+
+  const descriptorDomain = eip712.domain
+
+  return DESCRIPTOR_DOMAIN_FIELDS.every((field) => {
+    if (descriptorDomain[field] === undefined) return true
+    if (declaredDomain[field] === undefined) return false
+
+    // A salt is hex, so its letter case does not matter
+    const normalize = (value: unknown) =>
+      field === 'salt' ? String(value).toLowerCase() : String(value)
+
+    return normalize(descriptorDomain[field]) === normalize(declaredDomain[field])
+  })
+}
+
 /**
  * Merges a descriptor with everything its `includes` point at (by path, as the registry script
  * writes them), at any depth, collecting a want for any include not looked up yet. Returns null
@@ -769,6 +808,7 @@ export const resolveErc7730Message = (message: Message, known: Erc7730Known): Er
   const wants: Erc7730Want[] = []
   if (message.content.kind !== 'typedMessage') return { descriptor: null, wants }
 
+  const declaredDomain = getDeclaredDomain(message.content)
   const verifyingContract = message.content.domain.verifyingContract
   const chainId = getTypedMessageChainId(message)
   if (!verifyingContract || !chainId || !isAddress(verifyingContract)) {
@@ -805,8 +845,9 @@ export const resolveErc7730Message = (message: Message, known: Erc7730Known): Er
     if (!registered) return null
 
     const descriptor = mergeIncludes(registered.path, known, wants)
+    if (!descriptor || !isDescriptorDomainSigned(descriptor, declaredDomain)) return null
 
-    return descriptor ? { descriptor, path: registered.path } : null
+    return { descriptor, path: registered.path }
   }
 
   let descriptor = resolveFor(verifyingContract)

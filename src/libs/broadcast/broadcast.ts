@@ -301,7 +301,7 @@ export async function broadcastTransaction(
 ): Promise<TransactionResponse> {
   if (counter > 2) throw new Error('broadcast failed')
   try {
-    return provider.broadcastTransaction(signedTx)
+    return await provider.broadcastTransaction(signedTx)
   } catch (e) {
     console.log('broadcast failed: ', e)
     await waitBeforeRetry(chainId)
