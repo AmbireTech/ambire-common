@@ -75,7 +75,7 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
     const existing = this.#entries.get(key)
     // One that can no longer be called (its page closed) is built again from the stored state
     if (existing && existing.handle.isUsable?.() !== false) return existing.handle.plugin
-    if (existing) this.#dropWhere((entry) => entry === existing)
+    if (existing) this.#dropWhere((entry) => entry === existing, { shouldFree: true })
 
     // Another caller is building it: a second plugin would be kept by the engine, unused
     const pendingBuild = this.#pendingBuilds.get(key)
@@ -136,15 +136,23 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
   /**
    * After a sync stored the chain's state: drops the plugins that hydrated the chain from the CDN,
    * whose reader would re-download the whole history on every sync. Their replacements read only
-   * the new blocks, from the provider.
+   * the new blocks, from the provider. Not freed: the sync that called this still reads the
+   * account's history from its plugin.
    */
   markChainSynced(chainId: string) {
-    this.#dropWhere((entry) => entry.chainId === chainId && entry.handle.isSagaHydrated)
+    this.#dropWhere((entry) => entry.chainId === chainId && entry.handle.isSagaHydrated, {
+      shouldFree: false
+    })
   }
 
-  /** Drops the plugins built against a provider that has since been replaced. */
+  /**
+   * Drops the plugins built against a provider that has since been replaced. Not freed, as a call
+   * may still be running on them.
+   */
   dropStaleProviders() {
-    this.#dropWhere((entry) => this.#ctx.providers.providers[entry.chainId] !== entry.provider)
+    this.#dropWhere((entry) => this.#ctx.providers.providers[entry.chainId] !== entry.provider, {
+      shouldFree: false
+    })
   }
 
   hasPhraseDerivedState(): boolean {
@@ -153,13 +161,13 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
 
   forgetSeed(seedId: string) {
     this.#dropPendingBuildsWhere((build) => build.seedId === seedId)
-    this.#dropWhere((entry) => entry.seedId === seedId)
+    this.#dropWhere((entry) => entry.seedId === seedId, { shouldFree: true })
     this.#kohakuKeystores.delete(seedId)
   }
 
   clear() {
     this.#dropPendingBuildsWhere(() => true)
-    this.#dropWhere(() => true)
+    this.#dropWhere(() => true, { shouldFree: true })
     this.#kohakuKeystores.clear()
     this.#pluginFactory.clear?.()
   }
@@ -203,12 +211,20 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
     })
   }
 
-  #dropWhere(shouldDrop: (entry: ProtocolEntry) => boolean) {
+  /**
+   * `shouldFree` frees the plugins too (`dispose`), which fails any call still running on them:
+   * only for what nothing may use any more. Others are freed by the factory itself, e.g. when its
+   * page closes as idle.
+   */
+  #dropWhere(
+    shouldDrop: (entry: ProtocolEntry) => boolean,
+    { shouldFree }: { shouldFree: boolean }
+  ) {
     this.#entries.forEach((entry, key) => {
       if (!shouldDrop(entry)) return
 
       this.#entries.delete(key)
-      entry.handle.dispose?.()
+      if (shouldFree) entry.handle.dispose?.()
     })
   }
 }

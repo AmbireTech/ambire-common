@@ -62,7 +62,11 @@ export type PrivacyPoolsPluginHandle = {
   isSagaHydrated: boolean
   /** False once the plugin can no longer be called, e.g. the page it ran in has closed. */
   isUsable?: () => boolean
-  /** Frees what the plugin holds once it is no longer used. */
+  /**
+   * Frees what the plugin holds, failing any call still running on it. Called only once nothing
+   * may use it any more: its phrase is forgotten or the wallet locks. A plugin the registry drops
+   * for another reason may still be in use (see `markChainSynced`), so the factory frees it itself.
+   */
   dispose?: () => void
 }
 

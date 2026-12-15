@@ -95,8 +95,8 @@ describe('PrivacyPoolsProtocolRegistry', () => {
     expect(handles[1]!.dispose).not.toHaveBeenCalled()
   })
 
-  test('frees the plugins it drops on a lock, a removed phrase or a replaced provider', async () => {
-    const { ctx, providers } = createContext()
+  test('frees the plugins it drops on a lock or a removed phrase', async () => {
+    const { ctx } = createContext()
     const { factory, handles } = createFactory()
     const registry = new PrivacyPoolsProtocolRegistry(ctx, factory)
 
@@ -106,19 +106,27 @@ describe('PrivacyPoolsProtocolRegistry', () => {
     expect(handles[0]!.dispose).toHaveBeenCalledTimes(1)
     expect(handles[1]!.dispose).not.toHaveBeenCalled()
 
+    registry.clear()
+    expect(handles[1]!.dispose).toHaveBeenCalledTimes(1)
+    expect(registry.hasPhraseDerivedState()).toBe(false)
+  })
+
+  test('drops the plugins of a replaced provider without freeing them, as a call may still run', async () => {
+    const { ctx, providers } = createContext()
+    const { factory, handles } = createFactory()
+    const registry = new PrivacyPoolsProtocolRegistry(ctx, factory)
+
+    const stale = await registry.getProtocol(CHAIN_ID, SEED_ID)
     providers.providers[CHAIN_ID] = new JsonRpcProvider('http://localhost:2', 1, {
       staticNetwork: true
     })
     registry.dropStaleProviders()
-    expect(handles[1]!.dispose).toHaveBeenCalledTimes(1)
 
-    await registry.getProtocol(CHAIN_ID, SEED_ID)
-    registry.clear()
-    expect(handles[2]!.dispose).toHaveBeenCalledTimes(1)
-    expect(registry.hasPhraseDerivedState()).toBe(false)
+    expect(handles[0]!.dispose).not.toHaveBeenCalled()
+    expect(await registry.getProtocol(CHAIN_ID, SEED_ID)).not.toBe(stale)
   })
 
-  test('drops the plugins that read the CDN once the chain is synced', async () => {
+  test('drops the plugins that read the CDN once the chain is synced, without freeing them', async () => {
     const { ctx } = createContext()
     const { factory, handles } = createFactory()
     factory.mockImplementationOnce(async () => {
@@ -137,7 +145,8 @@ describe('PrivacyPoolsProtocolRegistry', () => {
     const hydrated = await registry.getProtocol(CHAIN_ID, SEED_ID)
     registry.markChainSynced(CHAIN_ID)
 
-    expect(handles[0]!.dispose).toHaveBeenCalledTimes(1)
+    // The sync that synced it reads the account's history from it next
+    expect(handles[0]!.dispose).not.toHaveBeenCalled()
     expect(await registry.getProtocol(CHAIN_ID, SEED_ID)).not.toBe(hydrated)
   })
 
