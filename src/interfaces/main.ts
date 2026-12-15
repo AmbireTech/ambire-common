@@ -36,6 +36,12 @@ export interface MainControllerOptions {
   withEmailVaultController: boolean
   /** Create the `ContinuousUpdatesController`, which keeps the data up to date in the background */
   withContinuousUpdatesController: boolean
+  /**
+   * Create the `LimitOrdersController` and turn on everything about limit orders, e.g. a CoW Swap
+   * swap's permission covering the open limit orders. Off, the wallet sends no request and keeps
+   * no state for them. The app decides (e.g. only its preview builds), as the feature isn't public
+   */
+  withLimitOrdersController: boolean
   /** Start with the testnets instead of the mainnets */
   testnetMode: boolean
   /** Resolve Namoshi names (.btc, .citrea) on Citrea */

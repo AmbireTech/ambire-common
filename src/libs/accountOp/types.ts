@@ -45,9 +45,10 @@ export interface Call {
    */
   recipientDomain?: string
   /**
-   * Added for CoW Swap pre-sign calls built by the wallet's swap. The calldata holds only the
-   * order ID (a hash of the order), so the order is kept here for the humanizer, which shows it
-   * only if it hashes to that same order ID.
+   * Added for CoW Swap calls built by the wallet: the pre-sign of a swap or a limit order, and
+   * the cancellation of a limit order. The calldata holds only the order ID (a hash of the
+   * order), so the order is kept here for the humanizer, which shows it only if it hashes to that
+   * same order ID. The activity also tells the wallet's limit orders apart by it.
    */
   cowSwapOrder?: CowSwapOrderStruct
 }
