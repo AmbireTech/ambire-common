@@ -14,7 +14,8 @@ import {
 import { canBeTrustedByUser, PhishingController } from './phishing'
 import { SUSPICIOUS_HOSTING_DOMAINS } from './suspiciousHostingDomains'
 
-const TEST_ACCOUNT_ADDR = '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'
+// Not one of the addresses the checks below look up, as the user's own accounts are always safe
+const TEST_ACCOUNT_ADDR = '0xA11Ce00000000000000000000000000000000000'
 const testAccount: Account = {
   addr: TEST_ACCOUNT_ADDR,
   associatedKeys: [TEST_ACCOUNT_ADDR],
@@ -794,6 +795,8 @@ describe('PhishingController', () => {
       await controller.updateDomainsBlacklistedStatus(urls, callback)
       const timersWhileWaiting = jest.getTimerCount()
       await controller.init()
+      // The list arrives with the download that init() started
+      await controller.updatePhishingInterval.promise
       await jest.advanceTimersByTimeAsync(0)
 
       cleanup()

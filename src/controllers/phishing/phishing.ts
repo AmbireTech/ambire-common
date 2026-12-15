@@ -259,7 +259,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
    * Whether the list may be downloaded: once the user has an account. Before that the user is in
    * onboarding, whose privacy setup may turn the scam checker off (e.g. by picking max privacy), so
    * the list isn't requested until the choice is made. The checks still run, with the stored list.
-   * The `MainController` asks for an update when accounts are added, so the first one starts it.
+   * The `MainController` asks for an update when the first account is added, which starts it.
    */
   get #isListDownloadAllowed() {
     return !!this.#accounts.accounts.length

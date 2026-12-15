@@ -358,6 +358,12 @@ export class MainController extends EventEmitter implements IMainController {
       onReady: async () => {
         await this.providers.init({ networks: this.networks.allNetworks })
       },
+      // Not during onboarding, see `#startDownloadsHeldDuringOnboarding`. The accounts load waits
+      // for the networks one, so this is asked only once that is done.
+      isRelayerSyncAllowed: async () => {
+        await this.accounts.initialLoadPromise
+        return !!this.accounts.accounts.length
+      },
       featureFlags: this.featureFlags
     })
 
@@ -447,14 +453,11 @@ export class MainController extends EventEmitter implements IMainController {
       this.networks,
       this.keystore,
       async (accounts) => {
-        // The scam list isn't downloaded before the first account (during onboarding), so adding
-        // one starts it. Adding more is skipped while the list is fresh. Does nothing before the
-        // list is loaded from storage (on mobile, until the dashboard), as its load downloads it.
-        this.phishing
-          .continuouslyUpdatePhishing()
-          .catch((error) =>
-            this.emitError({ level: 'silent', message: 'Failed to update the scam list.', error })
-          )
+        // Every account of the wallet is among the added ones, so it had none before (or the user
+        // added all of them again, which is harmless, as each download skips what is fresh)
+        const addedAddrs = new Set(accounts.map(({ addr }) => addr))
+        const isFirstAdd = this.accounts.accounts.every(({ addr }) => addedAddrs.has(addr))
+        if (isFirstAdd) this.#startDownloadsHeldDuringOnboarding()
         const defaultSelectedAccount = getDefaultSelectedAccount(accounts)
         if (defaultSelectedAccount) {
           await this.#selectAccount(defaultSelectedAccount.addr)
@@ -1022,6 +1025,40 @@ export class MainController extends EventEmitter implements IMainController {
         maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE
       })
     }
+  }
+
+  /**
+   * Nothing is downloaded during onboarding, as its privacy setup may turn the downloads off (e.g.
+   * by picking max privacy). Each controller holds its downloads back until the user has an
+   * account, and this starts them once the first one is added. Each skips what is still fresh.
+   */
+  #startDownloadsHeldDuringOnboarding() {
+    // Does nothing before the scam list is loaded from storage (on mobile, until the dashboard),
+    // as its load downloads it
+    this.phishing
+      .continuouslyUpdatePhishing()
+      .catch((error) =>
+        this.emitError({ level: 'silent', message: 'Failed to update the scam list.', error })
+      )
+    this.portfolio
+      .downloadListsIfNeeded()
+      .catch((error) =>
+        this.emitError({ level: 'silent', message: 'Failed to update the token lists.', error })
+      )
+    this.networks.synchronizeNetworks().catch((error) =>
+      this.emitError({
+        level: 'silent',
+        message: 'Failed to refresh the networks configuration from the Relayer.',
+        error
+      })
+    )
+    this.swapAndBridge.fetchSupportedChainsIfNeeded(true).catch((error) =>
+      this.emitError({
+        level: 'silent',
+        message: 'Failed to fetch the chains Swap & Bridge supports.',
+        error
+      })
+    )
   }
 
   async #load(): Promise<void> {

@@ -183,6 +183,9 @@ providersCtrl = new ProvidersController({
 
 const keystore = new KeystoreController('default', storageCtrl, {}, uiCtrl)
 
+// Before the accounts controller loads them: the supported chains are fetched only once the user
+// has an account, as nothing is downloaded during onboarding
+storage.set('accounts', accounts)
 storage.set('selectedAccount', accounts[0]!.addr)
 
 const accountsCtrl = new AccountsController(

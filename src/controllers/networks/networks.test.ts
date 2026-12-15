@@ -50,6 +50,7 @@ const buildNetworksController = ({
   // Never invoked by default: `mergeRelayerNetworks` (the only relayer caller) is spied.
   fetch = jest.fn() as unknown as Fetch,
   featureFlags,
+  isRelayerSyncAllowed,
   storage = new StorageController(produceMemoryStore())
 }: {
   defaultNetworksMode?: 'mainnet' | 'testnet'
@@ -60,6 +61,7 @@ const buildNetworksController = ({
   ) => Promise<void>
   fetch?: Fetch
   featureFlags?: FeatureFlagsController
+  isRelayerSyncAllowed?: () => Promise<boolean>
   storage?: StorageController
 } = {}) => {
   const onAddOrUpdateNetworks = jest.fn<(networks: Network[]) => Promise<void>>(async () => {})
@@ -71,6 +73,7 @@ const buildNetworksController = ({
     useTempProvider,
     onAddOrUpdateNetworks,
     onReady: async () => {},
+    isRelayerSyncAllowed,
     featureFlags
   })
   const mergeRelayerNetworks = jest
@@ -312,6 +315,27 @@ describe('Networks Controller - background relayer refresh', () => {
     releaseMerge()
     await settleBackgroundSync(controller)
     expect(controller.areNetworksFetchingFromRelayer).toBe(false)
+  })
+
+  test('does not sync with the Relayer while it is not allowed, e.g. during onboarding', async () => {
+    let isAllowed = false
+    const { controller: heldController, mergeRelayerNetworks } = buildNetworksController({
+      isRelayerSyncAllowed: async () => isAllowed
+    })
+
+    await heldController.initialLoadPromise
+    await settleBackgroundSync(heldController)
+    // Neither on load nor when the timer or the app asks for it
+    await heldController.synchronizeNetworks()
+
+    expect(mergeRelayerNetworks).not.toHaveBeenCalled()
+    expect(heldController.areNetworksFetchingFromRelayer).toBe(false)
+    // The predefined networks are used until then
+    expect(heldController.networks.length).toBeGreaterThan(0)
+
+    isAllowed = true
+    await heldController.synchronizeNetworks()
+    expect(mergeRelayerNetworks).toHaveBeenCalledTimes(1)
   })
 
   test('flags areNetworksFetchingFromRelayer while a refresh is in flight and clears it after', async () => {

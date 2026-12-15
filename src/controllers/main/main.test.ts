@@ -22,6 +22,11 @@ import wait from '@/utils/wait'
 import { describe, expect, jest, test } from '@jest/globals'
 import { makeMainController } from '@test/helpers/mainController'
 
+import { LiFiAPI } from '../../services/lifi/api'
+import { SocketV3API } from '../../services/socketv3/api'
+import { NetworksController } from '../networks/networks'
+import { PortfolioController } from '../portfolio/portfolio'
+
 import { suppressConsole } from '../../../test/helpers/console'
 import { MainController } from './main'
 
@@ -2740,6 +2745,164 @@ describe('Main Controller ', () => {
       ])
       expect(mainCtrl.selectedAccount.account?.addr).toBe(otherAccount!.addr)
       expect(mainCtrl.requests.build).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('downloads held back during onboarding', () => {
+    const ONBOARDING_TEST_ADDR = '0xA11Ce00000000000000000000000000000000000'
+    const onboardingTestAccount = {
+      addr: ONBOARDING_TEST_ADDR,
+      associatedKeys: [ONBOARDING_TEST_ADDR],
+      initialPrivileges: [],
+      creation: null,
+      preferences: { label: '', pfp: ONBOARDING_TEST_ADDR }
+    }
+    const SECOND_TEST_ADDR = '0xB0b0000000000000000000000000000000000000'
+    const secondTestAccount = {
+      ...onboardingTestAccount,
+      addr: SECOND_TEST_ADDR,
+      associatedKeys: [SECOND_TEST_ADDR],
+      preferences: { label: '', pfp: SECOND_TEST_ADDR }
+    }
+
+    // The downloads, by the request that each sends
+    const HELD_REQUESTS = {
+      tokenBlacklist: 'cena.ambire.com/api/v3/tokens/black-list',
+      exchangeList: 'cena.ambire.com/api/v3/exchanges',
+      networksConfig: '/v2/config/networks'
+    }
+
+    const prepareOnboardingTest = async ({ hasAccount = false } = {}) => {
+      const heldRequests: string[] = []
+      const recordingFetch = (async (input: any) => {
+        const url = String(input)
+        const heldRequest = Object.values(HELD_REQUESTS).find((path) => url.includes(path))
+        if (!heldRequest) return new Response('{}', { status: 404 })
+
+        heldRequests.push(heldRequest)
+        if (heldRequest === HELD_REQUESTS.tokenBlacklist) {
+          return new Response(
+            JSON.stringify({ success: true, blacklistAddrs: {}, blacklistBySymbols: [] })
+          )
+        }
+        if (heldRequest === HELD_REQUESTS.exchangeList) {
+          return new Response(JSON.stringify({ data: {} }))
+        }
+        return new Response(
+          JSON.stringify({ success: true, data: { extensionConfigNetworks: {} } })
+        )
+      }) as unknown as typeof fetch
+
+      // Counted from here, as the stubs are shared by every test
+      jest.mocked(LiFiAPI.prototype.getSupportedChains)?.mockClear?.()
+      jest.mocked(SocketV3API.prototype.getSupportedChains)?.mockClear?.()
+
+      const { mainCtrl } = await makeMainController(
+        async (storageCtrl) => {
+          if (hasAccount) await storageCtrl.set('accounts', [onboardingTestAccount])
+        },
+        { skipPortfolioFetchBlacklistOnLoad: false, overrides: { fetch: recordingFetch } }
+      )
+      // The helper stubs them out for every other test. Restored after the load, so they are
+      // tested through the calls that the timers and the first account make
+      jest.mocked(PortfolioController.prototype.updateExchangeList).mockRestore()
+      jest.mocked(NetworksController.prototype.synchronizeNetworks).mockRestore()
+
+      const getSupportedChainsCallsCount = () =>
+        jest.mocked(LiFiAPI.prototype.getSupportedChains).mock.calls.length +
+        jest.mocked(SocketV3API.prototype.getSupportedChains).mock.calls.length
+
+      // What the timers and a view opening ask for during onboarding
+      const askForEveryDownload = async () => {
+        await Promise.all([
+          mainCtrl.portfolio.downloadListsIfNeeded(),
+          mainCtrl.portfolio.updateExchangeList(),
+          mainCtrl.networks.synchronizeNetworks(),
+          mainCtrl.swapAndBridge.fetchSupportedChainsIfNeeded()
+        ])
+      }
+
+      // As at the end of onboarding. The downloads it starts aren't awaited by it
+      const addAccount = async (account = onboardingTestAccount) => {
+        await mainCtrl.accounts.addAccounts([account])
+        await wait(50)
+      }
+
+      return {
+        mainCtrl,
+        heldRequests,
+        getSupportedChainsCallsCount,
+        askForEveryDownload,
+        addAccount
+      }
+    }
+
+    test('nothing is downloaded before the user has an account', async () => {
+      const { mainCtrl, heldRequests, getSupportedChainsCallsCount, askForEveryDownload } =
+        await prepareOnboardingTest()
+
+      await askForEveryDownload()
+
+      expect(heldRequests).toEqual([])
+      expect(getSupportedChainsCallsCount()).toBe(0)
+      // The predefined networks are used until then
+      expect(mainCtrl.networks.networks.length).toBeGreaterThan(0)
+      expect(mainCtrl.networks.areNetworksFetchingFromRelayer).toBe(false)
+    })
+
+    test('the first account added starts every download', async () => {
+      const { heldRequests, getSupportedChainsCallsCount, addAccount } =
+        await prepareOnboardingTest()
+
+      await addAccount()
+
+      expect(heldRequests).toEqual(
+        expect.arrayContaining([
+          HELD_REQUESTS.tokenBlacklist,
+          HELD_REQUESTS.exchangeList,
+          HELD_REQUESTS.networksConfig
+        ])
+      )
+      expect(heldRequests).toHaveLength(3)
+      expect(getSupportedChainsCallsCount()).toBeGreaterThan(0)
+    })
+
+    test('adding another account does not download again', async () => {
+      const { heldRequests, getSupportedChainsCallsCount, addAccount } =
+        await prepareOnboardingTest()
+      await addAccount()
+      const requestsCount = heldRequests.length
+      const supportedChainsCallsCount = getSupportedChainsCallsCount()
+
+      await addAccount(secondTestAccount)
+
+      expect(heldRequests).toHaveLength(requestsCount)
+      expect(getSupportedChainsCallsCount()).toBe(supportedChainsCallsCount)
+    })
+
+    test('a wallet that already has an account downloads as before', async () => {
+      const { heldRequests, getSupportedChainsCallsCount, askForEveryDownload } =
+        await prepareOnboardingTest({ hasAccount: true })
+
+      await askForEveryDownload()
+
+      expect(heldRequests).toEqual(
+        expect.arrayContaining([
+          HELD_REQUESTS.tokenBlacklist,
+          HELD_REQUESTS.exchangeList,
+          HELD_REQUESTS.networksConfig
+        ])
+      )
+      expect(getSupportedChainsCallsCount()).toBeGreaterThan(0)
+    })
+
+    test('nothing is downloaded when the user turned the downloads off during onboarding', async () => {
+      const { mainCtrl, heldRequests, addAccount } = await prepareOnboardingTest()
+      await mainCtrl.featureFlags.setMaxPrivacy(true)
+
+      await addAccount()
+
+      expect(heldRequests).toEqual([])
     })
   })
 })
