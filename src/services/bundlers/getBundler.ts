@@ -9,6 +9,7 @@ import {
   PIMLICO
 } from '../../consts/bundlers'
 import { Network } from '../../interfaces/network'
+import { isBundlerAvailable } from '../../libs/networks/bundlerAvailability'
 import { Biconomy } from './biconomy'
 import { Bundler } from './bundler'
 import { Candide } from './candide'
@@ -84,7 +85,7 @@ export function getDefaultBundler(
 
 export function getAvailableBundlerNames(network: Network): BUNDLER[] {
   if (network.customBundlerUrl && network.customBundlerUrl.trim()) return [CUSTOM]
-  if (!network.erc4337.hasBundlerSupport) return []
+  if (!isBundlerAvailable(network)) return []
   if (!network.erc4337.bundlers) return [getDefaultBundlerName(network)]
 
   // the bundler may not be implemented in the codebase

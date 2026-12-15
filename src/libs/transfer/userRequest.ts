@@ -1,4 +1,4 @@
-import { Interface, isAddress, parseUnits } from 'ethers'
+import { Interface, isAddress, parseUnits, ZeroAddress } from 'ethers'
 import { v4 as uuidv4 } from 'uuid'
 
 import { Call } from '@/libs/accountOp/types'
@@ -123,10 +123,12 @@ function getTransferRequestParams({
   // if the top up is a native one, we should wrap the native before sending it
   // as otherwise a Transfer event is not emitted and the top up will not be
   // recorded. Wrapping is possible only on predefined networks with a wrapped addr
-  const wrappedAddr =
+  // (the zero address means the network has no wrapped token)
+  const predefinedWrappedAddr =
     isNativeToken && isRecipientFeeCollector
       ? networks.find((n) => n.chainId === selectedToken.chainId)?.wrappedAddr
       : undefined
+  const wrappedAddr = predefinedWrappedAddr !== ZeroAddress ? predefinedWrappedAddr : undefined
   // a native transfer to the fee collector that can't be wrapped (e.g. on a custom network)
   // is sent as a regular transfer. It isn't recorded as a top up, so it shouldn't count
   // towards the gas tank balance
