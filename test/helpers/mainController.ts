@@ -55,6 +55,12 @@ export interface MakeMainControllerOpts {
    * lazily. Set to `true` only when the test asserts on the pre-init state. Default: `false`.
    */
   skipDappsAndPhishingInit?: boolean
+  /**
+   * Ask the dapps controller for the downloads of Explore (the app catalog and the trending tokens)
+   * before its `init()`, as the app does on the first render of the dashboard. Set to `false` to
+   * test the state before that. Default: `true`.
+   */
+  requestExploreDownloads?: boolean
   /** Override any `MainController` constructor params. */
   overrides?: {
     appVersion?: string
@@ -98,6 +104,7 @@ export const makeMainController = async (
     skipPortfolioFetchBlacklistOnLoad = true,
     skipSwapSupportedChainsFetch = true,
     skipDappsAndPhishingInit = false,
+    requestExploreDownloads = true,
     overrides = {}
   } = opts
   const eventEmitterRegistry = new EventEmitterRegistryController(() => null)
@@ -228,6 +235,10 @@ export const makeMainController = async (
 
   await mainCtrl.accounts.accountStateInitialLoadPromise
   accountStateSpy?.mockRestore()
+
+  // Before the stored apps load, it only lets the load download the catalog, and lets the
+  // trending tokens timer start
+  if (requestExploreDownloads) mainCtrl.dapps.startExploreDownloads()
 
   if (!skipDappsAndPhishingInit) {
     await Promise.all([mainCtrl.dapps.init(), mainCtrl.phishing.init()])

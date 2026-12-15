@@ -80,7 +80,9 @@ const prepareTest = async (
   storageInit?: (storageController: IStorageController) => Promise<void>,
   getMockFetchImplementation?: (url: string, ...args: any) => Promise<any>,
   // Return the controller before init() so a test can observe the pre-load state.
-  skipInit = false
+  skipInit = false,
+  // Whether the app asked for the catalog download before init(), as it does on the dashboard
+  areExploreDownloadsRequested = true
 ) => {
   const mockFetch = jest.fn()
 
@@ -126,6 +128,7 @@ const prepareTest = async (
       awaitInitialLoad: false,
       skipAppsFetchOnLoad: false,
       skipDappsAndPhishingInit: skipInit,
+      requestExploreDownloads: areExploreDownloadsRequested,
       overrides: {
         fetch: mockFetch
       }
@@ -3770,6 +3773,169 @@ describe('DappsController', () => {
       expect(controller.retryFetchAndUpdateAttempts).toBe(0)
       expect(controller.retryFetchAndUpdateInterval.running).toBe(false)
       restore()
+    })
+  })
+  describe('catalog download before the app asks for it', () => {
+    // Not the app version of the tests, so the catalog is due for a download, as on a fresh install
+    const OLD_APP_VERSION = 'old-version'
+    const ownConnectedDapp = makeDapp({
+      id: 'own-connected.xyz',
+      name: 'Own Connected',
+      url: 'https://own-connected.xyz',
+      isConnected: true,
+      connectedSources: ['injected']
+    })
+
+    const seedStorage =
+      ({ flags }: { flags?: Record<string, boolean> } = {}) =>
+      async (storageCtrl: IStorageController) => {
+        await storageCtrl.set('dappsV2', [...predefinedDapps, ownConnectedDapp])
+        await storageCtrl.set('lastDappsUpdateVersion', OLD_APP_VERSION)
+        if (flags) await storageCtrl.set('flags', flags)
+      }
+
+    const makeCatalogFetch = (catalogRequests: string[]) => {
+      return async (url: string, ...args: any) => {
+        if (url === 'https://api.llama.fi/protocols' || url === 'https://api.llama.fi/v2/chains') {
+          catalogRequests.push(url)
+          const body = url === 'https://api.llama.fi/protocols' ? mockDapps : mockChains
+          return { ok: true, status: 200, json: async () => body }
+        }
+
+        return fetch(url, ...args)
+      }
+    }
+
+    test('loads the stored apps, but does not download the catalog', async () => {
+      const catalogRequests: string[] = []
+      const { controller } = await prepareTest(
+        seedStorage(),
+        makeCatalogFetch(catalogRequests),
+        false,
+        false
+      )
+      await wait(1)
+
+      expect(controller.isReady).toBe(true)
+      expect(catalogRequests).toEqual([])
+      expect(controller.fetchAndUpdatePromise).toBeUndefined()
+      expect(controller.isReadyToDisplayDapps).toBe(true)
+      expect(controller.getDapp(ownConnectedDapp.id)).toBeDefined()
+    })
+
+    test('downloads the catalog once the app asks for it, and only once', async () => {
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage(),
+        makeCatalogFetch(catalogRequests),
+        false,
+        false
+      )
+
+      controller.startExploreDownloads()
+      await controller.fetchAndUpdatePromise
+      controller.startExploreDownloads()
+      await wait(1)
+
+      expect(catalogRequests.sort()).toEqual([
+        'https://api.llama.fi/protocols',
+        'https://api.llama.fi/v2/chains'
+      ])
+      expect(controller.dapps.some((d) => d.name === 'Lido')).toBe(true)
+      expect(controller.getDapp(ownConnectedDapp.id)).toBeDefined()
+      expect(await mainCtrl.storage.get('lastDappsUpdateVersion', null)).toBe('1.0.0')
+    })
+
+    test('asking before the stored apps load leaves the download to the load', async () => {
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage(),
+        makeCatalogFetch(catalogRequests),
+        true,
+        false
+      )
+
+      controller.startExploreDownloads()
+
+      expect(controller.fetchAndUpdatePromise).toBeUndefined()
+      expect(catalogRequests).toEqual([])
+
+      await controller.init()
+      await controller.fetchAndUpdatePromise
+
+      expect(catalogRequests.length).toBe(2)
+      // The rebuild kept the stored apps
+      const storedDapps = await mainCtrl.storage.get('dappsV2', [])
+      expect(storedDapps.some((d) => d.id === ownConnectedDapp.id)).toBe(true)
+    })
+
+    test('turning the catalog on does not download it before the app asks for it', async () => {
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage({ flags: { dappCatalog: false } }),
+        makeCatalogFetch(catalogRequests),
+        false,
+        false
+      )
+
+      await mainCtrl.featureFlags.setFeatureFlag('dappCatalog', true)
+      await wait(1)
+
+      expect(catalogRequests).toEqual([])
+      expect(controller.fetchAndUpdatePromise).toBeUndefined()
+
+      controller.startExploreDownloads()
+      await controller.fetchAndUpdatePromise
+
+      expect(catalogRequests.length).toBe(2)
+    })
+
+    test('does not download the catalog when the app asks for it after the user opted out', async () => {
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage(),
+        makeCatalogFetch(catalogRequests),
+        false,
+        false
+      )
+      // E.g. by picking max privacy during onboarding
+      await mainCtrl.featureFlags.setFeatureFlag('dappCatalog', false)
+
+      controller.startExploreDownloads()
+      await wait(1)
+
+      expect(catalogRequests).toEqual([])
+      expect(controller.fetchAndUpdatePromise).toBeUndefined()
+      expect(controller.isReadyToDisplayDapps).toBe(true)
+    })
+
+    test('still checks the scam status of the stored apps', async () => {
+      const updateDomainsSpy = jest
+        .spyOn(PhishingController.prototype, 'updateDomainsBlacklistedStatus')
+        .mockImplementation(async (_urls, callback) => {
+          callback({ 'own-connected.xyz': 'VERIFIED' } as { [key: string]: BlacklistedStatus })
+        })
+
+      try {
+        const catalogRequests: string[] = []
+        const { controller } = await prepareTest(
+          async (storageCtrl) => {
+            await seedStorage()(storageCtrl)
+            await storageCtrl.set('dappsV2', [{ ...ownConnectedDapp, blacklisted: 'LOADING' }])
+          },
+          makeCatalogFetch(catalogRequests),
+          false,
+          false
+        )
+        // The re-check yields to the main thread between slices
+        await wait(50)
+
+        expect(catalogRequests).toEqual([])
+        expect(updateDomainsSpy).toHaveBeenCalledWith([ownConnectedDapp.url], expect.any(Function))
+        expect(controller.getDapp(ownConnectedDapp.id)?.blacklisted).toBe('VERIFIED')
+      } finally {
+        updateDomainsSpy.mockRestore()
+      }
     })
   })
   describe('deferred init', () => {

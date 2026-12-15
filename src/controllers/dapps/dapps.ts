@@ -210,6 +210,12 @@ export class DappsController extends EventEmitter implements IDappsController {
 
   #isReady = false
 
+  /**
+   * Whether the app asked for the downloads of Explore, see `startExploreDownloads`. Kept in
+   * memory only, so every start of the background waits for the app to ask again.
+   */
+  #areExploreDownloadsRequested = false
+
   fetchAndUpdatePromise?: Promise<void>
 
   #shouldRetryFetchAndUpdate: boolean = false
@@ -351,6 +357,31 @@ export class DappsController extends EventEmitter implements IDappsController {
     return this.#isReady
   }
 
+  /**
+   * Whether the app asked for the downloads of Explore. Until then the trending tokens aren't
+   * fetched either (their timer in the `ContinuousUpdatesController` waits for this).
+   */
+  get areExploreDownloadsRequested() {
+    return this.#areExploreDownloadsRequested
+  }
+
+  /**
+   * Lets the downloads of Explore start: the app catalog from DefiLlama (and its update for a new
+   * app version), and the trending tokens. The app calls it on the first render of the dashboard,
+   * which comes after onboarding: before that the user may still opt out of them (e.g. by picking
+   * max privacy), so nothing is requested until then. The stored apps load without waiting for
+   * it, as connected apps need them.
+   */
+  startExploreDownloads() {
+    if (this.#areExploreDownloadsRequested) return
+    this.#areExploreDownloadsRequested = true
+    // Lets the trending tokens timer start
+    this.emitUpdate()
+    // Before the stored apps are loaded, the load brings the catalog itself. A download now
+    // would rebuild the catalog without the user's apps and overwrite the stored ones.
+    if (this.#isReady) void this.fetchAndUpdateDapps()
+  }
+
   /** Whether the user hasn't opted out of the app catalog */
   get #isDappCatalogEnabled() {
     return this.#featureFlags.isFeatureEnabled('dappCatalog')
@@ -377,9 +408,10 @@ export class DappsController extends EventEmitter implements IDappsController {
   #onDappCatalogSettingChange(isEnabled: boolean) {
     if (!isEnabled) {
       this.#stopRetryingFetchAndUpdate()
-    } else if (this.#isReady) {
+    } else if (this.#isReady && this.#areExploreDownloadsRequested) {
       // Before the stored apps are loaded, the load brings the catalog itself. A download now
-      // would rebuild the catalog without the user's apps and overwrite the stored ones.
+      // would rebuild the catalog without the user's apps and overwrite the stored ones. Before
+      // the app asks for the downloads of Explore (during onboarding), it waits for that too.
       void this.fetchAndUpdateDapps()
     }
     // The listed apps depend on the setting
@@ -532,7 +564,13 @@ export class DappsController extends EventEmitter implements IDappsController {
     this.#isReady = true
     this.emitUpdate()
 
-    void this.fetchAndUpdateDapps()
+    if (this.#areExploreDownloadsRequested) {
+      void this.fetchAndUpdateDapps()
+      return
+    }
+    // The catalog waits for `startExploreDownloads`, but the stored apps, e.g. the connected ones,
+    // still get the scam check that the catalog download gives them
+    this.#recheckStoredDappsBlacklistedStatusInBackground()
   }
 
   async fetchAndUpdateDapps() {
