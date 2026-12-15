@@ -519,6 +519,9 @@ describe('PhishingController', () => {
       const addAccount = async () => {
         await mainCtrl.accounts.addAccounts([testAccount])
       }
+      // No real requests for the state of the account the tests add, as the helper does on load
+      // @ts-expect-error updateAccountStates is private
+      jest.spyOn(mainCtrl.accounts, 'updateAccountStates').mockImplementation(async () => {})
       // Waits for the update in progress. Starts none, as the list is fresh after one
       const waitForUpdate = async () => {
         await controller.continuouslyUpdatePhishing()
