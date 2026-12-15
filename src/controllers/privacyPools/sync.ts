@@ -8,7 +8,10 @@ import {
   PrivacyPoolsNote
 } from '../../interfaces/privacyPools'
 import { toPrivacyPoolsHistoryEntries } from '../../libs/privacyPools/history'
-import { PrivacyPoolsPlugin } from '../../libs/privacyPools/plugin'
+import {
+  PrivacyPoolsAppUpdateNeededError,
+  PrivacyPoolsPlugin
+} from '../../libs/privacyPools/plugin'
 import { PhraseScopedModule, PrivacyPoolsContext } from './context'
 import { PrivacyPoolsProtocolRegistry } from './protocolRegistry'
 
@@ -396,7 +399,10 @@ export class PrivacyPoolsSync implements PhraseScopedModule {
       this.#writeAccountState(seedId, chainId, generation, {
         syncStatus: 'idle',
         syncStartedAt: null,
-        error: 'Could not load your Privacy Pools balance on this network. Please try again.'
+        error:
+          error instanceof PrivacyPoolsAppUpdateNeededError
+            ? error.message
+            : 'Could not load your Privacy Pools balance on this network. Please try again.'
       })
     } finally {
       // Settled on every path, as the chain's other syncs wait for it. A no-op once settled.

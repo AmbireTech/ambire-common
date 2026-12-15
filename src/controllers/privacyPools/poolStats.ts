@@ -80,9 +80,9 @@ export class PrivacyPoolsPoolStatsReader {
    * of the chain's last sync. Null before the first one.
    */
   async read(chainId: string): Promise<PrivacyPoolsChainPools | null> {
-    if (this.#readElsewhere) return this.#readElsewhere(chainId)
-
     const config = getChainConfig(chainId)
+    if (this.#readElsewhere) return this.#readElsewhere(config)
+
     const storedState = await this.#ctx.chainStorage.get(getPrivacyPoolsChainStateKey(config))
     if (!storedState) return null
 

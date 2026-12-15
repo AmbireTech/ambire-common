@@ -50,6 +50,18 @@ export type PrivacyPoolsPluginParams = {
   onSagaUnavailable: (error: unknown) => void
 }
 
+/**
+ * Thrown by a platform's factory when its plugins cannot run until the app is updated, e.g. the
+ * mobile app's engine page, shipped with the app, was built with another SDK than the app's
+ * updated code. Its message is for the user.
+ */
+export class PrivacyPoolsAppUpdateNeededError extends Error {
+  constructor() {
+    super('Privacy Pools need the latest version of the app. Please update it.')
+    this.name = 'PrivacyPoolsAppUpdateNeededError'
+  }
+}
+
 /** A plugin built by a `PrivacyPoolsPluginFactory`. */
 export type PrivacyPoolsPluginHandle = {
   plugin: PrivacyPoolsPlugin
@@ -79,7 +91,7 @@ export type PrivacyPoolsPluginFactory = ((
    * state there, so this context never parses the whole state (megabytes) nor derives the pools'
    * labels. Null before the chain's first sync. Absent, they are read in this context.
    */
-  readPoolStats?: (chainId: string) => Promise<PrivacyPoolsChainPools | null>
+  readPoolStats?: (config: PrivacyPoolsChainConfig) => Promise<PrivacyPoolsChainPools | null>
 }
 
 /**
