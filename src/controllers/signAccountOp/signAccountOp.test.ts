@@ -706,6 +706,7 @@ const init = async (
     fetch,
     storage: storageCtrl,
     addressBook: addressBookCtrl,
+    accounts: accountsCtrl,
     ui,
     featureFlags: featureFlagsCtrl
   })

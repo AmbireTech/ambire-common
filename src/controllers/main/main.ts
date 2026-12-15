@@ -447,6 +447,14 @@ export class MainController extends EventEmitter implements IMainController {
       this.networks,
       this.keystore,
       async (accounts) => {
+        // The scam list isn't downloaded before the first account (during onboarding), so adding
+        // one starts it. Adding more is skipped while the list is fresh. Does nothing before the
+        // list is loaded from storage (on mobile, until the dashboard), as its load downloads it.
+        this.phishing
+          .continuouslyUpdatePhishing()
+          .catch((error) =>
+            this.emitError({ level: 'silent', message: 'Failed to update the scam list.', error })
+          )
         const defaultSelectedAccount = getDefaultSelectedAccount(accounts)
         if (defaultSelectedAccount) {
           await this.#selectAccount(defaultSelectedAccount.addr)
@@ -608,6 +616,7 @@ export class MainController extends EventEmitter implements IMainController {
       fetch: this.fetch,
       storage: this.storage,
       addressBook: this.addressBook,
+      accounts: this.accounts,
       ui: this.ui,
       featureFlags: this.featureFlags
     })

@@ -312,6 +312,7 @@ const phishingCtrl = new PhishingController({
   fetch,
   storage: storageCtrl,
   addressBook: addressBookCtrl,
+  accounts: accountsCtrl,
   ui: uiCtrl,
   featureFlags: featureFlagsCtrl
 })

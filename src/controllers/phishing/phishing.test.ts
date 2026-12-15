@@ -4,6 +4,8 @@ import { expect, jest } from '@jest/globals'
 
 import { suppressConsole } from '../../../test/helpers/console'
 import { makeMainController } from '../../../test/helpers/mainController'
+import { Account } from '../../interfaces/account'
+import { IStorageController } from '../../interfaces/storage'
 import {
   PHISHING_ACTIVE_UPDATE_INTERVAL,
   PHISHING_INACTIVE_UPDATE_INTERVAL,
@@ -11,6 +13,20 @@ import {
 } from '../../consts/intervals'
 import { canBeTrustedByUser, PhishingController } from './phishing'
 import { SUSPICIOUS_HOSTING_DOMAINS } from './suspiciousHostingDomains'
+
+const TEST_ACCOUNT_ADDR = '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'
+const testAccount: Account = {
+  addr: TEST_ACCOUNT_ADDR,
+  associatedKeys: [TEST_ACCOUNT_ADDR],
+  initialPrivileges: [],
+  creation: null,
+  preferences: { label: '', pfp: TEST_ACCOUNT_ADDR }
+}
+
+// The list is downloaded only once the user has an account, i.e. after onboarding
+const seedAccount = async (storageCtrl: IStorageController) => {
+  await storageCtrl.set('accounts', [testAccount])
+}
 
 // Seeds the phishing DB (domains + addresses) so #domains and #addresses are populated.
 const prepareTest = async (
@@ -328,6 +344,7 @@ describe('PhishingController', () => {
 
       const { mainCtrl } = await makeMainController(
         async (storageCtrl) => {
+          await seedAccount(storageCtrl)
           if (!seedStorage) return
 
           await storageCtrl.set('phishing', {
@@ -461,6 +478,161 @@ describe('PhishingController', () => {
 
   // The visited domains must never reach a server. While the local list is empty a check waits for
   // the list to be downloaded, and must always end up with a final status - never stay LOADING.
+  describe('list download during onboarding', () => {
+    const SCAMCHECKER_BASE_URL = 'https://cena.ambire.com/api/v3/scamchecker'
+
+    const prepareOnboardingTest = async ({
+      isScamCheckerEnabled = true
+    }: { isScamCheckerEnabled?: boolean } = {}) => {
+      const scamcheckerRequests: string[] = []
+      const mockFetch = jest.fn((url: string, options?: any) => {
+        if (!url.startsWith(SCAMCHECKER_BASE_URL)) return (fetch as any)(url, options)
+
+        scamcheckerRequests.push(url)
+
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          url,
+          json: async () => ({ version: 1, domains: ['wallet-premium.org'], addresses: [] })
+        })
+      })
+
+      // No accounts stored: a fresh install, before the user added one
+      const { mainCtrl } = await makeMainController(undefined, {
+        skipDappsAndPhishingInit: true,
+        overrides: {
+          fetch: mockFetch,
+          ...(isScamCheckerEnabled ? {} : { featureFlags: { scamAndPhishingChecker: false } })
+        }
+      })
+      // makeMainController stubs the update out for every other test, but this one is about it.
+      ;(
+        PhishingController.prototype.continuouslyUpdatePhishing as unknown as jest.SpiedFunction<
+          PhishingController['continuouslyUpdatePhishing']
+        >
+      ).mockRestore()
+
+      const controller = mainCtrl.phishing
+      // As when the user adds the first account at the end of onboarding. The update it starts
+      // has already sent its request when this returns
+      const addAccount = async () => {
+        await mainCtrl.accounts.addAccounts([testAccount])
+      }
+      // Waits for the update in progress. Starts none, as the list is fresh after one
+      const waitForUpdate = async () => {
+        await controller.continuouslyUpdatePhishing()
+        await flushPendingWork()
+      }
+
+      return {
+        controller,
+        ui: mainCtrl.ui,
+        scamcheckerRequests,
+        addAccount,
+        waitForUpdate,
+        cleanup: () => controller.updatePhishingInterval.stop()
+      }
+    }
+
+    test('does not download the list before the user has an account', async () => {
+      const { controller, ui, scamcheckerRequests, cleanup } = await prepareOnboardingTest()
+
+      await controller.init()
+      await controller.updatePhishingInterval.promise
+      // Neither when a view opens, nor when the update is asked for directly
+      ui.addView({ id: 'onboarding-tab', type: 'tab', currentRoute: 'get-started', isReady: true })
+      await controller.updatePhishingInterval.promise
+      await controller.continuouslyUpdatePhishing()
+      await flushPendingWork()
+
+      expect(controller.isReady).toBe(true)
+      expect(scamcheckerRequests).toEqual([])
+      expect(controller.getDomainBlacklistedStatus('https://wallet-premium.org')).toBeUndefined()
+
+      cleanup()
+    })
+
+    test('downloads the list right away when the first account is added', async () => {
+      const { controller, scamcheckerRequests, addAccount, waitForUpdate, cleanup } =
+        await prepareOnboardingTest()
+
+      await controller.init()
+      await controller.updatePhishingInterval.promise
+      expect(scamcheckerRequests).toEqual([])
+
+      await addAccount()
+      expect(scamcheckerRequests).toEqual([`${SCAMCHECKER_BASE_URL}/data`])
+      await waitForUpdate()
+
+      expect(controller.getDomainBlacklistedStatus('https://wallet-premium.org')).toBe(
+        'BLACKLISTED'
+      )
+
+      // Adding accounts again doesn't download it again while it is fresh
+      await addAccount()
+      await waitForUpdate()
+      expect(scamcheckerRequests).toHaveLength(1)
+
+      cleanup()
+    })
+
+    test('an account added before init() lets init() download the list', async () => {
+      const { controller, scamcheckerRequests, addAccount, cleanup } = await prepareOnboardingTest()
+
+      await addAccount()
+      expect(scamcheckerRequests).toEqual([])
+
+      await controller.init()
+      await controller.updatePhishingInterval.promise
+
+      expect(scamcheckerRequests).toEqual([`${SCAMCHECKER_BASE_URL}/data`])
+
+      cleanup()
+    })
+
+    test('does not download the list when the user turned the checker off during onboarding', async () => {
+      const { controller, scamcheckerRequests, addAccount, cleanup } = await prepareOnboardingTest({
+        isScamCheckerEnabled: false
+      })
+
+      await controller.init()
+      await addAccount()
+      await flushPendingWork()
+
+      expect(scamcheckerRequests).toEqual([])
+      expect(controller.updatePhishingInterval.running).toBe(false)
+
+      cleanup()
+    })
+
+    test('a domain check during onboarding still ends with a final status', async () => {
+      // CI runs with IS_TESTING, which makes the domain check answer VERIFIED without any list
+      const isTestingEnv = process.env.IS_TESTING
+      delete process.env.IS_TESTING
+      try {
+        const { controller, scamcheckerRequests, cleanup } = await prepareOnboardingTest()
+        await controller.init()
+        const callback = jest.fn()
+        // After the setup, which waits on real timers
+        jest.useFakeTimers()
+
+        await controller.updateDomainsBlacklistedStatus(['https://aave.com'], callback)
+        expect(callback).toHaveBeenLastCalledWith({ 'aave.com': 'LOADING' })
+
+        await jest.advanceTimersByTimeAsync(PHISHING_LIST_WAIT_TIMEOUT)
+
+        expect(scamcheckerRequests).toEqual([])
+        expect(callback).toHaveBeenLastCalledWith({ 'aave.com': 'FAILED_TO_GET' })
+
+        cleanup()
+      } finally {
+        jest.useRealTimers()
+        if (isTestingEnv !== undefined) process.env.IS_TESTING = isTestingEnv
+      }
+    })
+  })
+
   describe('domain checks without a local list', () => {
     const SCAMCHECKER_BASE_URL = 'https://cena.ambire.com/api/v3/scamchecker'
     const SCAM_DOMAIN = 'wallet-premium.org'
@@ -507,6 +679,7 @@ describe('PhishingController', () => {
 
       const { mainCtrl } = await makeMainController(
         async (storageCtrl) => {
+          await seedAccount(storageCtrl)
           if (!storedDomains.length) return
 
           await storageCtrl.set('phishing', {

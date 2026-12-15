@@ -4099,6 +4099,16 @@ describe('DappsController', () => {
           ])
           // Differs from the app version, so loading rebuilds the catalog
           await storageCtrl.set('lastDappsUpdateVersion', 'test-version')
+          // The phishing list is downloaded only once the user has an account
+          await storageCtrl.set('accounts', [
+            {
+              addr: '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8',
+              associatedKeys: ['0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'],
+              initialPrivileges: [],
+              creation: null,
+              preferences: { label: '', pfp: '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8' }
+            }
+          ])
           if (localPhishingDomains.length) {
             await storageCtrl.set('phishing', {
               version: 1,
