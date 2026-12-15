@@ -1122,8 +1122,8 @@ describe('SwapAndBridge Controller', () => {
     await swapAndBridgeController.updatePortfolioTokenList(PORTFOLIO_TOKENS)
   })
   test('should keep a to token added by address when a slower provider answers later', async () => {
-    // A network no other test fetches the list of, so the list is never cached
-    const toChainId = 534352
+    // A network no other test fetches the list of, so the list is never cached (Gnosis)
+    const toChainId = 100
     const createToken = (address: string, symbol: string): SocketAPIToken => ({
       address,
       chainId: toChainId,
@@ -1373,7 +1373,7 @@ describe('SwapAndBridge Controller', () => {
     })
 
     test('is selected from the new list when the from token network changes while the list loads', async () => {
-      const toChainId = 534352
+      const toChainId = 143
       const fromToken = PORTFOLIO_TOKENS[2]! // ETH on Optimism
       const fromTokenOnAnotherChain = PORTFOLIO_TOKENS[1]! // cbBTC on Base
       const { requested, release } = holdToTokenList()

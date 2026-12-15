@@ -117,9 +117,9 @@ describe('selectedAccount errors', () => {
         expect(result).toHaveLength(1)
         expect(result[0]).toEqual({
           id: 'rpcs-down',
-          networkNames: ['Ethereum', 'BNB Smart Chain'],
+          networkNames: ['Ethereum', 'BNB Chain'],
           type: 'error',
-          title: 'Failed to retrieve network data for Ethereum, BNB Smart Chain (RPC malfunction)',
+          title: 'Failed to retrieve network data for Ethereum, BNB Chain (RPC malfunction)',
           text: 'Affected features: visible assets, DeFi positions, sign message/transaction, ENS domain resolving, add account.'
         })
       })
@@ -241,7 +241,7 @@ describe('selectedAccount errors', () => {
         // Should have one rpcs-down error with both single-RPC mockNetworks
         const rpcsDownError = result.find((e) => e.id === 'rpcs-down')
         expect(rpcsDownError).toBeDefined()
-        expect(rpcsDownError!.networkNames).toEqual(['Ethereum', 'BNB Smart Chain'])
+        expect(rpcsDownError!.networkNames).toEqual(['Ethereum', 'BNB Chain'])
 
         // Should have one custom error for the multiple-RPC network
         const customRpcError = result.find((e) => e.id === 'custom-rpcs-down-137')
@@ -293,14 +293,14 @@ describe('selectedAccount errors', () => {
     describe('loading-too-long error type', () => {
       it('should add a new loading-too-long error', () => {
         const errors: SelectedAccountBalanceError[] = []
-        const result = addPortfolioError(errors, 'BNB Smart Chain', 'loading-too-long')
+        const result = addPortfolioError(errors, 'BNB Chain', 'loading-too-long')
 
         expect(result).toHaveLength(1)
         expect(result[0]).toEqual({
           id: 'loading-too-long',
-          networkNames: ['BNB Smart Chain'],
+          networkNames: ['BNB Chain'],
           type: 'warning',
-          title: 'Loading is taking longer than expected on BNB Smart Chain',
+          title: 'Loading is taking longer than expected on BNB Chain',
           text: 'Account balance and visible assets may be inaccurate.'
         })
       })
@@ -309,9 +309,9 @@ describe('selectedAccount errors', () => {
         const existingErrors: SelectedAccountBalanceError[] = [
           {
             id: 'loading-too-long',
-            networkNames: ['BNB Smart Chain'],
+            networkNames: ['BNB Chain'],
             type: 'warning',
-            title: 'Loading is taking longer than expected on BNB Smart Chain',
+            title: 'Loading is taking longer than expected on BNB Chain',
             text: 'Account balance and visible assets may be inaccurate.'
           }
         ]
@@ -320,9 +320,9 @@ describe('selectedAccount errors', () => {
         expect(result).toHaveLength(1)
         expect(result[0]).toEqual({
           id: 'loading-too-long',
-          networkNames: ['BNB Smart Chain', 'Arbitrum'],
+          networkNames: ['BNB Chain', 'Arbitrum'],
           type: 'warning',
-          title: 'Loading is taking longer than expected on BNB Smart Chain, Arbitrum',
+          title: 'Loading is taking longer than expected on BNB Chain, Arbitrum',
           text: 'Account balance and visible assets may be inaccurate.'
         })
       })
@@ -367,14 +367,14 @@ describe('selectedAccount errors', () => {
 
       it('should add StaleApiHintsError', () => {
         const errors: SelectedAccountBalanceError[] = []
-        const result = addPortfolioError(errors, 'BNB Smart Chain', 'StaleApiHintsError')
+        const result = addPortfolioError(errors, 'BNB Chain', 'StaleApiHintsError')
 
         expect(result).toHaveLength(1)
         expect(result[0]).toEqual({
           id: 'StaleApiHintsError',
-          networkNames: ['BNB Smart Chain'],
+          networkNames: ['BNB Chain'],
           type: 'warning',
-          title: 'Automatic asset discovery is temporarily unavailable on BNB Smart Chain',
+          title: 'Automatic asset discovery is temporarily unavailable on BNB Chain',
           text: 'New assets may not be visible in your portfolio. You can add assets manually or wait for the issue to be resolved.'
         })
       })
@@ -417,7 +417,7 @@ describe('selectedAccount errors', () => {
         const errors: SelectedAccountBalanceError[] = []
         let result = addPortfolioError(errors, 'Ethereum', 'portfolio-critical')
         result = addPortfolioError(result, 'Polygon', 'loading-too-long')
-        result = addPortfolioError(result, 'BNB Smart Chain', 'PriceFetchError')
+        result = addPortfolioError(result, 'BNB Chain', 'PriceFetchError')
 
         expect(result).toHaveLength(3)
         expect(result[0]!.id).toBe('portfolio-critical')
@@ -429,10 +429,10 @@ describe('selectedAccount errors', () => {
         const errors: SelectedAccountBalanceError[] = []
         let result = addPortfolioError(errors, 'Ethereum', 'portfolio-critical')
         result = addPortfolioError(result, 'Polygon', 'loading-too-long')
-        result = addPortfolioError(result, 'BNB Smart Chain', 'portfolio-critical') // Same type as first
+        result = addPortfolioError(result, 'BNB Chain', 'portfolio-critical') // Same type as first
 
         expect(result).toHaveLength(2)
-        expect(result[0]!.networkNames).toEqual(['Ethereum', 'BNB Smart Chain'])
+        expect(result[0]!.networkNames).toEqual(['Ethereum', 'BNB Chain'])
         expect(result[1]!.networkNames).toEqual(['Polygon'])
       })
     })
@@ -521,7 +521,7 @@ describe('selectedAccount errors', () => {
 
       expect(errors).toHaveLength(1)
       expect(errors[0]!.id).toBe('rpcs-down')
-      expect(errors[0]!.networkNames).toEqual(['Ethereum', 'BNB Smart Chain'])
+      expect(errors[0]!.networkNames).toEqual(['Ethereum', 'BNB Chain'])
     })
     it('no errors are added when the state is fresh (not Ethereum)', () => {
       const errors = getNetworksWithErrors({
@@ -684,7 +684,7 @@ describe('selectedAccount errors', () => {
       expect(errors).toHaveLength(1)
 
       expect(errors[0]!.id).toBe('loading-too-long')
-      expect(errors[0]!.networkNames).toEqual(['Ethereum', 'BNB Smart Chain'])
+      expect(errors[0]!.networkNames).toEqual(['Ethereum', 'BNB Chain'])
     })
     it('loading-too-long error is not added for loading networks if isAllReady=true and shouldShowPartialResult=true', () => {
       const errors = getNetworksWithErrors({

@@ -42,6 +42,15 @@ export const STATUS_WRAPPED_METHODS = {
 } as const
 
 /**
+ * The networks a fresh install starts with: the predefined ones of the mode, the ones the Relayer
+ * config has as `disabledByDefault` turned off.
+ */
+const getInitialNetworks = (mode: 'mainnet' | 'testnet'): Network[] =>
+  (mode === 'mainnet' ? predefinedNetworks : predefinedTestnetNetworks).map(
+    ({ disabledByDefault, ...network }) => ({ ...network, disabled: !!disabledByDefault })
+  )
+
+/**
  * Thrown when an update targets a chainId that isn't among the networks. Saving it anyway
  * would store a network without a chainId and features, which breaks every following update.
  * The chainId type and the updated fields are reported, so the crash report shows the caller.
@@ -353,7 +362,7 @@ export class NetworksController extends EventEmitter implements INetworksControl
 
   get allNetworks(): Network[] {
     if (!Object.keys(this.#networks).length) {
-      return this.defaultNetworksMode === 'mainnet' ? predefinedNetworks : predefinedTestnetNetworks
+      return getInitialNetworks(this.defaultNetworksMode)
     }
 
     const uniqueNetworksByChainId = Object.values(this.#networks)
@@ -429,9 +438,7 @@ export class NetworksController extends EventEmitter implements INetworksControl
     // path of controllers that await `initialLoadPromise` (accounts →
     // selectedAccount), which on mobile gate the splash hide.
     if (!Object.keys(networksInStorage).length) {
-      const defaultNetworks =
-        this.defaultNetworksMode === 'mainnet' ? predefinedNetworks : predefinedTestnetNetworks
-      this.#networks = defaultNetworks.reduce(
+      this.#networks = getInitialNetworks(this.defaultNetworksMode).reduce(
         (acc, network) => {
           acc[network.chainId.toString()] = network
           return acc
