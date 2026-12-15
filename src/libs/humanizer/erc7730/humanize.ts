@@ -647,6 +647,9 @@ const getEnumValue = (
 /** Shown for an encrypted field when its descriptor does not give a `fallbackLabel` */
 const DEFAULT_ENCRYPTED_VALUE_LABEL = '[Hidden value]'
 
+/** The message that descriptors give to a token amount with no limit */
+const UNLIMITED_AMOUNT_MESSAGE = 'Unlimited'
+
 const formatFieldValue = (
   field: Erc7730Field,
   value: unknown,
@@ -673,14 +676,17 @@ const formatFieldValue = (
   if (field.format === 'tokenAmount') {
     const threshold = toBigIntOrNull(field.params?.threshold)
     const amount = toBigIntOrNull(value)
-    if (threshold !== null && amount !== null && amount >= threshold && field.params?.message) {
-      return [getText(valueToText(field.params.message))]
-    }
-
     const tokenAddress =
       amount !== null && isSentNativeAmount(field, amount, context)
         ? ZeroAddress
         : getTokenAddressFromField(field, context, base)
+    const isOverThreshold = threshold !== null && amount !== null && amount >= threshold
+    // The UI writes "unlimited" next to the token on its own
+    const isShownByToken = !!tokenAddress && field.params?.message === UNLIMITED_AMOUNT_MESSAGE
+    if (isOverThreshold && field.params?.message && !isShownByToken) {
+      return [getText(valueToText(field.params.message))]
+    }
+
     if (amount !== null && tokenAddress) {
       return [getToken(tokenAddress, amount, getChainIdFromField(field, context, base))]
     }

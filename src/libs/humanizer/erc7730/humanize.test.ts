@@ -107,6 +107,71 @@ describe('ERC-7730 descriptor path values', () => {
   })
 })
 
+describe('token amounts over the threshold of the descriptor', () => {
+  const THRESHOLD = 2n ** 255n
+
+  const humanizeDepositAmount = (amount: bigint, params: Erc7730Field['params']) => {
+    const visualization = humanizeCallWithErc7730(
+      {
+        to: STEAK_USDC_VAULT,
+        value: 0n,
+        data: encodeFunctionData({
+          abi: parseAbi(['function deposit(uint256 assets, address receiver)']),
+          args: [amount, RECEIVER]
+        })
+      },
+      8453n as AccountOp['chainId'],
+      RECEIVER,
+      {
+        descriptor: {
+          display: {
+            formats: {
+              'deposit(uint256 assets, address receiver)': {
+                intent: 'Deposit',
+                fields: [
+                  {
+                    path: 'assets',
+                    label: 'Amount',
+                    format: 'tokenAmount',
+                    params: { threshold: `0x${THRESHOLD.toString(16)}`, ...params }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    )?.fullVisualization
+
+    return getRowValues(visualization!.fields[0]!)[0]
+  }
+
+  test('keeps the token of an unlimited amount, also when it is not the exact maximum', () => {
+    const params = { token: USDC_ON_BASE, message: 'Unlimited' }
+
+    ;[maxUint256, THRESHOLD].forEach((amount) => {
+      expect(humanizeDepositAmount(amount, params)).toMatchObject({
+        type: 'token',
+        address: USDC_ON_BASE.toLowerCase(),
+        value: amount
+      })
+    })
+  })
+
+  test('shows the message of an unlimited amount whose token is unknown', () => {
+    expect(humanizeDepositAmount(maxUint256, { message: 'Unlimited' })).toMatchObject({
+      type: 'text',
+      content: 'Unlimited'
+    })
+  })
+
+  test('shows any other message, as the token amount alone would not say what it means', () => {
+    expect(
+      humanizeDepositAmount(maxUint256, { token: USDC_ON_BASE, message: 'All' })
+    ).toMatchObject({ type: 'text', content: 'All' })
+  })
+})
+
 describe('warnings from nested calls', () => {
   const approveAbi = parseAbi(['function approve(address spender, uint256 amount)'])
   const multicallAbi = parseAbi(['function multicall(bytes[] data)'])
