@@ -5515,7 +5515,9 @@ export class SignAccountOpController
           // the rest of the batch looks sent when it never was.
           const sentCount = multipleTxnsBroadcastRes.length
           const notSentCount = accountOp.calls.length - sentCount
-          const reason = error?.message || 'the transaction could not be signed'
+          const reason = error?.message
+            ? getHumanReadableBroadcastError(error).message
+            : 'the transaction could not be signed'
           this.emitError({
             level: 'major',
             message: `Only ${sentCount} of ${accountOp.calls.length} transactions in this batch ${
@@ -5868,10 +5870,10 @@ export class SignAccountOpController
         // Checked against the service's own message only, so a bundler error that merely
         // echoes the user operation (with its fee fields) isn't mistaken for a fee change
         // and the user isn't stuck in a "Gas fee updated" loop for an error a retry can't fix
-        if (!this.hasCustomGasPrices) message = 'Transaction fees changed. Please try again'
-        else message = originalMessage
-
-        if (!this.hasCustomGasPrices) {
+        if (this.hasCustomGasPrices) {
+          message = 'The network fee you set is too low. Please increase it and try again.'
+        } else {
+          message = 'Transaction fees changed. Please try again'
           this.#requestGasFeeChangedConfirmation()
 
           // eslint-disable-next-line @typescript-eslint/no-floating-promises
