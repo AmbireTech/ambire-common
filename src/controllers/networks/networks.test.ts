@@ -1139,13 +1139,21 @@ describe('Networks Controller - token prices opt-out', () => {
     await featureFlags.setFeatureFlag('tokenPrices', true)
     await waitUntil(() => onAddOrUpdateNetworks.mock.calls.length > 0)
 
-    // Predefined networks get their ids from the network config, so they are not looked up
-    expect(getPriceApiUrls(fetch).sort()).toEqual(
-      [
-        `https://${PRICE_API_PLATFORM_PATH}${CUSTOM_NETWORK_WITHOUT_PRICE_IDS.chainId}`,
-        `https://${PRICE_API_PLATFORM_PATH}${DISABLED_CUSTOM_NETWORK_WITHOUT_PRICE_IDS.chainId}`
-      ].sort()
+    // Predefined networks get their ids from the network config, so they are not looked up.
+    // The ones the Relayer config turns off by default aren't predefined, so the ones without
+    // ids among them (the testnets) are looked up too
+    const lookedUpChainIds = getPriceApiUrls(fetch).map((url) =>
+      url.replace(`https://${PRICE_API_PLATFORM_PATH}`, '')
     )
+    expect(lookedUpChainIds).toEqual(
+      expect.arrayContaining([
+        CUSTOM_NETWORK_WITHOUT_PRICE_IDS.chainId.toString(),
+        DISABLED_CUSTOM_NETWORK_WITHOUT_PRICE_IDS.chainId.toString()
+      ])
+    )
+    controller.allNetworks
+      .filter(({ predefined }) => predefined)
+      .forEach(({ chainId }) => expect(lookedUpChainIds).not.toContain(chainId.toString()))
     ;[CUSTOM_NETWORK_WITHOUT_PRICE_IDS, DISABLED_CUSTOM_NETWORK_WITHOUT_PRICE_IDS].forEach(
       ({ chainId }) => {
         expect(byChainId(controller, chainId)).toMatchObject({

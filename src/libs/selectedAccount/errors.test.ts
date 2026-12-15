@@ -17,7 +17,8 @@ import {
 
 const mockNetworks = structuredClone(networks) as Network[]
 
-mockNetworks.find((n) => n.chainId === 137n)!.rpcUrls = ['rpc-1', 'rpc-2']
+const mockPolygon = mockNetworks.find((n) => n.chainId === 137n)!
+mockPolygon.rpcUrls = ['rpc-1', 'rpc-2']
 mockNetworks.find((n) => n.chainId === 42161n)!.rpcUrls = ['rpc-1', 'rpc-2']
 
 const mockProviders = mockNetworks.reduce(
@@ -161,7 +162,7 @@ describe('selectedAccount errors', () => {
             {
               label: 'Select',
               actionName: 'select-rpc-url',
-              meta: { network: mockNetworks[1] }
+              meta: { network: mockPolygon }
             }
           ]
         })
@@ -180,7 +181,7 @@ describe('selectedAccount errors', () => {
               {
                 label: 'Select',
                 actionName: 'select-rpc-url',
-                meta: { network: mockNetworks[1]! }
+                meta: { network: mockPolygon }
               }
             ]
           }
@@ -206,7 +207,8 @@ describe('selectedAccount errors', () => {
     describe('edge cases', () => {
       it('should return an empty errors array when network is not found', () => {
         const errors: SelectedAccountBalanceError[] = []
-        const result = addRPCError(errors, '999', mockNetworks)
+        // Not a chain of any network
+        const result = addRPCError(errors, '987654321', mockNetworks)
 
         expect(result).toHaveLength(0)
       })

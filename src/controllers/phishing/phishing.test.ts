@@ -791,16 +791,27 @@ describe('PhishingController', () => {
       const { controller, callback, cleanup } = await prepareNoListTest()
       // After the setup, which waits on real timers
       jest.useFakeTimers()
+      // The timer of the check itself, as the count of every timer depends on what else runs,
+      // e.g. the timeout of the download
+      const setTimeoutSpy = jest.spyOn(globalThis, 'setTimeout')
+      const clearTimeoutSpy = jest.spyOn(globalThis, 'clearTimeout')
 
       await controller.updateDomainsBlacklistedStatus(urls, callback)
-      const timersWhileWaiting = jest.getTimerCount()
+      const waitTimerIndex = setTimeoutSpy.mock.calls.findIndex(
+        ([, delay]) => delay === PHISHING_LIST_WAIT_TIMEOUT
+      )
+      const waitTimerId = setTimeoutSpy.mock.results[waitTimerIndex]?.value
       await controller.init()
       // The list arrives with the download that init() started
       await controller.updatePhishingInterval.promise
       await jest.advanceTimersByTimeAsync(0)
 
       cleanup()
-      expect(jest.getTimerCount()).toBeLessThan(timersWhileWaiting)
+      const isWaitTimerCleared = clearTimeoutSpy.mock.calls.some(([id]) => id === waitTimerId)
+      setTimeoutSpy.mockRestore()
+      clearTimeoutSpy.mockRestore()
+      expect(waitTimerIndex).not.toBe(-1)
+      expect(isWaitTimerCleared).toBe(true)
     })
 
     test('answers at once from a list read from storage, with nothing sent and no LOADING', async () => {

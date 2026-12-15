@@ -2796,6 +2796,9 @@ describe('Main Controller ', () => {
       // Counted from here, as the stubs are shared by every test
       jest.mocked(LiFiAPI.prototype.getSupportedChains)?.mockClear?.()
       jest.mocked(SocketV3API.prototype.getSupportedChains)?.mockClear?.()
+      // Stubbed out by an earlier test of the file, and kept, as the prototype is shared.
+      // `skipPortfolioFetchBlacklistOnLoad: false` below only stops a new stub
+      jest.mocked(PortfolioController.prototype['fetchBlacklist'])?.mockRestore?.()
 
       const { mainCtrl } = await makeMainController(
         async (storageCtrl) => {
