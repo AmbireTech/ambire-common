@@ -7,6 +7,7 @@ import {
   PHISHING_INACTIVE_UPDATE_INTERVAL,
   PHISHING_LIST_WAIT_TIMEOUT
 } from '../../consts/intervals'
+import { IAccountsController } from '../../interfaces/account'
 import { IAddressBookController } from '../../interfaces/addressBook'
 import { IEventEmitterRegistryController } from '../../interfaces/eventEmitter'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
@@ -102,6 +103,8 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
   #addressBook: IAddressBookController
 
+  #accounts: IAccountsController
+
   #ui: IUiController
 
   #featureFlags: IFeatureFlagsController
@@ -154,6 +157,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     fetch,
     storage,
     addressBook,
+    accounts,
     ui,
     featureFlags
   }: {
@@ -161,6 +165,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     fetch: Fetch
     storage: IStorageController
     addressBook: IAddressBookController
+    accounts: IAccountsController
     ui: IUiController
     featureFlags: IFeatureFlagsController
   }) {
@@ -169,6 +174,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     this.#fetch = fetch
     this.#storage = storage
     this.#addressBook = addressBook
+    this.#accounts = accounts
     this.#ui = ui
     this.#featureFlags = featureFlags
     this.#isScamAndPhishingCheckerEnabled =
@@ -250,6 +256,16 @@ export class PhishingController extends EventEmitter implements IPhishingControl
   }
 
   /**
+   * Whether the list may be downloaded: once the user has an account. Before that the user is in
+   * onboarding, whose privacy setup may turn the scam checker off (e.g. by picking max privacy), so
+   * the list isn't requested until the choice is made. The checks still run, with the stored list.
+   * The `MainController` asks for an update when the first account is added, which starts it.
+   */
+  get #isListDownloadAllowed() {
+    return !!this.#accounts.accounts.length
+  }
+
+  /**
    * Not called immediately on construction because the data in storage is huge and overwhelming
    * for the mobile app.
    */
@@ -264,6 +280,8 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
   async #load() {
     await this.#featureFlags.initialLoadPromise
+    // Decides whether the list may be downloaded, see `#isListDownloadAllowed`
+    await this.#accounts.initialLoadPromise
 
     const phishing = await this.#storage.get('phishing', {
       version: 0,
@@ -343,6 +361,8 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     // The update decides between a full snapshot and a delta based on the version, so it must not
     // run before the version is read from storage. init() starts the interval once it is.
     if (!this.isReady) return
+    // Not during onboarding, see `#isListDownloadAllowed`
+    if (!this.#isListDownloadAllowed) return
 
     if (this.#continuouslyUpdatePhishingPromise) {
       await this.#continuouslyUpdatePhishingPromise

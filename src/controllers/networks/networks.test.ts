@@ -50,6 +50,7 @@ const buildNetworksController = ({
   // Never invoked by default: `mergeRelayerNetworks` (the only relayer caller) is spied.
   fetch = jest.fn() as unknown as Fetch,
   featureFlags,
+  isRelayerSyncAllowed,
   storage = new StorageController(produceMemoryStore())
 }: {
   defaultNetworksMode?: 'mainnet' | 'testnet'
@@ -60,6 +61,7 @@ const buildNetworksController = ({
   ) => Promise<void>
   fetch?: Fetch
   featureFlags?: FeatureFlagsController
+  isRelayerSyncAllowed?: () => Promise<boolean>
   storage?: StorageController
 } = {}) => {
   const onAddOrUpdateNetworks = jest.fn<(networks: Network[]) => Promise<void>>(async () => {})
@@ -71,6 +73,7 @@ const buildNetworksController = ({
     useTempProvider,
     onAddOrUpdateNetworks,
     onReady: async () => {},
+    isRelayerSyncAllowed,
     featureFlags
   })
   const mergeRelayerNetworks = jest
@@ -312,6 +315,27 @@ describe('Networks Controller - background relayer refresh', () => {
     releaseMerge()
     await settleBackgroundSync(controller)
     expect(controller.areNetworksFetchingFromRelayer).toBe(false)
+  })
+
+  test('does not sync with the Relayer while it is not allowed, e.g. during onboarding', async () => {
+    let isAllowed = false
+    const { controller: heldController, mergeRelayerNetworks } = buildNetworksController({
+      isRelayerSyncAllowed: async () => isAllowed
+    })
+
+    await heldController.initialLoadPromise
+    await settleBackgroundSync(heldController)
+    // Neither on load nor when the timer or the app asks for it
+    await heldController.synchronizeNetworks()
+
+    expect(mergeRelayerNetworks).not.toHaveBeenCalled()
+    expect(heldController.areNetworksFetchingFromRelayer).toBe(false)
+    // The predefined networks are used until then
+    expect(heldController.networks.length).toBeGreaterThan(0)
+
+    isAllowed = true
+    await heldController.synchronizeNetworks()
+    expect(mergeRelayerNetworks).toHaveBeenCalledTimes(1)
   })
 
   test('flags areNetworksFetchingFromRelayer while a refresh is in flight and clears it after', async () => {
@@ -1115,13 +1139,21 @@ describe('Networks Controller - token prices opt-out', () => {
     await featureFlags.setFeatureFlag('tokenPrices', true)
     await waitUntil(() => onAddOrUpdateNetworks.mock.calls.length > 0)
 
-    // Predefined networks get their ids from the network config, so they are not looked up
-    expect(getPriceApiUrls(fetch).sort()).toEqual(
-      [
-        `https://${PRICE_API_PLATFORM_PATH}${CUSTOM_NETWORK_WITHOUT_PRICE_IDS.chainId}`,
-        `https://${PRICE_API_PLATFORM_PATH}${DISABLED_CUSTOM_NETWORK_WITHOUT_PRICE_IDS.chainId}`
-      ].sort()
+    // Predefined networks get their ids from the network config, so they are not looked up.
+    // The ones the Relayer config turns off by default aren't predefined, so the ones without
+    // ids among them (the testnets) are looked up too
+    const lookedUpChainIds = getPriceApiUrls(fetch).map((url) =>
+      url.replace(`https://${PRICE_API_PLATFORM_PATH}`, '')
     )
+    expect(lookedUpChainIds).toEqual(
+      expect.arrayContaining([
+        CUSTOM_NETWORK_WITHOUT_PRICE_IDS.chainId.toString(),
+        DISABLED_CUSTOM_NETWORK_WITHOUT_PRICE_IDS.chainId.toString()
+      ])
+    )
+    controller.allNetworks
+      .filter(({ predefined }) => predefined)
+      .forEach(({ chainId }) => expect(lookedUpChainIds).not.toContain(chainId.toString()))
     ;[CUSTOM_NETWORK_WITHOUT_PRICE_IDS, DISABLED_CUSTOM_NETWORK_WITHOUT_PRICE_IDS].forEach(
       ({ chainId }) => {
         expect(byChainId(controller, chainId)).toMatchObject({

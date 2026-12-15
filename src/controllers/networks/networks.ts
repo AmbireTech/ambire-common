@@ -42,6 +42,15 @@ export const STATUS_WRAPPED_METHODS = {
 } as const
 
 /**
+ * The networks a fresh install starts with: the predefined ones of the mode, the ones the Relayer
+ * config has as `disabledByDefault` turned off.
+ */
+const getInitialNetworks = (mode: 'mainnet' | 'testnet'): Network[] =>
+  (mode === 'mainnet' ? predefinedNetworks : predefinedTestnetNetworks).map(
+    ({ disabledByDefault, ...network }) => ({ ...network, disabled: !!disabledByDefault })
+  )
+
+/**
  * Thrown when an update targets a chainId that isn't among the networks. Saving it anyway
  * would store a network without a chainId and features, which breaks every following update.
  * The chainId type and the updated fields are reported, so the crash report shows the caller.
@@ -113,6 +122,8 @@ export class NetworksController extends EventEmitter implements INetworksControl
 
   #onReady: () => Promise<void>
 
+  #isRelayerSyncAllowed?: () => Promise<boolean>
+
   // Holds the initial load promise, so that one can wait until it completes
   initialLoadPromise?: Promise<void>
 
@@ -127,6 +138,7 @@ export class NetworksController extends EventEmitter implements INetworksControl
     useTempProvider,
     onAddOrUpdateNetworks,
     onReady,
+    isRelayerSyncAllowed,
     featureFlags
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
@@ -143,6 +155,11 @@ export class NetworksController extends EventEmitter implements INetworksControl
     ) => Promise<void>
     onAddOrUpdateNetworks: (networks: Network[]) => void | Promise<void>
     onReady: () => Promise<void>
+    /**
+     * Whether the networks may be synced with the Relayer now. Lets the `MainController` hold the
+     * sync back during onboarding, where the user may still turn it off. Allowed when left out.
+     */
+    isRelayerSyncAllowed?: () => Promise<boolean>
     featureFlags?: IFeatureFlagsController
   }) {
     super(eventEmitterRegistry)
@@ -153,6 +170,7 @@ export class NetworksController extends EventEmitter implements INetworksControl
     this.#useTempProvider = useTempProvider
     this.#onAddOrUpdateNetworks = onAddOrUpdateNetworks
     this.#onReady = onReady
+    this.#isRelayerSyncAllowed = isRelayerSyncAllowed
     this.#featureFlags = featureFlags
     if (featureFlags) {
       this.#featureFlagChangeUnsubscribes = [
@@ -344,7 +362,7 @@ export class NetworksController extends EventEmitter implements INetworksControl
 
   get allNetworks(): Network[] {
     if (!Object.keys(this.#networks).length) {
-      return this.defaultNetworksMode === 'mainnet' ? predefinedNetworks : predefinedTestnetNetworks
+      return getInitialNetworks(this.defaultNetworksMode)
     }
 
     const uniqueNetworksByChainId = Object.values(this.#networks)
@@ -420,9 +438,7 @@ export class NetworksController extends EventEmitter implements INetworksControl
     // path of controllers that await `initialLoadPromise` (accounts →
     // selectedAccount), which on mobile gate the splash hide.
     if (!Object.keys(networksInStorage).length) {
-      const defaultNetworks =
-        this.defaultNetworksMode === 'mainnet' ? predefinedNetworks : predefinedTestnetNetworks
-      this.#networks = defaultNetworks.reduce(
+      this.#networks = getInitialNetworks(this.defaultNetworksMode).reduce(
         (acc, network) => {
           acc[network.chainId.toString()] = network
           return acc
@@ -464,7 +480,8 @@ export class NetworksController extends EventEmitter implements INetworksControl
 
   /**
    * Processes network updates, finalizes changes, and updates network features asynchronously.
-   * Used for periodically network synchronization.
+   * Used for periodically network synchronization. Skipped while `isRelayerSyncAllowed` says no,
+   * e.g. during onboarding, which keeps the predefined networks until then.
    */
   async synchronizeNetworks() {
     if (this.defaultNetworksMode === 'testnet') return
@@ -474,6 +491,9 @@ export class NetworksController extends EventEmitter implements INetworksControl
     this.emitUpdate()
 
     try {
+      // Checked after the flag is set, as the UI holds the balance back from the start of a sync
+      if (this.#isRelayerSyncAllowed && !(await this.#isRelayerSyncAllowed())) return
+
       // Process updates (merge Relayer data and apply rules)
       const { mergedNetworks, updatedNetworkChainIds } = await this.mergeRelayerNetworks(
         this.#networks
