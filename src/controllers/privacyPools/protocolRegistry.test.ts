@@ -63,9 +63,8 @@ describe('PrivacyPoolsProtocolRegistry', () => {
 
     expect(await registry.getProtocol(CHAIN_ID, SEED_ID)).toBe(plugin)
     expect(factory).toHaveBeenCalledTimes(1)
-    const [{ config, chainStorage, canUseSaga }] = factory.mock.calls[0]!
+    const [{ config, canUseSaga }] = factory.mock.calls[0]!
     expect(config.chainId).toBe(1n)
-    expect(chainStorage).toBe(ctx.chainStorage)
     // Nothing stored for the chain yet, so its history comes from the CDN
     expect(canUseSaga).toBe(true)
   })

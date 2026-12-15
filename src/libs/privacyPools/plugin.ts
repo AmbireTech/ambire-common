@@ -44,11 +44,6 @@ export type PrivacyPoolsPluginParams = {
   config: PrivacyPoolsChainConfig
   /** The phrase's keystore and the chain's provider, network and storage. */
   host: Host
-  /**
-   * The same object for every plugin, so the phrases share one copy of the chain's state. Safe to
-   * share, as the SDK requires, since every phrase reads the chain through the same provider.
-   */
-  chainStorage: Storage
   /** Whether to read the chain's history from the CDN, as nothing of it is stored yet. */
   canUseSaga: boolean
   /** Called when the CDN cannot be read and the provider is read instead, which is far slower. */
@@ -88,6 +83,13 @@ export type PrivacyPoolsPluginFactory = ((
 }
 
 /**
+ * Makes a platform's `PrivacyPoolsPluginFactory`, given the storage of the chains' state, which
+ * every plugin it builds then shares (see `createPrivacyPoolsPlugin`). Called once, before the
+ * factory is used, so even the pools' numbers can be read before any plugin is built.
+ */
+export type CreatePrivacyPoolsPluginFactory = (chainStorage: Storage) => PrivacyPoolsPluginFactory
+
+/**
  * A plugin of the Privacy Pools SDK for one chain, with the wallet's choices for it. The same
  * however it runs, so every platform derives the same notes from a phrase.
  */
@@ -101,6 +103,10 @@ export const createPrivacyPoolsPlugin = ({
 }: {
   config: PrivacyPoolsChainConfig
   host: Host
+  /**
+   * The same object for every plugin, so the phrases share one copy of the chain's state. Safe to
+   * share, as the SDK requires, since every phrase reads the chain through the same provider.
+   */
   chainStorage: Storage
   dataService: ConstructorParameters<typeof PrivacyPoolsV1Protocol>[1]['dataService']
   proverFactory: PrivacyPoolsProverFactory
@@ -147,14 +153,17 @@ export const createPrivacyPoolsPlugin = ({
  * chain, the CDN.
  */
 export const createInProcessPrivacyPoolsPluginFactory = ({
+  chainStorage,
   proverFactory,
   merkleTreeBuilder
 }: {
+  /** Shared by every plugin - see `createPrivacyPoolsPlugin`. */
+  chainStorage: Storage
   proverFactory: PrivacyPoolsProverFactory
   /** Absent, the SDK's own builder. One for all plugins, as the SDK caches its trees per builder. */
   merkleTreeBuilder?: MerkleTreeBuilder
 }): PrivacyPoolsPluginFactory => {
-  return async ({ config, host, chainStorage, canUseSaga, onSagaUnavailable }) => {
+  return async ({ config, host, canUseSaga, onSagaUnavailable }) => {
     const { dataService, isSagaHydrated } = await createPrivacyPoolsDataService({
       provider: host.provider,
       ...(canUseSaga && config.sagaSyncUrl

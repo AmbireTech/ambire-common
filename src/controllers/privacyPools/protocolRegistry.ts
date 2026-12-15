@@ -98,7 +98,6 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
     const handle = await this.#pluginFactory({
       config,
       host,
-      chainStorage: this.#ctx.chainStorage,
       // The CDN only for a cold chain: its reader replays a pool's whole history on every call,
       // ignoring the start block. A warm chain reads new blocks from the provider. See
       // `markChainSynced`.

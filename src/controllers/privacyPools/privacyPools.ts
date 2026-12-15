@@ -59,7 +59,7 @@ import {
 } from '../../libs/privacyPools/notes'
 import {
   createInProcessPrivacyPoolsPluginFactory,
-  PrivacyPoolsPluginFactory
+  CreatePrivacyPoolsPluginFactory
 } from '../../libs/privacyPools/plugin'
 import { fetchPrivacyPoolsPrices, getPrivacyPoolsPriceKey } from '../../libs/privacyPools/prices'
 import {
@@ -212,7 +212,7 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
     circuitsBaseUrl,
     proverFactory,
     merkleTreeBuilder,
-    pluginFactory,
+    createPluginFactory,
     onAccountsRemoved,
     getPendingAccountOps,
     eventEmitterRegistry,
@@ -240,11 +240,11 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
      */
     merkleTreeBuilder?: MerkleTreeBuilder
     /**
-     * Builds the plugins outside this context (the mobile app's hidden WebView), which then prove
-     * and build their trees there too, so `proverFactory` and `merkleTreeBuilder` are not used.
-     * Absent, the plugins run here.
+     * Makes the factory of the plugins that run outside this context (the mobile app's hidden
+     * WebView), which then prove and build their trees there too, so `proverFactory` and
+     * `merkleTreeBuilder` are not used. Absent, the plugins run here.
      */
-    pluginFactory?: PrivacyPoolsPluginFactory
+    createPluginFactory?: CreatePrivacyPoolsPluginFactory
     onAccountsRemoved: (seedIds: string[]) => Promise<void>
     /** The transactions broadcast but not confirmed, and the current request batch. */
     getPendingAccountOps: () => PendingAccountOp[]
@@ -297,14 +297,14 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
       (circuit) => (circuit === 'withdraw' ? this.#withdrawal.provingSignal : null)
     )
 
-    this.#registry = new PrivacyPoolsProtocolRegistry(
-      ctx,
-      pluginFactory ??
-        createInProcessPrivacyPoolsPluginFactory({
+    const pluginFactory = createPluginFactory
+      ? createPluginFactory(ctx.chainStorage)
+      : createInProcessPrivacyPoolsPluginFactory({
+          chainStorage: ctx.chainStorage,
           proverFactory: cancellableProverFactory,
           merkleTreeBuilder
         })
-    )
+    this.#registry = new PrivacyPoolsProtocolRegistry(ctx, pluginFactory)
     this.#sync = new PrivacyPoolsSync(
       ctx,
       this.#registry,
@@ -323,7 +323,7 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
       this.#expectedChanges
     )
     // Where the plugins run, if the platform runs them elsewhere: they hold the chain's state
-    this.#poolStatsReader = new PrivacyPoolsPoolStatsReader(ctx, pluginFactory?.readPoolStats)
+    this.#poolStatsReader = new PrivacyPoolsPoolStatsReader(ctx, pluginFactory.readPoolStats)
     this.#withdrawal = new PrivacyPoolsWithdrawal(
       ctx,
       this.#registry,
