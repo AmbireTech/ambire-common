@@ -233,9 +233,9 @@ const getRates = async (
  * native token's price from its Chainlink feed, and every other token's price in the native
  * token from 1inch's spot price aggregator, which averages the token's DEX pools by liquidity.
  * A token that trades in no pool, or whose deepest pool on the network's main DEXes holds less
- * than MIN_POOL_DEPTH_USD of the wrapped native token or of a stablecoin (unless it's one of our
- * curated tokens), has no price. Pools far smaller than the token's most liquid one are left out
- * of its price. A token the config prices as another token
+ * than MIN_POOL_DEPTH_USD of the wrapped native token or of a stablecoin (unless it, or a token
+ * priced as it, is one of our curated tokens), has no price. Pools far smaller than the token's
+ * most liquid one are left out of its price. A token the config prices as another token
  * (e.g. stkWALLET as WALLET) takes that token's price.
  *
  * There is no market data (e.g. the 24h change), and only USD prices. The tokens are read in
@@ -263,6 +263,13 @@ export const getRpcTokenPrices = async ({
   // Where the contract looks for each token's pools. Empty without the aggregator, as no token
   // other than the native one is asked for.
   const poolSearch = getPoolSearch(spotPrices, wrappedNative)
+  /** Whether the token, or a token the config prices as it, is one of our curated tokens */
+  const isCuratedPriceSource = (priceSource: string): boolean =>
+    isCuratedToken(priceSource, network.chainId) ||
+    !!config.tokensPricedAs?.some(
+      ({ token, pricedAs }) =>
+        isSameAddr(pricedAs, priceSource) && isCuratedToken(token, network.chainId)
+    )
   // The call has its own timeout (see `Deployless.call`)
   const call = async (tokens: string[]): Promise<[GetPricesResult, number]> => {
     const [nativePrice, rates, checkedCount]: PriceGetterResult = await priceGetter.call(
@@ -274,7 +281,7 @@ export const getRpcTokenPrices = async ({
         LIQUIDITY_THRESHOLD_PERCENT,
         poolSearch,
         // The curated tokens skip the liquidity check, so looking up their pools would be wasted
-        tokens.map((address) => !isCuratedToken(address, network.chainId))
+        tokens.map((address) => !isCuratedPriceSource(address))
       ]
     )
 
@@ -312,9 +319,7 @@ export const getRpcTokenPrices = async ({
       Number(formatUnits(stableReserve, STABLE_RESERVE_DECIMALS))
     )
   const hasEnoughLiquidity = (address: string, rate: TokenRate) =>
-    rate.isNative ||
-    isCuratedToken(address, network.chainId) ||
-    getDeepestPoolUsd(rate) >= MIN_POOL_DEPTH_USD
+    rate.isNative || isCuratedPriceSource(address) || getDeepestPoolUsd(rate) >= MIN_POOL_DEPTH_USD
 
   const getPrice = (address: string, rate: TokenRate): number | null => {
     const { rateToNative, decimals } = rate

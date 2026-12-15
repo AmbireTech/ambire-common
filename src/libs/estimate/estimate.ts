@@ -10,6 +10,7 @@ import { isAmbireV1LinkedAccount } from '../account/account'
 import { BaseAccount } from '../account/BaseAccount'
 import { AccountOp } from '../accountOp/accountOp'
 import { SubmittedAccountOp } from '../accountOp/submittedAccountOp'
+import { isBundlerAvailable } from '../networks/bundlerAvailability'
 import { TokenResult } from '../portfolio'
 import { ambireEstimateGas } from './ambireEstimation'
 import { bundlerEstimate, fetchBundlerGasPrice } from './estimateBundler'
@@ -99,7 +100,7 @@ export async function getEstimation(
     if (
       op.meta?.isSafeDeploy ||
       !baseAcc.supportsBundlerEstimation() ||
-      !network.erc4337.hasBundlerSupport
+      !isBundlerAvailable(network)
     )
       return null
 
