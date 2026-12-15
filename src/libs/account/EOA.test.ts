@@ -7,7 +7,10 @@ import { Network } from '../../interfaces/network'
 import { AccountOp } from '../accountOp/accountOp'
 import { AmbireEstimation, FullEstimationSummary, ProviderEstimation } from '../estimate/interfaces'
 import { TokenResult } from '../portfolio'
+import { BaseAccount } from './BaseAccount'
+import { USER_OP_SIGNING_NOT_SUPPORTED_MESSAGE } from './consts'
 import { EOA, TXN_BASE_GAS } from './EOA'
+import { UserOpSigningDataParams } from './types'
 
 const accountAddr = '0x1111111111111111111111111111111111111111'
 const tokenAddr = '0x2222222222222222222222222222222222222222'
@@ -134,5 +137,15 @@ describe('EOA', () => {
 
       expect(eoa.getGasUsed(summary, { feeToken: nativeToken, op: getOp(2) })).toBe(0n)
     })
+  })
+})
+
+describe('EOA getUserOpSigningData', () => {
+  test('refuses to sign a userOp, as a plain EOA never broadcasts through the bundler', () => {
+    const eoa: BaseAccount = new EOA(account, network, accountState, true)
+
+    expect(() => eoa.getUserOpSigningData({} as UserOpSigningDataParams)).toThrow(
+      USER_OP_SIGNING_NOT_SUPPORTED_MESSAGE
+    )
   })
 })

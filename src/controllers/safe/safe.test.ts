@@ -535,23 +535,34 @@ describe('SafeController pending counts', () => {
     accountStates,
     importedKeyAddrs = [OWNER],
     refreshedAccountStates = {},
-    providers = {}
+    providers = {},
+    loadingLater = []
   }: {
     accountStates: PendingCountsAccountStates
     importedKeyAddrs?: string[]
     // what a refresh of the account states returns, per Safe
     refreshedAccountStates?: PendingCountsAccountStates
     providers?: Record<string, unknown>
+    // what is still loading from storage until `finishLoading` is called
+    loadingLater?: ('accounts' | 'keys')[]
   }) => {
     const keystoreState = { isUnlocked: true }
+    const allAccounts: {
+      addr: string
+      safeCreation?: typeof safeCreation
+      associatedKeys: string[]
+    }[] = [safeAccount(SAFE_A), safeAccount(SAFE_B), { addr: NOT_A_SAFE, associatedKeys: [] }]
+    const areAccountsLoadingLater = loadingLater.includes('accounts')
+    const areKeysLoadingLater = loadingLater.includes('keys')
+    let loadedKeyAddrs = areKeysLoadingLater ? [] : importedKeyAddrs
+    let finishLoadingFromStorage = () => {}
+    const loadingFromStorage = new Promise<void>((resolve) => {
+      finishLoadingFromStorage = resolve
+    })
     const accounts = {
-      accounts: [
-        safeAccount(SAFE_A),
-        safeAccount(SAFE_B),
-        { addr: NOT_A_SAFE, associatedKeys: [] }
-      ],
+      accounts: areAccountsLoadingLater ? [] : allAccounts,
       accountStates,
-      initialLoadPromise: Promise.resolve(),
+      initialLoadPromise: areAccountsLoadingLater ? loadingFromStorage : Promise.resolve(),
       getOrFetchAccountStates: jest.fn(async (addr: string) => accountStates[addr]),
       updateAccountState: jest.fn(async (addr: string) => {
         const refreshed = refreshedAccountStates[addr]
@@ -570,15 +581,21 @@ describe('SafeController pending counts', () => {
         get isUnlocked() {
           return keystoreState.isUnlocked
         },
+        initialLoadPromise: areKeysLoadingLater ? loadingFromStorage : Promise.resolve(),
         getAccountKeys: ({ associatedKeys }: { associatedKeys: string[] }) =>
-          importedKeyAddrs
+          loadedKeyAddrs
             .filter((addr) => associatedKeys.includes(addr))
             .map((addr) => ({ addr, type: 'internal' }))
       } as any,
       featureFlags
     })
+    const finishLoading = () => {
+      accounts.accounts = allAccounts
+      loadedKeyAddrs = importedKeyAddrs
+      finishLoadingFromStorage()
+    }
 
-    return { controller, accounts, importedKeyAddrs, keystoreState }
+    return { controller, accounts, importedKeyAddrs, keystoreState, finishLoading }
   }
 
   // The owners who sign the messages below, a different one for each confirmation
@@ -625,6 +642,63 @@ describe('SafeController pending counts', () => {
     await controller.fetchPending(SAFE_A as Hex, [{ chainId: 1n, threshold: 2, nonce: 0n }])
 
     expect(controller.pendingCountBySafe[SAFE_A]).toEqual({ '1': 3 })
+  })
+
+  it('leaves out of the unsigned count what the only owner key on this device signed, like its own proposal', async () => {
+    const { controller, accounts, importedKeyAddrs } = createPendingCountsController({
+      accountStates: { [SAFE_A]: { '1': { isDeployed: true, threshold: 3, nonce: 0n } } },
+      importedKeyAddrs: []
+    })
+    // The second message signer's key is on this device, in another case than the signature's
+    const deviceOwner = messageSigners[1]!.address.toLowerCase()
+    accounts.accounts.find(({ addr }) => addr === SAFE_A)!.associatedKeys.push(deviceOwner)
+    importedKeyAddrs.push(deviceOwner)
+    await controller.initialLoadPromise
+    // a txn without signatures, a message signed by another owner and one signed by this device
+    jest.mocked(fetchAllPending).mockResolvedValueOnce(pendingResponse(1n, 1, [1, 2]) as any)
+
+    await controller.fetchPending(SAFE_A as Hex, [{ chainId: 1n, threshold: 3, nonce: 0n }])
+
+    expect(controller.pendingCountBySafe[SAFE_A]).toEqual({ '1': 3 })
+    expect(controller.unsignedCountBySafe[SAFE_A]).toEqual({ '1': 2 })
+  })
+
+  it('counts what another owner key on this device can still sign after one of its keys signed', async () => {
+    const { controller, accounts, importedKeyAddrs } = createPendingCountsController({
+      accountStates: { [SAFE_A]: { '1': { isDeployed: true, threshold: 3, nonce: 0n } } }
+    })
+    // Both OWNER and the second message signer have their keys on this device
+    const deviceOwner = messageSigners[1]!.address.toLowerCase()
+    accounts.accounts.find(({ addr }) => addr === SAFE_A)!.associatedKeys.push(deviceOwner)
+    importedKeyAddrs.push(deviceOwner)
+    await controller.initialLoadPromise
+    // a message signed by another owner and by the second key on this device, but not by OWNER
+    jest.mocked(fetchAllPending).mockResolvedValueOnce(pendingResponse(1n, 0, [2]) as any)
+
+    await controller.fetchPending(SAFE_A as Hex, [{ chainId: 1n, threshold: 3, nonce: 0n }])
+
+    expect(controller.unsignedCountBySafe[SAFE_A]).toEqual({ '1': 1 })
+  })
+
+  it('leaves out of the unsigned count a txn that has all the signatures it needs', async () => {
+    const { controller } = createPendingCountsController({
+      accountStates: { [SAFE_A]: { '1': { isDeployed: true, threshold: 2, nonce: 0n } } }
+    })
+    await controller.initialLoadPromise
+    const safeTxHash = keccak256(toUtf8Bytes('signed txn'))
+    const confirmations = messageSigners.slice(0, 2).map((signer) => ({
+      owner: signer.address,
+      signature: signer.signingKey.sign(safeTxHash).serialized
+    }))
+    jest.mocked(fetchAllPending).mockResolvedValueOnce({
+      '1': { txns: [{ safeTxHash, confirmations }], messages: [] }
+    } as any)
+
+    await controller.fetchPending(SAFE_A as Hex, [{ chainId: 1n, threshold: 2, nonce: 0n }])
+
+    // waits for someone to execute it, while OWNER on this device has not signed it
+    expect(controller.pendingCountBySafe[SAFE_A]).toEqual({ '1': 1 })
+    expect(controller.unsignedCountBySafe[SAFE_A]).toEqual({ '1': 0 })
   })
 
   it('updates only the chain that was fetched and keeps the counts of the others', async () => {
@@ -695,6 +769,7 @@ describe('SafeController pending counts', () => {
     importedKeyAddrs.splice(0)
     await controller.updateOtherSafesPendingCounts(SAFE_A)
     expect(controller.pendingCountBySafe).toEqual({})
+    expect(controller.unsignedCountBySafe).toEqual({})
     expect(fetchAllPending).toHaveBeenCalledTimes(1)
 
     // Well within the 15 minutes, as the count was cleared rather than refreshed
@@ -848,6 +923,100 @@ describe('SafeController pending counts', () => {
     ])
   })
 
+  describe('refreshSafePendingCounts', () => {
+    it('fetches only the passed Safe on its deployed chains, even when its counts are fresh', async () => {
+      const { controller } = createPendingCountsController({
+        accountStates: {
+          [SAFE_A]: { '1': { isDeployed: true, threshold: 1, nonce: 0n } },
+          [SAFE_B]: {
+            '1': { isDeployed: true, threshold: 1, nonce: 5n },
+            '10': { isDeployed: false, threshold: 0, nonce: 0n },
+            '8453': { isDeployed: true, threshold: 2, nonce: 7n }
+          }
+        }
+      })
+      await controller.initialLoadPromise
+      await controller.updateOtherSafesPendingCounts(SAFE_A)
+      jest.mocked(fetchAllPending).mockClear()
+
+      await controller.refreshSafePendingCounts(SAFE_B)
+
+      expect(jest.mocked(fetchAllPending).mock.calls).toEqual([
+        [[{ chainId: 1n, threshold: 1, nonce: 5n }], SAFE_B],
+        [[{ chainId: 8453n, threshold: 2, nonce: 7n }], SAFE_B]
+      ])
+    })
+
+    it('updates the unsigned counts that tell about a new request', async () => {
+      const { controller } = createPendingCountsController({
+        accountStates: { [SAFE_B]: { '1': { isDeployed: true, threshold: 2, nonce: 0n } } }
+      })
+      await controller.initialLoadPromise
+      jest.mocked(fetchAllPending).mockResolvedValueOnce(pendingResponse(1n, 2, []) as any)
+
+      await controller.refreshSafePendingCounts(SAFE_B)
+
+      expect(controller.unsignedCountBySafe[SAFE_B]).toEqual({ '1': 2 })
+    })
+
+    it('runs while the wallet is locked, without making the next regular fetch skip the Safe', async () => {
+      const { controller, keystoreState } = createPendingCountsController({
+        accountStates: { [SAFE_A]: { '1': { isDeployed: true, threshold: 1, nonce: 0n } } }
+      })
+      await controller.initialLoadPromise
+      keystoreState.isUnlocked = false
+
+      await controller.refreshSafePendingCounts(SAFE_A)
+
+      expect(fetchAllPending).toHaveBeenCalledTimes(1)
+      expect(controller.pendingCountBySafe[SAFE_A]).toEqual({ '1': 1 })
+      // the selected Safe's requests are still built by the next regular fetch
+      expect(controller.shouldSkipFetchPending(SAFE_A)).toBe(false)
+    })
+
+    it('skips a Safe without an imported owner, as the user cannot sign what is pending', async () => {
+      const { controller } = createPendingCountsController({
+        accountStates: { [SAFE_B]: { '1': { isDeployed: true, threshold: 1, nonce: 0n } } },
+        importedKeyAddrs: [OTHER_OWNER]
+      })
+      await controller.initialLoadPromise
+
+      await controller.refreshSafePendingCounts(SAFE_B)
+
+      expect(fetchAllPending).not.toHaveBeenCalled()
+    })
+
+    it("skips an address that is not one of the user's Safes", async () => {
+      const { controller } = createPendingCountsController({
+        accountStates: {
+          [NOT_A_SAFE]: { '1': { isDeployed: true, threshold: 1, nonce: 0n } },
+          [SAFE_C]: { '1': { isDeployed: true, threshold: 1, nonce: 0n } }
+        }
+      })
+      await controller.initialLoadPromise
+
+      await controller.refreshSafePendingCounts(NOT_A_SAFE)
+      await controller.refreshSafePendingCounts(SAFE_C)
+
+      expect(fetchAllPending).not.toHaveBeenCalled()
+    })
+
+    it('waits for the accounts and the keys to load before checking the Safe', async () => {
+      const { controller, finishLoading } = createPendingCountsController({
+        accountStates: { [SAFE_B]: { '1': { isDeployed: true, threshold: 1, nonce: 0n } } },
+        loadingLater: ['accounts', 'keys']
+      })
+
+      const refresh = controller.refreshSafePendingCounts(SAFE_B)
+      finishLoading()
+      await refresh
+
+      expect(jest.mocked(fetchAllPending).mock.calls).toEqual([
+        [[{ chainId: 1n, threshold: 1, nonce: 0n }], SAFE_B]
+      ])
+    })
+  })
+
   describe('while opted out of the Safe API', () => {
     afterEach(() => {
       isSafeApiEnabled = true
@@ -862,7 +1031,12 @@ describe('SafeController pending counts', () => {
       isSafeApiEnabled = false
 
       await controller.updateOtherSafesPendingCounts(SAFE_A)
+      await controller.updateOtherSafesPendingCounts(undefined, { isBackgroundCheck: true })
+      await controller.refreshSafePendingCounts(SAFE_B)
       await controller.fetchPending(SAFE_A as Hex, [{ chainId: 1n, threshold: 1, nonce: 0n }])
+      await controller.fetchPending(SAFE_A as Hex, [{ chainId: 1n, threshold: 1, nonce: 0n }], {
+        isBackgroundCheck: true
+      })
       await controller.fetchExecuted(SAFE_A as Hex, [{ chainId: 1n, minNonce: 0 }])
       await controller.getMessagesByHash(SAFE_A as Hex, [
         { chainId: 1n, threshold: 1, messageHash: '0x01' }
@@ -1243,6 +1417,120 @@ describe('SafeController pending counts', () => {
 
       expect(accounts.getOrFetchAccountStates).not.toHaveBeenCalled()
       expect(fetchAllPending).not.toHaveBeenCalled()
+    })
+
+    it('lets a background check fetch the pending counts of all Safes, the selected one included', async () => {
+      const { controller, keystoreState } = createPendingCountsController({
+        accountStates: {
+          [SAFE_A]: { '1': { isDeployed: true, threshold: 1, nonce: 0n } },
+          [SAFE_B]: { '10': { isDeployed: true, threshold: 1, nonce: 3n } }
+        }
+      })
+      await controller.initialLoadPromise
+      keystoreState.isUnlocked = false
+
+      await controller.updateOtherSafesPendingCounts(undefined, { isBackgroundCheck: true })
+
+      expect(jest.mocked(fetchAllPending).mock.calls).toEqual([
+        [[{ chainId: 1n, threshold: 1, nonce: 0n }], SAFE_A],
+        [[{ chainId: 10n, threshold: 1, nonce: 3n }], SAFE_B]
+      ])
+      expect(controller.pendingCountBySafe).toEqual({
+        [SAFE_A]: { '1': 1 },
+        [SAFE_B]: { '10': 1 }
+      })
+    })
+
+    it('runs a background check after a regular update that stopped because of the lock', async () => {
+      const { controller, keystoreState } = createPendingCountsController({
+        accountStates: { [SAFE_B]: { '1': { isDeployed: true, threshold: 1, nonce: 0n } } }
+      })
+      await controller.initialLoadPromise
+      keystoreState.isUnlocked = false
+
+      const regularUpdate = controller.updateOtherSafesPendingCounts(SAFE_A)
+      const backgroundCheck = controller.updateOtherSafesPendingCounts(SAFE_A, {
+        isBackgroundCheck: true
+      })
+      await Promise.all([regularUpdate, backgroundCheck])
+
+      expect(fetchAllPending).toHaveBeenCalledTimes(1)
+      expect(controller.pendingCountBySafe[SAFE_B]).toEqual({ '1': 1 })
+    })
+
+    it('lets a background check fetch the pending txns of a Safe to update its counts', async () => {
+      const { controller, keystoreState } = createPendingCountsController({ accountStates: {} })
+      await controller.initialLoadPromise
+      keystoreState.isUnlocked = false
+
+      await controller.fetchPending(SAFE_A as Hex, [{ chainId: 1n, threshold: 1, nonce: 0n }], {
+        isBackgroundCheck: true
+      })
+
+      expect(fetchAllPending).toHaveBeenCalledTimes(1)
+      expect(controller.pendingCountBySafe[SAFE_A]).toEqual({ '1': 1 })
+    })
+
+    it('BUG: lets background checks waiting for the same update share one run', async () => {
+      const { controller, keystoreState } = createPendingCountsController({
+        accountStates: { [SAFE_B]: { '1': { isDeployed: true, threshold: 1, nonce: 0n } } }
+      })
+      await controller.initialLoadPromise
+      keystoreState.isUnlocked = false
+
+      const regularUpdate = controller.updateOtherSafesPendingCounts(SAFE_A)
+      const backgroundChecks = [1, 2].map(() =>
+        controller.updateOtherSafesPendingCounts(SAFE_A, { isBackgroundCheck: true })
+      )
+      await Promise.all([regularUpdate, ...backgroundChecks])
+
+      expect(fetchAllPending).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([['accounts' as const], ['keys' as const]])(
+      'BUG: lets a background check started before the %s load fetch all Safes once they load',
+      async (loadingLater) => {
+        const { controller, keystoreState, finishLoading } = createPendingCountsController({
+          accountStates: {
+            [SAFE_A]: { '1': { isDeployed: true, threshold: 1, nonce: 0n } },
+            [SAFE_B]: { '10': { isDeployed: true, threshold: 1, nonce: 3n } }
+          },
+          loadingLater: [loadingLater]
+        })
+        // the app starts locked when the system wakes it for a background check
+        keystoreState.isUnlocked = false
+
+        const backgroundCheck = controller.updateOtherSafesPendingCounts(undefined, {
+          isBackgroundCheck: true
+        })
+        // gives the check time to pick the Safes, as it would while the storage is slow
+        await new Promise((resolve) => {
+          setTimeout(resolve, 0)
+        })
+        finishLoading()
+        await backgroundCheck
+
+        expect(controller.pendingCountBySafe).toEqual({
+          [SAFE_A]: { '1': 1 },
+          [SAFE_B]: { '10': 1 }
+        })
+      }
+    )
+
+    it('BUG: lets the selected Safe be fetched again right after a background check', async () => {
+      const { controller, keystoreState } = createPendingCountsController({
+        accountStates: { [SAFE_A]: { '1': { isDeployed: true, threshold: 1, nonce: 0n } } }
+      })
+      await controller.initialLoadPromise
+      keystoreState.isUnlocked = false
+
+      await controller.updateOtherSafesPendingCounts(undefined, { isBackgroundCheck: true })
+
+      // a background check builds no requests, so unlocking must fetch the selected Safe again
+      expect(controller.shouldSkipFetchPending(SAFE_A)).toBe(false)
+      // the counts it got are still fresh for the other Safes' updates
+      await controller.updateOtherSafesPendingCounts(undefined, { isBackgroundCheck: true })
+      expect(fetchAllPending).toHaveBeenCalledTimes(1)
     })
 
     it('stops before the next Safe request when it gets locked midway', async () => {

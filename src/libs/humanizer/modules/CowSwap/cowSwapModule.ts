@@ -24,6 +24,7 @@ import {
   getDeadline,
   getLabel,
   getRecipientText,
+  getStructuredVisualization,
   getToken,
   HexIrCall,
   isHexCall
@@ -338,7 +339,7 @@ const humanizeOrderUidCallWithVerifiedOrder = (
 
   return {
     ...call,
-    fullVisualization: [...actionVisualization, ...orderVisualization],
+    fullVisualization: getStructuredVisualization([...actionVisualization, ...orderVisualization]),
     preferredOverErc7730: true
   }
 }
@@ -469,7 +470,7 @@ const CowSwapModule: HumanizerCallModule = (accountOp: AccountOp, call: IrCall) 
   const match = matcher[call.data.slice(0, 10)]
   if (!match) return call
 
-  return { ...call, fullVisualization: match(hexCall) }
+  return { ...call, fullVisualization: getStructuredVisualization(match(hexCall)) }
 }
 
 export default CowSwapModule

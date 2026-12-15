@@ -23,7 +23,6 @@ const testnetNetworks: Network[] = [
       defaultBundler: PIMLICO
     },
     isSAEnabled: false,
-    hasRelayer: false,
     areContractsDeployed: true,
     platformId: 'ethereum-sepolia',
     nativeAssetId: 'ethereum-sepolia',
@@ -50,7 +49,6 @@ const testnetNetworks: Network[] = [
       defaultBundler: PIMLICO
     },
     isSAEnabled: false,
-    hasRelayer: false,
     areContractsDeployed: true,
     platformId: 'base-sepolia',
     nativeAssetId: 'base-sepolia',
@@ -77,7 +75,6 @@ const testnetNetworks: Network[] = [
       defaultBundler: PIMLICO
     },
     isSAEnabled: false,
-    hasRelayer: false,
     areContractsDeployed: true,
     platformId: 'arbitrum-sepolia',
     nativeAssetId: 'arbitrum-sepolia',

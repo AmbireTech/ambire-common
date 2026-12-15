@@ -22,6 +22,28 @@ export const AMBIRE_SWAP_POLICY = 'ambireSwapSponsorship'
  */
 export const AMBIRE_NETWORK_WIDE_SPONSORSHIP_POLICY = 'ambireGnosisSponsorship'
 
+/**
+ * Whether a paymaster service URL supplied by a dApp uses https.
+ * Anything that isn't a parsable https URL (http, file, a relative path,
+ * a non-string value) is rejected.
+ */
+export function isHttpsPaymasterUrl(url: unknown): boolean {
+  if (typeof url !== 'string') return false
+
+  // `new URL` throws on a value it can't parse, which is not an https URL either
+  try {
+    return new URL(url).protocol === 'https:'
+  } catch (e) {
+    console.warn('ERC7677: invalid paymaster service URL', e)
+    return false
+  }
+}
+
+/**
+ * Picks the ERC-7677 paymaster service a dApp requested for `chainId` from
+ * the `wallet_sendCalls` capabilities. Returns undefined (no sponsorship,
+ * the user pays the fee) when none is requested or its URL is not https.
+ */
 export function getPaymasterService(
   chainId: bigint,
   capabilities?: { paymasterService?: PaymasterCapabilities | PaymasterService }
@@ -31,6 +53,8 @@ export function getPaymasterService(
   // this means it's v2
   if ('url' in capabilities.paymasterService) {
     const paymasterService = capabilities.paymasterService
+    if (!isHttpsPaymasterUrl(paymasterService.url)) return undefined
+
     paymasterService.id = generateUuid()
     return paymasterService
   }
@@ -45,7 +69,7 @@ export function getPaymasterService(
   if (!foundChainId) return undefined
 
   const paymasterService = capabilities.paymasterService[foundChainId]
-  if (!paymasterService) return undefined
+  if (!paymasterService || !isHttpsPaymasterUrl(paymasterService.url)) return undefined
   paymasterService.id = generateUuid()
   return paymasterService
 }

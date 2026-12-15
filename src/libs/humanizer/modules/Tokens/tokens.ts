@@ -8,13 +8,14 @@ import {
   IrCall
 } from '../../interfaces'
 import {
-  HexIrCall,
   getAction,
   getAddressVisualization,
   getLabel,
+  getStructuredVisualization,
   getToken,
   getUnlimitedApprovalWarning,
   getWarning,
+  HexIrCall,
   isHexCall,
   isUnlimitedAmount,
   mergeWarnings,
@@ -170,7 +171,7 @@ export const genericErc721Humanizer: HumanizerCallModule = (accountOp: AccountOp
 
   return {
     ...call,
-    fullVisualization: visualizations,
+    fullVisualization: getStructuredVisualization(visualizations),
     warnings: mergeWarnings(call.warnings, warning ? [warning] : [])
   }
 }
@@ -331,7 +332,7 @@ export const genericErc20Humanizer = (
 
   return {
     ...call,
-    fullVisualization: visualizations,
+    fullVisualization: getStructuredVisualization(visualizations),
     warnings: mergeWarnings(call.warnings, warning ? [warning] : [])
   }
 }

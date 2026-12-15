@@ -23,6 +23,13 @@ import { WEBSITE_CONTENT_UPDATE_TIMEOUT_MS } from './dapps'
 
 const TRENDING_TOKENS_URL = 'https://cena.ambire.com/api/v3/trending/'
 const NOW = 1_700_000_000_000
+// A list with no entries counts as not loaded, so a stored one needs at least one domain
+const PLACEHOLDER_PHISHING_LIST = {
+  version: 1,
+  updatedAt: NOW,
+  domains: ['scam-list-placeholder.example'],
+  addresses: []
+}
 
 // Two valid entries plus one invalid (no price) to exercise normalization + filtering.
 // Mirrors the trimmed endpoint shape: a { tokens: [...] } wrapper of minimal coin objects
@@ -120,6 +127,12 @@ const prepareTest = async (
     async (storageCtrl) => {
       if (storageInit) {
         await storageInit(storageCtrl)
+      }
+      // Tests never download the scam list, so store a small one here. Without any list, no site
+      // is ever marked safe. Skipped when the test stores its own list or passes its own fetch.
+      const hasOwnPhishingList = !!(await storageCtrl.get('phishing', null))
+      if (!getMockFetchImplementation && !hasOwnPhishingList) {
+        await storageCtrl.set('phishing', PLACEHOLDER_PHISHING_LIST)
       }
     },
     {
@@ -3360,18 +3373,6 @@ describe('DappsController', () => {
   describe('scam check during an app catalog rebuild', () => {
     const SCAM_CHECKER_URL = 'https://cena.ambire.com/api/v3/scamchecker'
     const AAVE_ID = 'aave.com'
-
-    // CI runs with IS_TESTING, which makes the phishing check skip both the local list and the
-    // scam checker and answer VERIFIED - the very path these tests are about would not run
-    let isTestingEnv: string | undefined
-    beforeEach(() => {
-      isTestingEnv = process.env.IS_TESTING
-      delete process.env.IS_TESTING
-    })
-    afterEach(() => {
-      if (isTestingEnv === undefined) return
-      process.env.IS_TESTING = isTestingEnv
-    })
 
     /**
      * Records the status `getStatus` returns after every microtask until stopped. Any `await`

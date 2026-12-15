@@ -21,7 +21,8 @@ export const STATUS_WRAPPED_METHODS = {
   accountPickerSetInitParamsFromPrivateKeys: 'INITIAL',
   accountPickerSetInitParamsFromSavedSeed: 'INITIAL',
   fetchSafeTxns: 'INITIAL',
-  refreshSafeTxns: 'INITIAL'
+  refreshSafeTxns: 'INITIAL',
+  setMaxPrivacy: 'INITIAL'
 } as const
 
 /**

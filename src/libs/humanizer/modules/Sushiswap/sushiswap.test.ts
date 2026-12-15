@@ -56,4 +56,15 @@ describe('sushiSwap', () => {
     expect(irCalls.length).toBe(1)
     compareHumanizerVisualizations(irCalls, [expectedhumanization])
   })
+
+  test('does not describe the calls when they go to another contract', () => {
+    const irCalls = transactions.sushiSwapCalls.map((call) =>
+      sushiSwapModule(
+        accountOp,
+        { ...call, to: '0x1234567890123456789012345678901234567890' },
+        humanizerInfo as HumanizerMeta
+      )
+    )
+    irCalls.forEach((irCall) => expect(irCall.fullVisualization).toBeUndefined())
+  })
 })

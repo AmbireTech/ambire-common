@@ -1,5 +1,5 @@
 {
-  "updatedAt": "2026-11-30",
+  "updatedAt": "2026-12-07",
   "source": "https://api.morpho.org/graphql (markets, vaults and vaultV2s with listed: true)",
   "markets": {
     "1": [
@@ -356,10 +356,6 @@
         "name": "PRIME / PYUSD"
       },
       {
-        "id": "0x42c2b592fc759fad461fb5c80d5ea214a496f70d8594398d69af68c2f3798de6",
-        "name": "PT-srUSDat-27AUG2026 / USDC"
-      },
-      {
         "id": "0x42f33c1873126e8eb6f935cfd1e4e9e79b383e037b1c493bc1a396394a097739",
         "name": "PST / USDT"
       },
@@ -386,6 +382,10 @@
       {
         "id": "0x489a15bd078659aebeed66d5eda8993cebdb79d439cde64f32b5b40935add500",
         "name": "WBTC / EUROP"
+      },
+      {
+        "id": "0x4a19d8c748135a53182db53d8a41e40ff2726ce5e83db65626c50e16f219d866",
+        "name": "ONyc / USDC"
       },
       {
         "id": "0x4abde0597e71acc6d4dacd3d3edb2929e7289a40754a20eaeccaa66ff717be99",
@@ -418,6 +418,10 @@
       {
         "id": "0x526d6d2e334afcb8ffc183eba1bdb1ed58e5a71fa9bd1a75a95eb71c6808081f",
         "name": "SPYon / USDC"
+      },
+      {
+        "id": "0x532ca273e93bb52e0a50d8565dada7ec52c9fc44278405891240fddec75116c1",
+        "name": "stakedao-USGfrxUSD / frxUSD"
       },
       {
         "id": "0x54efdee08e272e929034a8f26f7ca34b1ebe364b275391169b28c6d7db24dbc8",
@@ -584,10 +588,6 @@
         "name": "PT-USDe-31JUL2025 / DAI"
       },
       {
-        "id": "0x7730ef5352412a37d441ab960f5c8f33ea8d1c9f01c34fc2340f65fa1c59ce69",
-        "name": "WBTC / wARS"
-      },
-      {
         "id": "0x77ab943f0cee8ddc5221a035b23229cf504e5a1459b7c11f73e17234245c1e9c",
         "name": "wstETH / AUSD"
       },
@@ -684,6 +684,10 @@
         "name": "sUSDe / USDtb"
       },
       {
+        "id": "0x88ab06d43b089e574bbe312deee6cdb292702c3a2e765059492c34b1cd298acf",
+        "name": "ftUSD / USDC"
+      },
+      {
         "id": "0x88abdf8693e663144c3544b9442e9b04520016d6ebc57aa76424c00ab1683c9d",
         "name": "wstETH / RLUSD"
       },
@@ -698,14 +702,6 @@
       {
         "id": "0x8bfd8f4f146c660f201a34b7a05d5eade3dc95b7b329210703855b60ad871a24",
         "name": "tETH / WETH"
-      },
-      {
-        "id": "0x8cfa4c43a89c2b2e834ff44f19666d333657a8b637ff043978eabd412c38dd3d",
-        "name": "sUSDS / wARS"
-      },
-      {
-        "id": "0x8e6271e428ee5b41c98a3765919e359f16b0c6261c85d84f9b9b8b5242ab9c9e",
-        "name": "USDT / wARS"
       },
       {
         "id": "0x8e6aeb10c401de3279ac79b4b2ea15fc94b7d9cfc098d6c2a1ff7b2b26d9d02c",
@@ -754,10 +750,6 @@
       {
         "id": "0x95c28d447950ca6c8bbfd25fc05b80b1fd7a1cdd17a3610b4b3f1ffc8dc2e2ed",
         "name": "mHYPER / USDC"
-      },
-      {
-        "id": "0x9666c9b61cc58e3187c6e344697ed31fe558dc01809740417beee07dc77d96b3",
-        "name": "WETH / wARS"
       },
       {
         "id": "0x96905763efe6da2cee9553fa567ef4daa8c4d057ce8d2973c26d424d5a59eb8a",
@@ -972,6 +964,10 @@
         "name": "FLUID / USDC"
       },
       {
+        "id": "0xaf947216bac982bbd222a59afdf04c9443f87d0b529ed3d14f05929a1ac3dc54",
+        "name": "STRCon / USDC"
+      },
+      {
         "id": "0xb0a9ac81a8c6a5274aa1a8337aed35a2cb2cd4feb5c6d3b39d41f234fbf2955b",
         "name": "PT-USDe-25SEP2025 / USDT"
       },
@@ -1136,10 +1132,6 @@
         "name": "USDe / DAI"
       },
       {
-        "id": "0xc597a4e5e2f4ee7cc544de1f03c562a0538cbe52c4a018054f07e4df08edd326",
-        "name": "cbBTC / wARS"
-      },
-      {
         "id": "0xc60780d85041ac1fac6967386219cf00f5ef6a0a28c53b8632d4f2ce2961fdaf",
         "name": "steakUSDC / EURC"
       },
@@ -1154,6 +1146,10 @@
       {
         "id": "0xc9629945524f3fde56c7e8854a6c3d48e76b9d97236abbe73c750fcc7aeb8501",
         "name": "syrupUSDC / PYUSD"
+      },
+      {
+        "id": "0xca8d00403e4abd941d991e2410dc8b990c04ccf5d7bb20e8cd284959c851d0aa",
+        "name": "LBTC / USDC"
       },
       {
         "id": "0xcac5902b997725b46ff9cc1eecc7607d566f591d88904daf6b4491f060495308",
@@ -1280,10 +1276,6 @@
         "name": "PT-sUSDD-27AUG2026 / USDT"
       },
       {
-        "id": "0xdf9ba95a4db27532ded6d5ca5c6085c95bf1cdc748aeae3d933fbca1b579c9a8",
-        "name": "PT-srUSDat-14JAN2027 / USDC"
-      },
-      {
         "id": "0xe07d416323a1afbfe0bf2fe27ffb549ff565cf5c86d21b79fc60664038e597c9",
         "name": "savUSD / USDC"
       },
@@ -1368,6 +1360,10 @@
         "name": "wstETH / USDG"
       },
       {
+        "id": "0xed3aa18ac0d78ccc436b17927f22cdb8f6bdee7d4bb7f0d1260d9a64357a437d",
+        "name": "USD3l / USDC"
+      },
+      {
         "id": "0xee697d5fd14636527c282a321481bba380c4fa5d3b9d520141285c89ebab6784",
         "name": "USDC / tGBP"
       },
@@ -1410,6 +1406,10 @@
       {
         "id": "0xf3cf5009b8fc39f4a4be4e5203a4412513d11e8435ede04539bbd45ebec7523b",
         "name": "PRIME / AUSD"
+      },
+      {
+        "id": "0xf45438b966b877b84e77c78d122b2ee22fdde8ccad5cb7207669d16842ebf9e4",
+        "name": "MSTRon / USDC"
       },
       {
         "id": "0xf484a05a20473481f156ef9fdbda33aad37c41ec014c0ad407dac7f7410fd605",
@@ -2016,6 +2016,10 @@
         "name": "wstETH / USDT0"
       },
       {
+        "id": "0x31438259d2506b197fad4be6d07ee4ba0d59435dbe354ccd21d2e8547a752948",
+        "name": "syrupUSDC / ARGt"
+      },
+      {
         "id": "0x33e0c8ab132390822b07e5dc95033cf250c963153320b7ffca73220664da2ea0",
         "name": "wstETH / USDC"
       },
@@ -2038,6 +2042,10 @@
       {
         "id": "0x77fe2f7c2dd6f4da6bc5f445b06052ff8df55cb70cfce9afc16ec3c69a5fd3a3",
         "name": "sUSDS / USDC"
+      },
+      {
+        "id": "0x83b1866f744b5113866619cd85aba571c1344a92c69fa354a16a8cacbe99c35c",
+        "name": "USDT0 / ARGt"
       },
       {
         "id": "0x8e58f0dea27f877db258ecbbe16e57c9bb3541448ac0d578ef08c5b93ea9b84b",
@@ -2074,6 +2082,10 @@
       {
         "id": "0xca83d02be579485cc10945c9597a6141e772f1cf0e0aa28d09a327b6cbd8642c",
         "name": "WETH / USDC"
+      },
+      {
+        "id": "0xccc7e92a5331c8bb1a1639b8f2afd0521095768e30a9c82d102574ca97bc32be",
+        "name": "USDC / ARGt"
       },
       {
         "id": "0xd09404e9512e1341321c8ae3bd663fab7087582142ac61486635a6c072c2af12",
@@ -2446,6 +2458,10 @@
       {
         "address": "0x8CB3649114051cA5119141a34C200D65dc0Faa73",
         "name": "Gauntlet USDT Prime"
+      },
+      {
+        "address": "0x8E83c59cE4a3b21f23DFcc75669A8CbB8e374DCc",
+        "name": "RockawayX OnRe Ecosystem"
       },
       {
         "address": "0x8eB67A509616cd6A7c1B3c8C21D48FF57df3d458",
@@ -3130,6 +3146,10 @@
       {
         "address": "0x7e97fa6893871A2751B5fE961978DCCb2c201E65",
         "name": "Gauntlet USDC Core"
+      },
+      {
+        "address": "0x9Dd3F844747AB78d616BF76DB92756E17A064aDD",
+        "name": "ARGt Prime"
       },
       {
         "address": "0xbeeff1D5dE8F79ff37a151681100B039661da518",

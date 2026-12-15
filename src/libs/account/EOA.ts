@@ -12,6 +12,8 @@ import {
 } from '../estimate/interfaces'
 import { TokenResult } from '../portfolio'
 import { BaseAccount } from './BaseAccount'
+import { USER_OP_SIGNING_NOT_SUPPORTED_MESSAGE } from './consts'
+import { UserOpSigningData } from './types'
 
 /**
  * The gas every transaction pays before executing anything (the cost of a plain native transfer)
@@ -118,6 +120,11 @@ export class EOA extends BaseAccount {
 
   shouldBroadcastCallsSeparately(op: AccountOp): boolean {
     return op.calls.length > 1
+  }
+
+  /** A plain EOA never broadcasts through the bundler, see getBroadcastOption */
+  getUserOpSigningData(): UserOpSigningData {
+    throw new Error(USER_OP_SIGNING_NOT_SUPPORTED_MESSAGE)
   }
 
   canUseReceivingNativeForFee(): boolean {

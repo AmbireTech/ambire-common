@@ -8,8 +8,13 @@ export type INetworksController = ControllerInterface<
 export type ChainId = bigint
 
 export interface Erc4337settings {
+  /**
+   * Not used to decide anything anymore, except as a fallback for networks saved without
+   * `hasBundlerSupport` (see `isBundlerAvailable`). Use `hasBundlerSupport` instead.
+   */
   enabled: boolean
   hasPaymaster: boolean
+  /** Whether a bundler is available on the network, which is how smart accounts send. */
   hasBundlerSupport?: boolean
   bundlers?: BUNDLER[]
   defaultBundler?: BUNDLER
@@ -64,6 +69,12 @@ export interface Network {
   nativeAssetSymbol: string
   nativeAssetName: string
   rpcUrls: string[]
+  /**
+   * The ones of `rpcUrls` that the user added themselves. The rest came with the network's
+   * config, from Ambire or from the app that added the network. Missing for the networks saved
+   * before this was tracked, so the RPCs the user added before then count as not theirs.
+   */
+  userRpcUrls?: string[]
   explorerUrl?: string
   /**
    * The currently selected RPC URL for this network.
@@ -86,7 +97,6 @@ export interface Network {
   isSAEnabled: NetworkInfo['isSAEnabled']
   areContractsDeployed: NetworkInfo['areContractsDeployed']
   features: NetworkFeature[]
-  hasRelayer: boolean
   hasSingleton: NetworkInfo['hasSingleton']
   /**
    * The coingecko id of the network
@@ -119,6 +129,16 @@ export interface Network {
    * Initial polling interval for pending account operation statuses.
    */
   refreshInterval?: number
+  /**
+   * The RPC of an MEV protection service (e.g. Flashbots). When set, signed raw
+   * transactions are sent only through it, so they skip the public waiting room (mempool).
+   * Every other request keeps going to `selectedRpcUrl`. Unset or empty means sending the
+   * usual way (empty is how the UI turns it off, as undefined doesn't survive the messaging).
+   *
+   * It can carry the user's own settings, such as their refund address, so it must never be
+   * logged or reported.
+   */
+  mevProtectionRpcUrl?: string
 }
 
 export interface SupportedNetworks extends Network {
@@ -129,6 +149,7 @@ export interface SupportedNetworks extends Network {
 export interface AddNetworkRequestParams {
   name: Network['name']
   rpcUrls: Network['rpcUrls']
+  userRpcUrls?: Network['userRpcUrls']
   selectedRpcUrl: Network['selectedRpcUrl']
   chainId: Network['chainId']
   nativeAssetSymbol: Network['nativeAssetSymbol']
@@ -210,7 +231,6 @@ export type RelayerNetwork = {
   }
   has7702?: boolean
   smartAccounts?: {
-    hasRelayer: boolean
     erc4337: {
       enabled: boolean
       hasPaymaster: boolean

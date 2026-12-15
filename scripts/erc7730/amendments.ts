@@ -42,10 +42,8 @@ const LIFI_DIAMOND_KEYS = [
   'eip155:988:0x026f252016a7c47cdef1f05a3fc9e20c92a49c37',
   'eip155:999:0x0a0758d937d1059c356d4714e57f5df0239bce1a',
   'eip155:1088:0x24ca98fb6972f5ee05f0db00595c7f68d9fafd68',
-  'eip155:1135:0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae',
   'eip155:1329:0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae',
   'eip155:1480:0x198fc70dfe05e755c81e54bd67bff3f729344b9b',
-  'eip155:1625:0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae',
   'eip155:1672:0xff70f4a1d11995621854f3692acf286d8acd04b2',
   'eip155:1776:0xecec3970ca674278da8d9b1c484acaf6b20181f5',
   'eip155:1868:0x864b314d4c5a0399368609581d3e8933a63b9232',
@@ -82,6 +80,18 @@ const SAFE_1_4_1_NAME = 'registry/safe/calldata-Safe-1.4.1.json'
 const SAFE_PROXY_FACTORY_1_4_1_NAME = 'registry/safe/calldata-SafeProxyFactory-1.4.1.json'
 const SAFE_TO_L2_SETUP_1_4_1_NAME = 'registry/safe/calldata-SafeToL2Setup-1.4.1.json'
 
+const MORPHO_BUNDLER3_NAME = 'registry/morpho/calldata-MorphoBundlerV3.json'
+// A Bundler3 step: the call Bundler3 makes, as the descriptor's formats take it
+const MORPHO_BUNDLER3_BUNDLE =
+  '(address to, bytes data, uint256 value, bool skipRevert, bytes32 callbackHash)[] bundle'
+const MORPHO_BUNDLER3_STEP_FIELD = {
+  path: '#.bundle.[].data',
+  label: 'Action',
+  format: 'calldata',
+  params: { calleePath: '#.bundle.[].to', amountPath: '#.bundle.[].value' },
+  visible: 'always'
+}
+
 export const amendments: Amendments = {
   amendCalldataDescriptors: {
     'registry/uniswap/calldata-UniswapV3NonfungiblePositionManager.json': {
@@ -104,6 +114,29 @@ export const amendments: Amendments = {
           fields((field) => typeof field.visible === 'object' && !!field.visible.mustMatch),
           0
         )
+      }
+    },
+    [MORPHO_BUNDLER3_NAME]: {
+      reason:
+        'leave Bundler3 bundles to the Bundler3 humanizer module, which shows every step and warns when a step acts for another address. The steps go to Morpho adapters, which have no descriptor, so the descriptor shows them only as contract calls (upstream audit issue #2838 suggests removing these formats; drop this if upstream describes the steps)',
+      addresses: [
+        'eip155:1:0x6566194141eefa99af43bb5aa71460ca2dc90245',
+        'eip155:8453:0x6bfd8137e702540e7a42b74178a4a49ba43920c4'
+      ],
+      amend: ({ descriptor, expectEqual }) => {
+        // `reenter` is listed only to be removed with `multicall`: Bundler3 accepts it only from
+        // the adapter that a step of a running `multicall` calls, never in a signed transaction
+        expectEqual('the Bundler3 formats', descriptor.display?.formats, {
+          [`multicall(${MORPHO_BUNDLER3_BUNDLE})`]: {
+            intent: 'Bundler3 Multicall',
+            fields: [MORPHO_BUNDLER3_STEP_FIELD]
+          },
+          [`reenter(${MORPHO_BUNDLER3_BUNDLE})`]: {
+            intent: 'Reenter Bundler3',
+            fields: [MORPHO_BUNDLER3_STEP_FIELD]
+          }
+        })
+        descriptor.display!.formats = {}
       }
     },
     [LIFI_DIAMOND_NAME]: {

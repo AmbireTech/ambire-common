@@ -41,6 +41,8 @@ export interface Banner {
   // Force a single action on purpose
   actions: [Action] | []
   dismissAction?: Action
+  /** Set by `BannerController.setHidden` for marketing banners hidden from the relayer. A hidden banner is never shown. */
+  isHidden?: boolean
   meta?: {
     accountAddr?: string
     startTime?: number

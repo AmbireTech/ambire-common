@@ -143,7 +143,10 @@ const normalizeLiFiRouteToSwapAndBridgeRoute = (
   route.steps.forEach((step) => {
     const stepFeeCosts =
       step.estimate.feeCosts?.filter((cost: { included: boolean }) => !cost.included) ?? []
-    if (stepFeeCosts.length) serviceFee = stepFeeCosts[0]
+    const [feeCost] = stepFeeCosts
+    // Only the amounts are kept. LiFi's fee cost also has a token, which the UI would read as a
+    // portfolio token, but it has none of a portfolio token's fields.
+    if (feeCost) serviceFee = { amount: feeCost.amount, amountUSD: feeCost.amountUSD }
   })
 
   const disabled =

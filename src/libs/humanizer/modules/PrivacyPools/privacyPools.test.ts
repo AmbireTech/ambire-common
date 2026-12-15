@@ -11,8 +11,8 @@ import { encodePrivacyPoolsDeposit } from '../../../privacyPools/deposit'
 import { POOL_RAGEQUIT_INTERFACE } from '../../../privacyPools/ragequit'
 import { humanizeAccountOp } from '../..'
 import { humanizeCallWithModules } from '../../callModules'
-import { HumanizerVisualization, IrCall } from '../../interfaces'
-import { compareHumanizerVisualizations } from '../../testHelpers'
+import { HumanizerStructuredVisualization, HumanizerVisualization, IrCall } from '../../interfaces'
+import { compareHumanizerVisualizations, compareStructuredVisualization } from '../../testHelpers'
 import {
   getAction,
   getAddressVisualization,
@@ -116,7 +116,7 @@ describe('Privacy Pools humanizer', () => {
 
       const humanized = humanizeAccountOp(op, {
         privacyPoolsAccountNames: { 0: 'Savings', 1: 'Salary' }
-      })
+      }).calls
 
       compareHumanizerVisualizations(humanized, [
         [
@@ -304,37 +304,44 @@ describe('Privacy Pools humanizer', () => {
       fee: bigint,
       expectedFeeAmount: bigint | null,
       usdPrice: number | null = USD_PRICE
-    ): HumanizerVisualization[] => [
+    ): HumanizerStructuredVisualization =>
       getErc7730Visualization('Send', [
         {
-          type: 'single-value',
-          label: 'Amount to Send',
-          value: getCardToken(tokenAddress, amount)
+          content: {
+            type: 'single',
+            label: 'Amount to Send',
+            value: getCardToken(tokenAddress, amount)
+          }
         },
         {
-          type: 'single-value',
-          label: 'Recipient Receives',
-          value: getCardToken(tokenAddress, amount - (expectedFeeAmount ?? fee)),
-          valuePrefix: expectedFeeAmount === null ? 'at least' : '≈'
+          content: {
+            type: 'single',
+            label: 'Recipient Receives',
+            value: getCardToken(tokenAddress, amount - (expectedFeeAmount ?? fee)),
+            valuePrefix: expectedFeeAmount === null ? 'at least' : '≈'
+          }
         },
         {
-          type: 'single-value',
-          label: 'Recipient',
-          value: { ...getAddressVisualization(RECIPIENT), isLocalLabelOnly: true },
+          content: {
+            type: 'single',
+            label: 'Recipient',
+            value: { ...getAddressVisualization(RECIPIENT), isLocalLabelOnly: true }
+          },
           hasSeparatorBefore: true
         },
         {
-          type: 'single-value',
-          label: 'Network fee',
-          value: {
-            ...getCardToken(tokenAddress, expectedFeeAmount ?? fee),
-            ...(usdPrice !== null && { usdPrice })
+          content: {
+            type: 'single',
+            label: 'Network fee',
+            value: {
+              ...getCardToken(tokenAddress, expectedFeeAmount ?? fee),
+              ...(usdPrice !== null && { usdPrice })
+            },
+            ...(expectedFeeAmount === null ? { valuePrefix: 'up to' } : {})
           },
-          ...(expectedFeeAmount === null ? { valuePrefix: 'up to' } : {}),
           hasSeparatorBefore: true
         }
       ])
-    ]
 
     const humanize = (
       expectedFeeAmount: bigint | null,
@@ -353,29 +360,34 @@ describe('Privacy Pools humanizer', () => {
       })
 
     test('shows what leaves the account, what the recipient is expected to get, who it is and the fee', () => {
-      compareHumanizerVisualizations(
-        [humanize(120_000n)],
-        [expectedCard(USDC, 5_000_000n, 300_000n, 120_000n)]
+      compareStructuredVisualization(
+        humanize(120_000n).fullVisualization,
+        expectedCard(USDC, 5_000_000n, 300_000n, 120_000n)
       )
     })
 
     test('shows the whole amount reaching the recipient when the fee is fully refunded', () => {
-      compareHumanizerVisualizations([humanize(0n)], [expectedCard(USDC, 5_000_000n, 300_000n, 0n)])
+      compareStructuredVisualization(
+        humanize(0n).fullVisualization,
+        expectedCard(USDC, 5_000_000n, 300_000n, 0n)
+      )
     })
 
     test('shows the least the recipient gets and the most the fee can be when it was not simulated', () => {
-      compareHumanizerVisualizations(
-        [humanize(null)],
-        [expectedCard(USDC, 5_000_000n, 300_000n, null)]
+      compareStructuredVisualization(
+        humanize(null).fullVisualization,
+        expectedCard(USDC, 5_000_000n, 300_000n, null)
       )
     })
 
     test('never marks a simulated amount as a bound, nor a bound as an estimate', () => {
       const [simulated, notSimulated] = [120_000n, null].map((expectedFeeAmount) => {
-        const card = humanize(expectedFeeAmount).fullVisualization?.[0]
-        if (card?.type !== 'erc7730') throw new Error('Expected a clear-signing card')
+        const card = humanize(expectedFeeAmount).fullVisualization
+        if (!card) throw new Error('Expected a clear-signing card')
 
-        return card.fields.map((row) => (row.type === 'single-value' ? row.valuePrefix : undefined))
+        return card.fields.map((row) =>
+          row.content.type === 'single' ? row.content.valuePrefix : undefined
+        )
       })
 
       expect(simulated).toEqual([undefined, '≈', undefined, undefined])
@@ -384,11 +396,13 @@ describe('Privacy Pools humanizer', () => {
 
     test('prices only the fee, and leaves its price out when unknown', () => {
       const getUsdPrices = (usdPrice: number | null) => {
-        const card = humanize(120_000n, { usdPrice }).fullVisualization?.[0]
-        if (card?.type !== 'erc7730') throw new Error('Expected a clear-signing card')
+        const card = humanize(120_000n, { usdPrice }).fullVisualization
+        if (!card) throw new Error('Expected a clear-signing card')
 
         return card.fields.map((row) =>
-          row.type === 'single-value' && row.value.type === 'token' ? row.value.usdPrice : undefined
+          row.content.type === 'single' && row.content.value.type === 'token'
+            ? row.content.value.usdPrice
+            : undefined
         )
       }
 
@@ -397,11 +411,13 @@ describe('Privacy Pools humanizer', () => {
     })
 
     test("gives the native asset's symbol and decimals, so the card needs no lookup", () => {
-      const card = humanize(10n ** 15n, { tokenAddress: ZeroAddress, amount: 10n ** 18n })
-        .fullVisualization?.[0]
-      if (card?.type !== 'erc7730') throw new Error('Expected a clear-signing card')
-      const [amountRow] = card.fields
-      if (amountRow?.type !== 'single-value' || amountRow.value.type !== 'token')
+      const card = humanize(10n ** 15n, {
+        tokenAddress: ZeroAddress,
+        amount: 10n ** 18n
+      }).fullVisualization
+      if (!card) throw new Error('Expected a clear-signing card')
+      const amountRow = card.fields[0]?.content
+      if (amountRow?.type !== 'single' || amountRow.value.type !== 'token')
         throw new Error('Expected a token row')
 
       expect(amountRow.value.tokenInfo).toEqual({ symbol: 'ETH', decimals: 18 })
@@ -409,19 +425,19 @@ describe('Privacy Pools humanizer', () => {
 
     test('gives no symbol for a token that is not a pool asset, so the UI still looks it up', () => {
       const NOT_A_POOL_ASSET = '0x0000000000000000000000000000000000000001'
-      const card = humanize(120_000n, { tokenAddress: NOT_A_POOL_ASSET }).fullVisualization?.[0]
-      if (card?.type !== 'erc7730') throw new Error('Expected a clear-signing card')
-      const [amountRow] = card.fields
-      if (amountRow?.type !== 'single-value' || amountRow.value.type !== 'token')
+      const card = humanize(120_000n, { tokenAddress: NOT_A_POOL_ASSET }).fullVisualization
+      if (!card) throw new Error('Expected a clear-signing card')
+      const amountRow = card.fields[0]?.content
+      if (amountRow?.type !== 'single' || amountRow.value.type !== 'token')
         throw new Error('Expected a token row')
 
       expect(amountRow.value.tokenInfo).toBeUndefined()
     })
 
     test('describes native ETH by the zero address, as the regular send does', () => {
-      compareHumanizerVisualizations(
-        [humanize(10n ** 15n, { tokenAddress: ZeroAddress, amount: 10n ** 18n })],
-        [expectedCard(ZeroAddress, 10n ** 18n, 300_000n, 10n ** 15n)]
+      compareStructuredVisualization(
+        humanize(10n ** 15n, { tokenAddress: ZeroAddress, amount: 10n ** 18n }).fullVisualization,
+        expectedCard(ZeroAddress, 10n ** 18n, 300_000n, 10n ** 15n)
       )
     })
 
@@ -443,10 +459,12 @@ describe('Privacy Pools humanizer', () => {
           withdrawal,
           expectedFeeAmount: withdrawal.fee,
           usdPrice: USD_PRICE
-        }).fullVisualization?.[0]
-        if (card?.type !== 'erc7730') throw new Error('Expected a clear-signing card')
+        }).fullVisualization
+        if (!card) throw new Error('Expected a clear-signing card')
 
-        return card.fields.flatMap((row) => (row.type === 'single-value' ? [row] : []))
+        return card.fields.flatMap(({ content, hasSeparatorBefore }) =>
+          content.type === 'single' ? [{ ...content, hasSeparatorBefore }] : []
+        )
       }
       const getTokenValue = (row: { value: HumanizerVisualization } | undefined) => {
         if (row?.value.type !== 'token') throw new Error('Expected a token row')
@@ -491,10 +509,10 @@ describe('Privacy Pools humanizer', () => {
     })
 
     test('shows no service fee through Kohaku, whose paymaster takes only the network fee', () => {
-      const card = humanize(120_000n).fullVisualization?.[0]
-      if (card?.type !== 'erc7730') throw new Error('Expected a clear-signing card')
+      const card = humanize(120_000n).fullVisualization
+      if (!card) throw new Error('Expected a clear-signing card')
 
-      expect(card.fields.map((row) => row.type === 'single-value' && row.label)).toEqual([
+      expect(card.fields.map((row) => row.content.type === 'single' && row.content.label)).toEqual([
         'Amount to Send',
         'Recipient Receives',
         'Recipient',

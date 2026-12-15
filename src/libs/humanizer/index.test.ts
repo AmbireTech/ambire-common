@@ -6,6 +6,7 @@ import { beforeEach, describe, jest, test } from '@jest/globals'
 import { suppressConsole } from '../../../test/helpers/console'
 import { EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
+import { BUNDLED_ERC7730_REGISTRY } from '../../consts/erc7730'
 import { execTransactionAbi, multiSendAddr } from '../../consts/safe'
 import {
   getTestErc7730Descriptors,
@@ -26,30 +27,42 @@ import {
 } from './erc7730'
 import { getSafeTxCallsFromMessage } from './erc7730/utils'
 import { humanizeAccountOp, humanizeMessage } from './index'
-import { HumanizerWarning } from './interfaces'
+import {
+  HumanizerRow,
+  HumanizerStructuredVisualization,
+  HumanizerVisualization,
+  HumanizerWarning
+} from './interfaces'
 import {
   erc20TransferAbi,
   erc20TransferFromAbi,
+  morphoBorrowAbi,
   morphoRepayAbi,
   morphoWithdrawCollateralAbi,
   publicAllocatorReallocateToAbi
 } from './modules/Bundler3/generalAdapter'
 import { getSafeTxNotBrokenDownWarning } from './modules/Safe'
-import { compareHumanizerVisualizations, compareVisualizations } from './testHelpers'
+import {
+  compareHumanizerVisualizations,
+  compareStructuredVisualization,
+  compareStructuredVisualizations,
+  stripVisualizationIds
+} from './testHelpers'
 import {
   getAction,
   getAddressVisualization,
   getBreak,
   getDeadline,
-  getErc7730RowLabel,
-  getErc7730RowValues,
+  getRowLabel,
+  getRowCall,
+  getRowValues,
+  getStructuredVisualization,
   getErc7730Visualization,
   getLabel,
   getText,
   getToken,
   getUnlimitedApprovalWarning,
-  getWarning,
-  hasErc7730Humanization
+  getWarning
 } from './utils'
 
 // const address1 = '0x6942069420694206942069420694206942069420'
@@ -298,7 +311,7 @@ describe('Humanizer main function', () => {
     ]
 
     accountOp.calls = [...transactions.generic]
-    const irCalls = humanizeAccountOp(accountOp)
+    const irCalls = humanizeAccountOp(accountOp).calls
     compareHumanizerVisualizations(irCalls, expectedVisualizations)
   })
 
@@ -310,7 +323,8 @@ describe('Humanizer main function', () => {
 
     accountOp.calls = [
       {
-        to: '0x9641d764fc13c8b624c04430c7356c1c7c8102e2',
+        // the Safe allowance module 0.1.1
+        to: '0xAA46724893dedD72658219405185Fb0Fc91e091C',
         value: 0n,
         data: allowanceInterface.encodeFunctionData('setAllowance', [
           delegate,
@@ -322,7 +336,7 @@ describe('Humanizer main function', () => {
       }
     ]
 
-    const irCalls = humanizeAccountOp(accountOp)
+    const irCalls = humanizeAccountOp(accountOp).calls
 
     compareHumanizerVisualizations(irCalls, [
       [
@@ -364,7 +378,7 @@ describe('Humanizer main function', () => {
       ]
     ]
     accountOp.calls = [...transactions.erc20.slice(0, 3)]
-    const irCalls = humanizeAccountOp(accountOp)
+    const irCalls = humanizeAccountOp(accountOp).calls
     compareHumanizerVisualizations(irCalls, expectedVisualizations)
   })
 
@@ -398,7 +412,7 @@ describe('Humanizer main function', () => {
       }
     ]
 
-    const irCalls = humanizeAccountOp(accountOp)
+    const irCalls = humanizeAccountOp(accountOp).calls
 
     compareHumanizerVisualizations(irCalls, [
       [
@@ -423,7 +437,7 @@ describe('Humanizer main function', () => {
     ]
 
     accountOp.calls = [...transactions.aave]
-    const irCalls = humanizeAccountOp(accountOp)
+    const irCalls = humanizeAccountOp(accountOp).calls
     compareHumanizerVisualizations(irCalls, expectedVisualizations)
   })
 })
@@ -490,20 +504,26 @@ describe('TypedMessages', () => {
       chainId: 1n
     }
 
-    const expectedVisualizations = [
-      getAction('Approve'),
-      getAddressVisualization(address2),
-      getLabel('to use'),
-      getToken('0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2', 1000000000000000000n),
-      getLabel('and'),
-      getAddressVisualization(address2),
-      getLabel('to use'),
-      getToken('0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2', 500000000000000000n),
-      getDeadline(968187600n)
-    ]
+    const getRow = (label: string, value: HumanizerVisualization): HumanizerRow => ({
+      content: { type: 'single', label, value }
+    })
+    // Each token is followed by the expiration of its own approval
+    const expectedVisualization = getStructuredVisualization(
+      [getAction('Grant approval')],
+      [
+        getRow('Spender', getAddressVisualization(address2)),
+        getRow('Amount', getToken(WETH_ADDRESS, 1000000000000000000n)),
+        getRow('Approval expiration', getDeadline(968187600n)),
+        getRow('Amount', getToken(WETH_ADDRESS, 500000000000000000n)),
+        getRow('Approval expiration', getDeadline(969187600n)),
+        getRow('Signature expiration', getDeadline(968187600n))
+      ]
+    )
 
     const irMessage = humanizeMessage(fullMessage)
-    compareVisualizations(irMessage.fullVisualization || [], expectedVisualizations)
+    expect(stripVisualizationIds(irMessage.fullVisualization)).toEqual(
+      stripVisualizationIds(expectedVisualization)
+    )
   })
 })
 
@@ -530,7 +550,7 @@ describe('with (Account | Key)[] arg', () => {
     ]
     accountOp.calls = [...transactions.accountOrKeyArg]
 
-    const irCalls = humanizeAccountOp(accountOp)
+    const irCalls = humanizeAccountOp(accountOp).calls
     compareHumanizerVisualizations(irCalls, expectedVisualizations)
   })
 })
@@ -573,23 +593,25 @@ describe('ERC-7730 descriptors', () => {
           }
         }
       }
-    })
+    }).calls
 
-    compareHumanizerVisualizations(irCalls, [
-      [
-        getErc7730Visualization('Authorize', [
-          {
-            type: 'single-value',
+    compareStructuredVisualizations(irCalls, [
+      getErc7730Visualization('Authorize', [
+        {
+          content: {
+            type: 'single',
             label: 'Spender',
             value: getAddressVisualization('0x46705dfff24256421a05d056c29e81bdc09723b8')
-          },
-          {
-            type: 'single-value',
+          }
+        },
+        {
+          content: {
+            type: 'single',
             label: 'Amount allowance',
             value: getToken('0xdac17f958d2ee523a2206206994597c13d831ec7', 1000000000n, 1n)
           }
-        ])
-      ]
+        }
+      ])
     ])
   })
 
@@ -650,7 +672,7 @@ describe('ERC-7730 descriptors', () => {
     test('keeps the verified order over the descriptor that only knows the order ID', () => {
       accountOp.calls = [getPreSignCall(presignedOrder)]
 
-      const irCalls = humanizeAccountOp(accountOp, {
+      const { calls: irCalls, usedErc7730 } = humanizeAccountOp(accountOp, {
         erc7730Descriptors: getSetPreSignatureDescriptors()
       })
 
@@ -663,17 +685,17 @@ describe('ERC-7730 descriptors', () => {
           getDeadline(validTo)
         ]
       ])
-      expect(hasErc7730Humanization(irCalls)).toBe(false)
+      expect(usedErc7730).toBe(false)
     })
 
     test('still uses the descriptor when the attached order does not match the order ID', () => {
       accountOp.calls = [getPreSignCall({ ...presignedOrder, buyAmount: '1' })]
 
-      const irCalls = humanizeAccountOp(accountOp, {
+      const { calls: irCalls, usedErc7730 } = humanizeAccountOp(accountOp, {
         erc7730Descriptors: getSetPreSignatureDescriptors()
       })
 
-      expect(hasErc7730Humanization(irCalls)).toBe(true)
+      expect(usedErc7730).toBe(true)
       expect(irCalls[0]!.preferredOverErc7730).toBeUndefined()
     })
   })
@@ -754,28 +776,32 @@ describe('ERC-7730 descriptors', () => {
           }
         }
       }
-    })
+    }).calls
 
-    compareHumanizerVisualizations(irCalls, [
-      [
-        getErc7730Visualization('Swap', [
-          {
-            type: 'single-value',
+    compareStructuredVisualizations(irCalls, [
+      getErc7730Visualization('Swap', [
+        {
+          content: {
+            type: 'single',
             label: 'Amount to Send',
             value: getToken('0xade00c28244d5ce17d72e40330b1c318cd12b7c3', 15000000000000000000n, 1n)
-          },
-          {
-            type: 'single-value',
+          }
+        },
+        {
+          content: {
+            type: 'single',
             label: 'Beneficiary',
             value: getAddressVisualization(accountOp.accountAddr)
-          },
-          {
-            type: 'single-value',
+          }
+        },
+        {
+          content: {
+            type: 'single',
             label: 'Last pool',
             value: getAddressVisualization('0x397ff1542f962076d0bfe58ea045ffa2d347aca0')
           }
-        ])
-      ]
+        }
+      ])
     ])
   })
 
@@ -856,48 +882,52 @@ describe('ERC-7730 descriptors', () => {
           }
         }
       }
-    })
+    }).calls
 
-    compareHumanizerVisualizations(irCalls, [
-      [
-        getErc7730Visualization(
-          'Swap',
-          [
-            {
-              type: 'single-value',
+    compareStructuredVisualizations(irCalls, [
+      getErc7730Visualization(
+        'Swap',
+        [
+          {
+            content: {
+              type: 'single',
               label: 'Amount to send',
               value: getToken(ZeroAddress, 5837776470906329n, 1n)
-            },
-            {
-              type: 'single-value',
+            }
+          },
+          {
+            content: {
+              type: 'single',
               label: 'Minimum to Receive',
               value: getToken('0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2', 5837776470906329n, 1n)
-            },
-            {
-              type: 'single-value',
+            }
+          },
+          {
+            content: {
+              type: 'single',
               label: 'Recipient',
               value: getAddressVisualization('0x6969174fd72466430a46e18234d0b530c9fd5f49')
             }
-          ],
-          undefined,
-          {
-            // Structured intent parts, so the UI can render the two amounts as
-            // `type: 'token'` items (live decimals/symbol lookup via TokenOrNft)
-            // instead of relying on a static, possibly incomplete token registry.
-            parts: [
-              getAction('Swap'),
-              getToken(ZeroAddress, 5837776470906329n, 1n),
-              getText('for at least'),
-              getToken('0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2', 5837776470906329n, 1n),
-              getText('to'),
-              getAddressVisualization('0x6969174fd72466430a46e18234d0b530c9fd5f49')
-            ],
-            // Every field above is referenced by the template, so all of them
-            // should be excluded from the detail rows below the intent.
-            usedFieldPaths: ['@.value', '_minAmountOut', '_receiver']
           }
-        )
-      ]
+        ],
+        undefined,
+        {
+          // Structured intent parts, so the UI can render the two amounts as
+          // `type: 'token'` items (live decimals/symbol lookup via TokenOrNft)
+          // instead of relying on a static, possibly incomplete token registry.
+          parts: [
+            getAction('Swap'),
+            getToken(ZeroAddress, 5837776470906329n, 1n),
+            getText('for at least'),
+            getToken('0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2', 5837776470906329n, 1n),
+            getText('to'),
+            getAddressVisualization('0x6969174fd72466430a46e18234d0b530c9fd5f49')
+          ],
+          // Every field above is referenced by the template, so all of them
+          // should be excluded from the detail rows below the intent.
+          usedFieldPaths: ['@.value', '_minAmountOut', '_receiver']
+        }
+      )
     ])
   })
 
@@ -938,18 +968,19 @@ describe('ERC-7730 descriptors', () => {
           }
         }
       }
-    })
+    }).calls
 
-    expect(irCalls[0]!.fullVisualization?.[0]).toMatchObject({
-      type: 'erc7730',
+    expect(irCalls[0]!.fullVisualization).toMatchObject({
       intent: [expect.objectContaining({ content: 'Swap assets' })],
       fields: [
-        { label: 'Spender' },
-        { label: 'Amount' },
+        { content: { label: 'Spender' } },
+        { content: { label: 'Amount' } },
         {
-          type: 'single-value',
-          label: 'Send',
-          value: expect.objectContaining({ address: ZeroAddress, value: 1n })
+          content: {
+            type: 'single',
+            label: 'Send',
+            value: expect.objectContaining({ address: ZeroAddress, value: 1n })
+          }
         }
       ]
     })
@@ -977,27 +1008,32 @@ describe('ERC-7730 descriptors', () => {
     const irCalls = humanizeAccountOp(approveAccountOp, {
       erc7730Descriptors: descriptors,
       nativeAssetSymbol: 'ETH'
-    })
+    }).calls
 
     expect(descriptors[0]?.path).toBe('built-in/erc20-approve')
-    expect(irCalls[0]!.fullVisualization?.[0]).toMatchObject({
-      type: 'erc7730',
+    expect(irCalls[0]!.fullVisualization).toMatchObject({
       intent: [expect.objectContaining({ content: 'Approve' })],
       fields: [
         {
-          type: 'single-value',
-          label: 'Spender',
-          value: expect.objectContaining({ address: spender })
+          content: {
+            type: 'single',
+            label: 'Spender',
+            value: expect.objectContaining({ address: spender })
+          }
         },
         {
-          type: 'single-value',
-          label: 'Amount',
-          value: expect.objectContaining({ address: token.toLowerCase(), value: 1n })
+          content: {
+            type: 'single',
+            label: 'Amount',
+            value: expect.objectContaining({ address: token.toLowerCase(), value: 1n })
+          }
         },
         {
-          type: 'single-value',
-          label: 'Send',
-          value: expect.objectContaining({ address: ZeroAddress, value: nativeValue })
+          content: {
+            type: 'single',
+            label: 'Send',
+            value: expect.objectContaining({ address: ZeroAddress, value: nativeValue })
+          }
         }
       ]
     })
@@ -1037,20 +1073,23 @@ describe('ERC-7730 descriptors', () => {
           }
         }
       }
-    })
+    }).calls
 
-    expect(irCalls[0]!.fullVisualization?.[0]).toMatchObject({
-      type: 'erc7730',
+    expect(irCalls[0]!.fullVisualization).toMatchObject({
       fields: [
         {
-          type: 'single-value',
-          label: 'Unrelated native amount',
-          value: expect.objectContaining({ address: ZeroAddress, value: 1000000000n })
+          content: {
+            type: 'single',
+            label: 'Unrelated native amount',
+            value: expect.objectContaining({ address: ZeroAddress, value: 1000000000n })
+          }
         },
         {
-          type: 'single-value',
-          label: 'Send',
-          value: expect.objectContaining({ address: ZeroAddress, value: 1n })
+          content: {
+            type: 'single',
+            label: 'Send',
+            value: expect.objectContaining({ address: ZeroAddress, value: 1n })
+          }
         }
       ]
     })
@@ -1142,37 +1181,41 @@ describe('ERC-7730 descriptors', () => {
         0: { descriptor },
         1: { descriptor }
       }
-    })
+    }).calls
 
-    compareHumanizerVisualizations(irCalls, [
-      [
-        getErc7730Visualization('Swap', [
-          {
-            type: 'single-value',
+    compareStructuredVisualizations(irCalls, [
+      getErc7730Visualization('Swap', [
+        {
+          content: {
+            type: 'single',
             label: 'Amount to Send',
             value: getToken(WETH_ADDRESS, 1000000000000000000n, 1n)
-          },
-          {
-            type: 'single-value',
+          }
+        },
+        {
+          content: {
+            type: 'single',
             label: 'Minimum to Receive',
             value: getToken(tokenOut, 1000000n, 1n)
           }
-        ])
-      ],
-      [
-        getErc7730Visualization('Swap', [
-          {
-            type: 'single-value',
+        }
+      ]),
+      getErc7730Visualization('Swap', [
+        {
+          content: {
+            type: 'single',
             label: 'Amount to Send',
             value: getToken(WETH_ADDRESS, 2000000000000000000n, 1n)
-          },
-          {
-            type: 'single-value',
+          }
+        },
+        {
+          content: {
+            type: 'single',
             label: 'Minimum to Receive',
             value: getToken(tokenOut, 2000000n, 1n)
           }
-        ])
-      ]
+        }
+      ])
     ])
   })
   // Also for a descriptor Ambire amended, which keeps the 1inch handling
@@ -1273,31 +1316,29 @@ describe('ERC-7730 descriptors', () => {
           }
         }
       }
-    })
+    }).calls
 
-    compareHumanizerVisualizations(irCalls, [
-      [
-        getErc7730Visualization('Fill order', [
-          {
-            type: 'single-value',
+    compareStructuredVisualizations(irCalls, [
+      getErc7730Visualization('Fill order', [
+        {
+          content: {
+            type: 'single',
             label: 'Amount to Send',
             value: getToken(makerAsset, 3235n, 8453n)
-          },
-          {
-            type: 'single-value',
+          }
+        },
+        {
+          content: {
+            type: 'single',
             label: 'Minimum to Receive',
             value: getToken(takerAsset, 1161246143601818n, 8453n)
-          },
-          {
-            type: 'single-value',
-            label: 'Additional action',
-            value: getText('Unwrap')
           }
-        ])
-      ]
+        },
+        { content: { type: 'single', label: 'Additional action', value: getText('Unwrap') } }
+      ])
     ])
   })
-  test('treats missing token references in tokenAmount descriptors as native token', async () => {
+  test('does not assume the native token when a token reference does not resolve', async () => {
     const uniswapRouter = '0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45'
     const tokenIn = transactions.erc20[1]!.to
     const swapIface = new ethers.Interface([
@@ -1349,26 +1390,28 @@ describe('ERC-7730 descriptors', () => {
       erc7730Descriptors: {
         0: { descriptor }
       }
-    })
+    }).calls
 
-    compareHumanizerVisualizations(irCalls, [
-      [
-        getErc7730Visualization('Swap', [
-          {
-            type: 'single-value',
+    compareStructuredVisualizations(irCalls, [
+      getErc7730Visualization('Swap', [
+        {
+          content: {
+            type: 'single',
             label: 'Amount to Send',
             value: getToken(tokenIn, 1000000n, 1n)
-          },
-          {
-            type: 'single-value',
-            label: 'Minimum to Receive',
-            value: getToken(ZeroAddress, 1341586354762554134n, 1n)
           }
-        ])
-      ]
+        },
+        {
+          content: {
+            type: 'single',
+            label: 'Minimum to Receive',
+            value: getText('1341586354762554134')
+          }
+        }
+      ])
     ])
   })
-  test('treats nativeCurrencyAddress-only tokenAmount descriptors as native token', async () => {
+  test('does not assume the native token for nativeCurrencyAddress-only fields', async () => {
     const uniswapRouter = '0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45'
     const tokenIn = transactions.erc20[1]!.to
     const swapIface = new ethers.Interface([
@@ -1419,23 +1462,170 @@ describe('ERC-7730 descriptors', () => {
       erc7730Descriptors: {
         0: { descriptor }
       }
-    })
+    }).calls
 
-    compareHumanizerVisualizations(irCalls, [
-      [
-        getErc7730Visualization('Swap', [
-          {
-            type: 'single-value',
+    compareStructuredVisualizations(irCalls, [
+      getErc7730Visualization('Swap', [
+        {
+          content: {
+            type: 'single',
             label: 'Amount to Send',
             value: getToken(tokenIn, 1000000n, 1n)
-          },
-          {
-            type: 'single-value',
+          }
+        },
+        {
+          content: {
+            type: 'single',
             label: 'Minimum to Receive',
-            value: getToken(ZeroAddress, 1341586354762554134n, 1n)
+            value: getText('1341586354762554134')
+          }
+        }
+      ])
+    ])
+  })
+  test('shows the native token for a nativeCurrencyAddress-only field of 1inch when the call sends it', async () => {
+    const uniswapRouter = '0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45'
+    const tokenIn = transactions.erc20[1]!.to
+    const swapIface = new ethers.Interface([
+      'function exactInput((bytes path,address recipient,uint256 amountIn,uint256 amountOutMinimum) params)'
+    ])
+
+    accountOp.calls = [
+      {
+        to: uniswapRouter,
+        value: 1000000n,
+        data: swapIface.encodeFunctionData('exactInput', [
+          {
+            path: ethers.concat([tokenIn, '0x000bb8', WETH_ADDRESS]),
+            recipient: accountOp.accountAddr,
+            amountIn: 1000000n,
+            amountOutMinimum: 1341586354762554134n
           }
         ])
-      ]
+      }
+    ]
+
+    const descriptor = {
+      display: {
+        formats: {
+          'exactInput((bytes path, address recipient, uint256 amountIn, uint256 amountOutMinimum) params)':
+            {
+              intent: 'Swap',
+              fields: [
+                {
+                  path: 'params.amountIn',
+                  label: 'Amount to Send',
+                  format: 'tokenAmount',
+                  params: { nativeCurrencyAddress: ZeroAddress }
+                },
+                {
+                  path: 'params.amountOutMinimum',
+                  label: 'Minimum to Receive',
+                  format: 'tokenAmount',
+                  params: { nativeCurrencyAddress: ZeroAddress }
+                }
+              ]
+            }
+        }
+      }
+    }
+
+    const irCalls = humanizeAccountOp(accountOp, {
+      erc7730Descriptors: {
+        0: { descriptor, path: 'registry/1inch/calldata-test.json' }
+      }
+    }).calls
+
+    compareStructuredVisualizations(irCalls, [
+      getErc7730Visualization('Swap', [
+        {
+          content: {
+            type: 'single',
+            label: 'Amount to Send',
+            value: getToken(ZeroAddress, 1000000n, 1n)
+          }
+        }
+      ])
+    ])
+  })
+  test('does not assume the native token for other descriptors when the call sends the amount', async () => {
+    const uniswapRouter = '0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45'
+    const tokenIn = transactions.erc20[1]!.to
+    const swapIface = new ethers.Interface([
+      'function exactInput((bytes path,address recipient,uint256 amountIn,uint256 amountOutMinimum) params)'
+    ])
+
+    accountOp.calls = [
+      {
+        to: uniswapRouter,
+        value: 1341586354762554134n,
+        data: swapIface.encodeFunctionData('exactInput', [
+          {
+            path: ethers.concat([tokenIn, '0x000bb8', WETH_ADDRESS]),
+            recipient: accountOp.accountAddr,
+            amountIn: 1000000n,
+            amountOutMinimum: 1341586354762554134n
+          }
+        ])
+      }
+    ]
+
+    const descriptor = {
+      display: {
+        formats: {
+          'exactInput((bytes path, address recipient, uint256 amountIn, uint256 amountOutMinimum) params)':
+            {
+              intent: 'Swap',
+              fields: [
+                {
+                  path: 'params.amountIn',
+                  label: 'Amount to Send',
+                  format: 'tokenAmount',
+                  params: { tokenPath: 'params.path.[0:20]' }
+                },
+                {
+                  path: 'params.amountOutMinimum',
+                  label: 'Minimum to Receive',
+                  format: 'tokenAmount',
+                  params: { nativeCurrencyAddress: ZeroAddress }
+                }
+              ]
+            }
+        }
+      }
+    }
+
+    const irCalls = humanizeAccountOp(accountOp, {
+      erc7730Descriptors: {
+        0: { descriptor }
+      }
+    }).calls
+
+    compareStructuredVisualizations(irCalls, [
+      getErc7730Visualization('Swap', [
+        {
+          content: {
+            type: 'single',
+            label: 'Amount to Send',
+            value: getToken(tokenIn, 1000000n, 1n)
+          }
+        },
+        {
+          content: {
+            type: 'single',
+            label: 'Minimum to Receive',
+            value: getText('1341586354762554134')
+          }
+        },
+        // the sent value is still listed on its own
+        {
+          content: {
+            type: 'single',
+            label: 'Send',
+            value: getToken(ZeroAddress, 1341586354762554134n, 1n)
+          }
+        }
+      ])
     ])
   })
   test('formats the native transaction value in ERC-7730 interpolated intents', () => {
@@ -1475,32 +1665,28 @@ describe('ERC-7730 descriptors', () => {
       erc7730Descriptors: {
         0: { descriptor }
       }
-    })
+    }).calls
 
-    compareHumanizerVisualizations(irCalls, [
-      [
-        getErc7730Visualization(
-          'Stake ETH',
-          [
-            {
-              type: 'single-value',
+    compareStructuredVisualizations(irCalls, [
+      getErc7730Visualization(
+        'Stake ETH',
+        [
+          {
+            content: {
+              type: 'single',
               label: 'Amount',
               value: getToken(ZeroAddress, 1000000000000000n, 1n)
             }
-          ],
-          undefined,
-          {
-            parts: [
-              getAction('Stake'),
-              getToken(ZeroAddress, 1000000000000000n, 1n),
-              getText('ETH')
-            ],
-            // The only field is the one referenced by the template, so it shouldn't
-            // repeat as a detail row below the intent.
-            usedFieldPaths: ['@.value']
           }
-        )
-      ]
+        ],
+        undefined,
+        {
+          parts: [getAction('Stake'), getToken(ZeroAddress, 1000000000000000n, 1n), getText('ETH')],
+          // The only field is the one referenced by the template, so it shouldn't
+          // repeat as a detail row below the intent.
+          usedFieldPaths: ['@.value']
+        }
+      )
     ])
     expect(irCalls[0]!.warnings).toEqual([])
   })
@@ -1560,14 +1746,13 @@ describe('ERC-7730 descriptors', () => {
             }
           }
         }
-      })
-      const visualization = irCalls[0]!.fullVisualization?.find((item) => item.type === 'erc7730')
+      }).calls
+      const visualization = irCalls[0]!.fullVisualization
 
       expect(visualization).toMatchObject({
-        type: 'erc7730',
         intent: [expect.objectContaining({ content: 'Stake ETH' })]
       })
-      if (visualization?.type !== 'erc7730') throw new Error('Expected ERC-7730 visualization')
+      if (!visualization) throw new Error('Expected ERC-7730 visualization')
       // Interpolation failed, so `intent` falls back to the plain `[action]` form -
       // just the one part, not the richer interpolated breakdown.
       expect(visualization.intent).toHaveLength(1)
@@ -1599,10 +1784,10 @@ describe('ERC-7730 descriptors', () => {
           }
         }
       }
-    })
-    const visualization = irCalls[0]!.fullVisualization?.find((item) => item.type === 'erc7730')
+    }).calls
+    const visualization = irCalls[0]!.fullVisualization
 
-    if (visualization?.type !== 'erc7730') throw new Error('Expected ERC-7730 visualization')
+    if (!visualization) throw new Error('Expected ERC-7730 visualization')
     // One part per contiguous run of literal text, so the escaped braces stay
     // attached to the text between them instead of becoming parts of their own
     expect(visualization.intent.map((item) => item.content || item.type)).toEqual([
@@ -1647,18 +1832,18 @@ describe('ERC-7730 descriptors', () => {
       erc7730Descriptors: {
         0: { descriptor }
       }
-    })
+    }).calls
 
-    compareHumanizerVisualizations(irCalls, [
-      [
-        getErc7730Visualization('Stake ETH', [
-          {
-            type: 'single-value',
+    compareStructuredVisualizations(irCalls, [
+      getErc7730Visualization('Stake ETH', [
+        {
+          content: {
+            type: 'single',
             label: 'Send',
             value: getToken(ZeroAddress, 1000000000000000n, 1n)
           }
-        ])
-      ]
+        }
+      ])
     ])
     expect(irCalls[0]!.warnings).toEqual([])
   })
@@ -1719,30 +1904,32 @@ describe('ERC-7730 descriptors', () => {
           0: { descriptor }
         }
       }
-    )
+    ).calls
 
-    compareHumanizerVisualizations(irCalls, [
-      [
-        getErc7730Visualization('Execute with permit', [
-          {
+    compareStructuredVisualizations(irCalls, [
+      getErc7730Visualization('Execute with permit', [
+        {
+          content: {
             type: 'call',
-            value: [
-              getErc7730Visualization('Swap', [
-                {
-                  type: 'single-value',
+            call: getErc7730Visualization('Swap', [
+              {
+                content: {
+                  type: 'single',
                   label: 'Amount to Send',
                   value: getToken(aave, 39259598598468034n, 10n)
-                },
-                {
-                  type: 'single-value',
+                }
+              },
+              {
+                content: {
+                  type: 'single',
                   label: 'Minimum to Receive',
                   value: getToken(uni, 975332774259516356n, 10n)
                 }
-              ])
-            ]
+              }
+            ])
           }
-        ])
-      ]
+        }
+      ])
     ])
   })
   test('falls back to local modules for nested Aave calldata that has no ERC-7730 match', async () => {
@@ -1810,40 +1997,40 @@ describe('ERC-7730 descriptors', () => {
           }
         }
       }
-    })
+    }).calls
 
-    compareHumanizerVisualizations(irCalls, [
-      [
-        getErc7730Visualization('Multicall', [
-          {
+    compareStructuredVisualizations(irCalls, [
+      getErc7730Visualization('Multicall', [
+        {
+          content: {
             type: 'call',
-            value: [
+            call: getStructuredVisualization([
               getAction('Enable cbBTC stablecoin efficiency mode'),
               getLabel('Category'),
               getText('cbBTC / stablecoins')
-            ]
-          },
-          {
+            ])
+          }
+        },
+        {
+          content: {
             type: 'call',
-            value: [
-              getErc7730Visualization('Supply', [
-                {
-                  type: 'single-value',
+            call: getErc7730Visualization('Supply', [
+              {
+                content: {
+                  type: 'single',
                   label: 'Amount',
                   value: getToken('0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf', 2838n, 8453n)
                 }
-              ])
-            ]
+              }
+            ])
           }
-        ])
-      ]
+        }
+      ])
     ])
 
     expect(
-      irCalls[0]!.fullVisualization
-        ?.flatMap((visualization) =>
-          visualization.type === 'erc7730' ? visualization.fields.flatMap(getErc7730RowValues) : []
-        )
+      irCalls[0]!.fullVisualization?.fields
+        .flatMap(getRowValues)
         .some((visualization) => visualization.content === '0x28530a47')
     ).toBe(false)
   })
@@ -1866,40 +2053,42 @@ describe('ERC-7730 descriptors', () => {
     const descriptors = resolveErc7730Descriptors(maliciousMulticallAccountOp, EMPTY_ERC7730_KNOWN)
     const irCalls = humanizeAccountOp(maliciousMulticallAccountOp, {
       erc7730Descriptors: descriptors
-    })
-    const multicallVisualization = irCalls[0]?.fullVisualization?.[0]
+    }).calls
+    const multicallVisualization = irCalls[0]?.fullVisualization
 
     expect(descriptors[0]?.path).toBe('built-in/multicall')
     expect(multicallVisualization).toMatchObject({
-      type: 'erc7730',
       intent: [expect.objectContaining({ content: 'Multicall' })]
     })
-    if (multicallVisualization?.type !== 'erc7730') {
+    if (!multicallVisualization) {
       throw new Error('Expected ERC-7730 multicall visualization')
     }
 
     expect(multicallVisualization.fields).toHaveLength(1)
-    expect(getErc7730RowLabel(multicallVisualization.fields[0]!)).toBe('')
-    expect(getErc7730RowValues(multicallVisualization.fields[0]!)).toHaveLength(1)
-    expect(getErc7730RowValues(multicallVisualization.fields[0]!)[0]).toMatchObject({
-      type: 'erc7730',
+    expect(getRowLabel(multicallVisualization.fields[0]!)).toBe('')
+    expect(multicallVisualization.fields[0]!.content.type).toBe('call')
+    expect(getRowCall(multicallVisualization.fields[0]!)).toMatchObject({
       // The embedded approval goes to the token, not to the multicall contract, so it is
       // described by the token's own descriptor - the multicall descriptor only happens to
       // declare a format with the same selector
       intent: [expect.objectContaining({ content: 'Approve' })],
       fields: [
         {
-          type: 'single-value',
-          label: 'Spender',
-          value: { type: 'address', address: spender.toLowerCase() }
+          content: {
+            type: 'single',
+            label: 'Spender',
+            value: { type: 'address', address: spender.toLowerCase() }
+          }
         },
         {
-          type: 'single-value',
-          label: 'Amount',
-          value: {
-            type: 'token',
-            address: token.toLowerCase(),
-            value: ethers.MaxUint256
+          content: {
+            type: 'single',
+            label: 'Amount',
+            value: {
+              type: 'token',
+              address: token.toLowerCase(),
+              value: ethers.MaxUint256
+            }
           }
         }
       ]
@@ -1967,7 +2156,9 @@ describe('ERC-7730 descriptors', () => {
     }
 
     const descriptors = await getTestErc7730Descriptors(embeddedCallAccountOp, registry)
-    const irCalls = humanizeAccountOp(embeddedCallAccountOp, { erc7730Descriptors: descriptors })
+    const irCalls = humanizeAccountOp(embeddedCallAccountOp, {
+      erc7730Descriptors: descriptors
+    }).calls
 
     expect(descriptors[0]?.path).toBe(routerPath)
     // The descriptor of the embedded call is looked up only because the router descriptor declares
@@ -1976,23 +2167,19 @@ describe('ERC-7730 descriptors', () => {
       vaultPath
     )
 
-    compareVisualizations(irCalls[0]!.fullVisualization || [], [
+    compareStructuredVisualization(
+      irCalls[0]!.fullVisualization,
       getErc7730Visualization('Run', [
         {
-          // A row labelled "Call" adds nothing next to the intent of the call it holds
-          type: 'call',
-          value: [
-            getErc7730Visualization('Deposit', [
-              {
-                type: 'single-value',
-                label: 'Amount',
-                value: getText('1000')
-              }
+          content: {
+            type: 'call',
+            call: getErc7730Visualization('Deposit', [
+              { content: { type: 'single', label: 'Amount', value: getText('1000') } }
             ])
-          ]
+          }
         }
       ])
-    ])
+    )
   })
   test('humanizes approval and increase allowance calls nested in a multicall', async () => {
     const token = '0x0bF0164D17469241B6E086dA4016DCc54FEAA334'
@@ -2025,48 +2212,50 @@ describe('ERC-7730 descriptors', () => {
     }
 
     const descriptors = resolveErc7730Descriptors(multicallAccountOp, EMPTY_ERC7730_KNOWN)
-    const irCalls = humanizeAccountOp(multicallAccountOp, { erc7730Descriptors: descriptors })
-    const multicallVisualization = irCalls[0]?.fullVisualization?.[0]
+    const irCalls = humanizeAccountOp(multicallAccountOp, { erc7730Descriptors: descriptors }).calls
+    const multicallVisualization = irCalls[0]?.fullVisualization
 
     expect(multicallVisualization).toMatchObject({
-      type: 'erc7730',
       intent: [expect.objectContaining({ content: 'Multicall' })]
     })
-    if (multicallVisualization?.type !== 'erc7730') {
+    if (!multicallVisualization) {
       throw new Error('Expected ERC-7730 multicall visualization')
     }
 
     expect(multicallVisualization.fields).toHaveLength(2)
-    expect(multicallVisualization.fields.map(getErc7730RowLabel)).toEqual(['', ''])
-    const approvalVisualization = getErc7730RowValues(multicallVisualization.fields[0]!)[0]
-    if (approvalVisualization?.type !== 'erc7730') {
+    expect(multicallVisualization.fields.map(getRowLabel)).toEqual(['', ''])
+    const approvalVisualization = getRowCall(multicallVisualization.fields[0]!)
+    if (!approvalVisualization) {
       throw new Error('Expected a nested ERC-7730 visualization')
     }
 
     // The approval is described by the token's own descriptor, so it keeps its own rows
     expect(approvalVisualization.intent[0]?.content).toBe('Approve')
     expect(approvalVisualization).toMatchObject({
-      type: 'erc7730',
       fields: [
         {
-          type: 'single-value',
-          label: 'Spender',
-          value: { type: 'address', address: spender.toLowerCase() }
+          content: {
+            type: 'single',
+            label: 'Spender',
+            value: { type: 'address', address: spender.toLowerCase() }
+          }
         },
         {
-          type: 'single-value',
-          label: 'Amount',
-          value: {
-            type: 'token',
-            address: token.toLowerCase(),
-            value: approvalAmount
+          content: {
+            type: 'single',
+            label: 'Amount',
+            value: {
+              type: 'token',
+              address: token.toLowerCase(),
+              value: approvalAmount
+            }
           }
         }
       ]
     })
     // The allowance increase has no descriptor anywhere and falls through to the plain humanizer
     // modules, so its own wording is kept flat on the row instead of being split into rows
-    expect(getErc7730RowValues(multicallVisualization.fields[1]!)).toMatchObject([
+    expect(getRowValues(multicallVisualization.fields[1]!)).toMatchObject([
       { type: 'action', content: 'Increase allowance' },
       { type: 'label', content: 'of' },
       { type: 'address', address: spender.toLowerCase() },
@@ -2093,22 +2282,21 @@ describe('ERC-7730 descriptors', () => {
     const irCalls = humanizeAccountOp(multicallAccountOp, {
       erc7730Descriptors: descriptors,
       nativeAssetSymbol: 'ETH'
-    })
-    const multicallVisualization = irCalls[0]?.fullVisualization?.[0]
+    }).calls
+    const multicallVisualization = irCalls[0]?.fullVisualization
 
     expect(descriptors[0]?.path).toBe('built-in/multicall')
     expect(multicallVisualization).toMatchObject({
-      type: 'erc7730',
       intent: [expect.objectContaining({ content: 'Multicall' })]
     })
-    if (multicallVisualization?.type !== 'erc7730') {
+    if (!multicallVisualization) {
       throw new Error('Expected ERC-7730 multicall visualization')
     }
 
     // Neither nested call has a descriptor, so each is humanized by the plain modules and its
     // wording stays flat on its own `call` row
     const nestedActions = multicallVisualization.fields
-      .flatMap(getErc7730RowValues)
+      .flatMap(getRowValues)
       .filter((visualization) => visualization.type === 'action')
 
     expect(nestedActions.map((visualization) => visualization.content)).toEqual([
@@ -2116,9 +2304,11 @@ describe('ERC-7730 descriptors', () => {
       'Withdraw'
     ])
     expect(multicallVisualization.fields.at(-1)).toMatchObject({
-      type: 'single-value',
-      label: 'Send',
-      value: expect.objectContaining({ address: ZeroAddress, value: nativeValue })
+      content: {
+        type: 'single',
+        label: 'Send',
+        value: expect.objectContaining({ address: ZeroAddress, value: nativeValue })
+      }
     })
     expect(irCalls[0]!.warnings).toEqual([
       getWarning('This transaction will send ETH', 'ERC7730_REQUIRES_NATIVE_VALUE')
@@ -2154,7 +2344,7 @@ describe('ERC-7730 descriptors', () => {
       ]
     }
 
-    const irCalls = humanizeAccountOp(eModeAccountOp)
+    const irCalls = humanizeAccountOp(eModeAccountOp).calls
 
     compareHumanizerVisualizations(irCalls, [
       [getAction('Disable efficiency mode'), getLabel('Category'), getText('None')],
@@ -2170,7 +2360,7 @@ describe('ERC-7730 descriptors', () => {
       ]
     ])
   })
-  test('uses the Morpho Bundler3 ERC-7730 descriptor for Base multicall calldata', async () => {
+  test('humanizes a Base Bundler3 multicall with the Bundler3 module, as the bundled descriptor has no formats', async () => {
     const morphoBundler = '0x6BFd8137e702540E7A42B74178A4a49Ba43920C4'
     const generalAdapter = '0xb98c948cfa24072e58935bc004a8a7b376ae746a'
     const baseUsdc = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
@@ -2252,60 +2442,28 @@ describe('ERC-7730 descriptors', () => {
         }
       ]
     }
-    const registry: Erc7730Registry = {
-      calldataIndex: {
-        [`eip155:8453:${morphoBundler.toLowerCase()}`]: registryPath
-      },
-      eip712Index: {},
-      descriptors: {
-        [registryPath]: {
-          display: {
-            formats: {
-              'multicall((address to, bytes data, uint256 value, bool skipRevert, bytes32 callbackHash)[] bundle)':
-                {
-                  intent: 'Bundler3 Multicall',
-                  fields: [
-                    {
-                      path: '#.bundle.[].data',
-                      label: 'Action',
-                      format: 'calldata',
-                      params: {
-                        calleePath: '#.bundle.[].to',
-                        amountPath: '#.bundle.[].value'
-                      },
-                      visible: 'always'
-                    }
-                  ]
-                }
-            }
-          }
-        }
-      }
-    }
-
-    const descriptors = await getTestErc7730Descriptors(morphoAccountOp, registry)
-    const irCalls = humanizeAccountOp(morphoAccountOp, { erc7730Descriptors: descriptors })
-
-    expect(descriptors[0]?.path).toBe(registryPath)
-    expect(hasErc7730Humanization(irCalls)).toBe(true)
-    const visualization = irCalls[0]!.fullVisualization?.[0]
-    expect(visualization).toMatchObject({
-      type: 'erc7730',
-      intent: [expect.objectContaining({ content: 'Bundler3 Multicall' })]
+    const descriptors = await getTestErc7730Descriptors(morphoAccountOp, BUNDLED_ERC7730_REGISTRY)
+    const { calls: irCalls, usedErc7730 } = humanizeAccountOp(morphoAccountOp, {
+      erc7730Descriptors: descriptors
     })
-    if (visualization?.type !== 'erc7730') throw new Error('Expected ERC-7730 visualization')
+
+    expect(descriptors[0]?.path).toBe(`ambire-change/${registryPath}`)
+    expect(usedErc7730).toBe(false)
+    const visualization = irCalls[0]!.fullVisualization
+    expect(visualization).toMatchObject({
+      intent: [expect.objectContaining({ content: 'Run Morpho actions' })]
+    })
+    if (!visualization) throw new Error('Expected the Bundler3 module visualization')
 
     expect(visualization.fields).toHaveLength(5)
-    expect(visualization.fields.every((row) => row.type === 'call')).toBe(true)
+    expect(visualization.fields.every((row) => row.content.type === 'call')).toBe(true)
     expect(
       visualization.fields.map(
-        (row) => getErc7730RowValues(row).find((value) => value.type === 'action')?.content
+        (row) => getRowValues(row).find((value) => value.type === 'action')?.content
       )
     ).toEqual(['Transfer', 'Repay', 'Withdraw', 'Transfer', 'Transfer'])
     expect(
-      visualization.fields.map((row) =>
-        getErc7730RowValues(row).find((value) => value.type === 'token')
-      )
+      visualization.fields.map((row) => getRowValues(row).find((value) => value.type === 'token'))
     ).toEqual([
       expect.objectContaining({ address: baseUsdc, value: 2n }),
       expect.objectContaining({ address: baseUsdc, value: 220292767985000000n }),
@@ -2313,19 +2471,19 @@ describe('ERC-7730 descriptors', () => {
       expect.objectContaining({ address: baseUsdc, value: ethers.MaxUint256 }),
       expect.objectContaining({ address: baseCbBtc, value: ethers.MaxUint256 })
     ])
-    expect(
-      visualization.fields.flatMap(getErc7730RowValues).some((value) => value.type === 'text')
-    ).toBe(false)
+    expect(visualization.fields.flatMap(getRowValues).some((value) => value.type === 'text')).toBe(
+      false
+    )
     expect(
       visualization.fields
-        .flatMap(getErc7730RowValues)
+        .flatMap(getRowValues)
         .some((value) =>
           ['0xd96ca0b9', '0x4d5fcf68', '0x1af3bbc6', '0x3790767d'].includes(value.content || '')
         )
     ).toBe(false)
   })
 
-  test('humanizes Morpho PublicAllocator reallocateTo in Bundler3 ERC-7730 calldata', () => {
+  test('humanizes Morpho PublicAllocator reallocateTo in a mainnet Bundler3 multicall', async () => {
     const morphoBundler = '0x6566194141eefa99Af43Bb5Aa71460Ca2Dc90245'
     const publicAllocator = '0xfd32fA2ca22c76dD6E550706Ad913FC6CE91c75D'
     const vault = '0xbeef01735c132ada46aa9aa4c54623caa92a64cb'
@@ -2373,60 +2531,128 @@ describe('ERC-7730 descriptors', () => {
         }
       ]
     }
-    const irCalls = humanizeAccountOp(morphoAccountOp, {
-      erc7730Descriptors: {
-        0: {
-          path: 'registry/morpho/calldata-MorphoBundlerV3.json',
-          descriptor: {
-            display: {
-              formats: {
-                'multicall((address to, bytes data, uint256 value, bool skipRevert, bytes32 callbackHash)[] bundle)':
-                  {
-                    intent: 'Bundler3 Multicall',
-                    fields: [
-                      {
-                        path: '#.bundle.[].data',
-                        label: 'Action',
-                        format: 'calldata',
-                        params: {
-                          calleePath: '#.bundle.[].to',
-                          amountPath: '#.bundle.[].value'
-                        },
-                        visible: 'always'
-                      }
-                    ]
-                  }
-              }
-            }
-          }
-        }
-      }
+    const descriptors = await getTestErc7730Descriptors(morphoAccountOp, BUNDLED_ERC7730_REGISTRY)
+    const { calls: irCalls, usedErc7730 } = humanizeAccountOp(morphoAccountOp, {
+      erc7730Descriptors: descriptors
     })
-    const visualization = irCalls[0]!.fullVisualization?.[0]
+    expect(usedErc7730).toBe(false)
+    const visualization = irCalls[0]!.fullVisualization
 
     expect(visualization).toMatchObject({
-      type: 'erc7730',
-      intent: [expect.objectContaining({ content: 'Bundler3 Multicall' })]
+      intent: [expect.objectContaining({ content: 'Run Morpho actions' })]
     })
-    if (visualization?.type !== 'erc7730') throw new Error('Expected ERC-7730 visualization')
+    if (!visualization) throw new Error('Expected the Bundler3 module visualization')
 
     expect(visualization.fields).toHaveLength(1)
-    expect(visualization.fields[0]!.type).toBe('call')
+    expect(visualization.fields[0]!.content.type).toBe('call')
     expect(
-      getErc7730RowValues(visualization.fields[0]!).find((value) => value.type === 'action')
-        ?.content
+      getRowValues(visualization.fields[0]!).find((value) => value.type === 'action')?.content
     ).toBe('Reallocate liquidity')
-    expect(getErc7730RowValues(visualization.fields[0]!)).toEqual(
+    expect(getRowValues(visualization.fields[0]!)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ type: 'label', content: 'To vault' }),
         expect.objectContaining({ type: 'address', address: vault })
       ])
     )
     expect(
-      getErc7730RowValues(visualization.fields[0]!).some((value) =>
+      getRowValues(visualization.fields[0]!).some((value) =>
         ['0x833947fd', 'reallocateTo'].includes(value.content || '')
       )
     ).toBe(false)
+  })
+
+  test('humanizes a Bundler3 multicall embedded in another descriptor with the Bundler3 module and keeps its warnings', async () => {
+    const morphoBundler = '0x6566194141eefa99Af43Bb5Aa71460Ca2Dc90245'
+    const generalAdapter = '0x4a6c312ec70e8747a587ee860a0353cd42be0ae0'
+    const executor = '0x00000000000000000000000000000000000e0ec0'
+    const otherReceiver = '0x000000000000000000000000000000000000dEaD'
+    const usdc = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
+    const executorPath = 'registry/test/calldata-Executor.json'
+    const bundler3Path = 'ambire-change/registry/morpho/calldata-MorphoBundlerV3.json'
+    const marketParams = {
+      loanToken: usdc,
+      collateralToken: '0x2260fac5e5542a773aa44fbcfedf7c193bc2c599',
+      oracle: '0x0000000000000000000000000000000000000001',
+      irm: '0x0000000000000000000000000000000000000002',
+      lltv: 86145408065551n
+    } as const
+    const multicallData = new ethers.Interface([
+      'function multicall((address to, bytes data, uint256 value, bool skipRevert, bytes32 callbackHash)[] bundle)'
+    ]).encodeFunctionData('multicall', [
+      [
+        {
+          to: generalAdapter,
+          data: encodeFunctionData({
+            abi: morphoBorrowAbi,
+            args: [marketParams, 10n ** 6n, 0n, 0n, otherReceiver]
+          }),
+          value: 0n,
+          skipRevert: false,
+          callbackHash: ethers.ZeroHash
+        }
+      ]
+    ])
+    const executorAccountOp: AccountOp = {
+      ...accountOp,
+      chainId: 1n,
+      calls: [
+        {
+          to: executor,
+          value: 0n,
+          data: new ethers.Interface([
+            'function execute(address target, bytes data)'
+          ]).encodeFunctionData('execute', [morphoBundler, multicallData])
+        }
+      ]
+    }
+    // a made-up contract whose descriptor embeds a call, next to the bundled Bundler3 descriptor
+    const registry: Erc7730Registry = {
+      calldataIndex: {
+        [`eip155:1:${executor}`]: executorPath,
+        [`eip155:1:${morphoBundler.toLowerCase()}`]: bundler3Path
+      },
+      eip712Index: {},
+      descriptors: {
+        [executorPath]: {
+          display: {
+            formats: {
+              'execute(address target, bytes data)': {
+                intent: 'Execute',
+                fields: [
+                  {
+                    path: 'data',
+                    label: 'Call',
+                    format: 'calldata',
+                    params: { calleePath: 'target' }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        [bundler3Path]: BUNDLED_ERC7730_REGISTRY.descriptors[bundler3Path]
+      }
+    }
+
+    const descriptors = await getTestErc7730Descriptors(executorAccountOp, registry)
+    const { calls: irCalls, usedErc7730 } = humanizeAccountOp(executorAccountOp, {
+      erc7730Descriptors: descriptors
+    })
+
+    expect(usedErc7730).toBe(true)
+    const [bundleRow] = irCalls[0]!.fullVisualization!.fields
+    if (bundleRow?.content.type !== 'call') throw new Error('Expected the embedded bundle row')
+    const bundle = bundleRow.content.call
+    expect(bundle.intent).toEqual([expect.objectContaining({ content: 'Run Morpho actions' })])
+    expect(bundle.fields).toHaveLength(1)
+    expect(getRowValues(bundle.fields[0]!)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'action', content: 'Borrow' }),
+        expect.objectContaining({ type: 'token', address: usdc, value: 10n ** 6n }),
+        expect.objectContaining({ type: 'address', address: otherReceiver.toLowerCase() })
+      ])
+    )
+    expect(irCalls[0]!.warnings?.map((warning) => warning.code)).toContain('Morpho_diff_addr')
   })
 
   test('uses standard ERC-7730 approval descriptors in a Permit2 + Universal Router batch', async () => {
@@ -2459,19 +2685,20 @@ describe('ERC-7730 descriptors', () => {
     const irCalls = humanizeAccountOp(batchAccountOp, {
       erc7730Descriptors: descriptors,
       nativeAssetSymbol: 'ETH'
-    })
+    }).calls
 
     expect(Object.keys(descriptors)).toEqual(['0', '1'])
-    expect(irCalls[0]!.fullVisualization?.[0]).toMatchObject({
-      type: 'erc7730',
+    expect(irCalls[0]!.fullVisualization).toMatchObject({
       intent: [expect.objectContaining({ content: 'Approve' })],
       fields: [
-        { label: 'Spender' },
-        { label: 'Amount' },
+        { content: { label: 'Spender' } },
+        { content: { label: 'Amount' } },
         {
-          type: 'single-value',
-          label: 'Send',
-          value: expect.objectContaining({ address: ZeroAddress, value: nativeValue })
+          content: {
+            type: 'single',
+            label: 'Send',
+            value: expect.objectContaining({ address: ZeroAddress, value: nativeValue })
+          }
         }
       ]
     })
@@ -2481,17 +2708,18 @@ describe('ERC-7730 descriptors', () => {
       getUnlimitedApprovalWarning(permit2),
       getWarning('This transaction will send ETH', 'ERC7730_REQUIRES_NATIVE_VALUE')
     ])
-    expect(irCalls[1]!.fullVisualization?.[0]).toMatchObject({
-      type: 'erc7730',
+    expect(irCalls[1]!.fullVisualization).toMatchObject({
       intent: [expect.objectContaining({ content: 'Approve' })],
       fields: [
-        { label: 'Spender' },
-        { label: 'Amount' },
-        { label: 'Approval expires' },
+        { content: { label: 'Spender' } },
+        { content: { label: 'Amount' } },
+        { content: { label: 'Approval expires' } },
         {
-          type: 'single-value',
-          label: 'Send',
-          value: expect.objectContaining({ address: ZeroAddress, value: nativeValue })
+          content: {
+            type: 'single',
+            label: 'Send',
+            value: expect.objectContaining({ address: ZeroAddress, value: nativeValue })
+          }
         }
       ]
     })
@@ -2499,7 +2727,7 @@ describe('ERC-7730 descriptors', () => {
       getUnlimitedApprovalWarning(universalRouter),
       getWarning('This transaction will send ETH', 'ERC7730_REQUIRES_NATIVE_VALUE')
     ])
-    expect(irCalls[2]!.fullVisualization?.[0]).toMatchObject({
+    expect(irCalls[2]!.fullVisualization?.intent[0]).toMatchObject({
       type: 'action',
       content: 'Swap'
     })
@@ -2520,23 +2748,18 @@ describe('ERC-7730 descriptors', () => {
       ]
     }
     const descriptors = resolveErc7730Descriptors(revokeApprovalAccountOp, EMPTY_ERC7730_KNOWN)
-    const irCalls = humanizeAccountOp(revokeApprovalAccountOp, { erc7730Descriptors: descriptors })
+    const irCalls = humanizeAccountOp(revokeApprovalAccountOp, {
+      erc7730Descriptors: descriptors
+    }).calls
 
     expect(descriptors[0]?.path).toBe('built-in/erc20-revoke-approval')
-    compareVisualizations(irCalls[0]!.fullVisualization || [], [
+    compareStructuredVisualization(
+      irCalls[0]!.fullVisualization,
       getErc7730Visualization('Revoke approval', [
-        {
-          type: 'single-value',
-          label: 'Spender',
-          value: getAddressVisualization(spender)
-        },
-        {
-          type: 'single-value',
-          label: 'Amount',
-          value: getToken(usdt, 0n, 1n)
-        }
+        { content: { type: 'single', label: 'Spender', value: getAddressVisualization(spender) } },
+        { content: { type: 'single', label: 'Amount', value: getToken(usdt, 0n, 1n) } }
       ])
-    ])
+    )
     expect(irCalls[0]!.warnings).toEqual([])
   })
 
@@ -2589,23 +2812,24 @@ describe('ERC-7730 descriptors', () => {
     }
 
     const descriptors = await getTestErc7730Descriptors(revokeApprovalAccountOp, registry)
-    const irCalls = humanizeAccountOp(revokeApprovalAccountOp, { erc7730Descriptors: descriptors })
+    const irCalls = humanizeAccountOp(revokeApprovalAccountOp, {
+      erc7730Descriptors: descriptors
+    }).calls
 
     expect(descriptors[0]?.path).toBe(registryPath)
-    compareVisualizations(irCalls[0]!.fullVisualization || [], [
+    compareStructuredVisualization(
+      irCalls[0]!.fullVisualization,
       getErc7730Visualization('Revoke approval', [
         {
-          type: 'single-value',
-          label: 'Spender',
-          value: getAddressVisualization(aggregationRouterV6)
+          content: {
+            type: 'single',
+            label: 'Spender',
+            value: getAddressVisualization(aggregationRouterV6)
+          }
         },
-        {
-          type: 'single-value',
-          label: 'Amount',
-          value: getToken(usdt, 0n, 1n)
-        }
+        { content: { type: 'single', label: 'Amount', value: getToken(usdt, 0n, 1n) } }
       ])
-    ])
+    )
     expect(irCalls[0]!.warnings).toEqual([])
   })
 
@@ -2633,24 +2857,29 @@ describe('ERC-7730 descriptors', () => {
       ]
     }
     const descriptors = resolveErc7730Descriptors(revokePermitAccountOp, EMPTY_ERC7730_KNOWN)
-    const irCalls = humanizeAccountOp(revokePermitAccountOp, { erc7730Descriptors: descriptors })
+    const irCalls = humanizeAccountOp(revokePermitAccountOp, {
+      erc7730Descriptors: descriptors
+    }).calls
 
     expect(descriptors[0]?.path).toBe('built-in/permit2-revoke-approval')
-    expect(irCalls[0]!.fullVisualization?.[0]).toMatchObject({
-      type: 'erc7730',
+    expect(irCalls[0]!.fullVisualization).toMatchObject({
       intent: [expect.objectContaining({ content: 'Revoke approval' })],
       fields: [
         {
-          type: 'single-value',
-          label: 'Spender',
-          value: expect.objectContaining({ address: universalRouter.toLowerCase() })
+          content: {
+            type: 'single',
+            label: 'Spender',
+            value: expect.objectContaining({ address: universalRouter.toLowerCase() })
+          }
         },
         {
-          type: 'single-value',
-          label: 'Amount',
-          value: expect.objectContaining({ address: baseCbBtc.toLowerCase(), value: 0n })
+          content: {
+            type: 'single',
+            label: 'Amount',
+            value: expect.objectContaining({ address: baseCbBtc.toLowerCase(), value: 0n })
+          }
         },
-        { label: 'Approval expires' }
+        { content: { label: 'Approval expires' } }
       ]
     })
     expect(irCalls[0]!.warnings).toEqual([])
@@ -2671,23 +2900,16 @@ describe('ERC-7730 descriptors', () => {
       ]
     }
     const descriptors = resolveErc7730Descriptors(transferAccountOp, EMPTY_ERC7730_KNOWN)
-    const irCalls = humanizeAccountOp(transferAccountOp, { erc7730Descriptors: descriptors })
+    const irCalls = humanizeAccountOp(transferAccountOp, { erc7730Descriptors: descriptors }).calls
 
     expect(Object.keys(descriptors)).toEqual(['0'])
-    compareVisualizations(irCalls[0]!.fullVisualization || [], [
+    compareStructuredVisualization(
+      irCalls[0]!.fullVisualization,
       getErc7730Visualization('Send', [
-        {
-          type: 'single-value',
-          label: 'Amount',
-          value: getToken(usdt, 1000000000n, 1n)
-        },
-        {
-          type: 'single-value',
-          label: 'To',
-          value: getAddressVisualization(recipient)
-        }
+        { content: { type: 'single', label: 'Amount', value: getToken(usdt, 1000000000n, 1n) } },
+        { content: { type: 'single', label: 'To', value: getAddressVisualization(recipient) } }
       ])
-    ])
+    )
   })
 
   test('keeps the standard ERC-20 transfer descriptor for WETH when a registry descriptor exists', async () => {
@@ -2730,23 +2952,22 @@ describe('ERC-7730 descriptors', () => {
     }
 
     const descriptors = await getTestErc7730Descriptors(transferAccountOp, registry)
-    const irCalls = humanizeAccountOp(transferAccountOp, { erc7730Descriptors: descriptors })
+    const irCalls = humanizeAccountOp(transferAccountOp, { erc7730Descriptors: descriptors }).calls
 
     expect(Object.keys(descriptors)).toEqual(['0'])
-    compareVisualizations(irCalls[0]!.fullVisualization || [], [
+    compareStructuredVisualization(
+      irCalls[0]!.fullVisualization,
       getErc7730Visualization('Send', [
         {
-          type: 'single-value',
-          label: 'Amount',
-          value: getToken(WETH_ADDRESS, 1000000000n, 1n)
+          content: {
+            type: 'single',
+            label: 'Amount',
+            value: getToken(WETH_ADDRESS, 1000000000n, 1n)
+          }
         },
-        {
-          type: 'single-value',
-          label: 'To',
-          value: getAddressVisualization(recipient)
-        }
+        { content: { type: 'single', label: 'To', value: getAddressVisualization(recipient) } }
       ])
-    ])
+    )
   })
 
   test('uses the registry descriptor of the called contract and shows the value the call sends', async () => {
@@ -2795,28 +3016,31 @@ describe('ERC-7730 descriptors', () => {
     }
 
     const descriptors = await getTestErc7730Descriptors(registryAccountOp, registry)
-    const irCalls = humanizeAccountOp(registryAccountOp, { erc7730Descriptors: descriptors })
+    const irCalls = humanizeAccountOp(registryAccountOp, { erc7730Descriptors: descriptors }).calls
 
     expect(descriptors[0]?.path).toBe(registryPath)
-    compareVisualizations(irCalls[0]!.fullVisualization || [], [
+    compareStructuredVisualization(
+      irCalls[0]!.fullVisualization,
       getErc7730Visualization('Authorize from the registry', [
         {
-          type: 'single-value',
-          label: 'Spender',
-          value: getAddressVisualization('0x46705dfff24256421a05d056c29e81bdc09723b8')
+          content: {
+            type: 'single',
+            label: 'Spender',
+            value: getAddressVisualization('0x46705dfff24256421a05d056c29e81bdc09723b8')
+          }
         },
         {
-          type: 'single-value',
-          label: 'Amount allowance',
-          value: getToken('0xdac17f958d2ee523a2206206994597c13d831ec7', 1000000000n, 1n)
+          content: {
+            type: 'single',
+            label: 'Amount allowance',
+            value: getToken('0xdac17f958d2ee523a2206206994597c13d831ec7', 1000000000n, 1n)
+          }
         },
         {
-          type: 'single-value',
-          label: 'Send',
-          value: getToken(ZeroAddress, nativeValue, 1n)
+          content: { type: 'single', label: 'Send', value: getToken(ZeroAddress, nativeValue, 1n) }
         }
       ])
-    ])
+    )
   })
 
   test('falls back to the built-in calldata descriptor when the registry descriptor is missing', async () => {
@@ -2896,44 +3120,53 @@ describe('ERC-7730 descriptors', () => {
       registry,
       provider as any
     )
-    const irCalls = humanizeAccountOp(safeExecAccountOp, { erc7730Descriptors: descriptors })
+    const irCalls = humanizeAccountOp(safeExecAccountOp, { erc7730Descriptors: descriptors }).calls
 
     expect(provider.getStorage).toHaveBeenCalledTimes(1)
     expect(descriptors[0]?.innerCalls).toHaveLength(2)
-    compareVisualizations(irCalls[0]!.fullVisualization || [], [
+    compareStructuredVisualization(
+      irCalls[0]!.fullVisualization,
       getErc7730Visualization('Execute a Safe{Wallet} Transaction', [
         {
-          type: 'single-value',
-          label: 'Safe',
-          value: getAddressVisualization('0x714fd3db837e72bd49b8eda02b8f4d53dfdde5ce')
+          content: {
+            type: 'single',
+            label: 'Safe',
+            value: getAddressVisualization('0x714fd3db837e72bd49b8eda02b8f4d53dfdde5ce')
+          }
         },
         {
-          type: 'call',
-          value: [
-            getErc7730Visualization('Approve', [
+          content: {
+            type: 'call',
+            call: getErc7730Visualization('Approve', [
               {
-                type: 'single-value',
-                label: 'Spender',
-                value: getAddressVisualization(spender)
+                content: {
+                  type: 'single',
+                  label: 'Spender',
+                  value: getAddressVisualization(spender)
+                }
               },
               {
-                type: 'single-value',
-                label: 'Amount',
-                value: getToken(tokenAddress, 1514n, 8453n)
+                content: {
+                  type: 'single',
+                  label: 'Amount',
+                  value: getToken(tokenAddress, 1514n, 8453n)
+                }
               }
             ])
-          ]
+          }
         },
         {
-          type: 'call',
-          value: [
-            getAction('Pre-sign CowSwap order'),
-            getLabel('with order ID 0xcc9abd...119653'),
-            getDeadline(1779537491n)
-          ]
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getAction('Pre-sign CowSwap order'),
+              getLabel('with order ID 0xcc9abd...119653'),
+              getDeadline(1779537491n)
+            ])
+          }
         }
       ])
-    ])
+    )
   })
 
   // Regression test for Attack A from the leaked safe-poc.html on the AccountOp/tx path (a
@@ -2980,50 +3213,55 @@ describe('ERC-7730 descriptors', () => {
     }
 
     const descriptors = await getTestErc7730Descriptors(safeExecAccountOp, registry, provider)
-    const irCalls = humanizeAccountOp(safeExecAccountOp, { erc7730Descriptors: descriptors })
+    const irCalls = humanizeAccountOp(safeExecAccountOp, { erc7730Descriptors: descriptors }).calls
 
-    compareVisualizations(irCalls[0]!.fullVisualization || [], [
+    compareStructuredVisualization(
+      irCalls[0]!.fullVisualization,
       getErc7730Visualization('Execute a Safe{Wallet} Transaction', [
+        { content: { type: 'single', label: 'Safe', value: getAddressVisualization(safeProxy) } },
         {
-          type: 'single-value',
-          label: 'Safe',
-          value: getAddressVisualization(safeProxy)
-        },
-        {
-          type: 'call',
-          value: [
-            getErc7730Visualization('Approve', [
+          content: {
+            type: 'call',
+            call: getErc7730Visualization('Approve', [
               {
-                type: 'single-value',
-                label: 'Spender',
-                value: getAddressVisualization(spender)
+                content: {
+                  type: 'single',
+                  label: 'Spender',
+                  value: getAddressVisualization(spender)
+                }
               },
               {
-                type: 'single-value',
-                label: 'Amount',
-                value: getToken(tokenAddress, 1514n, 8453n)
+                content: {
+                  type: 'single',
+                  label: 'Amount',
+                  value: getToken(tokenAddress, 1514n, 8453n)
+                }
               }
             ])
-          ]
+          }
         },
         {
-          type: 'call',
-          value: [
-            getAction('Pre-sign CowSwap order'),
-            getLabel('with order ID 0xcc9abd...119653'),
-            getDeadline(1779537491n)
-          ]
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getAction('Pre-sign CowSwap order'),
+              getLabel('with order ID 0xcc9abd...119653'),
+              getDeadline(1779537491n)
+            ])
+          }
         },
         {
-          type: 'call',
-          value: [
-            getLabel('Gas refund to'),
-            getAddressVisualization(refundReceiver),
-            getToken(gasToken, 500000n)
-          ]
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getLabel('Gas refund to'),
+              getAddressVisualization(refundReceiver),
+              getToken(gasToken, 500000n)
+            ])
+          }
         }
       ])
-    ])
+    )
     expect(irCalls[0]?.warnings).toEqual(
       expect.arrayContaining([
         getWarning(
@@ -3078,28 +3316,33 @@ describe('ERC-7730 descriptors', () => {
       registry,
       provider as any
     )
-    const irCalls = humanizeAccountOp(safeExecAccountOp, { erc7730Descriptors: descriptors })
+    const irCalls = humanizeAccountOp(safeExecAccountOp, { erc7730Descriptors: descriptors }).calls
 
     expect(provider.getStorage).toHaveBeenCalledTimes(1)
     expect(descriptors[0]?.innerCalls).toHaveLength(1)
-    expect(irCalls[0]!.fullVisualization?.[0]).toMatchObject({
-      type: 'erc7730',
+    expect(irCalls[0]!.fullVisualization).toMatchObject({
       intent: [expect.objectContaining({ content: 'Execute a Safe{Wallet} Transaction' })],
       fields: [
         {
-          type: 'single-value',
-          label: 'Safe',
-          value: expect.objectContaining({
-            type: 'address',
-            address: safeProxy
-          })
+          content: {
+            type: 'single',
+            label: 'Safe',
+            value: expect.objectContaining({
+              type: 'address',
+              address: safeProxy
+            })
+          }
         },
         {
-          type: 'call',
-          value: [
-            expect.objectContaining({ type: 'action', content: 'Cancel' }),
-            expect.objectContaining({ type: 'label', content: 'currently queued transaction' })
-          ]
+          content: {
+            type: 'call',
+            call: expect.objectContaining({
+              intent: [
+                expect.objectContaining({ type: 'action', content: 'Cancel' }),
+                expect.objectContaining({ type: 'label', content: 'currently queued transaction' })
+              ]
+            })
+          }
         }
       ]
     })
@@ -3147,7 +3390,7 @@ describe('ERC-7730 descriptors', () => {
           }
         }
       }
-    })
+    }).calls
 
     expect(irCalls[0]?.warnings).toEqual([
       getWarning(
@@ -3208,7 +3451,7 @@ describe('ERC-7730 descriptors', () => {
           }
         }
       }
-    })
+    }).calls
 
     expect(irCalls[0]?.warnings).toEqual(
       expect.arrayContaining([
@@ -3221,25 +3464,29 @@ describe('ERC-7730 descriptors', () => {
       ])
     )
     expect(irCalls[0]?.fullVisualization).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          type: 'erc7730',
-          fields: expect.arrayContaining([
-            {
+      expect.objectContaining({
+        fields: expect.arrayContaining([
+          {
+            content: {
               type: 'call',
-              value: [
-                expect.objectContaining({ type: 'label', content: 'Gas refund to' }),
-                expect.objectContaining({ type: 'address', address: refundReceiver.toLowerCase() }),
-                expect.objectContaining({
-                  type: 'token',
-                  address: gasToken.toLowerCase(),
-                  value: 500000n
-                })
-              ]
+              call: expect.objectContaining({
+                intent: [
+                  expect.objectContaining({ type: 'label', content: 'Gas refund to' }),
+                  expect.objectContaining({
+                    type: 'address',
+                    address: refundReceiver.toLowerCase()
+                  }),
+                  expect.objectContaining({
+                    type: 'token',
+                    address: gasToken.toLowerCase(),
+                    value: 500000n
+                  })
+                ]
+              })
             }
-          ])
-        })
-      ])
+          }
+        ])
+      })
     )
   })
 
@@ -3286,7 +3533,7 @@ describe('ERC-7730 descriptors', () => {
           }
         }
       }
-    })
+    }).calls
 
     expect(irCalls[0]?.warnings).toEqual(
       expect.arrayContaining([
@@ -3299,21 +3546,22 @@ describe('ERC-7730 descriptors', () => {
       ])
     )
     expect(irCalls[0]?.fullVisualization).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          type: 'erc7730',
-          fields: expect.arrayContaining([
-            {
+      expect.objectContaining({
+        fields: expect.arrayContaining([
+          {
+            content: {
               type: 'call',
-              value: [
-                expect.objectContaining({ type: 'label', content: 'Gas refund to' }),
-                expect.objectContaining({ type: 'address', address: recipient.toLowerCase() }),
-                expect.objectContaining({ type: 'text', content: 'amount depends on gas used' })
-              ]
+              call: expect.objectContaining({
+                intent: [
+                  expect.objectContaining({ type: 'label', content: 'Gas refund to' }),
+                  expect.objectContaining({ type: 'address', address: recipient.toLowerCase() }),
+                  expect.objectContaining({ type: 'text', content: 'amount depends on gas used' })
+                ]
+              })
             }
-          ])
-        })
-      ])
+          }
+        ])
+      })
     )
   })
 
@@ -3365,7 +3613,7 @@ describe('ERC-7730 descriptors', () => {
 
     // no ERC-7730 descriptors at all here — this is a plain broadcast tx, decoded purely by
     // the local humanizer modules, same as what a block explorer / signing prompt would show
-    const irCalls = humanizeAccountOp(safeExecAccountOp, {})
+    const irCalls = humanizeAccountOp(safeExecAccountOp, {}).calls
 
     // A hidden delegatecall leg into a non-whitelisted contract, smuggled inside a batch routed
     // through the whitelisted MultiSend, must surface the same warning a top-level delegatecall
@@ -3445,38 +3693,39 @@ describe('ERC-7730 descriptors', () => {
           }
         }
       }
-    })
+    }).calls
 
-    compareVisualizations(irCalls[0]!.fullVisualization || [], [
+    compareStructuredVisualization(
+      irCalls[0]!.fullVisualization,
       getErc7730Visualization('Create Safe', [
         {
-          type: 'call',
-          value: [
-            getAction('Account setup'),
-            getLabel('Owner'),
-            getAddressVisualization('0xbd89a1ce4dde368ffab0ec35506eece0b1ffdc54'),
-            getLabel('Threshold'),
-            getText('1'),
-            getLabel('Fallback handler'),
-            getAddressVisualization('0xfd0732dc9e303f09fcef3a7388ad10a83459ec99'),
-            getBreak(),
-            getLabel('Setup transaction'),
-            getAction('Enable module:'),
-            getAddressVisualization('0xd8293ad21678c6f09da139b4b62d38e514a03b78')
-          ]
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getAction('Account setup'),
+              getLabel('Owner'),
+              getAddressVisualization('0xbd89a1ce4dde368ffab0ec35506eece0b1ffdc54'),
+              getLabel('Threshold'),
+              getText('1'),
+              getLabel('Fallback handler'),
+              getAddressVisualization('0xfd0732dc9e303f09fcef3a7388ad10a83459ec99'),
+              getBreak(),
+              getLabel('Setup transaction'),
+              getAction('Enable module:'),
+              getAddressVisualization('0xd8293ad21678c6f09da139b4b62d38e514a03b78')
+            ])
+          }
         },
         {
-          type: 'single-value',
-          label: 'Safe singleton',
-          value: getAddressVisualization('0x41675c099f32341bf84bfc5382af534df5c7461a')
+          content: {
+            type: 'single',
+            label: 'Safe singleton',
+            value: getAddressVisualization('0x41675c099f32341bf84bfc5382af534df5c7461a')
+          }
         },
-        {
-          type: 'single-value',
-          label: 'Salt nonce',
-          value: getText('1')
-        }
+        { content: { type: 'single', label: 'Salt nonce', value: getText('1') } }
       ])
-    ])
+    )
   })
 
   test('finds the EIP-712 descriptor of a typed message by its contract and primary type', async () => {
@@ -3552,6 +3801,161 @@ describe('ERC-7730 descriptors', () => {
     expect(descriptor?.path).toBe(registryPath)
   })
 
+  describe('message modules that are preferred over the ERC-7730 descriptor', () => {
+    const PERMIT2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3'
+    const DAI = '0x6B175474E89094C44Da98b954EedeAC495271d0F'
+    const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
+    const PERMIT2_DOMAIN_TYPES = [
+      { name: 'name', type: 'string' },
+      { name: 'chainId', type: 'uint256' },
+      { name: 'verifyingContract', type: 'address' }
+    ]
+    const PERMIT_DETAILS_TYPES = [
+      { name: 'token', type: 'address' },
+      { name: 'amount', type: 'uint160' },
+      { name: 'expiration', type: 'uint48' },
+      { name: 'nonce', type: 'uint48' }
+    ]
+    const getTypedMessage = (content: Record<string, unknown>) =>
+      ({
+        fromRequestId: 1,
+        accountAddr: accountOp.accountAddr,
+        content: { kind: 'typedMessage', ...content },
+        signature: null,
+        chainId: 1n
+      }) as any
+    const getPermit2Message = (primaryType: 'PermitSingle' | 'PermitBatch', details: unknown) =>
+      getTypedMessage({
+        domain: { name: 'Permit2', chainId: '1', verifyingContract: PERMIT2 },
+        types: {
+          EIP712Domain: PERMIT2_DOMAIN_TYPES,
+          [primaryType]: [
+            {
+              name: 'details',
+              type: primaryType === 'PermitBatch' ? 'PermitDetails[]' : 'PermitDetails'
+            },
+            { name: 'spender', type: 'address' },
+            { name: 'sigDeadline', type: 'uint256' }
+          ],
+          PermitDetails: PERMIT_DETAILS_TYPES
+        },
+        primaryType,
+        message: { details, spender: address2, sigDeadline: '1781335603' }
+      })
+    const getDaiPermitMessage = (expiry: string, allowed: boolean) =>
+      getTypedMessage({
+        domain: { name: 'Dai Stablecoin', version: '1', chainId: '1', verifyingContract: DAI },
+        types: {
+          EIP712Domain: [
+            { name: 'name', type: 'string' },
+            { name: 'version', type: 'string' },
+            { name: 'chainId', type: 'uint256' },
+            { name: 'verifyingContract', type: 'address' }
+          ],
+          Permit: [
+            { name: 'holder', type: 'address' },
+            { name: 'spender', type: 'address' },
+            { name: 'nonce', type: 'uint256' },
+            { name: 'expiry', type: 'uint256' },
+            { name: 'allowed', type: 'bool' }
+          ]
+        },
+        primaryType: 'Permit',
+        message: { holder: accountOp.accountAddr, spender: address2, nonce: '0', expiry, allowed }
+      })
+    const usdcDetails = { token: USDC, amount: '1000000', expiration: '0', nonce: '0' }
+    const daiDetails = {
+      token: DAI,
+      amount: '1461501637330902918203684832716283019655932542975',
+      expiration: '281474976710655',
+      nonce: '0'
+    }
+
+    const cases = [
+      {
+        name: 'Permit2 PermitSingle',
+        message: getPermit2Message('PermitSingle', usdcDetails),
+        descriptorPath: 'registry/uniswap/eip712-uniswap-permit2.json',
+        action: 'Grant approval'
+      },
+      {
+        name: 'Permit2 PermitBatch',
+        message: getPermit2Message('PermitBatch', [usdcDetails, daiDetails]),
+        descriptorPath: 'registry/uniswap/eip712-uniswap-permit2.json',
+        action: 'Grant approval'
+      },
+      {
+        name: 'DAI permit that grants an approval with no expiration date',
+        message: getDaiPermitMessage('0', true),
+        descriptorPath: 'registry/permit/eip712-permit-ethereum-dai.json',
+        action: 'Grant approval'
+      },
+      {
+        name: 'DAI permit that revokes an approval',
+        message: getDaiPermitMessage('1781335603', false),
+        descriptorPath: 'registry/permit/eip712-permit-ethereum-dai.json',
+        action: 'Revoke approval'
+      }
+    ]
+
+    cases.forEach(({ name, message, descriptorPath, action }) => {
+      test(`shows the module visualization of a ${name}, not the ERC-7730 descriptor`, async () => {
+        const descriptor = await getTestErc7730MessageDescriptor(message, BUNDLED_ERC7730_REGISTRY)
+        // The bundled registry has a descriptor for this message, so it is passed to the humanizer
+        expect(descriptor?.path).toBe(descriptorPath)
+
+        const withDescriptor = humanizeMessage(message, { erc7730Descriptor: descriptor! })
+        const withModulesOnly = humanizeMessage(message)
+
+        expect(withDescriptor.fullVisualization?.intent[0]?.content).toBe(action)
+        expect(stripVisualizationIds(withDescriptor.fullVisualization)).toEqual(
+          stripVisualizationIds(withModulesOnly.fullVisualization)
+        )
+        expect(withDescriptor.warnings).toEqual(withModulesOnly.warnings)
+        // The flag only chooses the humanization, it is not part of the humanized message
+        expect(withDescriptor).not.toHaveProperty('preferredOverErc7730')
+      })
+    })
+
+    test('shows the ERC-7730 descriptor of a message whose module is not preferred over it', async () => {
+      const message = getTypedMessage({
+        domain: { name: 'USD Coin', version: '2', chainId: '1', verifyingContract: USDC },
+        types: {
+          EIP712Domain: [
+            { name: 'name', type: 'string' },
+            { name: 'version', type: 'string' },
+            { name: 'chainId', type: 'uint256' },
+            { name: 'verifyingContract', type: 'address' }
+          ],
+          Permit: [
+            { name: 'owner', type: 'address' },
+            { name: 'spender', type: 'address' },
+            { name: 'value', type: 'uint256' },
+            { name: 'nonce', type: 'uint256' },
+            { name: 'deadline', type: 'uint256' }
+          ]
+        },
+        primaryType: 'Permit',
+        message: {
+          owner: accountOp.accountAddr,
+          spender: address2,
+          value: '1',
+          nonce: '0',
+          deadline: '1781335603'
+        }
+      })
+      const descriptor = await getTestErc7730MessageDescriptor(message, BUNDLED_ERC7730_REGISTRY)
+      expect(descriptor).toBeTruthy()
+
+      const withDescriptor = humanizeMessage(message, { erc7730Descriptor: descriptor! })
+
+      expect(humanizeMessage(message).fullVisualization?.intent[0]?.content).toBe('Grant approval')
+      expect(withDescriptor.fullVisualization?.intent[0]?.content).toBe(
+        'Authorize spending of tokens'
+      )
+    })
+  })
+
   test('uses the standard ERC-2612 Permit descriptor for an unregistered Monerium token', async () => {
     const moneriumEure = '0x39b8b6385416f4ca36a20319f70d28621895279d'
     const aggregationRouterV6 = '0x111111125421ca6dc452d289314280a0f8842a65'
@@ -3602,23 +4006,24 @@ describe('ERC-7730 descriptors', () => {
     })
 
     expect(descriptor?.path).toBe('built-in/erc2612-permit')
-    expect(irMessage.fullVisualization?.[0]).toMatchObject({
-      type: 'erc7730',
+    expect(irMessage.fullVisualization).toMatchObject({
       intent: [expect.objectContaining({ content: 'Authorize spending of tokens' })],
       fields: [
         {
-          type: 'single-value',
-          label: 'Spender',
-          value: { type: 'address', address: aggregationRouterV6 }
+          content: {
+            type: 'single',
+            label: 'Spender',
+            value: { type: 'address', address: aggregationRouterV6 }
+          }
         },
         {
-          type: 'single-value',
-          label: 'Max spending amount',
-          value: { type: 'token', address: moneriumEure, value: ethers.MaxUint256, chainId: 1n }
+          content: {
+            type: 'single',
+            label: 'Max spending amount',
+            value: { type: 'token', address: moneriumEure, value: ethers.MaxUint256, chainId: 1n }
+          }
         },
-        {
-          label: 'Valid until'
-        }
+        { content: { label: 'Valid until' } }
       ]
     })
   })
@@ -3677,7 +4082,7 @@ describe('ERC-7730 descriptors', () => {
       })
 
       expect(console.error).toHaveBeenCalledTimes(1)
-      expect(irMessage.fullVisualization?.[0]).toMatchObject({ type: 'erc7730' })
+      expect(irMessage.fullVisualization?.fields.length).toBeGreaterThan(0)
     } finally {
       restore()
     }
@@ -3753,25 +4158,22 @@ describe('ERC-7730 descriptors', () => {
       }
     })
 
-    compareVisualizations(irMessage.fullVisualization || [], [
+    compareStructuredVisualization(
+      irMessage.fullVisualization,
       getErc7730Visualization('Authorize spending of tokens', [
         {
-          type: 'single-value',
-          label: 'Spender',
-          value: getAddressVisualization(address2)
+          content: { type: 'single', label: 'Spender', value: getAddressVisualization(address2) }
         },
         {
-          type: 'single-value',
-          label: 'Max spending amount',
-          value: getToken(WETH_ADDRESS, 133700n, 1n)
+          content: {
+            type: 'single',
+            label: 'Max spending amount',
+            value: getToken(WETH_ADDRESS, 133700n, 1n)
+          }
         },
-        {
-          type: 'single-value',
-          label: 'Valid until',
-          value: getText('No expiration')
-        }
+        { content: { type: 'single', label: 'Valid until', value: getText('No expiration') } }
       ])
-    ])
+    )
   })
 
   test('humanizes a Permit2 PermitBatch EIP-712 with a token amount row per detail entry', async () => {
@@ -3845,35 +4247,42 @@ describe('ERC-7730 descriptors', () => {
       }
     })
 
-    compareVisualizations(irMessage.fullVisualization || [], [
+    compareStructuredVisualization(
+      irMessage.fullVisualization,
       getErc7730Visualization('Authorize spending of tokens', [
         {
-          type: 'single-value',
-          label: 'Spender',
-          value: getAddressVisualization(address2)
+          content: { type: 'single', label: 'Spender', value: getAddressVisualization(address2) }
         },
         {
-          type: 'single-value',
-          label: 'Amount allowance',
-          value: getToken(WETH_ADDRESS, 133700n, 1n)
+          content: {
+            type: 'single',
+            label: 'Amount allowance',
+            value: getToken(WETH_ADDRESS, 133700n, 1n)
+          }
         },
         {
-          type: 'single-value',
-          label: 'Amount allowance',
-          value: getToken(usdtAddress, 500000000n, 1n)
+          content: {
+            type: 'single',
+            label: 'Amount allowance',
+            value: getToken(usdtAddress, 500000000n, 1n)
+          }
         },
         {
-          type: 'single-value',
-          label: 'Approval expires',
-          value: getText(new Date(1999999999 * 1000).toLocaleString())
+          content: {
+            type: 'single',
+            label: 'Approval expires',
+            value: getText(new Date(1999999999 * 1000).toLocaleString())
+          }
         },
         {
-          type: 'single-value',
-          label: 'Approval expires',
-          value: getText(new Date(1888888888 * 1000).toLocaleString())
+          content: {
+            type: 'single',
+            label: 'Approval expires',
+            value: getText(new Date(1888888888 * 1000).toLocaleString())
+          }
         }
       ])
-    ])
+    )
   })
 
   test('humanizes 1inch Order EIP-712 and hides zero address To row', async () => {
@@ -3960,25 +4369,32 @@ describe('ERC-7730 descriptors', () => {
     })
 
     expect(irMessage.canHideDropdownArrow).toBe(true)
-    compareVisualizations(irMessage.fullVisualization || [], [
+    compareStructuredVisualization(
+      irMessage.fullVisualization,
       getErc7730Visualization('1inch Order', [
         {
-          type: 'single-value',
-          label: 'From',
-          value: getAddressVisualization('0xd8293ad21678c6f09da139b4b62d38e514a03b78')
+          content: {
+            type: 'single',
+            label: 'From',
+            value: getAddressVisualization('0xd8293ad21678c6f09da139b4b62d38e514a03b78')
+          }
         },
         {
-          type: 'single-value',
-          label: 'Send',
-          value: getToken(makerAsset, 366891214241290415n, 10n)
+          content: {
+            type: 'single',
+            label: 'Send',
+            value: getToken(makerAsset, 366891214241290415n, 10n)
+          }
         },
         {
-          type: 'single-value',
-          label: 'Receive minimum',
-          value: getToken(takerAsset, 39061263450812873n, 10n)
+          content: {
+            type: 'single',
+            label: 'Receive minimum',
+            value: getToken(takerAsset, 39061263450812873n, 10n)
+          }
         }
       ])
-    ])
+    )
   })
 
   test('humanizes the nested transaction row in a SafeTx EIP-712 message', async () => {
@@ -4087,52 +4503,49 @@ describe('ERC-7730 descriptors', () => {
       }
     })
 
-    compareVisualizations(irMessage.fullVisualization || [], [
+    compareStructuredVisualization(
+      irMessage.fullVisualization,
       getErc7730Visualization('Safe', [
+        { content: { type: 'single', label: 'Operation type', value: getText('0') } },
         {
-          type: 'single-value',
-          label: 'Operation type',
-          value: getText('0')
-        },
-        {
-          type: 'call',
-          value: [
-            getErc7730Visualization('Send', [
+          content: {
+            type: 'call',
+            call: getErc7730Visualization('Send', [
               {
-                type: 'single-value',
-                label: 'Amount',
-                value: getToken('0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf', 100n, 8453n)
+                content: {
+                  type: 'single',
+                  label: 'Amount',
+                  value: getToken('0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf', 100n, 8453n)
+                }
               },
               {
-                type: 'single-value',
-                label: 'To',
-                value: getAddressVisualization('0xa04d21b7ae298d8e4a61a507de2b7ceafd90ba01')
+                content: {
+                  type: 'single',
+                  label: 'To',
+                  value: getAddressVisualization('0xa04d21b7ae298d8e4a61a507de2b7ceafd90ba01')
+                }
               }
             ])
-          ]
+          }
+        },
+        { content: { type: 'single', label: 'Gas amount', value: getText('0') } },
+        { content: { type: 'single', label: 'Gas price', value: getText('0') } },
+        {
+          content: {
+            type: 'single',
+            label: 'Gas token',
+            value: getAddressVisualization('0x0000000000000000000000000000000000000000')
+          }
         },
         {
-          type: 'single-value',
-          label: 'Gas amount',
-          value: getText('0')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas price',
-          value: getText('0')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas token',
-          value: getAddressVisualization('0x0000000000000000000000000000000000000000')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas receiver',
-          value: getAddressVisualization('0x0000000000000000000000000000000000000000')
+          content: {
+            type: 'single',
+            label: 'Gas receiver',
+            value: getAddressVisualization('0x0000000000000000000000000000000000000000')
+          }
         }
       ])
-    ])
+    )
   })
 
   test('describes undecodable SafeTx delegatecall calldata and warns with the target address', async () => {
@@ -4211,46 +4624,38 @@ describe('ERC-7730 descriptors', () => {
       }
     })
 
-    compareVisualizations(irMessage.fullVisualization || [], [
+    compareStructuredVisualization(
+      irMessage.fullVisualization,
       getErc7730Visualization('Safe', [
+        { content: { type: 'single', label: 'Operation type', value: getText('1') } },
         {
-          type: 'single-value',
-          label: 'Operation type',
-          value: getText('1')
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getAction('Interacting'),
+              getLabel('with'),
+              getAddressVisualization(recipeExecutor)
+            ])
+          }
+        },
+        { content: { type: 'single', label: 'Gas amount', value: getText('0') } },
+        { content: { type: 'single', label: 'Gas price', value: getText('0') } },
+        {
+          content: {
+            type: 'single',
+            label: 'Gas token',
+            value: getAddressVisualization(ZeroAddress)
+          }
         },
         {
-          // No module recognises this call, so the pipeline's own last resort describes it rather
-          // than dropping it - the target address is what the user needs, and the delegatecall
-          // warning below names it too
-          type: 'call',
-          value: [
-            getAction('Interacting'),
-            getLabel('with'),
-            getAddressVisualization(recipeExecutor)
-          ]
-        },
-        {
-          type: 'single-value',
-          label: 'Gas amount',
-          value: getText('0')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas price',
-          value: getText('0')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas token',
-          value: getAddressVisualization(ZeroAddress)
-        },
-        {
-          type: 'single-value',
-          label: 'Gas receiver',
-          value: getAddressVisualization('0x25aa0f9a42eE4Ea2Dc7f3c9fF02F558dcb0445a3')
+          content: {
+            type: 'single',
+            label: 'Gas receiver',
+            value: getAddressVisualization('0x25aa0f9a42eE4Ea2Dc7f3c9fF02F558dcb0445a3')
+          }
         }
       ])
-    ])
+    )
     expect(irMessage.warnings).toEqual([
       getWarning(
         "This lets a contract that isn't part of Safe act with full control of your Safe. Only continue if you trust it.",
@@ -4338,8 +4743,7 @@ describe('ERC-7730 descriptors', () => {
       }
     })
 
-    expect(irMessage.fullVisualization?.[0]).toMatchObject({
-      type: 'erc7730',
+    expect(irMessage.fullVisualization).toMatchObject({
       intent: [expect.objectContaining({ content: 'Safe' })]
     })
   })
@@ -4456,44 +4860,39 @@ describe('ERC-7730 descriptors', () => {
     expect(descriptor?.path).toBe(eip712DescriptorPath)
     expect(descriptor?.innerCallDescriptors?.[0]?.path).toBe(calldataDescriptorPath)
     expect(provider.getStorage).toHaveBeenCalledTimes(1)
-    compareVisualizations(irMessage.fullVisualization || [], [
+    compareStructuredVisualization(
+      irMessage.fullVisualization,
       getErc7730Visualization('Safe', [
+        { content: { type: 'single', label: 'Operation type', value: getText('0') } },
         {
-          type: 'single-value',
-          label: 'Operation type',
-          value: getText('0')
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getAction('Add owner'),
+              getAddressVisualization('0xa04d21b7ae298d8e4a61a507de2b7ceafd90ba01'),
+              getAction('and set threshold to'),
+              getLabel('3')
+            ])
+          }
+        },
+        { content: { type: 'single', label: 'Gas amount', value: getText('0') } },
+        { content: { type: 'single', label: 'Gas price', value: getText('0') } },
+        {
+          content: {
+            type: 'single',
+            label: 'Gas token',
+            value: getAddressVisualization('0x0000000000000000000000000000000000000000')
+          }
         },
         {
-          type: 'call',
-          value: [
-            getAction('Add owner'),
-            getAddressVisualization('0xa04d21b7ae298d8e4a61a507de2b7ceafd90ba01'),
-            getAction('and set threshold to'),
-            getLabel('3')
-          ]
-        },
-        {
-          type: 'single-value',
-          label: 'Gas amount',
-          value: getText('0')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas price',
-          value: getText('0')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas token',
-          value: getAddressVisualization('0x0000000000000000000000000000000000000000')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas receiver',
-          value: getAddressVisualization('0x0000000000000000000000000000000000000000')
+          content: {
+            type: 'single',
+            label: 'Gas receiver',
+            value: getAddressVisualization('0x0000000000000000000000000000000000000000')
+          }
         }
       ])
-    ])
+    )
     expect(irMessage.warnings).toEqual([
       getWarning('Owner & threshold configuration changes detected', 'SAFE{WALLET}_CONFIG_CHANGE')
     ])
@@ -4595,53 +4994,50 @@ describe('ERC-7730 descriptors', () => {
       }
     })
 
-    compareVisualizations(irMessage.fullVisualization || [], [
+    compareStructuredVisualization(
+      irMessage.fullVisualization,
       getErc7730Visualization('Safe', [
+        { content: { type: 'single', label: 'Operation type', value: getText('1') } },
         {
-          type: 'single-value',
-          label: 'Operation type',
-          value: getText('1')
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getAction('Send'),
+              getToken('0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf', 100n),
+              getLabel('to'),
+              getAddressVisualization('0xa04d21b7ae298d8e4a61a507de2b7ceafd90ba01')
+            ])
+          }
         },
         {
-          type: 'call',
-          value: [
-            getAction('Send'),
-            getToken('0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf', 100n),
-            getLabel('to'),
-            getAddressVisualization('0xa04d21b7ae298d8e4a61a507de2b7ceafd90ba01')
-          ]
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getAction('Send'),
+              getToken('0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf', 200n),
+              getLabel('to'),
+              getAddressVisualization('0xd8293ad21678c6f09da139b4b62d38e514a03b78')
+            ])
+          }
+        },
+        { content: { type: 'single', label: 'Gas amount', value: getText('0') } },
+        { content: { type: 'single', label: 'Gas price', value: getText('0') } },
+        {
+          content: {
+            type: 'single',
+            label: 'Gas token',
+            value: getAddressVisualization('0x0000000000000000000000000000000000000000')
+          }
         },
         {
-          type: 'call',
-          value: [
-            getAction('Send'),
-            getToken('0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf', 200n),
-            getLabel('to'),
-            getAddressVisualization('0xd8293ad21678c6f09da139b4b62d38e514a03b78')
-          ]
-        },
-        {
-          type: 'single-value',
-          label: 'Gas amount',
-          value: getText('0')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas price',
-          value: getText('0')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas token',
-          value: getAddressVisualization('0x0000000000000000000000000000000000000000')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas receiver',
-          value: getAddressVisualization('0x0000000000000000000000000000000000000000')
+          content: {
+            type: 'single',
+            label: 'Gas receiver',
+            value: getAddressVisualization('0x0000000000000000000000000000000000000000')
+          }
         }
       ])
-    ])
+    )
   })
 
   // Regression test for Attack A from the leaked safe-poc.html: `baseGas`/`gasPrice`/`gasToken`/
@@ -4724,32 +5120,33 @@ describe('ERC-7730 descriptors', () => {
       }
     })
 
-    compareVisualizations(irMessage.fullVisualization || [], [
+    compareStructuredVisualization(
+      irMessage.fullVisualization,
       getErc7730Visualization('Safe', [
+        { content: { type: 'single', label: 'Operation type', value: getText('0') } },
         {
-          type: 'single-value',
-          label: 'Operation type',
-          value: getText('0')
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getAction('Send'),
+              getToken(ZeroAddress, 1n),
+              getLabel('to'),
+              getAddressVisualization(recipient)
+            ])
+          }
         },
         {
-          type: 'call',
-          value: [
-            getAction('Send'),
-            getToken(ZeroAddress, 1n),
-            getLabel('to'),
-            getAddressVisualization(recipient)
-          ]
-        },
-        {
-          type: 'call',
-          value: [
-            getLabel('Gas refund to'),
-            getAddressVisualization(refundReceiver),
-            getToken(gasToken, 500000n)
-          ]
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getLabel('Gas refund to'),
+              getAddressVisualization(refundReceiver),
+              getToken(gasToken, 500000n)
+            ])
+          }
         }
       ])
-    ])
+    )
     expect(irMessage.warnings).toEqual(
       expect.arrayContaining([
         getWarning(
@@ -4953,53 +5350,50 @@ describe('ERC-7730 descriptors', () => {
       }
     })
 
-    compareVisualizations(irMessage.fullVisualization || [], [
+    compareStructuredVisualization(
+      irMessage.fullVisualization,
       getErc7730Visualization('Safe', [
+        { content: { type: 'single', label: 'Operation type', value: getText('1') } },
         {
-          type: 'single-value',
-          label: 'Operation type',
-          value: getText('1')
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getAction('Grant approval'),
+              getLabel('for'),
+              getToken(tokenAddress, 1514n),
+              getLabel('to'),
+              getAddressVisualization(spender)
+            ])
+          }
         },
         {
-          type: 'call',
-          value: [
-            getAction('Grant approval'),
-            getLabel('for'),
-            getToken(tokenAddress, 1514n),
-            getLabel('to'),
-            getAddressVisualization(spender)
-          ]
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getAction('Pre-sign CowSwap order'),
+              getLabel('with order ID 0xcc9abd...119653'),
+              getDeadline(1779537491n)
+            ])
+          }
+        },
+        { content: { type: 'single', label: 'Gas amount', value: getText('0') } },
+        { content: { type: 'single', label: 'Gas price', value: getText('0') } },
+        {
+          content: {
+            type: 'single',
+            label: 'Gas token',
+            value: getAddressVisualization('0x0000000000000000000000000000000000000000')
+          }
         },
         {
-          type: 'call',
-          value: [
-            getAction('Pre-sign CowSwap order'),
-            getLabel('with order ID 0xcc9abd...119653'),
-            getDeadline(1779537491n)
-          ]
-        },
-        {
-          type: 'single-value',
-          label: 'Gas amount',
-          value: getText('0')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas price',
-          value: getText('0')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas token',
-          value: getAddressVisualization('0x0000000000000000000000000000000000000000')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas receiver',
-          value: getAddressVisualization('0x0000000000000000000000000000000000000000')
+          content: {
+            type: 'single',
+            label: 'Gas receiver',
+            value: getAddressVisualization('0x0000000000000000000000000000000000000000')
+          }
         }
       ])
-    ])
+    )
   })
 
   test('humanizes SafeTx multisend module actions after the ERC-7730 Safe summary', async () => {
@@ -5079,59 +5473,66 @@ describe('ERC-7730 descriptors', () => {
       }
     })
 
-    compareVisualizations(irMessage.fullVisualization || [], [
+    compareStructuredVisualization(
+      irMessage.fullVisualization,
       getErc7730Visualization('Enable module:', [
         {
-          type: 'single-value',
-          label: 'Enable module:',
-          value: getAddressVisualization('0x9641d764fc13c8b624c04430c7356c1c7c8102e2')
+          content: {
+            type: 'single',
+            label: 'Enable module:',
+            value: getAddressVisualization('0x9641d764fc13c8b624c04430c7356c1c7c8102e2')
+          }
+        },
+        { content: { type: 'single', label: 'Operation type', value: getText('1') } },
+        { content: { type: 'single', label: 'Gas amount', value: getText('0') } },
+        { content: { type: 'single', label: 'Gas price', value: getText('0') } },
+        {
+          content: {
+            type: 'single',
+            label: 'Gas token',
+            value: getAddressVisualization('0x0000000000000000000000000000000000000000')
+          }
         },
         {
-          type: 'single-value',
-          label: 'Operation type',
-          value: getText('1')
+          content: {
+            type: 'single',
+            label: 'Gas receiver',
+            value: getAddressVisualization('0x0000000000000000000000000000000000000000')
+          }
         },
         {
-          type: 'single-value',
-          label: 'Gas amount',
-          value: getText('0')
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getAction('Enable module:'),
+              getAddressVisualization(allowanceModule)
+            ])
+          }
         },
         {
-          type: 'single-value',
-          label: 'Gas price',
-          value: getText('0')
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getAction('Add delegate'),
+              getAddressVisualization(delegate)
+            ])
+          }
         },
         {
-          type: 'single-value',
-          label: 'Gas token',
-          value: getAddressVisualization('0x0000000000000000000000000000000000000000')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas receiver',
-          value: getAddressVisualization('0x0000000000000000000000000000000000000000')
-        },
-        {
-          type: 'call',
-          value: [getAction('Enable module:'), getAddressVisualization(allowanceModule)]
-        },
-        {
-          type: 'call',
-          value: [getAction('Add delegate'), getAddressVisualization(delegate)]
-        },
-        {
-          type: 'call',
-          value: [
-            getAction('Allow'),
-            getAddressVisualization(delegate),
-            getLabel('to spend'),
-            getToken('0x0000000000000000000000000000000000000000', 1000000000000000000n),
-            getLabel('No reset'),
-            getText('No reset', true)
-          ]
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getAction('Allow'),
+              getAddressVisualization(delegate),
+              getLabel('to spend'),
+              getToken('0x0000000000000000000000000000000000000000', 1000000000000000000n),
+              getLabel('No reset'),
+              getText('No reset', true)
+            ])
+          }
         }
       ])
-    ])
+    )
     expect(irMessage.warnings).toEqual([
       getWarning(
         'Modules can execute transactions if conditions are met',
@@ -5208,35 +5609,28 @@ describe('ERC-7730 descriptors', () => {
       }
     })
 
-    compareVisualizations(irMessage.fullVisualization || [], [
+    compareStructuredVisualization(
+      irMessage.fullVisualization,
       getErc7730Visualization('Safe', [
+        { content: { type: 'single', label: 'Operation type', value: getText('1') } },
+        { content: { type: 'single', label: 'Gas amount', value: getText('0') } },
+        { content: { type: 'single', label: 'Gas price', value: getText('0') } },
         {
-          type: 'single-value',
-          label: 'Operation type',
-          value: getText('1')
+          content: {
+            type: 'single',
+            label: 'Gas token',
+            value: getAddressVisualization(ZeroAddress)
+          }
         },
         {
-          type: 'single-value',
-          label: 'Gas amount',
-          value: getText('0')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas price',
-          value: getText('0')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas token',
-          value: getAddressVisualization(ZeroAddress)
-        },
-        {
-          type: 'single-value',
-          label: 'Gas receiver',
-          value: getAddressVisualization(ZeroAddress)
+          content: {
+            type: 'single',
+            label: 'Gas receiver',
+            value: getAddressVisualization(ZeroAddress)
+          }
         }
       ])
-    ])
+    )
   })
 
   // Real Base mainnet SafeTx multisend (4 calls: Safe self-setup x2 and an ERC-20 approval), with
@@ -5326,75 +5720,76 @@ describe('ERC-7730 descriptors', () => {
       }
     })
 
-    compareVisualizations(irMessage.fullVisualization || [], [
+    compareStructuredVisualization(
+      irMessage.fullVisualization,
       getErc7730Visualization('Safe', [
+        { content: { type: 'single', label: 'Operation type', value: getText('1') } },
         {
-          type: 'single-value',
-          label: 'Operation type',
-          value: getText('1')
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getAction('Extend your account functionality with'),
+              getAddressVisualization('0x2f55e8b20d0b9fefa187aa7d00b6cbe563605bf5')
+            ])
+          }
         },
         {
-          type: 'call',
-          value: [
-            getAction('Extend your account functionality with'),
-            getAddressVisualization('0x2f55e8b20d0b9fefa187aa7d00b6cbe563605bf5')
-          ]
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getAction('Authorize custom access rights to your account for'),
+              getAddressVisualization(settlementContract)
+            ])
+          }
         },
         {
-          type: 'call',
-          value: [
-            getAction('Authorize custom access rights to your account for'),
-            getAddressVisualization(settlementContract)
-          ]
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getAction('Grant approval'),
+              getLabel('for'),
+              getToken(
+                usdc,
+                115792089237316195423570985008687907853269984665640564039457584007913129639935n
+              ),
+              getLabel('to'),
+              getAddressVisualization(spender)
+            ])
+          }
         },
         {
-          type: 'call',
-          value: [
-            getAction('Grant approval'),
-            getLabel('for'),
-            getToken(
-              usdc,
-              115792089237316195423570985008687907853269984665640564039457584007913129639935n
-            ),
-            getLabel('to'),
-            getAddressVisualization(spender)
-          ]
+          content: {
+            type: 'call',
+            call: getStructuredVisualization([
+              getAction('Interacting'),
+              getLabel('with'),
+              getAddressVisualization(undecodableContract)
+            ])
+          }
+        },
+        { content: { type: 'single', label: 'Gas amount', value: getText('0') } },
+        { content: { type: 'single', label: 'Gas price', value: getText('0') } },
+        {
+          content: {
+            type: 'single',
+            label: 'Gas token',
+            value: getAddressVisualization('0x0000000000000000000000000000000000000000')
+          }
         },
         {
-          type: 'call',
-          value: [
-            getAction('Interacting'),
-            getLabel('with'),
-            getAddressVisualization(undecodableContract)
-          ]
-        },
-        {
-          type: 'single-value',
-          label: 'Gas amount',
-          value: getText('0')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas price',
-          value: getText('0')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas token',
-          value: getAddressVisualization('0x0000000000000000000000000000000000000000')
-        },
-        {
-          type: 'single-value',
-          label: 'Gas receiver',
-          value: getAddressVisualization('0x0000000000000000000000000000000000000000')
+          content: {
+            type: 'single',
+            label: 'Gas receiver',
+            value: getAddressVisualization('0x0000000000000000000000000000000000000000')
+          }
         }
       ])
-    ])
+    )
     // Regression guard: none of the 4 calls should be silently dropped, even the two
     // whose call target (setFallbackHandler self-call / unrecognized settlement call)
     // no humanizer module could decode.
-    const callRows = (irMessage.fullVisualization?.[0] as any)?.fields?.filter(
-      (row: any) => row.type === 'call'
+    const callRows = irMessage.fullVisualization?.fields?.filter(
+      (row: any) => row.content.type === 'call'
     )
     expect(callRows).toHaveLength(4)
   })
@@ -5456,15 +5851,16 @@ describe('ERC-7730 descriptors', () => {
             }
           }
         }
-      )
-    const getErc7730Titles = (visualization: any): string[] => [
-      visualization.intent[0]?.content,
-      ...(visualization.fields || []).flatMap((row: any) =>
-        (getErc7730RowValues(row) || [])
-          .filter((rowValue: any) => rowValue.type === 'erc7730')
-          .flatMap((nestedVisualization: any) => getErc7730Titles(nestedVisualization))
-      )
-    ]
+      ).calls
+    const getErc7730Titles = (
+      visualization: HumanizerStructuredVisualization | undefined
+    ): (string | undefined)[] =>
+      visualization
+        ? [
+            visualization.intent[0]?.content,
+            ...visualization.fields.flatMap((row) => getErc7730Titles(getRowCall(row)))
+          ]
+        : []
     const depthWarning = getWarning(
       'This transaction hides many other transactions one inside another. This is unusual - continue only if you fully trust this app.',
       'ERC7730_SUSPICIOUS_NESTED_CALLDATA_DEPTH'
@@ -5473,7 +5869,7 @@ describe('ERC-7730 descriptors', () => {
     // 6 multicalls one inside another - the innermost call is 6 levels deep, way past
     // the depth the UI shows, but the humanizer still decodes it so its warnings are kept
     const deeplyNestedCalls = humanizeNestedMulticall(6)
-    expect(getErc7730Titles(deeplyNestedCalls[0]!.fullVisualization?.[0])).toEqual([
+    expect(getErc7730Titles(deeplyNestedCalls[0]!.fullVisualization)).toEqual([
       'Multicall',
       'Multicall',
       'Multicall',
@@ -5486,7 +5882,7 @@ describe('ERC-7730 descriptors', () => {
 
     // exactly at the depth the UI stops showing calls
     const nestedCallsAtTheDisplayLimit = humanizeNestedMulticall(4)
-    expect(getErc7730Titles(nestedCallsAtTheDisplayLimit[0]!.fullVisualization?.[0])).toEqual([
+    expect(getErc7730Titles(nestedCallsAtTheDisplayLimit[0]!.fullVisualization)).toEqual([
       'Multicall',
       'Multicall',
       'Multicall',
@@ -5497,7 +5893,7 @@ describe('ERC-7730 descriptors', () => {
 
     // shallow nesting is normal and should not warn
     const shallowNestedCalls = humanizeNestedMulticall(2)
-    expect(getErc7730Titles(shallowNestedCalls[0]!.fullVisualization?.[0])).toEqual([
+    expect(getErc7730Titles(shallowNestedCalls[0]!.fullVisualization)).toEqual([
       'Multicall',
       'Multicall',
       'Deepest call'
@@ -5535,7 +5931,7 @@ describe('non-strict encoding / dirty bytes', () => {
 
     accountOp.calls = [{ to: usdtAddress, value: 0n, data }]
 
-    const irCalls = humanizeAccountOp(accountOp)
+    const irCalls = humanizeAccountOp(accountOp).calls
     compareHumanizerVisualizations(irCalls, [
       [
         getAction('Grant approval'),
@@ -5553,7 +5949,7 @@ describe('non-strict encoding / dirty bytes', () => {
 
     accountOp.calls = [{ to: usdtAddress, value: 0n, data }]
 
-    const irCalls = humanizeAccountOp(accountOp)
+    const irCalls = humanizeAccountOp(accountOp).calls
     compareHumanizerVisualizations(irCalls, [
       [
         getAction('Send'),
@@ -5576,7 +5972,7 @@ describe('non-strict encoding / dirty bytes', () => {
 
     accountOp.calls = [{ to: usdtAddress, value: 0n, data }]
 
-    const irCalls = humanizeAccountOp(accountOp)
+    const irCalls = humanizeAccountOp(accountOp).calls
     // _from !== accountOp.accountAddr and _to !== accountOp.accountAddr → Move
     compareHumanizerVisualizations(irCalls, [
       [
@@ -5602,7 +5998,7 @@ describe('non-strict encoding / dirty bytes', () => {
 
     accountOp.calls = [{ to: nftAddress, value: 0n, data }]
 
-    const irCalls = humanizeAccountOp(accountOp)
+    const irCalls = humanizeAccountOp(accountOp).calls
     compareHumanizerVisualizations(irCalls, [
       [getAction('SetApprovalForAll'), getLabel('on'), getAddressVisualization(nftAddress)]
     ])
@@ -5867,6 +6263,610 @@ describe('SafeTx messages and the calls they are shown as', () => {
     expect(getShownCancelLabels(message)).toEqual({
       withDescriptor: true,
       withoutDescriptor: true
+    })
+  })
+})
+
+// A transaction signed by an owner of a Safe (not by the Safe itself) that calls the Safe's
+// `execTransaction`. The Safe is resolved through its singleton, so the ERC-7730 Safe descriptor
+// shows the calls inside the Safe transaction instead of the `execTransaction` call itself.
+// See AmbireTech/ambire-app#8677
+describe('Safe execTransaction calls made by a Safe owner', () => {
+  const SAFE_PROXY = '0x714fd3db837e72bd49b8eda02b8f4d53dfdde5ce'
+  const SAFE_SINGLETON = '0x29fcb43b46531bca003ddc8fcb67ffe91900c762'
+  const SAFE_DESCRIPTOR_PATH = 'registry/safe/calldata-SafeL2-1.4.1.json'
+  // Not one of the known multiSend contracts (allowedMulticallContracts)
+  const UNKNOWN_CONTRACT = getAddress('0x1234567890123456789012345678901234567890')
+  const RECIPIENT = getAddress('0xa04d21b7ae298d8e4a61a507de2b7ceafd90ba01')
+  const DELEGATE_CALL_WARNING_CONTENT =
+    "This lets a contract that isn't part of Safe act with full control of your Safe. Only continue if you trust it."
+
+  const safeRegistry: Erc7730Registry = {
+    calldataIndex: { [`eip155:8453:${SAFE_SINGLETON}`]: SAFE_DESCRIPTOR_PATH },
+    eip712Index: {},
+    descriptors: { [SAFE_DESCRIPTOR_PATH]: { display: { formats: {} } } }
+  }
+  // Only SAFE_PROXY is a Safe; every other address is treated as an account with no code
+  const isSafeProxy = (address: string) => address.toLowerCase() === SAFE_PROXY
+  const getSafeProvider = () => ({
+    getCode: jest.fn(async (address: string) =>
+      isSafeProxy(address) ? SAFE_PROXY_V1_4_1_RUNTIME_CODE : '0x'
+    ),
+    getStorage: jest.fn(async (address: string) =>
+      ethers.zeroPadValue(isSafeProxy(address) ? SAFE_SINGLETON : ZeroAddress, 32)
+    )
+  })
+
+  const execTransactionInterface = new ethers.Interface(execTransactionAbi)
+  const multiSendInterface = new ethers.Interface(['function multiSend(bytes transactions)'])
+
+  const encodeBatchEntry = (entry: {
+    operation: 0 | 1
+    to: string
+    value?: bigint
+    data?: string
+  }): string => {
+    const data = entry.data ?? '0x'
+    return ethers.solidityPacked(
+      ['uint8', 'address', 'uint256', 'uint256', 'bytes'],
+      [entry.operation, entry.to, entry.value ?? 0n, ethers.getBytes(data).length, data]
+    )
+  }
+  const encodeMultiSend = (transactions: string[]): string =>
+    multiSendInterface.encodeFunctionData('multiSend', [ethers.concat(transactions)])
+  const encodeExecTransaction = (safeTx: {
+    to: string
+    data: string
+    operation: 0 | 1
+    value?: bigint
+    baseGas?: bigint
+    gasPrice?: bigint
+    gasToken?: string
+    refundReceiver?: string
+    signatures?: string
+  }): string =>
+    execTransactionInterface.encodeFunctionData('execTransaction', [
+      safeTx.to,
+      safeTx.value ?? 0n,
+      safeTx.data,
+      safeTx.operation,
+      0n,
+      safeTx.baseGas ?? 0n,
+      safeTx.gasPrice ?? 0n,
+      safeTx.gasToken ?? ZeroAddress,
+      safeTx.refundReceiver ?? ZeroAddress,
+      safeTx.signatures ?? '0x'
+    ])
+
+  // `accountOp.accountAddr` is the owner signing the transaction; the call goes to the Safe
+  const buildOwnerAccountOp = (data: string, value = 0n): AccountOp => ({
+    ...accountOp,
+    chainId: 8453n,
+    calls: [{ to: SAFE_PROXY, value, data }]
+  })
+
+  const humanizeOwnerAccountOp = async (ownerAccountOp: AccountOp) => {
+    const descriptors = await getTestErc7730Descriptors(
+      ownerAccountOp,
+      safeRegistry,
+      getSafeProvider()
+    )
+    const irCalls = humanizeAccountOp(ownerAccountOp, {
+      erc7730Descriptors: descriptors,
+      nativeAssetSymbol: 'ETH'
+    }).calls
+
+    return { descriptor: descriptors[0], irCall: irCalls[0]! }
+  }
+
+  const getWarningCodes = (warnings?: HumanizerWarning[]) =>
+    (warnings || []).map((warning) => warning.code)
+
+  /** Every native token amount shown anywhere in the visualization, however deeply nested */
+  const getShownNativeAmounts = (value: unknown): bigint[] => {
+    if (Array.isArray(value)) return value.flatMap(getShownNativeAmounts)
+    if (typeof value !== 'object' || value === null) return []
+
+    const record = value as Record<string, unknown>
+    const ownAmount =
+      record.type === 'token' &&
+      record.address === ZeroAddress.toLowerCase() &&
+      typeof record.value === 'bigint'
+        ? [record.value]
+        : []
+
+    return [...ownAmount, ...Object.values(record).flatMap(getShownNativeAmounts)]
+  }
+
+  const benignBatch = [encodeBatchEntry({ operation: 0, to: RECIPIENT, value: 1n })]
+
+  test('shows a batch through a known multiSend contract as its calls (control case)', async () => {
+    const data = encodeExecTransaction({
+      to: multiSendAddr,
+      data: encodeMultiSend(benignBatch),
+      operation: 1
+    })
+
+    const { descriptor, irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+    expect(descriptor?.innerCalls).toHaveLength(1)
+    expect(getWarningCodes(irCall.warnings)).not.toContain('SAFE{WALLET}_DELEGATE_CALL')
+  })
+
+  test('shows a delegate call as a batch only when it goes through a known multiSend contract', async () => {
+    const data = encodeExecTransaction({
+      to: UNKNOWN_CONTRACT,
+      data: encodeMultiSend(benignBatch),
+      operation: 1
+    })
+
+    const { descriptor, irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+    expect(irCall.warnings).toEqual(
+      expect.arrayContaining([
+        getWarning(
+          DELEGATE_CALL_WARNING_CONTENT,
+          'SAFE{WALLET}_DELEGATE_CALL',
+          undefined,
+          UNKNOWN_CONTRACT
+        )
+      ])
+    )
+    expect(descriptor?.innerCalls).toBeUndefined()
+  })
+
+  test('keeps the delegate call warning when the execTransaction call also sends value', async () => {
+    const data = encodeExecTransaction({
+      to: UNKNOWN_CONTRACT,
+      data: encodeMultiSend(benignBatch),
+      operation: 1
+    })
+
+    const { irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data, 1n))
+
+    expect(irCall.warnings).toEqual(
+      expect.arrayContaining([
+        getWarning(
+          DELEGATE_CALL_WARNING_CONTENT,
+          'SAFE{WALLET}_DELEGATE_CALL',
+          undefined,
+          UNKNOWN_CONTRACT
+        )
+      ])
+    )
+  })
+
+  test('shows the value sent with the execTransaction call', async () => {
+    const sentValue = 123456789n
+    const data = encodeExecTransaction({
+      to: multiSendAddr,
+      data: encodeMultiSend(benignBatch),
+      operation: 1
+    })
+
+    const { irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data, sentValue))
+
+    expect(getShownNativeAmounts(irCall.fullVisualization)).toContain(sentValue)
+  })
+
+  test("doesn't show a batch as its calls when part of it can't be read", async () => {
+    // Two bytes after the last entry are too few for another entry, so they can't be read
+    const data = encodeExecTransaction({
+      to: multiSendAddr,
+      data: encodeMultiSend([...benignBatch, '0x0102']),
+      operation: 1
+    })
+
+    const { descriptor, irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+    expect(getWarningCodes(irCall.warnings)).toContain('SAFE{WALLET}_MULTISEND_PARSE_FAILED')
+    expect(descriptor?.innerCalls).toBeUndefined()
+  })
+
+  test("doesn't show a batch as its calls when one of them is a delegate call", async () => {
+    const data = encodeExecTransaction({
+      to: multiSendAddr,
+      data: encodeMultiSend([
+        ...benignBatch,
+        encodeBatchEntry({ operation: 1, to: UNKNOWN_CONTRACT, data: '0xdd365b8b' })
+      ]),
+      operation: 1
+    })
+
+    const { descriptor, irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+    expect(irCall.warnings).toEqual(
+      expect.arrayContaining([
+        getWarning(
+          DELEGATE_CALL_WARNING_CONTENT,
+          'SAFE{WALLET}_DELEGATE_CALL',
+          undefined,
+          UNKNOWN_CONTRACT
+        )
+      ])
+    )
+    expect(descriptor?.innerCalls).toBeUndefined()
+  })
+
+  test("keeps the gas refund warning when the signatures aren't padded", async () => {
+    // 65 bytes of signature are padded to 96 in strict ABI encoding. Safe reads them without the
+    // padding, so the 31 trailing zero bytes are dropped, as in the Safe reject test above
+    const paddedData = encodeExecTransaction({
+      to: RECIPIENT,
+      data: '0x',
+      operation: 0,
+      baseGas: 500000n,
+      gasPrice: 1n,
+      refundReceiver: RECIPIENT,
+      signatures: ethers.hexlify(new Uint8Array(65).fill(1))
+    })
+    const unpaddedData = paddedData.slice(0, paddedData.length - 31 * 2)
+
+    const { descriptor, irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(unpaddedData))
+
+    // The Safe transaction is still read and shown as its single call
+    expect(descriptor?.innerCalls).toHaveLength(1)
+    expect(getWarningCodes(irCall.warnings)).toContain('SAFE{WALLET}_GAS_REFUND')
+  })
+
+  const DATA_OFFSET_WORD = 2
+  /** Sets one of the first words of the calldata to `word`, padded to 32 bytes */
+  const setAbiWord = (callData: string, wordIndex: number, word: string): string => {
+    const wordStart = 10 + wordIndex * 64
+    return `${callData.slice(0, wordStart)}${word.padStart(64, '0')}${callData.slice(
+      wordStart + 64
+    )}`
+  }
+
+  test.each([
+    ['is strictly encoded', false],
+    ["has signatures that aren't padded", true]
+  ])(
+    'shows the call Safe runs when the data offset points at the value word and the calldata %s',
+    async (_name, trimSignaturePadding) => {
+      // Safe reads the value word (0) as the length of the data, so it runs an empty call. The
+      // 0xdeadbeef bytes where the data is usually encoded aren't part of the call Safe runs
+      const strictData = setAbiWord(
+        encodeExecTransaction({
+          to: RECIPIENT,
+          data: '0xdeadbeef',
+          operation: 0,
+          signatures: ethers.hexlify(new Uint8Array(65).fill(1))
+        }),
+        DATA_OFFSET_WORD,
+        '20'
+      )
+      const data = trimSignaturePadding
+        ? strictData.slice(0, strictData.length - 31 * 2)
+        : strictData
+
+      const { descriptor } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+      expect(descriptor?.innerCalls).toEqual([{ to: RECIPIENT, value: 0n, data: '0x' }])
+    }
+  )
+
+  test("doesn't show a call as its inner call when the data offset points at a length past the end of the calldata", async () => {
+    // At offset 0 the `to` word is read as the length of the data, far more than there is
+    const data = setAbiWord(
+      encodeExecTransaction({ to: RECIPIENT, data: '0xdeadbeef', operation: 0 }),
+      DATA_OFFSET_WORD,
+      '0'
+    )
+
+    const { descriptor } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+    expect(descriptor?.innerCalls).toBeUndefined()
+  })
+
+  /** Sets the 12 bytes in front of the address in an ABI word, which an address leaves empty */
+  const setBytesInFrontOfAddress = (callData: string, wordIndex: number): string => {
+    const wordStart = 10 + wordIndex * 64
+    return `${callData.slice(0, wordStart)}${'f'.repeat(24)}${callData.slice(wordStart + 24)}`
+  }
+  const REFUND_RECEIVER_WORD = 8
+  const GAS_TOKEN_WORD = 7
+
+  test('warns about the gas refund when its receiver word has other bytes in front of the address', async () => {
+    const data = encodeExecTransaction({
+      to: multiSendAddr,
+      data: encodeMultiSend(benignBatch),
+      operation: 1,
+      baseGas: 500000n,
+      gasPrice: 1n,
+      refundReceiver: RECIPIENT
+    })
+
+    const { irCall } = await humanizeOwnerAccountOp(
+      buildOwnerAccountOp(setBytesInFrontOfAddress(data, REFUND_RECEIVER_WORD))
+    )
+
+    expect(irCall.warnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'SAFE{WALLET}_GAS_REFUND', address: RECIPIENT })
+      ])
+    )
+  })
+
+  test('warns about the gas refund when its token word has other bytes in front of the address', async () => {
+    const data = encodeExecTransaction({
+      to: multiSendAddr,
+      data: encodeMultiSend(benignBatch),
+      operation: 1,
+      baseGas: 500000n,
+      gasPrice: 1n,
+      gasToken: RECIPIENT,
+      refundReceiver: RECIPIENT
+    })
+
+    const { irCall } = await humanizeOwnerAccountOp(
+      buildOwnerAccountOp(setBytesInFrontOfAddress(data, GAS_TOKEN_WORD))
+    )
+
+    expect(getWarningCodes(irCall.warnings)).toContain('SAFE{WALLET}_GAS_REFUND')
+  })
+
+  test('warns about the gas refund and shows it without any ERC-7730 descriptor', () => {
+    const data = encodeExecTransaction({
+      to: UNKNOWN_CONTRACT,
+      data: '0x',
+      operation: 0,
+      baseGas: 500000n,
+      gasPrice: 1n,
+      refundReceiver: RECIPIENT
+    })
+
+    const [irCall] = humanizeAccountOp(buildOwnerAccountOp(data), {}).calls
+
+    expect(getWarningCodes(irCall!.warnings)).toContain('SAFE{WALLET}_GAS_REFUND')
+    expect(irCall!.fullVisualization?.intent).toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: 'label', content: 'Gas refund to' })])
+    )
+  })
+
+  test('warns about a delegate call when the operation word holds more than a 0 or a 1', () => {
+    const OPERATION_WORD = 3
+    const data = encodeExecTransaction({
+      to: UNKNOWN_CONTRACT,
+      data: '0x',
+      operation: 1
+    })
+    // Safe reads `operation` as a uint8, but the word can hold more: 0x0101 instead of 0x01
+    const operationWordEnd = 10 + (OPERATION_WORD + 1) * 64
+    const dataWithWideOperation = `${data.slice(0, operationWordEnd - 4)}0101${data.slice(
+      operationWordEnd
+    )}`
+
+    const [irCall] = humanizeAccountOp(buildOwnerAccountOp(dataWithWideOperation), {}).calls
+
+    expect(irCall!.warnings).toEqual(
+      expect.arrayContaining([
+        getWarning(
+          DELEGATE_CALL_WARNING_CONTENT,
+          'SAFE{WALLET}_DELEGATE_CALL',
+          undefined,
+          UNKNOWN_CONTRACT
+        )
+      ])
+    )
+  })
+
+  test("doesn't list the calls of a batch for a contract that isn't a known multiSend contract", () => {
+    const data = encodeExecTransaction({
+      to: UNKNOWN_CONTRACT,
+      data: encodeMultiSend(benignBatch),
+      operation: 1
+    })
+
+    const [irCall] = humanizeAccountOp(buildOwnerAccountOp(data), {}).calls
+
+    expect(irCall!.fullVisualization?.intent).not.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'action', content: 'Batch of transactions' })
+      ])
+    )
+    expect(getWarningCodes(irCall!.warnings)).toContain('SAFE{WALLET}_DELEGATE_CALL')
+  })
+
+  test('lists the calls of a batch for a known multiSend contract', () => {
+    const data = encodeExecTransaction({
+      to: multiSendAddr,
+      data: encodeMultiSend(benignBatch),
+      operation: 1
+    })
+
+    const [irCall] = humanizeAccountOp(buildOwnerAccountOp(data), {}).calls
+
+    expect(irCall!.fullVisualization?.intent).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'action', content: 'Batch of transactions' })
+      ])
+    )
+  })
+
+  test('shows an owner executing an empty call to the Safe as a cancel', () => {
+    const data = encodeExecTransaction({ to: SAFE_PROXY, data: '0x', operation: 0 })
+
+    const [irCall] = humanizeAccountOp(buildOwnerAccountOp(data), {}).calls
+
+    expect(irCall!.fullVisualization?.intent).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'action', content: 'Cancel' }),
+        expect.objectContaining({ type: 'label', content: 'currently queued transaction' })
+      ])
+    )
+  })
+
+  test("doesn't show the owner's own nonce as the nonce of the Safe transaction it cancels", () => {
+    const data = encodeExecTransaction({ to: ZeroAddress, data: '0x', operation: 0 })
+    // The nonce of the owner's own account, not of the Safe
+    const ownerAccountOp: AccountOp = { ...buildOwnerAccountOp(data), nonce: 7n }
+
+    const [irCall] = humanizeAccountOp(ownerAccountOp, {}).calls
+
+    expect(irCall!.fullVisualization?.intent).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'action', content: 'Cancel' }),
+        expect.objectContaining({ type: 'label', content: 'currently queued transaction' })
+      ])
+    )
+    expect(irCall!.fullVisualization?.intent).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ type: 'label', content: 'nonce 7' })])
+    )
+  })
+
+  // Every MultiSend and MultiSendCallOnly deployment in `@safe-global/safe-deployments`, listed
+  // here on their own so dropping one from allowedMulticallContracts fails this test
+  test.each([
+    ['v1.1.1 MultiSend', '0x8D29bE29923b68abfDD21e541b9374737B49cdAD'],
+    ['v1.3.0 MultiSend', '0xA238CBeb142c10Ef7Ad8442C6D1f9E89e07e7761'],
+    ['v1.3.0 MultiSend (eip155)', '0x998739BFdAAdde7C933B942a68053933098f9EDa'],
+    ['v1.3.0 MultiSend (zksync)', '0x0dFcccB95225ffB03c6FBB2559B530C2B7C8A912'],
+    ['v1.3.0 MultiSendCallOnly', '0x40A2aCCbd92BCA938b02010E17A5b8929b49130D'],
+    ['v1.3.0 MultiSendCallOnly (eip155)', '0xA1dabEF33b3B82c7814B6D82A79e50F4AC44102B'],
+    ['v1.3.0 MultiSendCallOnly (zksync)', '0xf220D3b4DFb23C4ade8C88E526C1353AbAcbC38F'],
+    ['v1.4.1 MultiSend', '0x38869bf66a61cF6bDB996A6aE40D5853Fd43B526'],
+    ['v1.4.1 MultiSend (zksync)', '0x309D0B190FeCCa8e1D5D8309a16F7e3CB133E885'],
+    ['v1.4.1 MultiSendCallOnly', '0x9641d764fc13c8B624c04430C7356C1C7C8102e2'],
+    ['v1.4.1 MultiSendCallOnly (zksync)', '0x0408EF011960d02349d50286D20531229BCef773'],
+    ['v1.5.0 MultiSend', '0x218543288004CD07832472D464648173c77D7eB7'],
+    ['v1.5.0 MultiSendCallOnly', '0xA83c336B20401Af773B6219BA5027174338D1836']
+  ])(
+    'shows a batch through Safe %s as its calls, without a warning',
+    async (_name, batchContract) => {
+      const data = encodeExecTransaction({
+        to: batchContract,
+        data: encodeMultiSend(benignBatch),
+        operation: 1
+      })
+
+      const { descriptor, irCall } = await humanizeOwnerAccountOp(buildOwnerAccountOp(data))
+
+      expect(descriptor?.innerCalls).toHaveLength(1)
+      expect(getWarningCodes(irCall.warnings)).not.toContain('SAFE{WALLET}_DELEGATE_CALL')
+    }
+  )
+
+  describe('with the bundled Safe descriptor', () => {
+    const humanizeWithBundledRegistry = async (ownerAccountOp: AccountOp) => {
+      const descriptors = await getTestErc7730Descriptors(
+        ownerAccountOp,
+        BUNDLED_ERC7730_REGISTRY,
+        getSafeProvider()
+      )
+      const irCalls = humanizeAccountOp(ownerAccountOp, {
+        erc7730Descriptors: descriptors,
+        nativeAssetSymbol: 'ETH'
+      }).calls
+
+      return { descriptor: descriptors[0], irCall: irCalls[0]! }
+    }
+
+    const getRowLabels = (fullVisualization?: HumanizerStructuredVisualization): string[] =>
+      (fullVisualization?.fields || []).flatMap((row) =>
+        row.content.type === 'single' ? [row.content.label] : []
+      )
+
+    test('shows a batch through a known multiSend contract as its calls', async () => {
+      const data = encodeExecTransaction({
+        to: multiSendAddr,
+        data: encodeMultiSend(benignBatch),
+        operation: 1
+      })
+
+      const { descriptor, irCall } = await humanizeWithBundledRegistry(buildOwnerAccountOp(data))
+
+      expect(descriptor?.innerCalls).toHaveLength(1)
+      expect(getWarningCodes(irCall.warnings)).not.toContain('SAFE{WALLET}_DELEGATE_CALL')
+    })
+
+    test('shows a delegate call to an unknown contract as the execTransaction call, with its operation and warning', async () => {
+      const data = encodeExecTransaction({
+        to: UNKNOWN_CONTRACT,
+        data: encodeMultiSend(benignBatch),
+        operation: 1
+      })
+
+      const { descriptor, irCall } = await humanizeWithBundledRegistry(buildOwnerAccountOp(data))
+
+      expect(descriptor?.innerCalls).toBeUndefined()
+      expect(descriptor?.path).toBe('registry/safe/calldata-SafeL2-1.4.1.json')
+      expect(getRowLabels(irCall.fullVisualization)).toEqual(
+        expect.arrayContaining(['Operation type', 'To'])
+      )
+      expect(irCall.warnings).toEqual(
+        expect.arrayContaining([
+          getWarning(
+            DELEGATE_CALL_WARNING_CONTENT,
+            'SAFE{WALLET}_DELEGATE_CALL',
+            undefined,
+            UNKNOWN_CONTRACT
+          )
+        ])
+      )
+    })
+
+    test('shows a call whose operation word holds more than a 0 or a 1 as the execTransaction call, with the delegate call warning', async () => {
+      const OPERATION_WORD = 3
+      const data = encodeExecTransaction({ to: RECIPIENT, data: '0x', operation: 0 })
+      // Safe keeps only the last byte of the word, so 0x0100 runs as a plain call, but the
+      // Safe module reads all of it (256) and warns about a delegate call
+      const operationWordEnd = 10 + (OPERATION_WORD + 1) * 64
+      const dataWithWideOperation = `${data.slice(0, operationWordEnd - 4)}0100${data.slice(
+        operationWordEnd
+      )}`
+
+      const { descriptor, irCall } = await humanizeWithBundledRegistry(
+        buildOwnerAccountOp(dataWithWideOperation)
+      )
+
+      expect(descriptor?.innerCalls).toBeUndefined()
+      expect(descriptor?.path).toBe('registry/safe/calldata-SafeL2-1.4.1.json')
+      expect(getRowLabels(irCall.fullVisualization)).toEqual(
+        expect.arrayContaining(['Operation type', 'To'])
+      )
+      expect(irCall.warnings).toEqual(
+        expect.arrayContaining([
+          getWarning(
+            DELEGATE_CALL_WARNING_CONTENT,
+            'SAFE{WALLET}_DELEGATE_CALL',
+            undefined,
+            RECIPIENT
+          )
+        ])
+      )
+    })
+
+    test('shows the value sent with the execTransaction call', async () => {
+      const sentValue = 123456789n
+      const data = encodeExecTransaction({
+        to: multiSendAddr,
+        data: encodeMultiSend(benignBatch),
+        operation: 1
+      })
+
+      const { descriptor, irCall } = await humanizeWithBundledRegistry(
+        buildOwnerAccountOp(data, sentValue)
+      )
+
+      expect(descriptor?.innerCalls).toBeUndefined()
+      expect(getShownNativeAmounts(irCall.fullVisualization)).toContain(sentValue)
+    })
+
+    test("warns about the gas refund of a call that isn't shown as its inner calls", async () => {
+      const data = encodeExecTransaction({
+        to: UNKNOWN_CONTRACT,
+        data: encodeMultiSend(benignBatch),
+        operation: 1,
+        baseGas: 500000n,
+        gasPrice: 1n,
+        refundReceiver: RECIPIENT
+      })
+
+      const { descriptor, irCall } = await humanizeWithBundledRegistry(buildOwnerAccountOp(data))
+
+      expect(descriptor?.innerCalls).toBeUndefined()
+      expect(getWarningCodes(irCall.warnings)).toContain('SAFE{WALLET}_GAS_REFUND')
     })
   })
 })

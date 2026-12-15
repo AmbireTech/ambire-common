@@ -18,6 +18,7 @@ import { makeMainController } from '../../../test/helpers/mainController'
 import { mockUiManager } from '../../../test/helpers/ui'
 import { declareSupportedSchema } from '../../../test/mocks/erc7730Registry'
 import { InternalSigner } from '../../../test/keystore'
+import ExternalSignerError from '../../classes/ExternalSignerError'
 import { Session } from '../../classes/session'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
 import { Account, AccountOnchainState, IAccountsController } from '../../interfaces/account'
@@ -488,19 +489,22 @@ describe('SignMessageController', () => {
     })
 
     expect(signMessageController.isHumanizing).toBe(false)
-    expect(signMessageController.humanizedMessage?.fullVisualization?.[0]).toMatchObject({
-      type: 'erc7730',
+    expect(signMessageController.humanizedMessage?.fullVisualization).toMatchObject({
       intent: [{ type: 'action', content: 'Authorize spending of tokens' }],
       fields: [
         {
-          type: 'single-value',
-          label: 'Spender',
-          value: { type: 'address', address: '0x0000000000000000000000000000000000000000' }
+          content: {
+            type: 'single',
+            label: 'Spender',
+            value: { type: 'address', address: '0x0000000000000000000000000000000000000000' }
+          }
         },
         {
-          type: 'single-value',
-          label: 'Max spending amount',
-          value: { type: 'token', address: usdc, value: 133700n, chainId: 1n }
+          content: {
+            type: 'single',
+            label: 'Max spending amount',
+            value: { type: 'token', address: usdc, value: 133700n, chainId: 1n }
+          }
         }
       ]
     })
@@ -669,13 +673,12 @@ describe('SignMessageController', () => {
       setTimeout(resolve, 0)
     })
 
-    expect(signMessageController.humanizedMessage?.fullVisualization?.[0]).toMatchObject({
-      type: 'erc7730',
+    expect(signMessageController.humanizedMessage?.fullVisualization).toMatchObject({
       intent: [{ type: 'action', content: '1inch Order' }]
     })
-    const visualization = signMessageController.humanizedMessage?.fullVisualization?.[0] as any
+    const visualization = signMessageController.humanizedMessage?.fullVisualization as any
 
-    expect(visualization.fields.map((row: any) => row.label)).toEqual([
+    expect(visualization.fields.map((row: any) => row.content.label)).toEqual([
       'From',
       'Send',
       'Receive minimum'
@@ -683,17 +686,17 @@ describe('SignMessageController', () => {
     expect(visualization.fields).not.toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          label: 'To'
+          content: expect.objectContaining({ label: 'To' })
         })
       ])
     )
-    expect(visualization.fields[1].value).toMatchObject({
+    expect(visualization.fields[1].content.value).toMatchObject({
       type: 'token',
       address: '0x350a791bfc2c21f9ed5d10980dad2e2638ffa7f6',
       value: 366891214241290415n,
       chainId: 10n
     })
-    expect(visualization.fields[2].value).toMatchObject({
+    expect(visualization.fields[2].content.value).toMatchObject({
       type: 'token',
       address: '0x76fb31fb4af56892a25e32cfc43de717950c9278',
       value: 39061263450812873n,
@@ -726,6 +729,42 @@ describe('SignMessageController', () => {
     expect(signMessageController.signedMessage?.signature).toBe(dummySignature)
 
     getSignerSpy.mockRestore() // cleans up the spy
+  })
+
+  test.each([
+    {
+      description: "shows a rejection on the device as the user's choice, not as a failure",
+      signerError: new ExternalSignerError('Rejected by your Ledger device.', {
+        isRejectedOnDevice: true
+      }),
+      expectedLevel: 'expected'
+    },
+    {
+      description: 'shows any other signer error as a failure',
+      signerError: new ExternalSignerError('Ledger device got disconnected.'),
+      expectedLevel: 'major'
+    }
+  ])('$description', async ({ signerError, expectedLevel }) => {
+    const signingKeyAddr = account.addr
+    const mockSigner = {
+      // @ts-expect-error for mocking purposes only
+      signMessage: jest.fn().mockRejectedValue(signerError),
+      key: { addr: signingKeyAddr, type: 'internal', dedicatedToOneSA: true, meta: {} }
+    }
+    // @ts-expect-error spy on the getSigner method and mock its implementation
+    const getSignerSpy = jest.spyOn(keystoreCtrl, 'getSigner').mockResolvedValue(mockSigner)
+    const levels: string[] = []
+    const unsubscribe = signMessageController.onError(({ level }) => levels.push(level))
+
+    await signMessageController.init({ messageToSign })
+    signMessageController.setSigners([{ addr: signingKeyAddr, type: 'internal' }])
+    await accountsCtrl.updateAccountState(messageToSign.accountAddr, 'latest')
+    await signMessageController.sign()
+
+    expect(levels).toEqual([expectedLevel])
+
+    unsubscribe()
+    getSignerSpy.mockRestore()
   })
 
   // Regression: a same-kind request replacing the installed message via init()

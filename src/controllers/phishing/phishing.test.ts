@@ -470,16 +470,8 @@ describe('PhishingController', () => {
     const SAFE_ADDRESS = '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'
     const addresses = [SCAM_ADDRESS, SAFE_ADDRESS]
 
-    // CI runs with IS_TESTING, which makes the domain check answer VERIFIED without any list
-    let isTestingEnv: string | undefined
-    beforeEach(() => {
-      isTestingEnv = process.env.IS_TESTING
-      delete process.env.IS_TESTING
-    })
     afterEach(() => {
       jest.useRealTimers()
-      if (isTestingEnv === undefined) return
-      process.env.IS_TESTING = isTestingEnv
     })
 
     const prepareNoListTest = async ({

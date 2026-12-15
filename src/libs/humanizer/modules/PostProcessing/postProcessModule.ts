@@ -1,16 +1,21 @@
 import { ZeroAddress } from 'ethers'
 
 import { AccountOp } from '../../../accountOp/accountOp'
-import { HumanizerCallModule, IrCall } from '../../interfaces'
+import { HumanizerCallModule, HumanizerVisualization, IrCall } from '../../interfaces'
+
+const withNativeTokenAddress = (part: HumanizerVisualization): HumanizerVisualization =>
+  part.type === 'token' && part.address.toLowerCase() === '0x'.padEnd(42, 'e')
+    ? { ...part, address: ZeroAddress }
+    : part
 
 export const postProcessing: HumanizerCallModule = (_: AccountOp, call: IrCall) => {
-  const fullVisualization = call.fullVisualization?.map((i) => {
-    if (i.type === 'token' && i.address.toLowerCase() === '0x'.padEnd(42, 'e'))
-      return { ...i, address: ZeroAddress }
-    return i
-  })
+  if (!call.fullVisualization) return call
+
   return {
     ...call,
-    fullVisualization
+    fullVisualization: {
+      ...call.fullVisualization,
+      intent: call.fullVisualization.intent.map(withNativeTokenAddress)
+    }
   }
 }
