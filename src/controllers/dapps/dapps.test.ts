@@ -3342,11 +3342,13 @@ describe('DappsController', () => {
       url: 'https://own-custom.xyz',
       isCustom: true
     })
-    // A TVL high enough to pass the catalog filters, which apply to starred apps too
+    // A starred app the user didn't add is a catalog app, which a catalog rebuild keeps only while
+    // the catalog lists it, so it's one of the mock catalog. A TVL high enough to pass the catalog
+    // filters, which apply to starred apps too
     const ownStarredDapp = makeDapp({
-      id: 'own-starred.xyz',
-      name: 'Own Starred',
-      url: 'https://own-starred.xyz',
+      id: 'aave.com',
+      name: 'Aave V3',
+      url: 'https://aave.com',
       favorite: true,
       tvl: 20_000_000
     })
