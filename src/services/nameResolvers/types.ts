@@ -16,6 +16,11 @@ export type ResolveContext = {
    */
   getProvider: (chainId: string) => RPCProvider | undefined
   networkMode: NetworkMode
+  /**
+   * Whether names stored offchain may resolve through the servers they point to
+   * (EIP-3668). When false, nothing is sent to those servers.
+   */
+  ccipRead: boolean
 }
 
 export type ForwardResolution = {

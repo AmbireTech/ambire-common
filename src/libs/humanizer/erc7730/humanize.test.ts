@@ -5,8 +5,8 @@ import { encodeFunctionData, getAddress, maxUint256, parseAbi } from 'viem'
 import { AccountOp } from '../../accountOp/accountOp'
 import { Call } from '../../accountOp/types'
 import {
-  getErc7730RowLabel,
-  getErc7730RowValues,
+  getRowLabel,
+  getRowValues,
   getUnlimitedApprovalWarning,
   UNLIMITED_APPROVAL_WARNING_CODE
 } from '../utils'
@@ -76,10 +76,10 @@ describe('ERC-7730 descriptor path values', () => {
       },
       'ETH'
     )
-    const rows = humanizedCall?.fullVisualization?.[0].fields
+    const rows = humanizedCall?.fullVisualization?.fields
 
-    expect(getErc7730RowLabel(rows![1]!)).toBe('Share ticker')
-    expect(getErc7730RowValues(rows![1]!)[0]).toMatchObject({ type: 'text', content: 'steakUSDC' })
+    expect(getRowLabel(rows![1]!)).toBe('Share ticker')
+    expect(getRowValues(rows![1]!)[0]).toMatchObject({ type: 'text', content: 'steakUSDC' })
   })
 
   test('keeps a literal field value as it is', () => {
@@ -101,9 +101,9 @@ describe('ERC-7730 descriptor path values', () => {
       { descriptor: descriptorWithLiteralValue },
       'ETH'
     )
-    const rows = humanizedCall?.fullVisualization?.[0].fields
+    const rows = humanizedCall?.fullVisualization?.fields
 
-    expect(getErc7730RowValues(rows![0]!)[0]).toMatchObject({ type: 'text', content: 'steakUSDC' })
+    expect(getRowValues(rows![0]!)[0]).toMatchObject({ type: 'text', content: 'steakUSDC' })
   })
 })
 
@@ -170,13 +170,13 @@ describe('warnings from nested calls', () => {
 
   test('still shows the nested approval itself', () => {
     const humanizedCall = humanizeMulticall([{ amount: maxUint256 }])
-    const multicallVisualization = humanizedCall?.fullVisualization?.[0]
-    if (multicallVisualization?.type !== 'erc7730') throw new Error('expected an ERC-7730 result')
+    const multicallVisualization = humanizedCall?.fullVisualization
+    if (!multicallVisualization) throw new Error('expected an ERC-7730 result')
 
     // The nested approval has no descriptor of its own, so the legacy module humanizes it and its
     // parts stay flat on a `call` row instead of becoming a nested visualization with its own rows.
-    expect(multicallVisualization.fields[0]).toMatchObject({ type: 'call' })
-    expect(getErc7730RowValues(multicallVisualization.fields[0]!)).toEqual(
+    expect(multicallVisualization.fields[0]).toMatchObject({ content: { type: 'call' } })
+    expect(getRowValues(multicallVisualization.fields[0]!)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ type: 'action', content: 'Grant approval' })
       ])
@@ -249,7 +249,7 @@ describe('encrypted values', () => {
   const humanizeConfidentialTransfer = (fallbackLabel?: string) =>
     humanizeCallWithErc7730(confidentialTransferCall, 1n as AccountOp['chainId'], RECEIVER, {
       descriptor: getConfidentialWrapperDescriptor(fallbackLabel)
-    })?.fullVisualization?.[0]
+    })?.fullVisualization
 
   test('shows the fallback text in place of the encrypted amount in the interpolated intent', () => {
     const intent = humanizeConfidentialTransfer('[Encrypted Amount]')?.intent
@@ -263,8 +263,7 @@ describe('encrypted values', () => {
     const fields = humanizeConfidentialTransfer('[Encrypted Amount]')?.fields
 
     expect(fields?.[0]).toMatchObject({
-      type: 'single-value',
-      value: { type: 'text', content: '[Encrypted Amount]' }
+      content: { type: 'single', value: { type: 'text', content: '[Encrypted Amount]' } }
     })
   })
 
@@ -304,9 +303,9 @@ describe('conditional visibility rules', () => {
       'ETH'
     )
 
-    const visualization = humanizedCall?.fullVisualization?.[0]
+    const visualization = humanizedCall?.fullVisualization
 
-    return visualization?.type === 'erc7730' ? visualization.fields.map(getErc7730RowLabel) : null
+    return visualization ? visualization.fields.map(getRowLabel) : null
   }
 
   const APPLIES = ['Send shares to']
@@ -408,9 +407,9 @@ describe('token tickers', () => {
       8453n as AccountOp['chainId'],
       RECEIVER,
       { descriptor }
-    )?.fullVisualization?.[0]
+    )?.fullVisualization
 
-    return visualization?.type === 'erc7730' ? visualization : undefined
+    return visualization
   }
 
   test('shows a token address as the token alone, with no amount', () => {
@@ -419,7 +418,7 @@ describe('token tickers', () => {
       getDescriptor([{ path: 'token', label: 'Token', format: 'tokenTicker' }])
     )
 
-    expect(getErc7730RowValues(visualization!.fields![0]!)[0]).toMatchObject({
+    expect(getRowValues(visualization!.fields![0]!)[0]).toMatchObject({
       type: 'token',
       address: USDC_ON_BASE.toLowerCase(),
       value: 0n,
@@ -436,7 +435,7 @@ describe('token tickers', () => {
       ])
     )
 
-    expect(getErc7730RowValues(visualization!.fields![0]!)[0]).toMatchObject({
+    expect(getRowValues(visualization!.fields![0]!)[0]).toMatchObject({
       type: 'token',
       address: ZERO_ADDRESS,
       chainId: 56n,
@@ -480,7 +479,7 @@ describe('token tickers', () => {
 
     // The plain intent is shown instead, and the value as text
     expect(visualization?.intent).toEqual([expect.objectContaining({ content: 'Bridge' })])
-    expect(getErc7730RowValues(visualization!.fields![0]!)[0]).toMatchObject({ type: 'text' })
+    expect(getRowValues(visualization!.fields![0]!)[0]).toMatchObject({ type: 'text' })
   })
 })
 
@@ -519,14 +518,9 @@ describe('ERC-7730 token maps', () => {
       args: [7n, 22000000n, ACCOUNT]
     })
 
-    const visualization = humanizeCallWithErc7730(
-      { to, data, value: 0n },
-      1n as AccountOp['chainId'],
-      ACCOUNT,
-      { descriptor }
-    )?.fullVisualization?.[0]
-
-    return visualization?.type === 'erc7730' ? visualization : undefined
+    return humanizeCallWithErc7730({ to, data, value: 0n }, 1n as AccountOp['chainId'], ACCOUNT, {
+      descriptor
+    })?.fullVisualization
   }
 
   const getShownToken = (descriptor: Erc7730Descriptor, to?: string) =>
@@ -558,8 +552,105 @@ describe('ERC-7730 token maps', () => {
 
     // the interpolated intent needs a token, so there is none and the amount stays a plain number
     expect(visualization?.intent?.some((item) => item.type === 'token')).toBeFalsy()
-    expect(getErc7730RowValues(visualization!.fields[0]!)).toEqual([
+    expect(getRowValues(visualization!.fields[0]!)).toEqual([
       expect.objectContaining({ type: 'text', content: '22000000' })
+    ])
+  })
+})
+
+describe('token amounts over the threshold of the descriptor', () => {
+  const permit2Abi = parseAbi([
+    'function approve(address token, address spender, uint160 amount, uint48 expiration)'
+  ])
+  const PERMIT2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3'
+  const SPENDER = '0x66a9893cc07d91d95644aedd05d03f95e1dba8af'
+  const MAX_UINT160 = 2n ** 160n - 1n
+  const MAX_UINT160_HEX = `0x${'f'.repeat(40)}`
+
+  // Mirrors registry/uniswap/calldata-Permit2.json
+  const getDescriptor = (amountField: Erc7730Field): Erc7730Descriptor => ({
+    display: {
+      formats: {
+        'approve(address token, address spender, uint160 amount, uint48 expiration)': {
+          intent: 'Approve through Permit2',
+          fields: [amountField]
+        }
+      }
+    }
+  })
+
+  const getAmountValues = (amount: bigint, amountField: Erc7730Field) => {
+    const visualization = humanizeCallWithErc7730(
+      {
+        to: PERMIT2,
+        value: 0n,
+        data: encodeFunctionData({
+          abi: permit2Abi,
+          args: [USDC_ON_BASE, SPENDER, amount, 1_800_000_000]
+        })
+      },
+      8453n as AccountOp['chainId'],
+      RECEIVER,
+      { descriptor: getDescriptor(amountField) }
+    )?.fullVisualization
+
+    return getRowValues(visualization!.fields[0]!)
+  }
+
+  const amountField: Erc7730Field = {
+    path: 'amount',
+    label: 'Amount',
+    format: 'tokenAmount',
+    params: { tokenPath: 'token', threshold: MAX_UINT160_HEX, message: 'Unlimited' }
+  }
+
+  test('shows an unlimited approval as the token, so the token is seen and the approval can be edited', () => {
+    expect(getAmountValues(MAX_UINT160, amountField)).toEqual([
+      expect.objectContaining({
+        type: 'token',
+        address: USDC_ON_BASE.toLowerCase(),
+        value: MAX_UINT160
+      })
+    ])
+  })
+
+  test("shows the descriptor's text for an amount over the threshold that is not the largest one", () => {
+    const lowThresholdField: Erc7730Field = {
+      ...amountField,
+      params: { tokenPath: 'token', threshold: '0x1000', message: 'Unlimited' }
+    }
+
+    expect(getAmountValues(0x2000n, lowThresholdField)).toEqual([
+      expect.objectContaining({ type: 'text', content: 'Unlimited' })
+    ])
+  })
+
+  test("shows the descriptor's text for an unlimited amount of a token it does not name", () => {
+    const fieldWithoutToken: Erc7730Field = {
+      ...amountField,
+      params: { threshold: MAX_UINT160_HEX, message: 'Unlimited' }
+    }
+
+    expect(getAmountValues(MAX_UINT160, fieldWithoutToken)).toEqual([
+      expect.objectContaining({ type: 'text', content: 'Unlimited' })
+    ])
+  })
+
+  test("shows the descriptor's text when it gives the largest amount another meaning", () => {
+    // e.g. "All" for withdrawing the whole balance, which is not an unlimited amount of the token
+    const withdrawAllField: Erc7730Field = {
+      ...amountField,
+      params: { tokenPath: 'token', threshold: MAX_UINT160_HEX, message: 'All' }
+    }
+
+    expect(getAmountValues(MAX_UINT160, withdrawAllField)).toEqual([
+      expect.objectContaining({ type: 'text', content: 'All' })
+    ])
+  })
+
+  test('shows an amount under the threshold as the token', () => {
+    expect(getAmountValues(5n, amountField)).toEqual([
+      expect.objectContaining({ type: 'token', address: USDC_ON_BASE.toLowerCase(), value: 5n })
     ])
   })
 })

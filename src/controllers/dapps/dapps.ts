@@ -82,6 +82,7 @@ import { fetchWithTimeout } from '../../utils/fetch'
 import { forEachInSlices } from '../../utils/scheduler'
 import { withTimeout } from '../../utils/with-timeout'
 import EventEmitter from '../eventEmitter/eventEmitter'
+import { onFeatureFlagChange } from '../featureFlags/onFeatureFlagChange'
 import { canBeTrustedByUser } from '../phishing/phishing'
 
 const TRENDING_TOKENS_URL = 'https://cena.ambire.com/api/v3/trending/'
@@ -105,6 +106,13 @@ const getDappCategories = (dapps: Dapp[]): string[] =>
   [
     ...new Set(dapps.map((d) => d.category!).filter((c) => !!c && !categoriesToExclude.includes(c)))
   ].sort()
+
+/**
+ * Whether the app is one of the user's own (connected, added or starred), so it stays listed
+ * when the user opts out of the app catalog.
+ */
+const isUserOwnDapp = (dapp: Dapp) =>
+  !!dapp.connectedSources?.length || !!dapp.isCustom || !!dapp.favorite
 
 const mergeSource = (
   existing: ConnectionSource[] | undefined,
@@ -202,6 +210,12 @@ export class DappsController extends EventEmitter implements IDappsController {
 
   #isReady = false
 
+  /**
+   * Whether the app asked for the downloads of Explore, see `startExploreDownloads`. Kept in
+   * memory only, so every start of the background waits for the app to ask again.
+   */
+  #areExploreDownloadsRequested = false
+
   fetchAndUpdatePromise?: Promise<void>
 
   #shouldRetryFetchAndUpdate: boolean = false
@@ -221,7 +235,13 @@ export class DappsController extends EventEmitter implements IDappsController {
 
   #trendingTokensUpdatedAt: number | null = null
 
+  /**
+   * Empty while the user has opted out of `swapAndBridgeTokenInfo`, which also covers the trending
+   * tokens: the ones stored before are kept, but not shown, as their icons load from other servers.
+   */
   get trendingTokens(): TrendingToken[] {
+    if (!this.#featureFlags.isFeatureEnabled('swapAndBridgeTokenInfo')) return []
+
     return this.#trendingTokens
   }
 
@@ -299,6 +319,12 @@ export class DappsController extends EventEmitter implements IDappsController {
       5 * 60 * 1000 // 5min.
     )
 
+    onFeatureFlagChange(this.#featureFlags, 'dappCatalog', (isEnabled) =>
+      this.#onDappCatalogSettingChange(isEnabled)
+    )
+    // The listed trending tokens depend on the setting
+    onFeatureFlagChange(this.#featureFlags, 'swapAndBridgeTokenInfo', () => this.emitUpdate())
+
     this.#ui.uiEvent.on('addView', () => {
       if (this.#retryFetchAndUpdateInterval.running) this.#retryFetchAndUpdateInterval.stop()
     })
@@ -331,11 +357,96 @@ export class DappsController extends EventEmitter implements IDappsController {
     return this.#isReady
   }
 
+  /**
+   * Whether the app asked for the downloads of Explore. Until then the trending tokens aren't
+   * fetched either (their timer in the `ContinuousUpdatesController` waits for this).
+   */
+  get areExploreDownloadsRequested() {
+    return this.#areExploreDownloadsRequested
+  }
+
+  /**
+   * Lets the downloads of Explore start: the app catalog from DefiLlama (and its update for a new
+   * app version), and the trending tokens. The app calls it on the first render of the dashboard,
+   * which comes after onboarding: before that the user may still opt out of them (e.g. by picking
+   * max privacy), so nothing is requested until then. The stored apps load without waiting for
+   * it, as connected apps need them.
+   */
+  startExploreDownloads() {
+    if (this.#areExploreDownloadsRequested) return
+    this.#areExploreDownloadsRequested = true
+    // Lets the trending tokens timer start
+    this.emitUpdate()
+    // Before the stored apps are loaded, the load brings the catalog itself. A download now
+    // would rebuild the catalog without the user's apps and overwrite the stored ones.
+    if (this.#isReady) void this.fetchAndUpdateDapps()
+  }
+
+  /** Whether the user hasn't opted out of the app catalog */
+  get #isDappCatalogEnabled() {
+    return this.#featureFlags.isFeatureEnabled('dappCatalog')
+  }
+
+  /**
+   * Whether the app is only an entry of the catalog the user opted out of, which is kept stored
+   * but hidden. Its catalog icon must not load then: it's on DefiLlama's or another server, which
+   * would learn that the user visits the app. The user's own apps keep theirs.
+   */
+  #isHiddenCatalogDapp(dapp: Dapp) {
+    return !this.#isDappCatalogEnabled && !isUserOwnDapp(dapp)
+  }
+
+  /** The app without its catalog icon when it's a hidden catalog entry, so the fallback shows */
+  #withoutHiddenCatalogIcon(dapp: Dapp): Dapp {
+    return this.#isHiddenCatalogDapp(dapp) ? { ...dapp, icon: null } : dapp
+  }
+
+  /**
+   * Turning the catalog back on brings it right away: from storage if it was downloaded for this
+   * version, otherwise from DefiLlama. Turning it off stops the retries of a failed download.
+   */
+  #onDappCatalogSettingChange(isEnabled: boolean) {
+    if (!isEnabled) {
+      this.#stopRetryingFetchAndUpdate()
+    } else if (this.#isReady && this.#areExploreDownloadsRequested) {
+      // Before the stored apps are loaded, the load brings the catalog itself. A download now
+      // would rebuild the catalog without the user's apps and overwrite the stored ones. Before
+      // the app asks for the downloads of Explore (during onboarding), it waits for that too.
+      void this.fetchAndUpdateDapps()
+    }
+    // The listed apps depend on the setting
+    this.emitUpdate()
+  }
+
+  #stopRetryingFetchAndUpdate() {
+    this.#shouldRetryFetchAndUpdate = false
+    this.#retryFetchAndUpdateAttempts = 0
+    this.#retryFetchAndUpdateInterval.stop()
+  }
+
+  /** Not awaited by the callers, so the stored apps show without waiting for it */
+  #recheckStoredDappsBlacklistedStatusInBackground() {
+    this.#recheckStoredDappsBlacklistedStatus().catch((error) =>
+      this.emitError({
+        level: 'silent',
+        message: 'Failed to update the scam status of the apps',
+        error
+      })
+    )
+  }
+
   get dapps(): Dapp[] {
     // Clone the original map so we don’t mutate #dapps
     const filteredMap = new Map(this.#dapps)
+    const isDappCatalogEnabled = this.#isDappCatalogEnabled
 
     for (const [key, d] of filteredMap) {
+      // Kept in storage, so turning the catalog back on doesn't have to download it again
+      if (!isDappCatalogEnabled && !isUserOwnDapp(d)) {
+        filteredMap.delete(key)
+        continue
+      }
+
       const isPredefined = predefinedDappIds.has(d.id)
       const isConnected = !!d.connectedSources?.length
       if (!isConnected && d.blacklisted === 'BLACKLISTED') {
@@ -385,7 +496,7 @@ export class DappsController extends EventEmitter implements IDappsController {
       .sort((a, b) => b.openedAt - a.openedAt)
       .map((entry) => this.#dapps.get(entry.id))
       .filter((d): d is Dapp => !!d)
-      .map((d) => this.#withTrustFlags(d))
+      .map((d) => this.#withTrustFlags(this.#withoutHiddenCatalogIcon(d)))
   }
 
   get disguisedAsMetaMaskDappIds(): string[] {
@@ -399,6 +510,8 @@ export class DappsController extends EventEmitter implements IDappsController {
   async #load() {
     await this.#networks.initialLoadPromise
     await this.#selectedAccount.initialLoadPromise
+    // Decides whether the catalog is listed and downloaded
+    await this.#featureFlags.initialLoadPromise
 
     const [storedDapps, storedRecentDapps, storedTrending, storedDisguisedAsMetaMaskDapps] =
       await Promise.all([
@@ -451,11 +564,25 @@ export class DappsController extends EventEmitter implements IDappsController {
     this.#isReady = true
     this.emitUpdate()
 
-    void this.fetchAndUpdateDapps()
+    if (this.#areExploreDownloadsRequested) {
+      void this.fetchAndUpdateDapps()
+      return
+    }
+    // The catalog waits for `startExploreDownloads`, but the stored apps, e.g. the connected ones,
+    // still get the scam check that the catalog download gives them
+    this.#recheckStoredDappsBlacklistedStatusInBackground()
   }
 
   async fetchAndUpdateDapps() {
     if (!this.isReadyToDisplayDapps) return
+    // Opted out: nothing is requested from DefiLlama. A retry of a download that failed after the
+    // user opted out ends here too. The stored apps, e.g. the connected ones, still get the scam
+    // check that the up-to-date catalog gets below.
+    if (!this.#isDappCatalogEnabled) {
+      this.#stopRetryingFetchAndUpdate()
+      this.#recheckStoredDappsBlacklistedStatusInBackground()
+      return
+    }
 
     this.isReadyToDisplayDapps = false
     this.emitUpdate()
@@ -493,13 +620,7 @@ export class DappsController extends EventEmitter implements IDappsController {
     const lastDappsUpdateVersion = await this.#storage.get('lastDappsUpdateVersion', null)
     if (lastDappsUpdateVersion && lastDappsUpdateVersion === this.#appVersion) {
       // IMPORTANT: Do NOT await this call — we want `isReadyToDisplayDapps` to resolve immediately
-      this.#recheckStoredDappsBlacklistedStatus().catch((error) =>
-        this.emitError({
-          level: 'silent',
-          message: 'Failed to update the scam status of the apps',
-          error
-        })
-      )
+      this.#recheckStoredDappsBlacklistedStatusInBackground()
       return
     }
 
@@ -1067,7 +1188,9 @@ export class DappsController extends EventEmitter implements IDappsController {
 
     return catalogIds.some((id) => {
       const dapp = id ? this.#dapps.get(id) : undefined
-      return !!dapp && !dapp.isCustom
+      // Opted out: only the user's own catalog apps count, so a hidden catalog entry's icon follows
+      // the rule for any site, and the user's own apps keep the icons they had
+      return !!dapp && !dapp.isCustom && !this.#isHiddenCatalogDapp(dapp)
     })
   }
 
@@ -1113,6 +1236,10 @@ export class DappsController extends EventEmitter implements IDappsController {
     if (existing) {
       return {
         ...existing,
+        // The site's own icon in place of the catalog's
+        ...(this.#isHiddenCatalogDapp(existing) && {
+          icon: this.#getLoadableIcon(dapp.icon, dapp.url)
+        }),
         chainId: network ? dapp.chainId! : DEFAULT_CHAIN_ID,
         isConnected: dapp.isConnected,
         connectedSources: existing.connectedSources ?? []
@@ -1120,6 +1247,10 @@ export class DappsController extends EventEmitter implements IDappsController {
     }
 
     const existingByDomain = this.#dapps.get(getDomainFromUrl(dapp.url)!)
+    const existingIconByDomain =
+      existingByDomain && !this.#isHiddenCatalogDapp(existingByDomain)
+        ? existingByDomain.icon
+        : null
 
     return {
       id: dapp.id,
@@ -1127,7 +1258,7 @@ export class DappsController extends EventEmitter implements IDappsController {
       name: existingByDomain?.name || dapp.name || getDappNameFromId(dapp.id),
       chainId: network ? dapp.chainId! : existingByDomain?.chainId || DEFAULT_CHAIN_ID,
       description: existingByDomain?.description || '',
-      icon: existingByDomain?.icon || this.#getLoadableIcon(dapp.icon, dapp.url),
+      icon: existingIconByDomain || this.#getLoadableIcon(dapp.icon, dapp.url),
       category: existingByDomain?.category || null,
       favorite: existingByDomain?.favorite || false,
       isConnected: dapp.isConnected,
@@ -1219,6 +1350,11 @@ export class DappsController extends EventEmitter implements IDappsController {
         connectedSources: mergedSources,
         isConnected: mergedSources.length > 0
       }
+      // Connecting makes it one of the user's apps, which keep their icon, so the site's own
+      // icon replaces the catalog's before that
+      if (this.#isHiddenCatalogDapp(existing)) {
+        dappUpdate.icon = this.#getLoadableIcon(dapp.icon, dapp.url)
+      }
 
       // An explicit undefined clears preferences; an omitted property preserves them on source merges.
       if ('accountPreferences' in dapp) {
@@ -1232,8 +1368,12 @@ export class DappsController extends EventEmitter implements IDappsController {
     const sources: ConnectionSource[] = dapp.isConnected ? [source] : []
     this.#dapps.set(dapp.id, {
       ...dapp,
-      // The record may come back from the UI, so its icon is checked again before it's stored
-      icon: dapp.isCustom ? this.#getLoadableIcon(dapp.icon, dapp.url) : dapp.icon,
+      // The record may come back from the UI, so its icon is checked again before it's stored. So
+      // is a catalog app's while the catalog is off, as its catalog icon must not be stored then.
+      icon:
+        dapp.isCustom || !this.#isDappCatalogEnabled
+          ? this.#getLoadableIcon(dapp.icon, dapp.url)
+          : dapp.icon,
       connectedSources: sources,
       isConnected: sources.length > 0
     })
@@ -1333,7 +1473,8 @@ export class DappsController extends EventEmitter implements IDappsController {
     } else if (existingByDomain && existing.isCustom) {
       dappPropsToUpdate.name = existingByDomain.name
       dappPropsToUpdate.description = existingByDomain.description
-      dappPropsToUpdate.icon = existingByDomain.icon
+      if (!this.#isHiddenCatalogDapp(existingByDomain))
+        dappPropsToUpdate.icon = existingByDomain.icon
       dappPropsToUpdate.category = existingByDomain.category
       dappPropsToUpdate.chainIds = existingByDomain.chainIds
       dappPropsToUpdate.tvl = existingByDomain.tvl
@@ -1623,13 +1764,15 @@ export class DappsController extends EventEmitter implements IDappsController {
   getDapp(id: string) {
     if (!this.isReady) return
 
-    return this.#dapps.get(id)
+    const dapp = this.#dapps.get(id)
+    return dapp && this.#withoutHiddenCatalogIcon(dapp)
   }
 
   getDappByDomain(url: string) {
     if (!this.isReady) return
 
-    return this.#dapps.get(getDomainFromUrl(url)!)
+    const dapp = this.#dapps.get(getDomainFromUrl(url)!)
+    return dapp && this.#withoutHiddenCatalogIcon(dapp)
   }
 
   isDappDisguisedAsMetaMask(id: string) {
@@ -1885,7 +2028,9 @@ export class DappsController extends EventEmitter implements IDappsController {
     currentSessionId?: string
   }) {
     const storedDapp = this.#dapps.get(currentSessionId) || this.#dapps.get(dappId) || null
-    const dapp = storedDapp ? this.#withTrustFlags(storedDapp) : null
+    const dapp = storedDapp
+      ? this.#withTrustFlags(this.#withoutHiddenCatalogIcon(storedDapp))
+      : null
 
     const message: GetCurrentDappRes = {
       type: 'GetCurrentDappRes',
@@ -1989,7 +2134,8 @@ export class DappsController extends EventEmitter implements IDappsController {
    * 2) dApp is hosted on a suspicious user-content platform (`SUSPICIOUS_HOSTING`)
    * 3) dApp verification in progress (`LOADING`)
    * 4) dApp verification failed / unknown (`FAILED_TO_GET` or missing status)
-   * 5) dApp is verified but not in the default catalog
+   * 5) dApp is verified but not in the default catalog - only while the user hasn't opted out of
+   *    the catalog, as without it most apps would get this warning
    *
    * Pass `includeDappNamesInText: false` in single-dApp flows (e.g. SignMessage),
    * where appending the dApp names in the banner text is redundant.
@@ -2129,7 +2275,10 @@ export class DappsController extends EventEmitter implements IDappsController {
       }
     }
 
-    // 5) dApp is not in the default catalog
+    // 5) dApp is not in the default catalog. Not while the catalog is off: it's not downloaded then,
+    // so the warning would show for most apps and tell the user nothing
+    if (!this.#isDappCatalogEnabled) return null
+
     const notInCatalogDappNames = getDappNamesByPredicate(
       (dapp) => dapp.status === 'VERIFIED' && !this.#isDappIdInDefaultCatalog(dapp.id)
     )

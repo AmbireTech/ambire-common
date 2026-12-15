@@ -6,13 +6,19 @@ import { IProvidersController, RPCProvider, RPCProviders } from '../../interface
 import { IStorageController } from '../../interfaces/storage'
 import { ITokenPricesController } from '../../interfaces/tokenPrices'
 import { getAccountOpBalanceChanges } from '../../libs/accountOp/balanceChanges'
+import { isMevProtectionSupported } from '../../libs/mevProtection/mevProtection'
 import { getProviderBatchMaxCount } from '../../libs/networks/networks'
 import { GetOptions, Portfolio, TokenResult } from '../../libs/portfolio'
 import {
   WALLET_STAKING_CHAIN_ID,
   xWalletShareValueCache
 } from '../../libs/walletStaking/shareValue'
-import { getProviderConnectionUrl, getRpcProvider } from '../../services/provider'
+import {
+  createMevProtectionClient,
+  getProviderConnectionUrl,
+  getRpcProvider,
+  MevProtectionClient
+} from '../../services/provider'
 import { getDebugTraceTransaction } from '../../utils/debugTransaction'
 import EventEmitter from '../eventEmitter/eventEmitter'
 
@@ -42,6 +48,14 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
   #providers: RPCProviders = {}
 
   #providersProxy: RPCProviders
+
+  /**
+   * Send-only clients of the networks that have an MEV protection service set up
+   * (`network.mevProtectionRpcUrl`). Kept private, as their URLs may carry the user's own settings
+   */
+  #mevProtectionClients: {
+    [chainId: string]: { rpcUrl: string; client: MevProtectionClient } | undefined
+  } = {}
 
   #providerInitPromises: {
     [chainId: string]:
@@ -275,11 +289,39 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
   }
 
   removeProvider(chainId: bigint) {
+    delete this.#mevProtectionClients[chainId.toString()]
     if (!this.#providers[chainId.toString()]) return
 
     this.#providers[chainId.toString()]?.destroy()
     delete this.#providers[chainId.toString()]
     this.emitUpdate()
+  }
+
+  /**
+   * The client to send signed raw transactions through, when the network has a private
+   * sending service set up. Created on first use and replaced when its URL changes.
+   * Only `eth_sendRawTransaction` (and checks around it) should go through it: MEV protection
+   * services may refuse every other request, e.g. `eth_call`.
+   */
+  getMevProtectionClient(chainId: bigint): MevProtectionClient | undefined {
+    const stringChainId = chainId.toString()
+    const network = this.#getNetworks().find((n) => n.chainId === chainId)
+    // Not applied on networks it isn't offered on, as the user can't see or turn it off there
+    const isApplied = !!network && !network.disabled && isMevProtectionSupported(chainId)
+    const mevProtectionRpcUrl = isApplied ? network.mevProtectionRpcUrl : undefined
+
+    if (!mevProtectionRpcUrl) {
+      delete this.#mevProtectionClients[stringChainId]
+      return undefined
+    }
+
+    const existing = this.#mevProtectionClients[stringChainId]
+    if (existing && existing.rpcUrl === mevProtectionRpcUrl) return existing.client
+
+    const client = createMevProtectionClient(mevProtectionRpcUrl)
+    this.#mevProtectionClients[stringChainId] = { rpcUrl: mevProtectionRpcUrl, client }
+
+    return client
   }
 
   toggleBatching() {

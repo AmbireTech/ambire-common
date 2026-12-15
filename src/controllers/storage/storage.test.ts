@@ -37,6 +37,7 @@ const ALL_MIGRATION_KEYS = [
   'removeTokenRecordsWithoutChainId',
   'removeErc7730RegistryCache',
   'removeClearSigningFeatureFlag',
+  'renameFeatureFlags',
   'removeUnknownFeatureFlags'
 ]
 
@@ -584,6 +585,64 @@ describe('StorageController', () => {
 
       expect(await storageCtrl.get('flags')).toBeUndefined()
       expect(await storageCtrl.get('passedMigrations', [])).toContain(MIGRATION_KEY)
+    })
+  })
+
+  describe('renameFeatureFlags', () => {
+    const MIGRATION_KEY = 'renameFeatureFlags'
+
+    test('moves the value of an old flag name to the new name', async () => {
+      const storageCtrl = await bootWithPendingMigrations([MIGRATION_KEY], {
+        flags: { keepEnsProfilesUpToDate: true, tokenPrices: false }
+      })
+
+      expect(await storageCtrl.get('flags', {})).toEqual({
+        domainsLookupAllAccounts: true,
+        tokenPrices: false
+      })
+      expect(await storageCtrl.get('passedMigrations', [])).toContain(MIGRATION_KEY)
+    })
+
+    test('keeps the value stored under the new name and removes the old name', async () => {
+      const storageCtrl = await bootWithPendingMigrations([MIGRATION_KEY], {
+        flags: { keepEnsProfilesUpToDate: true, domainsLookupAllAccounts: false }
+      })
+
+      expect(await storageCtrl.get('flags', {})).toEqual({ domainsLookupAllAccounts: false })
+    })
+
+    test('writes only the migration marker when the flags are already renamed', async () => {
+      const counting = produceCountingStore()
+      await counting.store.set(
+        'passedMigrations',
+        ALL_MIGRATION_KEYS.filter((key) => key !== MIGRATION_KEY)
+      )
+      await counting.store.set('flags', { domainsLookupAllAccounts: true })
+      counting.reset()
+
+      const storageCtrl = new StorageController(counting.store)
+      const passed = await storageCtrl.get('passedMigrations', [])
+
+      // The single write is the `passedMigrations` marker, `flags` is left as it was.
+      expect(counting.setCount()).toBe(1)
+      expect(passed).toContain(MIGRATION_KEY)
+      expect(await storageCtrl.get('flags', {})).toEqual({ domainsLookupAllAccounts: true })
+    })
+
+    test('stores no flags when none were saved', async () => {
+      const storageCtrl = await bootWithPendingMigrations([MIGRATION_KEY], {})
+
+      expect(await storageCtrl.get('flags')).toBeUndefined()
+      expect(await storageCtrl.get('passedMigrations', [])).toContain(MIGRATION_KEY)
+    })
+
+    test('keeps the value when the unknown flags are removed in the same run', async () => {
+      const storageCtrl = await bootWithPendingMigrations(
+        [MIGRATION_KEY, 'removeUnknownFeatureFlags'],
+        { flags: { keepEnsProfilesUpToDate: true, testnetMode: false } }
+      )
+
+      expect(await storageCtrl.get('flags', {})).toEqual({ domainsLookupAllAccounts: true })
     })
   })
 

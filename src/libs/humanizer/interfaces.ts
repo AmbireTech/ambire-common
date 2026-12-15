@@ -5,7 +5,7 @@ import { Message } from '../../interfaces/userRequest'
 import { AccountOp } from '../accountOp/accountOp'
 import { Call } from '../accountOp/types'
 
-export type HumanizerErc7730Row = {
+export type HumanizerRow = {
   // The ERC-7730 field path this row was built from - used to match against `excludedFieldPaths`.
   // Absent for rows synthesized outside real ERC-7730 fields (fallback/multicall/Safe rows), which
   // are never candidates for exclusion anyway.
@@ -15,28 +15,32 @@ export type HumanizerErc7730Row = {
    * Off for descriptor rows, which only some humanizer modules group this way.
    */
   hasSeparatorBefore?: boolean
-} & (
-  | {
-      // One embedded call of a `calldata` field, rendered inline on a single line and never split
-      // into rows of its own. Holds the nested `erc7730` visualization when that call had a
-      // descriptor, or the flat parts the legacy humanizer modules produced when it had none - so
-      // a module's own wording (e.g. "Swap X for Y") survives instead of being taken apart. Carries
-      // no label: the parts are the whole row.
-      type: 'call'
-      value: HumanizerVisualization[]
-    }
-  | {
-      // Any other field: its label and the single value the ERC-7730 formatter produced for it.
-      type: 'single-value'
-      label: string
-      value: HumanizerVisualization
-      /** Shown before the value, e.g. '≈' for an estimate. Translated by the UI. */
-      valuePrefix?: string
-    }
-)
+  content:
+    | {
+        // One embedded call of a `calldata` field, rendered inline on a single line and never split
+        // into rows of its own. Holds the nested visualization of that call: the full ERC-7730 one
+        // when it had a descriptor, or one whose `intent` is the flat parts the legacy humanizer
+        // modules produced when it had none - so a module's own wording (e.g. "Swap X for Y")
+        // survives instead of being taken apart. Carries no label: the visualization is the whole row.
+        type: 'call'
+        call: HumanizerStructuredVisualization
+      }
+    | {
+        // Any other field: its label and the single value the ERC-7730 formatter produced for it.
+        type: 'single'
+        label: string
+        value: HumanizerVisualization
+        /** Shown before the value, e.g. '≈' for an estimate. Translated by the UI. */
+        valuePrefix?: string
+      }
+}
 
-export interface HumanizerErc7730Visualization {
-  type: 'erc7730'
+/**
+ * The one shape of a humanized call or message, whether an ERC-7730 descriptor or a humanizer
+ * module built it.
+ * A module that has only flat parts puts them in `intent` and leaves `fields` empty.
+ */
+export interface HumanizerStructuredVisualization {
   // The rendered intent, as parts (text/token/address/action/...). `[action]`
   // (from the spec's plain `intent`) when there's no `interpolatedIntent` or it
   // failed to resolve; the full structured breakdown otherwise.
@@ -49,8 +53,10 @@ export interface HumanizerErc7730Visualization {
   // Every field turned into a row, regardless of what's excluded above - for
   // heuristics (spender/recipient detection, swap pairing, layout complexity)
   // that need full context independent of `intent`.
-  fields: HumanizerErc7730Row[]
+  fields: HumanizerRow[]
   dapp?: Call['dapp']
+  /** Identifies the visualization, e.g. as a list key of a nested call in the UI. */
+  id: number
 }
 
 // @TODO remove property humanizerMeta
@@ -74,7 +80,6 @@ export type HumanizerVisualization = (
       warning?: boolean
       chainId?: bigint
     }
-  | HumanizerErc7730Visualization
   | {
       type: 'token'
       address: string
@@ -111,7 +116,7 @@ export type HumanizerVisualization = (
   isLocalLabelOnly?: boolean
 }
 export interface IrCall extends Omit<Call, 'to'> {
-  fullVisualization?: HumanizerVisualization[]
+  fullVisualization?: HumanizerStructuredVisualization
   warnings?: HumanizerWarning[]
   isFallback?: boolean
   to?: string
@@ -132,8 +137,18 @@ export interface IrCall extends Omit<Call, 'to'> {
    */
   showsCallValue?: boolean
 }
+
+/** The humanized calls of an account op. */
+export interface HumanizedAccountOp {
+  calls: IrCall[]
+  /**
+   * At least one call was described with an ERC-7730 descriptor instead of the humanizer modules.
+   * The two give the same structure, so this is the only way to tell them apart.
+   */
+  usedErc7730: boolean
+}
 export interface IrMessage extends Message {
-  fullVisualization?: HumanizerVisualization[]
+  fullVisualization?: HumanizerStructuredVisualization
   warnings?: HumanizerWarning[]
   canHideDropdownArrow?: boolean
 }

@@ -69,6 +69,7 @@ import {
   isSafeHashApproved,
   isSafeMessageHashValid,
   isSafeTxHashValid,
+  isSafeWithImportedOwner,
   normalizeSafeGlobalMessage,
   sortByAddress,
   sortSigs,
@@ -152,6 +153,17 @@ const createApi = (owners: string[] = [OWNER]) => ({
     getSafeCreationInfo()
   ),
   getSafeInfo: jest.fn<SafeApiKit['getSafeInfo']>(async () => getSafeInfo(owners))
+})
+
+describe('isSafeWithImportedOwner', () => {
+  const safe = { addr: '0x0000000000000000000000000000000000000001', safeCreation: {} } as any
+  const withKeys = (count: number) => ({ getAccountKeys: () => Array(count).fill({}) })
+
+  test('is true only for a Safe with an owner key in the wallet', () => {
+    expect(isSafeWithImportedOwner(safe, withKeys(1))).toBe(true)
+    expect(isSafeWithImportedOwner(safe, withKeys(0))).toBe(false)
+    expect(isSafeWithImportedOwner({ ...safe, safeCreation: undefined }, withKeys(1))).toBe(false)
+  })
 })
 
 describe('isSafeContract', () => {

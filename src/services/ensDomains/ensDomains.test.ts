@@ -1,10 +1,17 @@
-import { labelhash, namehash } from 'viem'
+import {
+  ContractFunctionExecutionError,
+  ContractFunctionRevertedError,
+  labelhash,
+  namehash,
+  offchainLookupSignature
+} from 'viem'
 import * as viemEnsModule from 'viem/ens'
 import { normalize } from 'viem/ens'
 
 import { expect, jest } from '@jest/globals'
 
 import { suppressConsole } from '../../../test/helpers/console'
+import EmittableError from '../../classes/EmittableError'
 import { networks } from '../../consts/networks'
 import { RPCProvider } from '../../interfaces/provider'
 import * as deploylessModule from '../../libs/deployless/deployless'
@@ -99,6 +106,29 @@ describe('reverseLookupEns (batched + CCIP fallback)', () => {
     expect(getEnsNameMock).toHaveBeenCalledTimes(1)
     expect((getEnsNameMock.mock.calls[0]![1] as any).address).toBe(offchainAddress)
     expect(result[offchainAddress]).toEqual({ name: 'offchain.eth', failed: false })
+    expect(result[onchainAddress]).toEqual({ name: 'onchain.eth', failed: false })
+  })
+
+  it('gives no name, without the CCIP fallback, to offchain addresses when CCIP read is off', async () => {
+    const offchainAddress = makeAddress(0)
+    const onchainAddress = makeAddress(1)
+
+    const callMock = jest.fn<(method: string, args: any[]) => Promise<any>>().mockResolvedValue([
+      { resolvedName: '', hasName: false, needsOffchainLookup: true },
+      { resolvedName: 'onchain.eth', hasName: true, needsOffchainLookup: false }
+    ])
+    jest
+      .spyOn(deploylessModule, 'fromDescriptor')
+      .mockReturnValue({ call: callMock } as unknown as deploylessModule.Deployless)
+    const getEnsNameSpy = jest.spyOn(viemEnsModule, 'getEnsName')
+
+    const result = await reverseLookupEns([offchainAddress, onchainAddress], STUB_PROVIDER, {
+      ccipRead: false
+    })
+
+    expect(getEnsNameSpy).not.toHaveBeenCalled()
+    // Not failed, so the address isn't retried on every refresh
+    expect(result[offchainAddress]).toEqual({ name: null, failed: false })
     expect(result[onchainAddress]).toEqual({ name: 'onchain.eth', failed: false })
   })
 
@@ -353,6 +383,42 @@ describe('resolveENSDomain', () => {
 
     expect(getEnsAvatarSpy).not.toHaveBeenCalled()
     expect(result).toEqual({ address, avatar: null, expiry: null })
+  })
+
+  it('explains a name stored offchain when CCIP read is off, even if the avatar fails first', async () => {
+    // What viem throws when a client without CCIP read gets the OffchainLookup revert
+    const offchainLookupError = new ContractFunctionExecutionError(
+      new ContractFunctionRevertedError({
+        abi: [],
+        data: `${offchainLookupSignature}${'00'.repeat(32)}`,
+        functionName: 'resolveWithGateways'
+      }),
+      { abi: [], functionName: 'resolveWithGateways' }
+    )
+    jest.spyOn(viemEnsModule, 'getEnsAddress').mockRejectedValue(offchainLookupError)
+    jest.spyOn(viemEnsModule, 'getEnsAvatar').mockRejectedValue(offchainLookupError)
+
+    const resolution = resolveENSDomain({
+      provider: STUB_PROVIDER,
+      domain: 'offchain.eth',
+      options: { ccipRead: false, expiry: null }
+    })
+
+    await expect(resolution).rejects.toBeInstanceOf(EmittableError)
+    await expect(resolution).rejects.toThrow('This name is stored offchain')
+  })
+
+  it('keeps other resolution errors as they are when CCIP read is off', async () => {
+    const rpcError = new Error('rpc down')
+    jest.spyOn(viemEnsModule, 'getEnsAddress').mockRejectedValue(rpcError)
+
+    await expect(
+      resolveENSDomain({
+        provider: STUB_PROVIDER,
+        domain: 'offchain.eth',
+        options: { ccipRead: false, resolveAvatar: false, expiry: null }
+      })
+    ).rejects.toBe(rpcError)
   })
 
   it('live mainnet: resolves the address, avatar and the exact ENS expiry for vitalik.eth', async () => {

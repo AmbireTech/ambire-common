@@ -9,6 +9,7 @@ import {
   HumanizerWarning
 } from '../interfaces'
 import {
+  getStructuredVisualization,
   APP_DEFINED_STRUCT_TYPE,
   ExpectedTypedData,
   getAction,
@@ -220,14 +221,14 @@ const humanizeWitnessTransfer = (
   }
 
   return {
-    fullVisualization: [
+    fullVisualization: getStructuredVisualization([
       getAction('Approve'),
       getAddressVisualization(spender),
       getLabel('to transfer'),
       ...tokenVisualizations,
       ...recipientVisualizations(),
       getDeadline(deadline)
-    ],
+    ]),
     warnings
   }
 }
@@ -252,13 +253,13 @@ export const humanizePermit2Transfer: HumanizerTypedMessageFunction = (message) 
 
   const { spender, deadline, permitted } = message.content.message
   return {
-    fullVisualization: [
+    fullVisualization: getStructuredVisualization([
       getAction('Approve'),
       getAddressVisualization(spender),
       getLabel('to use'),
       getToken(permitted.token, permitted.amount),
       getDeadline(deadline)
-    ]
+    ])
   }
 }
 
@@ -280,11 +281,11 @@ const humanizePermit2Allowance = (
     .slice(0, -1)
 
   return {
-    fullVisualization: [
+    fullVisualization: getStructuredVisualization([
       getAction('Approve'),
       ...permitVisualizations,
       getDeadline(sigDeadline) as HumanizerVisualization
-    ]
+    ])
   }
 }
 

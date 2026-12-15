@@ -2,7 +2,7 @@ import { toBeHex, Wallet } from 'ethers'
 
 import EmittableError from '@/classes/EmittableError'
 import { Session } from '@/classes/session'
-import { DEFAULT_ACCOUNT_LABEL } from '@/consts/account'
+import { ACCOUNT_DATA_REFRESH_AGE, DEFAULT_ACCOUNT_LABEL } from '@/consts/account'
 import {
   BIP44_STANDARD_DERIVATION_TEMPLATE,
   LEGACY_POPULAR_DERIVATION_TEMPLATE
@@ -21,6 +21,11 @@ import { stringify } from '@/libs/richJson/richJson'
 import wait from '@/utils/wait'
 import { describe, expect, jest, test } from '@jest/globals'
 import { makeMainController } from '@test/helpers/mainController'
+
+import { LiFiAPI } from '../../services/lifi/api'
+import { SocketV3API } from '../../services/socketv3/api'
+import { NetworksController } from '../networks/networks'
+import { PortfolioController } from '../portfolio/portfolio'
 
 import { suppressConsole } from '../../../test/helpers/console'
 import { MainController } from './main'
@@ -302,6 +307,43 @@ describe('Main Controller ', () => {
     fetchSafeTxnsSpy.mockRestore()
   })
 
+  test('a forced Safe fetch waits for the running one instead of taking its result', async () => {
+    // Each fetch starts by reading the flags' initialLoadPromise, so the reads count the fetches
+    let finishFirstFetch = () => {}
+    const firstFetchLoading = new Promise<void>((resolve) => {
+      finishFirstFetch = resolve
+    })
+    let fetchesStarted = 0
+    const { featureFlags } = controller
+    const originalDescriptor = Object.getOwnPropertyDescriptor(featureFlags, 'initialLoadPromise')
+    Object.defineProperty(featureFlags, 'initialLoadPromise', {
+      configurable: true,
+      get: () => {
+        fetchesStarted++
+        return fetchesStarted === 1 ? firstFetchLoading : Promise.resolve()
+      }
+    })
+
+    try {
+      const regularFetch = controller.fetchSafeTxns()
+      const forcedFetch = controller.fetchSafeTxns([], true)
+      await Promise.resolve()
+      expect(fetchesStarted).toBe(1)
+
+      finishFirstFetch()
+      await Promise.all([regularFetch, forcedFetch])
+      expect(fetchesStarted).toBe(2)
+
+      // a regular fetch still takes the result of the running one
+      await Promise.all([controller.fetchSafeTxns(), controller.fetchSafeTxns()])
+      expect(fetchesStarted).toBe(3)
+    } finally {
+      if (originalDescriptor)
+        Object.defineProperty(featureFlags, 'initialLoadPromise', originalDescriptor)
+      else delete (featureFlags as { initialLoadPromise?: Promise<void> }).initialLoadPromise
+    }
+  })
+
   test('refetches the Safe transactions only on the chains a reload is filtered by', async () => {
     const fetchSafeTxnsSpy = jest.spyOn(controller, 'fetchSafeTxns').mockResolvedValue()
     const updateAccountStateSpy = jest
@@ -472,7 +514,12 @@ describe('Main Controller ', () => {
 
       controller.ui.uiEvent.emit('viewFocus', { id: 'focus-mobile', type: 'mobile' } as any)
       await wait(0)
-      expect(updateAccountStateSpy).toHaveBeenCalledWith(controller.selectedAccount.account!.addr)
+      expect(updateAccountStateSpy).toHaveBeenCalledWith(
+        controller.selectedAccount.account!.addr,
+        'latest',
+        [],
+        { maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE }
+      )
     } finally {
       jest.restoreAllMocks()
     }
@@ -1399,7 +1446,7 @@ describe('Main Controller ', () => {
       expect(mainCtrl.keystore.keys).toHaveLength(0)
       expect(sendUiMessage).toHaveBeenCalledWith({ requestId: 'request-1', ok: true, res: true })
       expect(updateAccountState).toHaveBeenCalledTimes(1)
-      expect(updateAccountState).toHaveBeenCalledWith(wallet.address, 'latest', [], true)
+      expect(updateAccountState).toHaveBeenCalledWith(wallet.address, 'latest', [], { force: true })
     })
 
     test('replies false and reloads nothing when the key does not exist', async () => {
@@ -1631,7 +1678,7 @@ describe('Main Controller ', () => {
     expect(saSupport).not.toBe(null)
     expect(saSupport).not.toBe(undefined)
     expect(saSupport!.level).toBe('success')
-    expect(saSupport!.title).toBe('Ambire Smart Accounts')
+    expect(saSupport!.title).toBe('Ambire Smart Accounts via ERC-4337 (Account Abstraction)')
 
     const simulation = eth?.features.find((feat) => feat.id === 'simulation')
     expect(simulation).not.toBe(null)
@@ -1764,6 +1811,47 @@ describe('Main Controller ', () => {
       expect(finalizedOnPrivacyPoolsSpy.mock.calls).toEqual([[[finalizedOp, failedOp]]])
     })
 
+    test('gives the subscribers the ops that are no longer pending, with their status', async () => {
+      const mainCtrl = await setupController()
+      const confirmedOp = {
+        accountAddr: senderAccount,
+        chainId: 1n,
+        status: AccountOpStatus.Success,
+        calls: []
+      } as any
+      const stuckOp = { ...confirmedOp, status: AccountOpStatus.BroadcastButStuck }
+      const pendingOp = { ...confirmedOp, status: AccountOpStatus.BroadcastedButNotConfirmed }
+      jest.spyOn(mainCtrl.privacyPools, 'onAccountOpsFinalized').mockResolvedValue(undefined)
+      jest
+        .spyOn(mainCtrl.activity, 'broadcastedButNotConfirmed', 'get')
+        .mockReturnValue({ [senderAccount]: [{ id: 'pending-op', calls: [] } as any] })
+      jest.spyOn(mainCtrl.activity, 'updateAccountsOpsStatuses').mockResolvedValue({
+        [senderAccount]: {
+          shouldEmitUpdate: true,
+          chainsToUpdate: [],
+          portfoliosToUpdate: {},
+          shouldFetchSafeTxns: false,
+          newestOpTimestamp: Date.now(),
+          updatedAccountsOps: [confirmedOp, pendingOp, stuckOp]
+        }
+      })
+      const failingListener = jest.fn(() => {
+        throw new Error('listener failed')
+      })
+      const listener = jest.fn()
+      const unsubscribedListener = jest.fn()
+      mainCtrl.onAccountOpsFinalized(failingListener)
+      mainCtrl.onAccountOpsFinalized(listener)
+      mainCtrl.onAccountOpsFinalized(unsubscribedListener)()
+
+      await mainCtrl.updateAccountsOpsStatuses()
+      await flushAsyncUpdates()
+
+      // A failing subscriber doesn't keep the others from hearing about them
+      expect(listener.mock.calls).toEqual([[[confirmedOp, stuckOp]]])
+      expect(unsubscribedListener).not.toHaveBeenCalled()
+    })
+
     test('removes the safs of the Safe on the same chain when an internal deployment fails', async () => {
       const mainCtrl = await setupController()
       const rejectSafRequestsSpy = jest
@@ -1847,7 +1935,9 @@ describe('Main Controller ', () => {
       await mainCtrl.updateAccountsOpsStatuses()
       await flushAsyncUpdates()
 
-      expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n], true)
+      expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n], {
+        force: true
+      })
       expect(discardSimulationSpy).toHaveBeenCalledWith([finalizedAccountOp])
       // A cache-busting update is scheduled for the updated chain.
       expect(scheduleUpdateSpy).toHaveBeenCalledTimes(1)
@@ -2037,8 +2127,12 @@ describe('Main Controller ', () => {
         await flushAsyncUpdates()
 
         expect(blockNumberReadsBeforeRefresh).toEqual([3, 3])
-        expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n], true)
-        expect(updateAccountStateSpy).toHaveBeenCalledWith(recipientAccount, 'latest', [1n], true)
+        expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n], {
+          force: true
+        })
+        expect(updateAccountStateSpy).toHaveBeenCalledWith(recipientAccount, 'latest', [1n], {
+          force: true
+        })
         expect(discardSimulationSpy).toHaveBeenCalledWith([confirmedAccountOp])
         expect(updateSelectedAccountSpy).toHaveBeenCalledWith(
           recipientAccount,
@@ -2128,7 +2222,9 @@ describe('Main Controller ', () => {
       await flushAsyncUpdates()
 
       expect(mainCtrl.selectedAccount.account?.addr).toBe(selectedAccountAddr)
-      expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n], true)
+      expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n], {
+        force: true
+      })
       expect(discardSimulationSpy).toHaveBeenCalledWith([finalizedAccountOp])
       // Scheduling targets the tx account, not the selected one.
       expect(scheduleUpdateSpy).toHaveBeenCalledWith({
@@ -2175,7 +2271,9 @@ describe('Main Controller ', () => {
       await mainCtrl.updateAccountsOpsStatuses()
       await flushAsyncUpdates()
 
-      expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n, 10n], true)
+      expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n, 10n], {
+        force: true
+      })
       expect(scheduleUpdateSpy).toHaveBeenCalledTimes(2)
       expect(scheduleUpdateSpy).toHaveBeenCalledWith({
         accountId: senderAccount,
@@ -2647,6 +2745,167 @@ describe('Main Controller ', () => {
       ])
       expect(mainCtrl.selectedAccount.account?.addr).toBe(otherAccount!.addr)
       expect(mainCtrl.requests.build).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('downloads held back during onboarding', () => {
+    const ONBOARDING_TEST_ADDR = '0xA11Ce00000000000000000000000000000000000'
+    const onboardingTestAccount = {
+      addr: ONBOARDING_TEST_ADDR,
+      associatedKeys: [ONBOARDING_TEST_ADDR],
+      initialPrivileges: [],
+      creation: null,
+      preferences: { label: '', pfp: ONBOARDING_TEST_ADDR }
+    }
+    const SECOND_TEST_ADDR = '0xB0b0000000000000000000000000000000000000'
+    const secondTestAccount = {
+      ...onboardingTestAccount,
+      addr: SECOND_TEST_ADDR,
+      associatedKeys: [SECOND_TEST_ADDR],
+      preferences: { label: '', pfp: SECOND_TEST_ADDR }
+    }
+
+    // The downloads, by the request that each sends
+    const HELD_REQUESTS = {
+      tokenBlacklist: 'cena.ambire.com/api/v3/tokens/black-list',
+      exchangeList: 'cena.ambire.com/api/v3/exchanges',
+      networksConfig: '/v2/config/networks'
+    }
+
+    const prepareOnboardingTest = async ({ hasAccount = false } = {}) => {
+      const heldRequests: string[] = []
+      const recordingFetch = (async (input: any) => {
+        const url = String(input)
+        const heldRequest = Object.values(HELD_REQUESTS).find((path) => url.includes(path))
+        if (!heldRequest) return new Response('{}', { status: 404 })
+
+        heldRequests.push(heldRequest)
+        if (heldRequest === HELD_REQUESTS.tokenBlacklist) {
+          return new Response(
+            JSON.stringify({ success: true, blacklistAddrs: {}, blacklistBySymbols: [] })
+          )
+        }
+        if (heldRequest === HELD_REQUESTS.exchangeList) {
+          return new Response(JSON.stringify({ data: {} }))
+        }
+        return new Response(
+          JSON.stringify({ success: true, data: { extensionConfigNetworks: {} } })
+        )
+      }) as unknown as typeof fetch
+
+      // Counted from here, as the stubs are shared by every test
+      jest.mocked(LiFiAPI.prototype.getSupportedChains)?.mockClear?.()
+      jest.mocked(SocketV3API.prototype.getSupportedChains)?.mockClear?.()
+      // Stubbed out by an earlier test of the file, and kept, as the prototype is shared.
+      // `skipPortfolioFetchBlacklistOnLoad: false` below only stops a new stub
+      jest.mocked(PortfolioController.prototype['fetchBlacklist'])?.mockRestore?.()
+
+      const { mainCtrl } = await makeMainController(
+        async (storageCtrl) => {
+          if (hasAccount) await storageCtrl.set('accounts', [onboardingTestAccount])
+        },
+        { skipPortfolioFetchBlacklistOnLoad: false, overrides: { fetch: recordingFetch } }
+      )
+      // The helper stubs them out for every other test. Restored after the load, so they are
+      // tested through the calls that the timers and the first account make
+      jest.mocked(PortfolioController.prototype.updateExchangeList).mockRestore()
+      jest.mocked(NetworksController.prototype.synchronizeNetworks).mockRestore()
+
+      const getSupportedChainsCallsCount = () =>
+        jest.mocked(LiFiAPI.prototype.getSupportedChains).mock.calls.length +
+        jest.mocked(SocketV3API.prototype.getSupportedChains).mock.calls.length
+
+      // What the timers and a view opening ask for during onboarding
+      const askForEveryDownload = async () => {
+        await Promise.all([
+          mainCtrl.portfolio.downloadListsIfNeeded(),
+          mainCtrl.portfolio.updateExchangeList(),
+          mainCtrl.networks.synchronizeNetworks(),
+          mainCtrl.swapAndBridge.fetchSupportedChainsIfNeeded()
+        ])
+      }
+
+      // As at the end of onboarding. The downloads it starts aren't awaited by it
+      const addAccount = async (account = onboardingTestAccount) => {
+        await mainCtrl.accounts.addAccounts([account])
+        await wait(50)
+      }
+
+      return {
+        mainCtrl,
+        heldRequests,
+        getSupportedChainsCallsCount,
+        askForEveryDownload,
+        addAccount
+      }
+    }
+
+    test('nothing is downloaded before the user has an account', async () => {
+      const { mainCtrl, heldRequests, getSupportedChainsCallsCount, askForEveryDownload } =
+        await prepareOnboardingTest()
+
+      await askForEveryDownload()
+
+      expect(heldRequests).toEqual([])
+      expect(getSupportedChainsCallsCount()).toBe(0)
+      // The predefined networks are used until then
+      expect(mainCtrl.networks.networks.length).toBeGreaterThan(0)
+      expect(mainCtrl.networks.areNetworksFetchingFromRelayer).toBe(false)
+    })
+
+    test('the first account added starts every download', async () => {
+      const { heldRequests, getSupportedChainsCallsCount, addAccount } =
+        await prepareOnboardingTest()
+
+      await addAccount()
+
+      expect(heldRequests).toEqual(
+        expect.arrayContaining([
+          HELD_REQUESTS.tokenBlacklist,
+          HELD_REQUESTS.exchangeList,
+          HELD_REQUESTS.networksConfig
+        ])
+      )
+      expect(heldRequests).toHaveLength(3)
+      expect(getSupportedChainsCallsCount()).toBeGreaterThan(0)
+    })
+
+    test('adding another account does not download again', async () => {
+      const { heldRequests, getSupportedChainsCallsCount, addAccount } =
+        await prepareOnboardingTest()
+      await addAccount()
+      const requestsCount = heldRequests.length
+      const supportedChainsCallsCount = getSupportedChainsCallsCount()
+
+      await addAccount(secondTestAccount)
+
+      expect(heldRequests).toHaveLength(requestsCount)
+      expect(getSupportedChainsCallsCount()).toBe(supportedChainsCallsCount)
+    })
+
+    test('a wallet that already has an account downloads as before', async () => {
+      const { heldRequests, getSupportedChainsCallsCount, askForEveryDownload } =
+        await prepareOnboardingTest({ hasAccount: true })
+
+      await askForEveryDownload()
+
+      expect(heldRequests).toEqual(
+        expect.arrayContaining([
+          HELD_REQUESTS.tokenBlacklist,
+          HELD_REQUESTS.exchangeList,
+          HELD_REQUESTS.networksConfig
+        ])
+      )
+      expect(getSupportedChainsCallsCount()).toBeGreaterThan(0)
+    })
+
+    test('nothing is downloaded when the user turned the downloads off during onboarding', async () => {
+      const { mainCtrl, heldRequests, addAccount } = await prepareOnboardingTest()
+      await mainCtrl.featureFlags.setMaxPrivacy(true)
+
+      await addAccount()
+
+      expect(heldRequests).toEqual([])
     })
   })
 })

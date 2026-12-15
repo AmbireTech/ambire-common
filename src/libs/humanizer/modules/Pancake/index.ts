@@ -8,13 +8,14 @@ import {
   IrCall
 } from '../../interfaces'
 import {
-  HexIrCall,
   getAction,
   getAddressVisualization,
   getDeadline,
   getLabel,
+  getStructuredVisualization,
   getToken,
   getUnlimitedApprovalWarning,
+  HexIrCall,
   isHexCall,
   isUnlimitedAmount,
   mergeWarnings,
@@ -70,7 +71,7 @@ const PancakeModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall) => {
 
   return {
     ...call,
-    fullVisualization: visualizations,
+    fullVisualization: getStructuredVisualization(visualizations),
     warnings: mergeWarnings(call.warnings, warning ? [warning] : [])
   }
 }

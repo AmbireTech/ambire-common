@@ -21,7 +21,9 @@ import {
 // `npm run humanizer:update:erc7730Registry` and commit the changes. It is NOT called at runtime.
 //
 // It reads the newest commit of the registry's main branch that is at least 14 days old, and that
-// comes after the commit the bundled registry was built from (see `selectUpstreamCommit`). An
+// comes after the commit the bundled registry was built from (see `selectUpstreamCommit`). When
+// there is no such commit, it builds the registry again from the commit it was built from, so that
+// a change of Ambire's (an amend, an add or an own descriptor) reaches it without waiting. An
 // update that passes is not reviewed: the checks of the build stop an unexpected upstream change,
 // so they fail on the slightest unexpected case.
 //
@@ -121,7 +123,9 @@ const cloneRegistry = (
     }
   }
   const choice = selectUpstreamCommit({ history, previousCommit, isAncestor, now: Date.now() })
-  const { hash: commit } = choice.commit
+  // With no newer commit to use, the registry is built again from the commit it is built from, so
+  // that a change of Ambire's (an amend, an add or an own descriptor) still reaches it
+  const commit = choice.kind === 'upToDate' && previousCommit ? previousCommit : choice.commit.hash
   const date = git(directory, ['show', '-s', '--format=%cI', commit]).trim()
   const paths = new Set(
     git(directory, ['ls-tree', '-r', '--name-only', commit]).split('\n').filter(Boolean)
@@ -371,9 +375,8 @@ const run = async () => {
     } = cloneRegistry(registryDirectory, previous?.source?.commit)
     if (choice.kind === 'upToDate') {
       console.log(
-        `The bundled registry is built from ${previous?.source?.commit?.slice(0, 7)}, which is not older than ${choice.commit.hash.slice(0, 7)}, the newest commit of the registry that is ${MIN_UPSTREAM_COMMIT_AGE_MS / 86400000} days old. Nothing to update`
+        `The bundled registry is built from ${previous?.source?.commit?.slice(0, 7)}, which is not older than ${choice.commit.hash.slice(0, 7)}, the newest commit of the registry that is ${MIN_UPSTREAM_COMMIT_AGE_MS / 86400000} days old. Building it again from ${previous?.source?.commit?.slice(0, 7)} with Ambire's changes`
       )
-      return
     }
     const {
       registry: { calldataIndex, eip712Index, descriptors },
@@ -401,8 +404,13 @@ const run = async () => {
     const hasRegistryChanged = [calldataChanges, eip712Changes, descriptorChanges].some(
       ({ added, removed, changed }) => added.length || removed.length || changed.length
     )
-    // Kept when nothing changed, so the file doesn't change just because of an unrelated commit
-    const source = hasRegistryChanged || !previous?.source?.date ? upstreamSource : previous.source
+    // Kept when nothing changed, so the file doesn't change just because of an unrelated commit, and
+    // when it is built again from the same commit, as only Ambire's changes are new then
+    const isNewUpstreamCommit = previous?.source?.commit !== upstreamSource.commit
+    const source =
+      (hasRegistryChanged && isNewUpstreamCommit) || !previous?.source?.date
+        ? upstreamSource
+        : previous.source
     const serialized = serializeRegistry({ source, calldataIndex, eip712Index, descriptors })
     assertSize(serialized)
 

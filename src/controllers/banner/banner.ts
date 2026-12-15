@@ -73,7 +73,8 @@ export class BannerController extends EventEmitter implements IBannerController 
   }
 
   #getValidBanners(banners: Banner[]) {
-    return banners.filter(({ meta, id }) => {
+    return banners.filter(({ meta, id, isHidden }) => {
+      if (isHidden) return false
       if (this.#dismissedBanners.includes(id)) return false
 
       const endTime = meta && meta.endTime
@@ -169,6 +170,23 @@ export class BannerController extends EventEmitter implements IBannerController 
     ])
 
     this.emitUpdate()
+  }
+
+  /**
+   * Hides the banners with these ids. The relayer sends the ids of the marketing banners
+   * that were hidden after some users had already received them.
+   * A banner added again later with the same id replaces the hidden one and is shown.
+   */
+  setHidden(ids: string[]) {
+    let hasChanges = false
+    this.#banners = this.#banners.map((banner) => {
+      if (banner.isHidden || !ids.includes(String(banner.id))) return banner
+
+      hasChanges = true
+      return { ...banner, isHidden: true }
+    })
+
+    if (hasChanges) this.emitUpdate()
   }
 
   async dismissBanner(bannerId: string | number) {

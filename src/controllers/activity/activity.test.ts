@@ -1121,6 +1121,160 @@ describe('Activity Controller ', () => {
       })
     })
 
+    describe('A batch sent as one txn per call', () => {
+      const APPROVAL_TXN_ID = `0x${'a1'.repeat(32)}` as const
+      const SWAP_TXN_ID = `0x${'a2'.repeat(32)}` as const
+      const USDC_ADDR = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
+      const erc20TransferInterface = new Interface([
+        'event Transfer(address indexed from, address indexed to, uint256 value)'
+      ])
+      const usdcTransferLog = {
+        address: USDC_ADDR,
+        ...erc20TransferInterface.encodeEventLog('Transfer', [
+          SUBMITTED_ACCOUNT_OP.accountAddr,
+          '0x0000000000000000000000000000000000000001',
+          1n
+        ])
+      }
+
+      const setupBatch = async (txnIds: `0x${string}`[]) => {
+        const { controller } = await prepareTest()
+        const provider = mainCtrl.providers.providers['1']!
+        const receiptsByTxnId: Record<string, any> = {}
+        const getTransactionReceiptSpy = jest
+          .spyOn(provider, 'getTransactionReceipt')
+          .mockImplementation(async (txnId: string) => receiptsByTxnId[txnId] ?? null)
+        // The txns without a receipt wait in the mempool
+        jest
+          .spyOn(provider, 'getTransaction')
+          .mockImplementation(async (txnId: string) => ({ hash: txnId }) as any)
+        const balanceChangesSpy = jest
+          .spyOn(controller, 'updateAccountOpBalanceChanges')
+          .mockResolvedValue([])
+        // A completed op without balance changes is also backfilled when the open Activity
+        // refreshes. It reads the receipts and the balance changes again on its own timing, so
+        // it would blur the counts below
+        jest.spyOn(controller, 'backfillAccountOpBalanceChangesAndPersist').mockResolvedValue()
+        const addTokensToBeLearnedSpy = jest
+          .spyOn(mainCtrl.portfolio, 'addTokensToBeLearned')
+          .mockReturnValue(true)
+
+        const accountOp = buildSubmittedAccountOp({
+          identifiedBy: { type: 'MultipleTxns', identifier: txnIds.join('-') },
+          calls: txnIds.map((txnId) => ({
+            ...SUBMITTED_ACCOUNT_OP.calls[0]!,
+            txnId,
+            status: AccountOpStatus.BroadcastedButNotConfirmed
+          }))
+        })
+        await controller.addAccountOp(accountOp)
+
+        const pollStatuses = async () => {
+          const result = await controller.updateAccountsOpsStatuses([accountOp.accountAddr])
+          const op = controller.getAccountOpsForAccount({ accountAddr: accountOp.accountAddr })[0]!
+          return { result: result[accountOp.accountAddr]!, op }
+        }
+
+        return {
+          pollStatuses,
+          provider,
+          receiptsByTxnId,
+          getTransactionReceiptSpy,
+          balanceChangesSpy,
+          addTokensToBeLearnedSpy
+        }
+      }
+
+      test('handles the receipt of a confirmed call only once while the next call waits', async () => {
+        const { pollStatuses, receiptsByTxnId, balanceChangesSpy, addTokensToBeLearnedSpy } =
+          await setupBatch([APPROVAL_TXN_ID, SWAP_TXN_ID])
+        receiptsByTxnId[APPROVAL_TXN_ID] = buildMockReceipt({
+          hash: APPROVAL_TXN_ID,
+          blockNumber: 100,
+          logs: [usdcTransferLog]
+        })
+
+        const first = await pollStatuses()
+        expect(first.op.calls.map(({ status }) => status)).toEqual([
+          AccountOpStatus.Success,
+          AccountOpStatus.BroadcastedButNotConfirmed
+        ])
+        expect(first.result.chainsToUpdate).toEqual([1n])
+        expect(addTokensToBeLearnedSpy).toHaveBeenCalledTimes(1)
+
+        // The approval's receipt comes back on every check while the swap waits
+        const second = await pollStatuses()
+        const third = await pollStatuses()
+
+        expect(second.result.chainsToUpdate).toEqual([])
+        expect(third.result.chainsToUpdate).toEqual([])
+        expect(addTokensToBeLearnedSpy).toHaveBeenCalledTimes(1)
+        expect(balanceChangesSpy).not.toHaveBeenCalled()
+        expect(third.op.status).toBe(AccountOpStatus.BroadcastedButNotConfirmed)
+      })
+
+      test('completes with the receipts of all the calls once the last one is confirmed', async () => {
+        const { pollStatuses, receiptsByTxnId, balanceChangesSpy } = await setupBatch([
+          APPROVAL_TXN_ID,
+          SWAP_TXN_ID
+        ])
+        receiptsByTxnId[APPROVAL_TXN_ID] = buildMockReceipt({
+          hash: APPROVAL_TXN_ID,
+          blockNumber: 100,
+          logs: [usdcTransferLog]
+        })
+        await pollStatuses()
+        await pollStatuses()
+
+        receiptsByTxnId[SWAP_TXN_ID] = buildMockReceipt({ hash: SWAP_TXN_ID, blockNumber: 103 })
+        const { result, op } = await pollStatuses()
+
+        expect(op.status).toBe(AccountOpStatus.Success)
+        expect(op.calls.map(({ blockNumber }) => blockNumber)).toEqual([100, 103])
+        expect(result.chainsToUpdate).toEqual([1n])
+        expect(balanceChangesSpy).toHaveBeenCalledTimes(1)
+        const [, , tokenAddrs, receiptBlockNumber, prevBlockNumber, receipts] =
+          balanceChangesSpy.mock.calls[0]!
+        expect(tokenAddrs).toContain(USDC_ADDR)
+        expect(receiptBlockNumber).toBe(103)
+        expect(prevBlockNumber).toBe(99)
+        expect(receipts?.map(({ hash }) => hash)).toEqual([APPROVAL_TXN_ID, SWAP_TXN_ID])
+      })
+
+      test('completes a batch of more than 3 calls on an RPC without batching', async () => {
+        const txnIds = ['1', '2', '3', '4', '5'].map((digit) => `0x${digit.repeat(64)}` as const)
+        const { pollStatuses, provider, receiptsByTxnId, getTransactionReceiptSpy } =
+          await setupBatch(txnIds)
+        txnIds.forEach((txnId, i) => {
+          receiptsByTxnId[txnId] = buildMockReceipt({ hash: txnId, blockNumber: 100 + i })
+        })
+        let receiptRequestsInFlight = 0
+        let maxReceiptRequestsInFlight = 0
+        getTransactionReceiptSpy.mockImplementation(async (txnId: string) => {
+          receiptRequestsInFlight++
+          maxReceiptRequestsInFlight = Math.max(maxReceiptRequestsInFlight, receiptRequestsInFlight)
+          await Promise.resolve()
+          receiptRequestsInFlight--
+          return receiptsByTxnId[txnId] ?? null
+        })
+        const batchMaxCount = provider.batchMaxCount
+        provider.batchMaxCount = 1
+
+        try {
+          const { op } = await pollStatuses()
+
+          expect(op.status).toBe(AccountOpStatus.Success)
+          expect(op.calls.map(({ status }) => status)).toEqual(
+            txnIds.map(() => AccountOpStatus.Success)
+          )
+          expect(getTransactionReceiptSpy).toHaveBeenCalledTimes(txnIds.length)
+          expect(maxReceiptRequestsInFlight).toBe(3)
+        } finally {
+          provider.batchMaxCount = batchMaxCount
+        }
+      })
+    })
+
     describe('Replaced by a txn the wallet did not record under this account', () => {
       const PENDING_TXN_ID = `0x${'cc'.repeat(32)}`
       const PAYER_ADDR = '0x5Be214147EA1AE3653f289E17fE7Dc17A73AD175'

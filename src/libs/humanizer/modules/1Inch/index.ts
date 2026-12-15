@@ -3,12 +3,13 @@ import { decodeFunctionData, parseAbi, toFunctionSelector, zeroAddress } from 'v
 import { AccountOp } from '../../../accountOp/accountOp'
 import { HumanizerCallModule, IrCall } from '../../interfaces'
 import {
-  HexIrCall,
   eToNative,
   getAction,
   getLabel,
   getRecipientText,
+  getStructuredVisualization,
   getToken,
+  HexIrCall,
   isHexCall,
   uintToAddress
 } from '../../utils'
@@ -107,7 +108,7 @@ const OneInchModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall) => {
   }
   const match = matcher[call.data.slice(0, 10)]
   if (call.fullVisualization || !isHexCall(call) || !match) return call
-  return { ...call, fullVisualization: match(call) }
+  return { ...call, fullVisualization: getStructuredVisualization(match(call)) }
 }
 
 export default OneInchModule

@@ -6,7 +6,10 @@ import { Account, AccountOnchainState } from '../../interfaces/account'
 import { Hex } from '../../interfaces/hex'
 import { Network } from '../../interfaces/network'
 import { SafeTx } from '../../interfaces/safe'
+import { BaseAccount } from './BaseAccount'
+import { USER_OP_SIGNING_NOT_SUPPORTED_MESSAGE } from './consts'
 import { Safe } from './Safe'
+import { UserOpSigningDataParams } from './types'
 
 const SAFE_ADDR = '0x1111111111111111111111111111111111111111'
 
@@ -94,5 +97,15 @@ describe('Safe getTxnTypedData', () => {
     )
 
     expect(typedData.domain).toEqual({ chainId: '1', verifyingContract: SAFE_ADDR })
+  })
+})
+
+describe('Safe getUserOpSigningData', () => {
+  test('refuses to sign a userOp, as the owners sign the Safe transaction instead', () => {
+    const safe: BaseAccount = new Safe(account, ethereum, makeAccountState('1.4.1'), true)
+
+    expect(() => safe.getUserOpSigningData({} as UserOpSigningDataParams)).toThrow(
+      USER_OP_SIGNING_NOT_SUPPORTED_MESSAGE
+    )
   })
 })

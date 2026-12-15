@@ -183,6 +183,9 @@ providersCtrl = new ProvidersController({
 
 const keystore = new KeystoreController('default', storageCtrl, {}, uiCtrl)
 
+// Before the accounts controller loads them: the supported chains are fetched only once the user
+// has an account, as nothing is downloaded during onboarding
+storage.set('accounts', accounts)
 storage.set('selectedAccount', accounts[0]!.addr)
 
 const accountsCtrl = new AccountsController(
@@ -312,6 +315,7 @@ const phishingCtrl = new PhishingController({
   fetch,
   storage: storageCtrl,
   addressBook: addressBookCtrl,
+  accounts: accountsCtrl,
   ui: uiCtrl,
   featureFlags: featureFlagsCtrl
 })
@@ -645,6 +649,134 @@ describe('SwapAndBridge Controller', () => {
       expect.objectContaining({ id: 'to-token-list-fetch-failed' })
     )
     restoredController.unloadScreen('restore-disabled-providers-test', true)
+  })
+  test('should restore only the swaps and bridges still in progress and clean up the rest', async () => {
+    const persistedStorage = new StorageController(produceMemoryStore())
+    const inProgressRoute = {
+      serviceProviderId: 'lifi',
+      fromAssetAddress: '0x0000000000000000000000000000000000000000',
+      toAssetAddress: '0x0000000000000000000000000000000000000000',
+      steps: [],
+      sender: '0x0000000000000000000000000000000000000001',
+      activeRouteId: 'restored-route',
+      userTxIndex: 0,
+      userTxHash: '0xhash',
+      identifiedBy: { type: 'Transaction', identifier: '0xhash' },
+      route: {
+        fromChainId: 8453,
+        toChainId: 42161,
+        providerId: 'lifi',
+        currentUserTxIndex: 0,
+        userTxs: [],
+        steps: []
+      },
+      routeStatus: 'in-progress'
+    }
+    const completedRoute = { ...inProgressRoute, activeRouteId: 'done', routeStatus: 'completed' }
+    const oldRoute = { ...inProgressRoute, activeRouteId: 123 }
+    await persistedStorage.set('swapAndBridgeActiveRoutes', [
+      inProgressRoute,
+      completedRoute,
+      oldRoute
+    ] as any)
+    jest
+      .spyOn(activityCtrl, 'getAccountOpsForAccount')
+      .mockReturnValue([getSubmittedAccountOp('0xhash', undefined, 'success')])
+
+    const restoredController = buildSwapAndBridgeController(persistedStorage)
+    await restoredController.initForm('restore-active-routes-test')
+
+    expect(restoredController.activeRoutes.map(({ activeRouteId }) => activeRouteId)).toEqual([
+      'restored-route'
+    ])
+    await expect(persistedStorage.get('swapAndBridgeActiveRoutes', [])).resolves.toEqual([
+      inProgressRoute
+    ])
+    restoredController.unloadScreen('restore-active-routes-test', true)
+    restoredController.activeRoutes = []
+  })
+  test('BUG: should remove a restored swap or bridge whose transaction is not in the activity', async () => {
+    const persistedStorage = new StorageController(produceMemoryStore())
+    const getStoredRoute = (activeRouteId: string, userTxHash: string) => ({
+      serviceProviderId: 'socket',
+      fromAssetAddress: '0x0000000000000000000000000000000000000000',
+      toAssetAddress: '0x0000000000000000000000000000000000000000',
+      steps: [],
+      sender: accounts[0]!.addr,
+      activeRouteId,
+      userTxIndex: 0,
+      userTxHash,
+      identifiedBy: { type: 'Transaction', identifier: userTxHash },
+      route: {
+        fromChainId: 1,
+        toChainId: 10,
+        providerId: 'socket',
+        currentUserTxIndex: 0,
+        userTxs: [],
+        steps: []
+      },
+      routeStatus: 'in-progress'
+    })
+    const trackedRoute = getStoredRoute('tracked-route', '0xtracked-route-transaction')
+    await persistedStorage.set('swapAndBridgeActiveRoutes', [
+      trackedRoute,
+      getStoredRoute('untracked-route', '0xuntracked-route-transaction')
+    ] as any)
+    jest
+      .spyOn(activityCtrl, 'getAccountOpsForAccount')
+      .mockReturnValue([getSubmittedAccountOp(trackedRoute.userTxHash, undefined, 'success')])
+
+    const restoredController = buildSwapAndBridgeController(persistedStorage)
+    await restoredController.initialLoadPromise
+    // the restored routes are checked against the activity once it loads, without waiting for it
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0)
+    })
+
+    expect(restoredController.activeRoutes.map(({ activeRouteId }) => activeRouteId)).toEqual([
+      'tracked-route'
+    ])
+    await expect(persistedStorage.get('swapAndBridgeActiveRoutes', [])).resolves.toEqual([
+      trackedRoute
+    ])
+    restoredController.activeRoutes = []
+  })
+  test('BUG: should update a restored swap or bridge whose status is checked right after a restart', async () => {
+    const persistedStorage = new StorageController(produceMemoryStore())
+    const userTxHash = '0xrestored-route-transaction'
+    await persistedStorage.set('swapAndBridgeActiveRoutes', [
+      {
+        serviceProviderId: 'socket',
+        fromAssetAddress: '0x0000000000000000000000000000000000000000',
+        toAssetAddress: '0x0000000000000000000000000000000000000000',
+        steps: [],
+        sender: accounts[0]!.addr,
+        activeRouteId: 'restored-route',
+        userTxIndex: 0,
+        userTxHash,
+        identifiedBy: { type: 'Transaction', identifier: userTxHash },
+        route: {
+          fromChainId: 1,
+          toChainId: 10,
+          providerId: 'socket',
+          currentUserTxIndex: 0,
+          userTxs: [],
+          steps: []
+        },
+        routeStatus: 'in-progress'
+      }
+    ] as any)
+    jest
+      .spyOn(activityCtrl, 'getAccountOpsForAccount')
+      .mockReturnValue([getSubmittedAccountOp(userTxHash, undefined, 'success', 1n)])
+    jest.spyOn(socketAPIMock, 'getRouteStatus').mockResolvedValue({ status: 'completed' })
+
+    const restoredController = buildSwapAndBridgeController(persistedStorage)
+    // a background wake-up checks the statuses as soon as the controllers are built
+    await restoredController.continuouslyUpdateActiveRoutes()
+
+    expect(restoredController.activeRoutes[0]?.routeStatus).toBe('completed')
+    restoredController.activeRoutes = []
   })
   test('should initForm', async () => {
     await swapAndBridgeController.initForm('1')
@@ -990,8 +1122,8 @@ describe('SwapAndBridge Controller', () => {
     await swapAndBridgeController.updatePortfolioTokenList(PORTFOLIO_TOKENS)
   })
   test('should keep a to token added by address when a slower provider answers later', async () => {
-    // A network no other test fetches the list of, so the list is never cached
-    const toChainId = 534352
+    // A network no other test fetches the list of, so the list is never cached (Gnosis)
+    const toChainId = 100
     const createToken = (address: string, symbol: string): SocketAPIToken => ({
       address,
       chainId: toChainId,
@@ -1241,7 +1373,7 @@ describe('SwapAndBridge Controller', () => {
     })
 
     test('is selected from the new list when the from token network changes while the list loads', async () => {
-      const toChainId = 534352
+      const toChainId = 143
       const fromToken = PORTFOLIO_TOKENS[2]! // ETH on Optimism
       const fromTokenOnAnotherChain = PORTFOLIO_TOKENS[1]! // cbBTC on Base
       const { requested, release } = holdToTokenList()

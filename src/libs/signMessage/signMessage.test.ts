@@ -22,6 +22,7 @@ import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
 import { PERMIT_2_ADDRESS } from '../../consts/addresses'
 import { EIP_7702_AMBIRE_ACCOUNT } from '../../consts/deploy'
 import { networks } from '../../consts/networks'
+import { testNetworks } from '@test/helpers/networks'
 import { KeystoreController } from '../../controllers/keystore/keystore'
 import { StorageController } from '../../controllers/storage/storage'
 import { UiController } from '../../controllers/ui/ui'
@@ -64,7 +65,6 @@ const contractSuccess = '0x1626ba7e'
 //   erc4337: { enabled: false, hasPaymaster: false, hasBundlerSupport: false },
 //   isSAEnabled: false,
 //   areContractsDeployed: false,
-//   hasRelayer: false,
 //   platformId: 'zircuit',
 //   nativeAssetId: 'weth',
 //   hasSingleton: false,
@@ -145,7 +145,7 @@ const providers = Object.fromEntries(
 
 const getAccountsInfo = async (accounts: Account[]): Promise<AccountStates> => {
   const result = await Promise.all(
-    networks.map((network) =>
+    testNetworks.map((network) =>
       getAccountState(providers[network.chainId.toString()], network, accounts, [])
     )
   )
@@ -153,7 +153,7 @@ const getAccountsInfo = async (accounts: Account[]): Promise<AccountStates> => {
     return [
       acc.addr,
       Object.fromEntries(
-        networks.map((network: Network, netIndex: number) => {
+        testNetworks.map((network: Network, netIndex: number) => {
           return [network.chainId, result[netIndex]![accIndex]]
         })
       )

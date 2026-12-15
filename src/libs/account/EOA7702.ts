@@ -2,7 +2,9 @@ import { Interface, ZeroAddress } from 'ethers'
 
 import AmbireAccount from '../../../contracts/compiled/AmbireAccount.json'
 import AmbireAccount7702 from '../../../contracts/compiled/AmbireAccount7702.json'
+import { EIP_7702_AMBIRE_ACCOUNT } from '../../consts/deploy'
 import { Hex } from '../../interfaces/hex'
+import { getUserOpDelegator } from '../7702/7702'
 import { AccountOp, getSignableCalls } from '../accountOp/accountOp'
 import { BROADCAST_OPTIONS } from '../broadcast/broadcast'
 import {
@@ -14,9 +16,13 @@ import {
 import { getBroadcastGas } from '../gasPrice/gasPrice'
 import { TokenResult } from '../portfolio'
 import { isNative } from '../portfolio/helpers'
+import { get7702UserOpTypedData, wrapUnprotected } from '../signMessage/signMessage'
 import { UserOperation } from '../userOperation/types'
+import { getPackedUserOp, getUserOpHash } from '../userOperation/userOperation'
 import { BaseAccount } from './BaseAccount'
 import { isTransferredTokenFeeOption } from './feeOptions'
+import { UserOpSigningData, UserOpSigningDataParams } from './types'
+import { getStandardUserOpSigningData } from './userOpSigning'
 
 // this class describes an EOA that CAN transition to 7702
 // even if it is YET to transition to 7702
@@ -173,6 +179,36 @@ export class EOA7702 extends BaseAccount {
   // sign the authorization
   shouldSignAuthorization(broadcastOption: string): boolean {
     return !this.accountState.isSmarterEoa && broadcastOption === BROADCAST_OPTIONS.byBundler
+  }
+
+  /**
+   * Which signature format a 7702 EOA needs is dictated by the delegator
+   * it points to, not by the key type: the Ambire 7702 account validates
+   * the Ambire4337AccountOp typed data in unprotected mode, while the
+   * GridPlus one expects the standard AmbireOperation wrapping that smart
+   * accounts use. Getting this wrong fails the userOp with AA24.
+   */
+  getUserOpSigningData(params: UserOpSigningDataParams): UserOpSigningData {
+    const { userOp, accountOp, accountState, accountKeys } = params
+    const delegator = getUserOpDelegator({
+      eip7702Auth: userOp.eip7702Auth,
+      delegatedContract: accountState.delegatedContract,
+      chainId: this.network.chainId,
+      accountKeys
+    })
+    const signsAsAmbire7702Eoa =
+      accountState.isEOA && delegator.toLowerCase() === EIP_7702_AMBIRE_ACCOUNT.toLowerCase()
+    if (!signsAsAmbire7702Eoa) return getStandardUserOpSigningData(this.network.chainId, params)
+
+    return {
+      typedData: get7702UserOpTypedData(
+        this.network.chainId,
+        getSignableCalls(accountOp),
+        getPackedUserOp(userOp),
+        getUserOpHash(userOp, this.network.chainId)
+      ),
+      wrapSignature: wrapUnprotected
+    }
   }
 
   canUseReceivingNativeForFee(amount: bigint): boolean {

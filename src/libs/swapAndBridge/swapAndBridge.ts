@@ -523,6 +523,37 @@ export const getIsActiveRouteAccountOp = (
   return !!activeRoute.userTxHash && accountOp.txnId === activeRoute.userTxHash
 }
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null
+
+// The fields of the route the controller and the UI read without checking them first
+const hasRestorableRoute = (route: unknown) =>
+  isRecord(route) &&
+  typeof route.fromChainId === 'number' &&
+  typeof route.toChainId === 'number' &&
+  typeof route.providerId === 'string' &&
+  typeof route.currentUserTxIndex === 'number' &&
+  Array.isArray(route.userTxs) &&
+  Array.isArray(route.steps)
+
+const hasRestorableIdentifier = (identifiedBy: unknown) =>
+  identifiedBy === null || (isRecord(identifiedBy) && typeof identifiedBy.identifier === 'string')
+
+/**
+ * Whether a route saved by an earlier session is still running and has the fields needed to
+ * follow it to the end. Routes saved by older versions have another shape (e.g. a numeric
+ * `activeRouteId`) and are skipped, as are the finished ones and the ones never sent.
+ */
+export const getIsRestorableActiveRoute = (value: unknown): value is SwapAndBridgeActiveRoute =>
+  isRecord(value) &&
+  value.routeStatus === 'in-progress' &&
+  typeof value.activeRouteId === 'string' &&
+  typeof value.userTxHash === 'string' &&
+  typeof value.sender === 'string' &&
+  Array.isArray(value.steps) &&
+  hasRestorableRoute(value.route) &&
+  hasRestorableIdentifier(value.identifiedBy)
+
 /**
  * Checks if a network is supported by our Swap & Bridge service provider. As of v4.43.0
  * there are 16 networks supported, so user could have (many) custom networks that are not.
