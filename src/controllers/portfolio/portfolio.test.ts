@@ -11,6 +11,7 @@ import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
 import { BALANCE_GETTER, NFT_GETTER } from '../../consts/deploy'
 import { BLACKLIST_UPDATE_INTERVAL } from '../../consts/intervals'
 import { networks } from '../../consts/networks'
+import { testNetworks } from '@test/helpers/networks'
 import { PINNED_TOKENS } from '../../consts/pinnedTokens'
 import * as portfolioConsts from '../../consts/portfolio'
 import { Account, AccountOnchainState, AccountStates } from '../../interfaces/account'
@@ -113,7 +114,7 @@ const getAccountOnchainState = (
 
 const getAccountsInfo = async (accounts: Account[]): Promise<AccountStates> => {
   const result = await Promise.all(
-    networks.map((network) =>
+    testNetworks.map((network) =>
       getAccountState(providers[network.chainId.toString()]!, network, accounts, [])
     )
   )
@@ -121,7 +122,7 @@ const getAccountsInfo = async (accounts: Account[]): Promise<AccountStates> => {
     return [
       acc.addr,
       Object.fromEntries(
-        networks.map((network: Network, netIndex: number) => {
+        testNetworks.map((network: Network, netIndex: number) => {
           return [network.chainId, result[netIndex]![accIndex]]
         })
       )

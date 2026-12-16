@@ -123,6 +123,11 @@ export interface Network {
   has7702: boolean
   allowForce4337?: boolean
   disabled?: boolean
+  /**
+   * From the Relayer config: whether the network starts off for a new user. Only in the
+   * predefined networks (`consts/networks`), as a fresh install turns it into `disabled`.
+   */
+  disabledByDefault?: boolean
   customBundlerUrl?: string
   isColibriEnabled?: boolean
   /**

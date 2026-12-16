@@ -706,6 +706,7 @@ const init = async (
     fetch,
     storage: storageCtrl,
     addressBook: addressBookCtrl,
+    accounts: accountsCtrl,
     ui,
     featureFlags: featureFlagsCtrl
   })
@@ -844,6 +845,8 @@ const init = async (
       selectedAccount: selectedAccountCtrl,
       featureFlags: featureFlagsCtrl
     })
+    // As the app does on the dashboard, so the load runs the (mocked) catalog update
+    realDappsController.startExploreDownloads()
     await realDappsController.init()
 
     // Register any dApp sessions so the real #getFrameContextStatus can read the top frame
