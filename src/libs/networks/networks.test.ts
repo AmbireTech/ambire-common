@@ -9,8 +9,6 @@ import { Network, NetworkInfo, NetworkInfoLoading, RelayerNetwork } from '../../
 import { RPCProvider } from '../../interfaces/provider'
 import { getRpcProvider } from '../../services/provider'
 import wait from '../../utils/wait'
-
-import type { Account, AccountOnchainState, AccountStates } from '../../interfaces/account'
 import {
   fetchNetworkPriceIds,
   getAccountNetworks,
@@ -18,13 +16,14 @@ import {
   getLoadingNetworkInfo,
   getNetworkInfo,
   getNetworksUpdatedWithRelayerNetworks,
-  getSupportedNetworks,
   getStateOverrideSupport,
+  getSupportedNetworks,
   getValidNetworks,
   isNetworkInfoPending,
   sanityCheckImportantNetworkProperties
 } from './networks'
 
+import type { Account, AccountOnchainState, AccountStates } from '../../interfaces/account'
 const getByKey = <T>(record: Record<string, T>, key: string): T => {
   const value = record[key]
   if (value === undefined) throw new Error(`Missing test fixture for key ${key}`)
@@ -100,7 +99,7 @@ describe('Networks lib', () => {
       )
     })
 
-    describe('Smart account support depends on bundler support', () => {
+    describe('Smart account support does not depend on bundler support', () => {
       const getSaSupport = (erc4337: NetworkInfo['erc4337']) =>
         getFeaturesByNetworkProperties(
           {
@@ -119,24 +118,46 @@ describe('Networks lib', () => {
           network
         ).find((feature) => feature.id === 'saSupport')
 
-      test('is supported with a bundler even when the ERC-4337 flag is off', () => {
+      test('is supported with a bundler, via ERC-4337', () => {
         expect(
-          getSaSupport({ enabled: false, hasPaymaster: true, hasBundlerSupport: true })?.level
-        ).toBe('success')
-      })
-
-      test('is not supported without a bundler even when the ERC-4337 flag is on', () => {
-        expect(
-          getSaSupport({ enabled: true, hasPaymaster: true, hasBundlerSupport: false })
+          getSaSupport({ enabled: false, hasPaymaster: true, hasBundlerSupport: true })
         ).toMatchObject({
-          level: 'danger',
-          title: 'Smart contract wallets are not supported'
+          level: 'success',
+          title: 'Ambire Smart Accounts via ERC-4337 (Account Abstraction)'
         })
       })
 
-      test('falls back to the ERC-4337 flag for networks saved without bundler support', () => {
-        expect(getSaSupport({ enabled: true, hasPaymaster: true })?.level).toBe('success')
-        expect(getSaSupport({ enabled: false, hasPaymaster: true })?.level).toBe('danger')
+      test('is supported without a bundler, just not via ERC-4337', () => {
+        const withoutBundler = [
+          getSaSupport({ enabled: true, hasPaymaster: true, hasBundlerSupport: false }),
+          // saved before bundler support was stored
+          getSaSupport({ enabled: false, hasPaymaster: true })
+        ]
+
+        withoutBundler.forEach((saSupport) => {
+          expect(saSupport).toMatchObject({ level: 'success', title: 'Ambire Smart Accounts' })
+        })
+      })
+
+      test('is not supported when the smart account check fails, even with a bundler', () => {
+        expect(
+          getFeaturesByNetworkProperties(
+            {
+              chainId: 1n,
+              isSAEnabled: false,
+              hasSingleton: true,
+              isOptimistic: false,
+              rpcNoStateOverride: false,
+              erc4337: { enabled: true, hasPaymaster: true, hasBundlerSupport: true },
+              areContractsDeployed: true,
+              feeOptions: { is1559: true },
+              platformId: 'ethereum',
+              nativeAssetId: 'ethereum',
+              flagged: false
+            },
+            network
+          ).find((feature) => feature.id === 'saSupport')
+        ).toMatchObject({ level: 'danger', title: 'Smart contract wallets are not supported' })
       })
     })
 
@@ -456,6 +477,137 @@ describe('Networks lib', () => {
       expect(network999.name).toBe('Custom Network')
       expect(network999.rpcUrls).toEqual(['https://custom-rpc.com'])
     })
+    describe('the relayer never replaces an RPC the user picked', () => {
+      const AMBIRE_RPC_URL = 'https://invictus.ambire.com/ethereum'
+      const USER_RPC_URL = 'https://user-picked-rpc.com'
+      const RELAYER_RPC_URL = 'https://new-relayer-rpc.com'
+      // Ethereum's predefinedConfigVersion in MOCK_RELAYER_NETWORKS
+      const CURRENT_CONFIG_VERSION = 3
+
+      const sync = (
+        networks: Record<string, Network>,
+        relayerNetworks: Record<string, RelayerNetwork>
+      ) => getNetworksUpdatedWithRelayerNetworks(networks, relayerNetworks).mergedNetworks
+
+      /** The relayer config with `rpcUrl` as Ethereum's RPC, bumped to `predefinedConfigVersion` */
+      const getRelayerConfig = (
+        rpcUrl: string,
+        predefinedConfigVersion: number,
+        rpcSettings: Pick<RelayerNetwork, 'rpcNoStateOverride' | 'selectedRpcBatchCount'> = {}
+      ) => {
+        const relayerNetworks = structuredClone(MOCK_RELAYER_NETWORKS)
+        const ethereum = getByKey(relayerNetworks, '1')
+        ethereum.predefinedConfigVersion = predefinedConfigVersion
+        ethereum.selectedRpcUrl = rpcUrl
+        ethereum.rpcUrls = [rpcUrl]
+        Object.assign(ethereum, rpcSettings)
+
+        return relayerNetworks
+      }
+
+      /** The stored networks after the first sync, with the user on `rpcUrl` for Ethereum */
+      const getNetworksWithRpc = (rpcUrl: string) => {
+        const networks = sync(networksObj, MOCK_RELAYER_NETWORKS)
+        getByKey(networks, '1').selectedRpcUrl = rpcUrl
+
+        return networks
+      }
+
+      it('a version bump keeps the RPC the user picked and the settings measured on it', () => {
+        const networks = getNetworksWithRpc(USER_RPC_URL)
+        // The user's RPC can't override state, unlike the relayer's
+        getByKey(networks, '1').rpcNoStateOverride = true
+
+        const ethereum = getByKey(
+          sync(
+            networks,
+            getRelayerConfig(RELAYER_RPC_URL, CURRENT_CONFIG_VERSION + 1, {
+              rpcNoStateOverride: false
+            })
+          ),
+          '1'
+        )
+
+        expect(ethereum.predefinedConfigVersion).toBe(CURRENT_CONFIG_VERSION + 1)
+        expect(ethereum.selectedRpcUrl).toBe(USER_RPC_URL)
+        expect(ethereum.rpcNoStateOverride).toBe(true)
+        expect(ethereum.rpcUrls).toContain(RELAYER_RPC_URL)
+      })
+      it("a version bump switches the RPC and its settings when the user is on Ambire's RPC", () => {
+        const ethereum = getByKey(
+          sync(
+            getNetworksWithRpc(AMBIRE_RPC_URL),
+            getRelayerConfig(RELAYER_RPC_URL, CURRENT_CONFIG_VERSION + 1, {
+              rpcNoStateOverride: true,
+              selectedRpcBatchCount: 5
+            })
+          ),
+          '1'
+        )
+
+        expect(ethereum.selectedRpcUrl).toBe(RELAYER_RPC_URL)
+        expect(ethereum.suggestedRpcUrl).toBe(RELAYER_RPC_URL)
+        expect(ethereum.rpcNoStateOverride).toBe(true)
+        expect(ethereum.suggestedRpcBatchCount).toBe(5)
+      })
+      it("a sync that suggests the user's RPC doesn't let the next version bump replace it", () => {
+        const suggestedUserRpc = sync(
+          getNetworksWithRpc(USER_RPC_URL),
+          getRelayerConfig(USER_RPC_URL, CURRENT_CONFIG_VERSION)
+        )
+        const bumped = sync(
+          suggestedUserRpc,
+          getRelayerConfig(RELAYER_RPC_URL, CURRENT_CONFIG_VERSION + 1)
+        )
+
+        expect(getByKey(bumped, '1').selectedRpcUrl).toBe(USER_RPC_URL)
+      })
+      it("a version bump that suggests the user's RPC doesn't let the next one replace it", () => {
+        const suggestedUserRpc = sync(
+          getNetworksWithRpc(USER_RPC_URL),
+          getRelayerConfig(USER_RPC_URL, CURRENT_CONFIG_VERSION + 1)
+        )
+        const bumpedAgain = sync(
+          suggestedUserRpc,
+          getRelayerConfig(RELAYER_RPC_URL, CURRENT_CONFIG_VERSION + 2)
+        )
+
+        expect(getByKey(bumpedAgain, '1').selectedRpcUrl).toBe(USER_RPC_URL)
+      })
+      it("a new RPC without a version bump doesn't make Ambire's RPC look picked by the user", () => {
+        const syncedWithoutBump = sync(
+          getNetworksWithRpc(AMBIRE_RPC_URL),
+          getRelayerConfig(RELAYER_RPC_URL, CURRENT_CONFIG_VERSION)
+        )
+        expect(getByKey(syncedWithoutBump, '1').selectedRpcUrl).toBe(AMBIRE_RPC_URL)
+
+        const bumped = sync(
+          syncedWithoutBump,
+          getRelayerConfig(RELAYER_RPC_URL, CURRENT_CONFIG_VERSION + 1)
+        )
+        expect(getByKey(bumped, '1').selectedRpcUrl).toBe(RELAYER_RPC_URL)
+      })
+      it('the RPC of a custom network is kept when the relayer starts supporting it', () => {
+        const relayerNetworksClone = structuredClone(MOCK_RELAYER_NETWORKS)
+        const relayerNetwork2 = getByKey(relayerNetworksClone, '2')
+        relayerNetwork2.predefinedConfigVersion = 1
+        relayerNetwork2.selectedRpcUrl = RELAYER_RPC_URL
+        const customNetwork: Network = {
+          ...network,
+          chainId: 2n,
+          rpcUrls: [USER_RPC_URL],
+          selectedRpcUrl: USER_RPC_URL,
+          predefined: false
+        }
+
+        const { mergedNetworks: result } = getNetworksUpdatedWithRelayerNetworks(
+          { ...networksObj, '2': customNetwork },
+          relayerNetworksClone
+        )
+
+        expect(getByKey(result, '2').selectedRpcUrl).toBe(USER_RPC_URL)
+      })
+    })
     it('networksObj reference should not be modified', () => {
       expect(NEVER_MUTATE_NETWORKS_OBJ).toEqual(networksObj)
     })
@@ -760,6 +912,93 @@ describe('getNetworkInfo emissions', () => {
     })
   })
 
+  describe('when opted out of ERC-4337', () => {
+    const BUNDLER_HEALTH_URL = 'api.pimlico.io/health'
+
+    const getBundlerCalls = (fetch: Fetch) =>
+      (fetch as unknown as jest.Mock).mock.calls.filter(([url]) =>
+        String(url).includes(BUNDLER_HEALTH_URL)
+      )
+
+    const getFinalInfo = async (fetch: Fetch, storedNetwork: Network | undefined) => {
+      const { provider } = createProviderStub()
+      const emissions: NetworkInfoLoading<NetworkInfo>[] = []
+
+      await getNetworkInfo(
+        fetch,
+        TEST_CHAIN_ID,
+        provider,
+        (info) => emissions.push(info),
+        storedNetwork,
+        true,
+        false
+      )
+
+      return emissions[emissions.length - 1]!
+    }
+
+    test('does not ask the bundler, but still resolves the info', async () => {
+      const fetch = jest.fn(okFetch) as unknown as Fetch
+
+      const finalInfo = await getFinalInfo(fetch, undefined)
+
+      expect(getBundlerCalls(fetch)).toEqual([])
+      expect(isNetworkInfoPending(finalInfo)).toBe(false)
+      expect(finalInfo.flagged).toBe(false)
+    })
+
+    test('keeps the bundler support the network already has', async () => {
+      const fetch = jest.fn(okFetch) as unknown as Fetch
+      const storedNetwork: Network = {
+        ...network,
+        chainId: TEST_CHAIN_ID,
+        predefined: false,
+        erc4337: { enabled: true, hasPaymaster: false, hasBundlerSupport: true }
+      }
+
+      const finalInfo = await getFinalInfo(fetch, storedNetwork)
+
+      expect(getBundlerCalls(fetch)).toEqual([])
+      expect(finalInfo.erc4337).toEqual({
+        enabled: true,
+        hasPaymaster: false,
+        hasBundlerSupport: true
+      })
+      expect(
+        getFeaturesByNetworkProperties(finalInfo, storedNetwork).find(
+          (feature) => feature.id === 'saSupport'
+        )?.level
+      ).toBe('success')
+    })
+
+    test('keeps a network saved before bundler support was stored available', async () => {
+      const fetch = jest.fn(okFetch) as unknown as Fetch
+      const storedNetwork: Network = {
+        ...network,
+        chainId: TEST_CHAIN_ID,
+        predefined: false,
+        erc4337: { enabled: true, hasPaymaster: false }
+      }
+
+      const finalInfo = await getFinalInfo(fetch, storedNetwork)
+
+      expect(finalInfo.erc4337).toEqual({
+        enabled: true,
+        hasPaymaster: false,
+        hasBundlerSupport: undefined
+      })
+    })
+
+    test('asks the bundler by default', async () => {
+      const { provider } = createProviderStub()
+      const fetch = jest.fn(okFetch) as unknown as Fetch
+
+      await getNetworkInfo(fetch, TEST_CHAIN_ID, provider, () => {}, undefined)
+
+      expect(getBundlerCalls(fetch)).toHaveLength(1)
+    })
+  })
+
   describe('timer cleanup', () => {
     let setTimeoutSpy: jest.SpiedFunction<typeof setTimeout>
     let clearTimeoutSpy: jest.SpiedFunction<typeof clearTimeout>
@@ -865,7 +1104,7 @@ describe('getSupportedNetworks', () => {
     }
     const notSupportedReason = 'Ambire smart accounts are not supported on this network'
 
-    test('are supported where the contracts are deployed and a bundler is available, even with the ERC-4337 flag off', () => {
+    test('are supported where the contracts are deployed and a bundler is available', () => {
       const [supportedNetwork] = getSupportedNetworks(
         [{ ...network, erc4337: { enabled: false, hasPaymaster: true, hasBundlerSupport: true } }],
         {},
@@ -884,40 +1123,56 @@ describe('getSupportedNetworks', () => {
       ).toHaveLength(1)
     })
 
-    test('are not supported without a bundler, even with the ERC-4337 flag on', () => {
-      const networkWithoutBundler = {
+    test('are supported where the contracts are deployed, even without a bundler', () => {
+      const networksWithoutBundler = [
+        { ...network, erc4337: { enabled: true, hasPaymaster: true, hasBundlerSupport: false } },
+        { ...network, erc4337: { enabled: false, hasPaymaster: true, hasBundlerSupport: false } },
+        // saved before bundler support was stored
+        { ...network, erc4337: { enabled: true, hasPaymaster: false } },
+        { ...network, erc4337: { enabled: false, hasPaymaster: false } }
+      ]
+
+      networksWithoutBundler.forEach((networkWithoutBundler) => {
+        expect(
+          getSupportedNetworks([networkWithoutBundler], {}, v2Account)[0]?.isNotSupported
+        ).toBeUndefined()
+        expect(getAccountNetworks([networkWithoutBundler], {}, v2Account)).toHaveLength(1)
+      })
+    })
+
+    test('are not supported where the network does not support smart accounts', () => {
+      // like the predefined testnets: contracts deployed, smart accounts turned off, no bundler
+      const networkWithoutSmartAccounts = {
         ...network,
-        erc4337: { enabled: true, hasPaymaster: true, hasBundlerSupport: false }
+        isSAEnabled: false,
+        erc4337: { enabled: false, hasPaymaster: false, hasBundlerSupport: false }
       }
 
-      expect(getSupportedNetworks([networkWithoutBundler], {}, v2Account)[0]).toMatchObject({
+      expect(getSupportedNetworks([networkWithoutSmartAccounts], {}, v2Account)[0]).toMatchObject({
         isNotSupported: true,
         notSupportedReason
       })
-      expect(getAccountNetworks([networkWithoutBundler], {}, v2Account)).toHaveLength(0)
+      expect(getAccountNetworks([networkWithoutSmartAccounts], {}, v2Account)).toHaveLength(0)
+    })
+
+    test('are not supported where the smart account check fails, even with a bundler', () => {
+      const networkFailingTheCheck = {
+        ...network,
+        isSAEnabled: false,
+        erc4337: { enabled: true, hasPaymaster: true, hasBundlerSupport: true }
+      }
+
+      expect(getSupportedNetworks([networkFailingTheCheck], {}, v2Account)[0]).toMatchObject({
+        isNotSupported: true,
+        notSupportedReason
+      })
+      expect(getAccountNetworks([networkFailingTheCheck], {}, v2Account)).toHaveLength(0)
     })
 
     test('are not supported where the contracts are not deployed', () => {
       expect(
         getSupportedNetworks([{ ...network, areContractsDeployed: false }], {}, v2Account)[0]
       ).toMatchObject({ isNotSupported: true, notSupportedReason })
-    })
-
-    test('stay supported on a network saved without bundler support when the ERC-4337 flag is on', () => {
-      const savedNetwork = { ...network, erc4337: { enabled: true, hasPaymaster: false } }
-
-      expect(getSupportedNetworks([savedNetwork], {}, v2Account)[0]?.isNotSupported).toBeUndefined()
-      expect(getAccountNetworks([savedNetwork], {}, v2Account)).toHaveLength(1)
-    })
-
-    test('are not supported on a network saved without bundler support when the ERC-4337 flag is off', () => {
-      const savedNetwork = { ...network, erc4337: { enabled: false, hasPaymaster: false } }
-
-      expect(getSupportedNetworks([savedNetwork], {}, v2Account)[0]).toMatchObject({
-        isNotSupported: true,
-        notSupportedReason
-      })
-      expect(getAccountNetworks([savedNetwork], {}, v2Account)).toHaveLength(0)
     })
   })
 

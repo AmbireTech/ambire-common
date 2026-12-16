@@ -117,10 +117,10 @@ const humanizeMessage = (_message: Message, options?: HumanizeMessageOptions): I
   try {
     // Null means no module could humanize the message, so it has no visualization
     // and the UI shows the raw message
-    const { fullVisualization, warnings, canHideDropdownArrow } =
+    const { fullVisualization, warnings, canHideDropdownArrow, preferredOverErc7730 } =
       humanizeMessageWithModules(message) ?? {}
 
-    if (options?.erc7730Descriptor) {
+    if (options?.erc7730Descriptor && !preferredOverErc7730) {
       const erc7730Message = humanizeMessageWithErc7730(message, options.erc7730Descriptor)
       if (erc7730Message) {
         // The descriptor builds its result from the raw message, so it starts with no warnings.

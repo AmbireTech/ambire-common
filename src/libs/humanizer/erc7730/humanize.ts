@@ -9,7 +9,6 @@ import {
   ZeroAddress
 } from 'ethers'
 
-import { decodeGeneralAdapterCall } from '../modules/Bundler3/generalAdapter'
 import { Message } from '../../../interfaces/userRequest'
 import { AccountOp } from '../../accountOp/accountOp'
 import { Call } from '../../accountOp/types'
@@ -39,6 +38,8 @@ import {
   getText,
   getToken,
   getWarning,
+  isUnlimitedAmount,
+  toBigIntOrNull,
   uintToAddress
 } from '../utils'
 import {
@@ -117,19 +118,6 @@ const isMapDefinition = (value: unknown): value is Erc7730Map =>
 
 /** Addresses match in any letter case, as a descriptor and a transaction can write them differently */
 const toComparableMapKey = (key: string): string => (isAddress(key) ? key.toLowerCase() : key)
-
-const toBigIntOrNull = (value: unknown): bigint | null => {
-  if (typeof value === 'bigint') return value
-  if (typeof value === 'number' || typeof value === 'string') {
-    try {
-      return BigInt(value)
-    } catch {
-      return null
-    }
-  }
-
-  return null
-}
 
 /**
  * Numbers are compared as text, since a decoded transaction holds them as a `bigint` while a
@@ -660,6 +648,23 @@ const getEnumValue = (
 /** Shown for an encrypted field when its descriptor does not give a `fallbackLabel` */
 const DEFAULT_ENCRYPTED_VALUE_LABEL = '[Hidden value]'
 
+/**
+ * Whether an amount over a descriptor's threshold is shown as the token rather than the
+ * descriptor's text. Only when that text says it's unlimited: the UI shows the largest amounts of
+ * the uint256 and uint160 (Permit2) types as "unlimited" next to the token, so the user still sees
+ * which token it is, and it can only offer to edit an approval next to its token. Other texts give
+ * the largest amount another meaning, e.g. "All" to withdraw the whole balance, so they stay.
+ */
+const isShownAsUnlimitedToken = (
+  amount: bigint | null,
+  tokenAddress: string | null,
+  thresholdMessage: string
+) =>
+  amount !== null &&
+  !!tokenAddress &&
+  thresholdMessage.trim().toLowerCase() === 'unlimited' &&
+  (isUnlimitedAmount(amount) || isUnlimitedAmount(amount, 160))
+
 const formatFieldValue = (
   field: Erc7730Field,
   value: unknown,
@@ -686,14 +691,20 @@ const formatFieldValue = (
   if (field.format === 'tokenAmount') {
     const threshold = toBigIntOrNull(field.params?.threshold)
     const amount = toBigIntOrNull(value)
-    if (threshold !== null && amount !== null && amount >= threshold && field.params?.message) {
-      return [getText(valueToText(field.params.message))]
-    }
-
     const tokenAddress =
       amount !== null && isSentNativeAmount(field, amount, context)
         ? ZeroAddress
         : getTokenAddressFromField(field, context, base)
+    const isOverThreshold = threshold !== null && amount !== null && amount >= threshold
+    const thresholdMessage = field.params?.message ? valueToText(field.params.message) : ''
+    if (
+      isOverThreshold &&
+      thresholdMessage &&
+      !isShownAsUnlimitedToken(amount, tokenAddress, thresholdMessage)
+    ) {
+      return [getText(thresholdMessage)]
+    }
+
     if (amount !== null && tokenAddress) {
       return [getToken(tokenAddress, amount, getChainIdFromField(field, context, base))]
     }
@@ -756,33 +767,6 @@ const getFieldValue = (field: Erc7730Field, context: FormatContext, base: unknow
 
 const getArrayValueAt = (value: unknown, index: number): unknown =>
   Array.isArray(value) ? value[index] : value
-
-/**
- * A Morpho general adapter carries the action it performs in its own calldata and has no ERC-7730
- * descriptor of its own, so nothing above this can describe it. Tried only after the embedded call
- * failed to find a descriptor, so a descriptor always wins over this.
- */
-const getGeneralAdapterCalldataValue = (
-  context: FormatContext,
-  calldata: unknown,
-  callee: unknown,
-  amount: unknown
-): HumanizerStructuredVisualization | null => {
-  if (typeof calldata !== 'string' || !calldata.startsWith('0x')) return null
-  if (typeof callee !== 'string' || !isAddress(callee)) return null
-
-  const accountAddr = resolvePath('#.@.accountAddr', context, context.root)
-  if (typeof accountAddr !== 'string' || !isAddress(accountAddr)) return null
-
-  const decodedCall = decodeGeneralAdapterCall(accountAddr, {
-    to: callee,
-    data: calldata,
-    value: toBigIntOrNull(amount) || 0n
-  })
-  const decodedValue = decodedCall.fullVisualization?.intent.filter((item) => item.type !== 'break')
-
-  return decodedValue?.length ? getStructuredVisualization(decodedValue) : null
-}
 
 const getNestedErc7730CalldataValue = (
   context: FormatContext,
@@ -876,13 +860,6 @@ const getCalldataRows = (
     const nestedVisualization = getNestedErc7730CalldataValue(context, calldata, callee, amount)
     if (nestedVisualization) {
       acc.push({ content: { type: 'call', call: nestedVisualization } })
-
-      return acc
-    }
-
-    const generalAdapterValue = getGeneralAdapterCalldataValue(context, calldata, callee, amount)
-    if (generalAdapterValue) {
-      acc.push({ content: { type: 'call', call: generalAdapterValue } })
 
       return acc
     }

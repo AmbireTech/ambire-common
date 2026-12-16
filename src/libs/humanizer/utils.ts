@@ -274,6 +274,23 @@ export const getUnlimitedApprovalWarning = (spender: string): HumanizerWarning =
     spender.toLowerCase()
   )
 
+/**
+ * Reads a whole number written as a bigint, a number, or a decimal or hex string. Null for any other
+ * value, e.g. a fraction or text that is not a number.
+ */
+export const toBigIntOrNull = (value: unknown): bigint | null => {
+  if (typeof value === 'bigint') return value
+  if (typeof value === 'number' || typeof value === 'string') {
+    try {
+      return BigInt(value)
+    } catch {
+      return null
+    }
+  }
+
+  return null
+}
+
 export const randomId = (): number => Math.floor(Math.random() * Number.MAX_SAFE_INTEGER)
 
 export function getLabel(
@@ -430,6 +447,9 @@ export function getRecipientText(from: string, recipient: string): HumanizerVisu
     : [getLabel(RECIPIENT_LABEL), getAddressVisualization(recipient)]
 }
 
+/** The largest `uint48`. Permit2 uses it for an approval that never expires */
+const MAX_UINT48 = 2n ** 48n - 1n
+
 export function getDeadlineText(deadline: bigint): string {
   const minute = 60000n
   const diff = BigInt(deadline) - BigInt(Date.now())
@@ -440,6 +460,7 @@ export function getDeadlineText(deadline: bigint): string {
   if (diff < 30n * minute) return `expires in ${Math.floor(Number(diff / minute))} minutes`
   if ((deadline / 1000n).toString(16) === 'f'.repeat(64)) return 'No expiration date'
   if (deadline.toString(16) === 'f'.repeat(64)) return 'No expiration date'
+  if (deadline / 1000n === MAX_UINT48) return 'No expiration date'
   const deadlineDate = new Date(Number(deadline))
   if (isNaN(deadlineDate.getTime())) return 'Invalid expiration date'
 

@@ -98,14 +98,16 @@ const submittedAccountOp = {
   }
 } as SubmittedAccountOp
 
-const prepareTest = async () => {
+// `requestExploreDownloads: false` is the state before the dashboard first renders, e.g. during
+// onboarding
+const prepareTest = async ({ requestExploreDownloads = true } = {}) => {
   jest.spyOn(SwapProviderParallelExecutor.prototype, 'getSupportedChains').mockResolvedValue([])
   const { mainCtrl } = await makeMainController(
     async (storageCtrl) => {
       await storageCtrl.set('accounts', accounts)
       await storageCtrl.set('selectedAccount', '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8')
     },
-    { skipContinuousUpdates: false, awaitInitialLoad: false }
+    { skipContinuousUpdates: false, awaitInitialLoad: false, requestExploreDownloads }
   )
   mainCtrl.portfolio.updateSelectedAccount = jest.fn().mockResolvedValue(undefined)
   mainCtrl.updateSelectedAccountPortfolio = jest.fn().mockImplementation(async () => {
@@ -543,6 +545,35 @@ describe('ContinuousUpdatesController intervals', () => {
     expect(interval.running).toBe(true)
     setIsUnlocked(mainCtrl, false)
     expect(interval.running).toBe(false)
+  })
+
+  test('does not poll the trending tokens before the app asks for the downloads of Explore', async () => {
+    const { mainCtrl } = await prepareTest({ requestExploreDownloads: false })
+    await waitForContinuousUpdatesCtrlReady(mainCtrl)
+
+    const interval = mainCtrl.continuousUpdates!.getTimer('trendingTokens')
+    const updateSpy = mainCtrl.dapps.updateTrendingTokens as jest.Mock
+    updateSpy.mockClear()
+    // An unlocked wallet with a view open, as during onboarding once the password is set
+    setIsUnlocked(mainCtrl, true)
+    await openView(mainCtrl)
+    await openView(mainCtrl, '2')
+    await jest.advanceTimersByTimeAsync(TRENDING_TOKENS_ACTIVE_UPDATE_INTERVAL)
+
+    expect(interval.running).toBe(false)
+    expect(updateSpy).not.toHaveBeenCalled()
+
+    // The first render of the dashboard
+    mainCtrl.dapps.startExploreDownloads()
+    await jest.advanceTimersByTimeAsync(0)
+
+    expect(interval.running).toBe(true)
+    expect(updateSpy).toHaveBeenCalledTimes(1)
+
+    // Asking again doesn't fetch again
+    mainCtrl.dapps.startExploreDownloads()
+    await jest.advanceTimersByTimeAsync(0)
+    expect(updateSpy).toHaveBeenCalledTimes(1)
   })
 
   test('fetches trending tokens once when a view closes and opens again during a fetch', async () => {

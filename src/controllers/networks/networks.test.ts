@@ -50,6 +50,7 @@ const buildNetworksController = ({
   // Never invoked by default: `mergeRelayerNetworks` (the only relayer caller) is spied.
   fetch = jest.fn() as unknown as Fetch,
   featureFlags,
+  isRelayerSyncAllowed,
   storage = new StorageController(produceMemoryStore())
 }: {
   defaultNetworksMode?: 'mainnet' | 'testnet'
@@ -60,6 +61,7 @@ const buildNetworksController = ({
   ) => Promise<void>
   fetch?: Fetch
   featureFlags?: FeatureFlagsController
+  isRelayerSyncAllowed?: () => Promise<boolean>
   storage?: StorageController
 } = {}) => {
   const onAddOrUpdateNetworks = jest.fn<(networks: Network[]) => Promise<void>>(async () => {})
@@ -71,6 +73,7 @@ const buildNetworksController = ({
     useTempProvider,
     onAddOrUpdateNetworks,
     onReady: async () => {},
+    isRelayerSyncAllowed,
     featureFlags
   })
   const mergeRelayerNetworks = jest
@@ -312,6 +315,27 @@ describe('Networks Controller - background relayer refresh', () => {
     releaseMerge()
     await settleBackgroundSync(controller)
     expect(controller.areNetworksFetchingFromRelayer).toBe(false)
+  })
+
+  test('does not sync with the Relayer while it is not allowed, e.g. during onboarding', async () => {
+    let isAllowed = false
+    const { controller: heldController, mergeRelayerNetworks } = buildNetworksController({
+      isRelayerSyncAllowed: async () => isAllowed
+    })
+
+    await heldController.initialLoadPromise
+    await settleBackgroundSync(heldController)
+    // Neither on load nor when the timer or the app asks for it
+    await heldController.synchronizeNetworks()
+
+    expect(mergeRelayerNetworks).not.toHaveBeenCalled()
+    expect(heldController.areNetworksFetchingFromRelayer).toBe(false)
+    // The predefined networks are used until then
+    expect(heldController.networks.length).toBeGreaterThan(0)
+
+    isAllowed = true
+    await heldController.synchronizeNetworks()
+    expect(mergeRelayerNetworks).toHaveBeenCalledTimes(1)
   })
 
   test('flags areNetworksFetchingFromRelayer while a refresh is in flight and clears it after', async () => {
@@ -1115,13 +1139,21 @@ describe('Networks Controller - token prices opt-out', () => {
     await featureFlags.setFeatureFlag('tokenPrices', true)
     await waitUntil(() => onAddOrUpdateNetworks.mock.calls.length > 0)
 
-    // Predefined networks get their ids from the network config, so they are not looked up
-    expect(getPriceApiUrls(fetch).sort()).toEqual(
-      [
-        `https://${PRICE_API_PLATFORM_PATH}${CUSTOM_NETWORK_WITHOUT_PRICE_IDS.chainId}`,
-        `https://${PRICE_API_PLATFORM_PATH}${DISABLED_CUSTOM_NETWORK_WITHOUT_PRICE_IDS.chainId}`
-      ].sort()
+    // Predefined networks get their ids from the network config, so they are not looked up.
+    // The ones the Relayer config turns off by default aren't predefined, so the ones without
+    // ids among them (the testnets) are looked up too
+    const lookedUpChainIds = getPriceApiUrls(fetch).map((url) =>
+      url.replace(`https://${PRICE_API_PLATFORM_PATH}`, '')
     )
+    expect(lookedUpChainIds).toEqual(
+      expect.arrayContaining([
+        CUSTOM_NETWORK_WITHOUT_PRICE_IDS.chainId.toString(),
+        DISABLED_CUSTOM_NETWORK_WITHOUT_PRICE_IDS.chainId.toString()
+      ])
+    )
+    controller.allNetworks
+      .filter(({ predefined }) => predefined)
+      .forEach(({ chainId }) => expect(lookedUpChainIds).not.toContain(chainId.toString()))
     ;[CUSTOM_NETWORK_WITHOUT_PRICE_IDS, DISABLED_CUSTOM_NETWORK_WITHOUT_PRICE_IDS].forEach(
       ({ chainId }) => {
         expect(byChainId(controller, chainId)).toMatchObject({
@@ -1188,6 +1220,232 @@ describe('Networks Controller - token prices opt-out', () => {
     for (let i = 0; i < 25; i++) await wait(0)
 
     expect(getPriceApiUrls(fetch)).toEqual([])
+  })
+})
+
+describe('Networks Controller - ERC-4337 opt-out', () => {
+  const BUNDLER_HEALTH_URL = 'api.pimlico.io/health'
+  const CUSTOM_NETWORK_WITHOUT_BUNDLER_SUPPORT: Network = {
+    ...predefinedNetworks[0]!,
+    chainId: 987654321n,
+    name: 'Custom network',
+    rpcUrls: ['https://custom.example'],
+    selectedRpcUrl: 'https://custom.example',
+    predefined: false,
+    // added while opted out, so the bundler was not asked
+    erc4337: { enabled: false, hasPaymaster: false }
+  }
+  const DISABLED_CUSTOM_NETWORK_WITHOUT_BUNDLER_SUPPORT: Network = {
+    ...CUSTOM_NETWORK_WITHOUT_BUNDLER_SUPPORT,
+    chainId: 987654322n,
+    name: 'Disabled custom network',
+    disabled: true
+  }
+  const CUSTOM_NETWORK_WITHOUT_BUNDLER: Network = {
+    ...CUSTOM_NETWORK_WITHOUT_BUNDLER_SUPPORT,
+    chainId: 987654323n,
+    name: 'Custom network without a bundler',
+    erc4337: { enabled: false, hasPaymaster: false, hasBundlerSupport: false }
+  }
+
+  const createFeatureFlags = (erc4337: boolean) =>
+    makeFeatureFlagsWithSavedFlags({ erc4337 }, new StorageController(produceMemoryStore()))
+
+  const createBundlerFetchStub = ({
+    gate,
+    status = 200
+  }: { gate?: Promise<void>; status?: number } = {}) =>
+    jest.fn(async () => {
+      if (gate) await gate
+
+      // the price API, also asked when adding a network, doesn't support it
+      return { status, json: async () => ({ error: 'not found' }) }
+    }) as unknown as Fetch
+
+  const getBundlerUrls = (fetch: Fetch) =>
+    (fetch as unknown as jest.Mock).mock.calls
+      .map(([url]) => String(url))
+      .filter((url) => url.includes(BUNDLER_HEALTH_URL))
+
+  const getErc4337 = (controller: NetworksController, chainId: bigint) =>
+    controller.allNetworks.find((n) => n.chainId === chainId)?.erc4337
+
+  /** Builds an opted-out controller that already has custom networks without bundler support. */
+  const buildOptedOutWithCustomNetworks = async (fetch: Fetch) => {
+    const featureFlags = await createFeatureFlags(false)
+    await featureFlags.initialLoadPromise
+    const built = buildNetworksController({ fetch, featureFlags })
+    await built.controller.initialLoadPromise
+    await settleBackgroundSync(built.controller)
+    await built.controller.mergeNetworks([
+      CUSTOM_NETWORK_WITHOUT_BUNDLER_SUPPORT,
+      DISABLED_CUSTOM_NETWORK_WITHOUT_BUNDLER_SUPPORT,
+      CUSTOM_NETWORK_WITHOUT_BUNDLER
+    ])
+
+    return { ...built, featureFlags }
+  }
+
+  const waitUntil = async (condition: () => boolean) => {
+    for (let i = 0; i < 100 && !condition(); i++) await wait(0)
+  }
+
+  beforeEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  test('adding a network while opted out does not ask the bundler', async () => {
+    const featureFlags = await createFeatureFlags(false)
+    await featureFlags.initialLoadPromise
+    const fetch = createBundlerFetchStub()
+    const { controller } = buildNetworksController({
+      fetch,
+      featureFlags,
+      useTempProvider: async ({ chainId }, callback) => {
+        await callback({
+          getCode: async () => '0x1234',
+          getBlock: async () => ({ baseFeePerGas: 1n }),
+          send: async (method: string) => (method === 'eth_chainId' ? toBeHex(chainId) : '0x'),
+          call: async () => '0x'
+        } as unknown as RPCProvider)
+      }
+    })
+    await controller.initialLoadPromise
+    await settleBackgroundSync(controller)
+
+    await controller.setNetworkToAddOrUpdate({
+      chainId: CUSTOM_NETWORK_WITHOUT_BUNDLER_SUPPORT.chainId,
+      rpcUrl: CUSTOM_NETWORK_WITHOUT_BUNDLER_SUPPORT.selectedRpcUrl
+    })
+
+    expect(getBundlerUrls(fetch)).toEqual([])
+    expect(isNetworkInfoPending(controller.networkToAddOrUpdate?.info)).toBe(false)
+    // Unknown, so that opting back in asks the bundler
+    expect(controller.networkToAddOrUpdate?.info?.erc4337).toMatchObject({ enabled: false })
+    expect(
+      (controller.networkToAddOrUpdate?.info?.erc4337 as Network['erc4337']).hasBundlerSupport
+    ).toBeUndefined()
+  })
+
+  test('opting back in asks the bundler about the custom networks without bundler support only', async () => {
+    const fetch = createBundlerFetchStub()
+    const { controller, featureFlags } = await buildOptedOutWithCustomNetworks(fetch)
+    expect(getBundlerUrls(fetch)).toEqual([])
+
+    await featureFlags.setFeatureFlag('erc4337', true)
+    await waitUntil(
+      () =>
+        getErc4337(controller, CUSTOM_NETWORK_WITHOUT_BUNDLER_SUPPORT.chainId)
+          ?.hasBundlerSupport !== undefined
+    )
+
+    // Predefined networks get it from the network config, and the network without a bundler
+    // already has its answer, so they are not asked
+    expect(getBundlerUrls(fetch)).toHaveLength(2)
+    ;[
+      CUSTOM_NETWORK_WITHOUT_BUNDLER_SUPPORT,
+      DISABLED_CUSTOM_NETWORK_WITHOUT_BUNDLER_SUPPORT
+    ].forEach(({ chainId }) => {
+      expect(getBundlerUrls(fetch).some((url) => url.endsWith(`chain-id=${chainId}`))).toBe(true)
+      expect(getErc4337(controller, chainId)).toMatchObject({
+        enabled: true,
+        hasBundlerSupport: true
+      })
+    })
+    expect(getErc4337(controller, CUSTOM_NETWORK_WITHOUT_BUNDLER.chainId)).toMatchObject({
+      enabled: false,
+      hasBundlerSupport: false
+    })
+    // Persisted, so a restart keeps it
+    const networksInStorage = await controller.getNetworksInStorage()
+    expect(
+      networksInStorage[CUSTOM_NETWORK_WITHOUT_BUNDLER_SUPPORT.chainId.toString()]?.erc4337
+        .hasBundlerSupport
+    ).toBe(true)
+  })
+
+  test('stores a network the bundler does not support as without a bundler', async () => {
+    const fetch = createBundlerFetchStub({ status: 404 })
+    const { controller, featureFlags } = await buildOptedOutWithCustomNetworks(fetch)
+
+    await featureFlags.setFeatureFlag('erc4337', true)
+    await waitUntil(
+      () =>
+        getErc4337(controller, CUSTOM_NETWORK_WITHOUT_BUNDLER_SUPPORT.chainId)
+          ?.hasBundlerSupport !== undefined
+    )
+
+    expect(getErc4337(controller, CUSTOM_NETWORK_WITHOUT_BUNDLER_SUPPORT.chainId)).toMatchObject({
+      enabled: false,
+      hasBundlerSupport: false
+    })
+  })
+
+  test('leaves the bundler support unknown when the request fails', async () => {
+    const fetch = jest.fn(async () => {
+      throw new Error('the request failed')
+    }) as unknown as Fetch
+    const { controller, featureFlags } = await buildOptedOutWithCustomNetworks(fetch)
+
+    // The failures are logged
+    const { restore } = suppressConsole()
+    try {
+      await featureFlags.setFeatureFlag('erc4337', true)
+      await waitUntil(() => getBundlerUrls(fetch).length === 2)
+      for (let i = 0; i < 25; i++) await wait(0)
+    } finally {
+      restore()
+    }
+
+    expect(
+      getErc4337(controller, CUSTOM_NETWORK_WITHOUT_BUNDLER_SUPPORT.chainId)?.hasBundlerSupport
+    ).toBeUndefined()
+  })
+
+  test('does not apply the answers if the user opts out again meanwhile', async () => {
+    let releaseBundler: () => void = () => {}
+    const bundlerGate = new Promise<void>((resolve) => {
+      releaseBundler = resolve
+    })
+    const fetch = createBundlerFetchStub({ gate: bundlerGate })
+    const { controller, featureFlags } = await buildOptedOutWithCustomNetworks(fetch)
+
+    await featureFlags.setFeatureFlag('erc4337', true)
+    await waitUntil(() => getBundlerUrls(fetch).length > 0)
+    await featureFlags.setFeatureFlag('erc4337', false)
+    releaseBundler()
+    // Gives the refetch plenty of turns to (wrongly) apply its results
+    for (let i = 0; i < 25; i++) await wait(0)
+
+    expect(
+      getErc4337(controller, CUSTOM_NETWORK_WITHOUT_BUNDLER_SUPPORT.chainId)?.hasBundlerSupport
+    ).toBeUndefined()
+  })
+
+  test('opting out does not ask the bundler', async () => {
+    const fetch = createBundlerFetchStub()
+    const featureFlags = await createFeatureFlags(true)
+    await featureFlags.initialLoadPromise
+    const { controller } = buildNetworksController({ fetch, featureFlags })
+    await controller.initialLoadPromise
+    await settleBackgroundSync(controller)
+    await controller.mergeNetworks([CUSTOM_NETWORK_WITHOUT_BUNDLER_SUPPORT])
+
+    await featureFlags.setFeatureFlag('erc4337', false)
+    for (let i = 0; i < 25; i++) await wait(0)
+
+    expect(getBundlerUrls(fetch)).toEqual([])
+  })
+
+  test('stops reacting to the opt-out once destroyed', async () => {
+    const fetch = createBundlerFetchStub()
+    const { controller, featureFlags } = await buildOptedOutWithCustomNetworks(fetch)
+
+    controller.destroy()
+    await featureFlags.setFeatureFlag('erc4337', true)
+    for (let i = 0; i < 25; i++) await wait(0)
+
+    expect(getBundlerUrls(fetch)).toEqual([])
   })
 })
 

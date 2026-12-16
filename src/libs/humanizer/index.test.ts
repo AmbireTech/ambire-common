@@ -27,10 +27,16 @@ import {
 } from './erc7730'
 import { getSafeTxCallsFromMessage } from './erc7730/utils'
 import { humanizeAccountOp, humanizeMessage } from './index'
-import { HumanizerStructuredVisualization, HumanizerWarning } from './interfaces'
+import {
+  HumanizerRow,
+  HumanizerStructuredVisualization,
+  HumanizerVisualization,
+  HumanizerWarning
+} from './interfaces'
 import {
   erc20TransferAbi,
   erc20TransferFromAbi,
+  morphoBorrowAbi,
   morphoRepayAbi,
   morphoWithdrawCollateralAbi,
   publicAllocatorReallocateToAbi
@@ -40,7 +46,7 @@ import {
   compareHumanizerVisualizations,
   compareStructuredVisualization,
   compareStructuredVisualizations,
-  compareVisualizations
+  stripVisualizationIds
 } from './testHelpers'
 import {
   getAction,
@@ -317,7 +323,8 @@ describe('Humanizer main function', () => {
 
     accountOp.calls = [
       {
-        to: '0x9641d764fc13c8b624c04430c7356c1c7c8102e2',
+        // the Safe allowance module 0.1.1
+        to: '0xAA46724893dedD72658219405185Fb0Fc91e091C',
         value: 0n,
         data: allowanceInterface.encodeFunctionData('setAllowance', [
           delegate,
@@ -497,20 +504,26 @@ describe('TypedMessages', () => {
       chainId: 1n
     }
 
-    const expectedVisualizations = [
-      getAction('Approve'),
-      getAddressVisualization(address2),
-      getLabel('to use'),
-      getToken('0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2', 1000000000000000000n),
-      getLabel('and'),
-      getAddressVisualization(address2),
-      getLabel('to use'),
-      getToken('0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2', 500000000000000000n),
-      getDeadline(968187600n)
-    ]
+    const getRow = (label: string, value: HumanizerVisualization): HumanizerRow => ({
+      content: { type: 'single', label, value }
+    })
+    // Each token is followed by the expiration of its own approval
+    const expectedVisualization = getStructuredVisualization(
+      [getAction('Grant approval')],
+      [
+        getRow('Spender', getAddressVisualization(address2)),
+        getRow('Amount', getToken(WETH_ADDRESS, 1000000000000000000n)),
+        getRow('Approval expiration', getDeadline(968187600n)),
+        getRow('Amount', getToken(WETH_ADDRESS, 500000000000000000n)),
+        getRow('Approval expiration', getDeadline(969187600n)),
+        getRow('Signature expiration', getDeadline(968187600n))
+      ]
+    )
 
     const irMessage = humanizeMessage(fullMessage)
-    compareVisualizations(irMessage.fullVisualization, expectedVisualizations)
+    expect(stripVisualizationIds(irMessage.fullVisualization)).toEqual(
+      stripVisualizationIds(expectedVisualization)
+    )
   })
 })
 
@@ -2347,7 +2360,7 @@ describe('ERC-7730 descriptors', () => {
       ]
     ])
   })
-  test('uses the Morpho Bundler3 ERC-7730 descriptor for Base multicall calldata', async () => {
+  test('humanizes a Base Bundler3 multicall with the Bundler3 module, as the bundled descriptor has no formats', async () => {
     const morphoBundler = '0x6BFd8137e702540E7A42B74178A4a49Ba43920C4'
     const generalAdapter = '0xb98c948cfa24072e58935bc004a8a7b376ae746a'
     const baseUsdc = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
@@ -2429,49 +2442,18 @@ describe('ERC-7730 descriptors', () => {
         }
       ]
     }
-    const registry: Erc7730Registry = {
-      calldataIndex: {
-        [`eip155:8453:${morphoBundler.toLowerCase()}`]: registryPath
-      },
-      eip712Index: {},
-      descriptors: {
-        [registryPath]: {
-          display: {
-            formats: {
-              'multicall((address to, bytes data, uint256 value, bool skipRevert, bytes32 callbackHash)[] bundle)':
-                {
-                  intent: 'Bundler3 Multicall',
-                  fields: [
-                    {
-                      path: '#.bundle.[].data',
-                      label: 'Action',
-                      format: 'calldata',
-                      params: {
-                        calleePath: '#.bundle.[].to',
-                        amountPath: '#.bundle.[].value'
-                      },
-                      visible: 'always'
-                    }
-                  ]
-                }
-            }
-          }
-        }
-      }
-    }
-
-    const descriptors = await getTestErc7730Descriptors(morphoAccountOp, registry)
+    const descriptors = await getTestErc7730Descriptors(morphoAccountOp, BUNDLED_ERC7730_REGISTRY)
     const { calls: irCalls, usedErc7730 } = humanizeAccountOp(morphoAccountOp, {
       erc7730Descriptors: descriptors
     })
 
-    expect(descriptors[0]?.path).toBe(registryPath)
-    expect(usedErc7730).toBe(true)
+    expect(descriptors[0]?.path).toBe(`ambire-change/${registryPath}`)
+    expect(usedErc7730).toBe(false)
     const visualization = irCalls[0]!.fullVisualization
     expect(visualization).toMatchObject({
-      intent: [expect.objectContaining({ content: 'Bundler3 Multicall' })]
+      intent: [expect.objectContaining({ content: 'Run Morpho actions' })]
     })
-    if (!visualization) throw new Error('Expected ERC-7730 visualization')
+    if (!visualization) throw new Error('Expected the Bundler3 module visualization')
 
     expect(visualization.fields).toHaveLength(5)
     expect(visualization.fields.every((row) => row.content.type === 'call')).toBe(true)
@@ -2501,7 +2483,7 @@ describe('ERC-7730 descriptors', () => {
     ).toBe(false)
   })
 
-  test('humanizes Morpho PublicAllocator reallocateTo in Bundler3 ERC-7730 calldata', () => {
+  test('humanizes Morpho PublicAllocator reallocateTo in a mainnet Bundler3 multicall', async () => {
     const morphoBundler = '0x6566194141eefa99Af43Bb5Aa71460Ca2Dc90245'
     const publicAllocator = '0xfd32fA2ca22c76dD6E550706Ad913FC6CE91c75D'
     const vault = '0xbeef01735c132ada46aa9aa4c54623caa92a64cb'
@@ -2549,41 +2531,17 @@ describe('ERC-7730 descriptors', () => {
         }
       ]
     }
-    const irCalls = humanizeAccountOp(morphoAccountOp, {
-      erc7730Descriptors: {
-        0: {
-          path: 'registry/morpho/calldata-MorphoBundlerV3.json',
-          descriptor: {
-            display: {
-              formats: {
-                'multicall((address to, bytes data, uint256 value, bool skipRevert, bytes32 callbackHash)[] bundle)':
-                  {
-                    intent: 'Bundler3 Multicall',
-                    fields: [
-                      {
-                        path: '#.bundle.[].data',
-                        label: 'Action',
-                        format: 'calldata',
-                        params: {
-                          calleePath: '#.bundle.[].to',
-                          amountPath: '#.bundle.[].value'
-                        },
-                        visible: 'always'
-                      }
-                    ]
-                  }
-              }
-            }
-          }
-        }
-      }
-    }).calls
+    const descriptors = await getTestErc7730Descriptors(morphoAccountOp, BUNDLED_ERC7730_REGISTRY)
+    const { calls: irCalls, usedErc7730 } = humanizeAccountOp(morphoAccountOp, {
+      erc7730Descriptors: descriptors
+    })
+    expect(usedErc7730).toBe(false)
     const visualization = irCalls[0]!.fullVisualization
 
     expect(visualization).toMatchObject({
-      intent: [expect.objectContaining({ content: 'Bundler3 Multicall' })]
+      intent: [expect.objectContaining({ content: 'Run Morpho actions' })]
     })
-    if (!visualization) throw new Error('Expected ERC-7730 visualization')
+    if (!visualization) throw new Error('Expected the Bundler3 module visualization')
 
     expect(visualization.fields).toHaveLength(1)
     expect(visualization.fields[0]!.content.type).toBe('call')
@@ -2601,6 +2559,100 @@ describe('ERC-7730 descriptors', () => {
         ['0x833947fd', 'reallocateTo'].includes(value.content || '')
       )
     ).toBe(false)
+  })
+
+  test('humanizes a Bundler3 multicall embedded in another descriptor with the Bundler3 module and keeps its warnings', async () => {
+    const morphoBundler = '0x6566194141eefa99Af43Bb5Aa71460Ca2Dc90245'
+    const generalAdapter = '0x4a6c312ec70e8747a587ee860a0353cd42be0ae0'
+    const executor = '0x00000000000000000000000000000000000e0ec0'
+    const otherReceiver = '0x000000000000000000000000000000000000dEaD'
+    const usdc = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
+    const executorPath = 'registry/test/calldata-Executor.json'
+    const bundler3Path = 'ambire-change/registry/morpho/calldata-MorphoBundlerV3.json'
+    const marketParams = {
+      loanToken: usdc,
+      collateralToken: '0x2260fac5e5542a773aa44fbcfedf7c193bc2c599',
+      oracle: '0x0000000000000000000000000000000000000001',
+      irm: '0x0000000000000000000000000000000000000002',
+      lltv: 86145408065551n
+    } as const
+    const multicallData = new ethers.Interface([
+      'function multicall((address to, bytes data, uint256 value, bool skipRevert, bytes32 callbackHash)[] bundle)'
+    ]).encodeFunctionData('multicall', [
+      [
+        {
+          to: generalAdapter,
+          data: encodeFunctionData({
+            abi: morphoBorrowAbi,
+            args: [marketParams, 10n ** 6n, 0n, 0n, otherReceiver]
+          }),
+          value: 0n,
+          skipRevert: false,
+          callbackHash: ethers.ZeroHash
+        }
+      ]
+    ])
+    const executorAccountOp: AccountOp = {
+      ...accountOp,
+      chainId: 1n,
+      calls: [
+        {
+          to: executor,
+          value: 0n,
+          data: new ethers.Interface([
+            'function execute(address target, bytes data)'
+          ]).encodeFunctionData('execute', [morphoBundler, multicallData])
+        }
+      ]
+    }
+    // a made-up contract whose descriptor embeds a call, next to the bundled Bundler3 descriptor
+    const registry: Erc7730Registry = {
+      calldataIndex: {
+        [`eip155:1:${executor}`]: executorPath,
+        [`eip155:1:${morphoBundler.toLowerCase()}`]: bundler3Path
+      },
+      eip712Index: {},
+      descriptors: {
+        [executorPath]: {
+          display: {
+            formats: {
+              'execute(address target, bytes data)': {
+                intent: 'Execute',
+                fields: [
+                  {
+                    path: 'data',
+                    label: 'Call',
+                    format: 'calldata',
+                    params: { calleePath: 'target' }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        [bundler3Path]: BUNDLED_ERC7730_REGISTRY.descriptors[bundler3Path]
+      }
+    }
+
+    const descriptors = await getTestErc7730Descriptors(executorAccountOp, registry)
+    const { calls: irCalls, usedErc7730 } = humanizeAccountOp(executorAccountOp, {
+      erc7730Descriptors: descriptors
+    })
+
+    expect(usedErc7730).toBe(true)
+    const [bundleRow] = irCalls[0]!.fullVisualization!.fields
+    if (bundleRow?.content.type !== 'call') throw new Error('Expected the embedded bundle row')
+    const bundle = bundleRow.content.call
+    expect(bundle.intent).toEqual([expect.objectContaining({ content: 'Run Morpho actions' })])
+    expect(bundle.fields).toHaveLength(1)
+    expect(getRowValues(bundle.fields[0]!)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'action', content: 'Borrow' }),
+        expect.objectContaining({ type: 'token', address: usdc, value: 10n ** 6n }),
+        expect.objectContaining({ type: 'address', address: otherReceiver.toLowerCase() })
+      ])
+    )
+    expect(irCalls[0]!.warnings?.map((warning) => warning.code)).toContain('Morpho_diff_addr')
   })
 
   test('uses standard ERC-7730 approval descriptors in a Permit2 + Universal Router batch', async () => {
@@ -2679,6 +2731,40 @@ describe('ERC-7730 descriptors', () => {
       type: 'action',
       content: 'Swap'
     })
+  })
+
+  test('names the token of an unlimited approval that the bundled registry describes', async () => {
+    const usdc = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
+    const permit2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3'
+    const spender = '0x46705dfff24256421a05d056c29e81bdc09723b8'
+    const maxUint160 = 2n ** 160n - 1n
+    const permit2AccountOp: AccountOp = {
+      ...accountOp,
+      chainId: 8453n,
+      calls: [
+        {
+          to: permit2,
+          value: 0n,
+          data: new ethers.Interface([
+            'function approve(address token, address spender, uint160 amount, uint48 expiration)'
+          ]).encodeFunctionData('approve', [usdc, spender, maxUint160, 1781335603])
+        }
+      ]
+    }
+    const descriptors = await getTestErc7730Descriptors(permit2AccountOp, BUNDLED_ERC7730_REGISTRY)
+    const [irCall] = humanizeAccountOp(permit2AccountOp, {
+      erc7730Descriptors: descriptors
+    }).calls
+
+    expect(descriptors[0]?.path).toBe('registry/uniswap/calldata-Permit2.json')
+    expect(irCall!.fullVisualization?.fields[1]).toMatchObject({
+      content: {
+        type: 'single',
+        label: 'Amount',
+        value: { type: 'token', address: usdc, value: maxUint160, chainId: 8453n }
+      }
+    })
+    expect(irCall!.warnings).toEqual([getUnlimitedApprovalWarning(spender)])
   })
 
   test('uses revoke wording for standard ERC-7730 ERC-20 approvals with a zero amount', async () => {
@@ -3747,6 +3833,161 @@ describe('ERC-7730 descriptors', () => {
     const descriptor = await getTestErc7730MessageDescriptor(permitMessage as any, registry)
 
     expect(descriptor?.path).toBe(registryPath)
+  })
+
+  describe('message modules that are preferred over the ERC-7730 descriptor', () => {
+    const PERMIT2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3'
+    const DAI = '0x6B175474E89094C44Da98b954EedeAC495271d0F'
+    const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
+    const PERMIT2_DOMAIN_TYPES = [
+      { name: 'name', type: 'string' },
+      { name: 'chainId', type: 'uint256' },
+      { name: 'verifyingContract', type: 'address' }
+    ]
+    const PERMIT_DETAILS_TYPES = [
+      { name: 'token', type: 'address' },
+      { name: 'amount', type: 'uint160' },
+      { name: 'expiration', type: 'uint48' },
+      { name: 'nonce', type: 'uint48' }
+    ]
+    const getTypedMessage = (content: Record<string, unknown>) =>
+      ({
+        fromRequestId: 1,
+        accountAddr: accountOp.accountAddr,
+        content: { kind: 'typedMessage', ...content },
+        signature: null,
+        chainId: 1n
+      }) as any
+    const getPermit2Message = (primaryType: 'PermitSingle' | 'PermitBatch', details: unknown) =>
+      getTypedMessage({
+        domain: { name: 'Permit2', chainId: '1', verifyingContract: PERMIT2 },
+        types: {
+          EIP712Domain: PERMIT2_DOMAIN_TYPES,
+          [primaryType]: [
+            {
+              name: 'details',
+              type: primaryType === 'PermitBatch' ? 'PermitDetails[]' : 'PermitDetails'
+            },
+            { name: 'spender', type: 'address' },
+            { name: 'sigDeadline', type: 'uint256' }
+          ],
+          PermitDetails: PERMIT_DETAILS_TYPES
+        },
+        primaryType,
+        message: { details, spender: address2, sigDeadline: '1781335603' }
+      })
+    const getDaiPermitMessage = (expiry: string, allowed: boolean) =>
+      getTypedMessage({
+        domain: { name: 'Dai Stablecoin', version: '1', chainId: '1', verifyingContract: DAI },
+        types: {
+          EIP712Domain: [
+            { name: 'name', type: 'string' },
+            { name: 'version', type: 'string' },
+            { name: 'chainId', type: 'uint256' },
+            { name: 'verifyingContract', type: 'address' }
+          ],
+          Permit: [
+            { name: 'holder', type: 'address' },
+            { name: 'spender', type: 'address' },
+            { name: 'nonce', type: 'uint256' },
+            { name: 'expiry', type: 'uint256' },
+            { name: 'allowed', type: 'bool' }
+          ]
+        },
+        primaryType: 'Permit',
+        message: { holder: accountOp.accountAddr, spender: address2, nonce: '0', expiry, allowed }
+      })
+    const usdcDetails = { token: USDC, amount: '1000000', expiration: '0', nonce: '0' }
+    const daiDetails = {
+      token: DAI,
+      amount: '1461501637330902918203684832716283019655932542975',
+      expiration: '281474976710655',
+      nonce: '0'
+    }
+
+    const cases = [
+      {
+        name: 'Permit2 PermitSingle',
+        message: getPermit2Message('PermitSingle', usdcDetails),
+        descriptorPath: 'registry/uniswap/eip712-uniswap-permit2.json',
+        action: 'Grant approval'
+      },
+      {
+        name: 'Permit2 PermitBatch',
+        message: getPermit2Message('PermitBatch', [usdcDetails, daiDetails]),
+        descriptorPath: 'registry/uniswap/eip712-uniswap-permit2.json',
+        action: 'Grant approval'
+      },
+      {
+        name: 'DAI permit that grants an approval with no expiration date',
+        message: getDaiPermitMessage('0', true),
+        descriptorPath: 'registry/permit/eip712-permit-ethereum-dai.json',
+        action: 'Grant approval'
+      },
+      {
+        name: 'DAI permit that revokes an approval',
+        message: getDaiPermitMessage('1781335603', false),
+        descriptorPath: 'registry/permit/eip712-permit-ethereum-dai.json',
+        action: 'Revoke approval'
+      }
+    ]
+
+    cases.forEach(({ name, message, descriptorPath, action }) => {
+      test(`shows the module visualization of a ${name}, not the ERC-7730 descriptor`, async () => {
+        const descriptor = await getTestErc7730MessageDescriptor(message, BUNDLED_ERC7730_REGISTRY)
+        // The bundled registry has a descriptor for this message, so it is passed to the humanizer
+        expect(descriptor?.path).toBe(descriptorPath)
+
+        const withDescriptor = humanizeMessage(message, { erc7730Descriptor: descriptor! })
+        const withModulesOnly = humanizeMessage(message)
+
+        expect(withDescriptor.fullVisualization?.intent[0]?.content).toBe(action)
+        expect(stripVisualizationIds(withDescriptor.fullVisualization)).toEqual(
+          stripVisualizationIds(withModulesOnly.fullVisualization)
+        )
+        expect(withDescriptor.warnings).toEqual(withModulesOnly.warnings)
+        // The flag only chooses the humanization, it is not part of the humanized message
+        expect(withDescriptor).not.toHaveProperty('preferredOverErc7730')
+      })
+    })
+
+    test('shows the ERC-7730 descriptor of a message whose module is not preferred over it', async () => {
+      const message = getTypedMessage({
+        domain: { name: 'USD Coin', version: '2', chainId: '1', verifyingContract: USDC },
+        types: {
+          EIP712Domain: [
+            { name: 'name', type: 'string' },
+            { name: 'version', type: 'string' },
+            { name: 'chainId', type: 'uint256' },
+            { name: 'verifyingContract', type: 'address' }
+          ],
+          Permit: [
+            { name: 'owner', type: 'address' },
+            { name: 'spender', type: 'address' },
+            { name: 'value', type: 'uint256' },
+            { name: 'nonce', type: 'uint256' },
+            { name: 'deadline', type: 'uint256' }
+          ]
+        },
+        primaryType: 'Permit',
+        message: {
+          owner: accountOp.accountAddr,
+          spender: address2,
+          value: '1',
+          nonce: '0',
+          deadline: '1781335603'
+        }
+      })
+      const descriptor = await getTestErc7730MessageDescriptor(message, BUNDLED_ERC7730_REGISTRY)
+      expect(descriptor).toBeTruthy()
+
+      const withDescriptor = humanizeMessage(message, { erc7730Descriptor: descriptor! })
+
+      expect(humanizeMessage(message).fullVisualization?.intent[0]?.content).toBe('Grant approval')
+      expect(withDescriptor.fullVisualization?.intent[0]?.content).toBe(
+        'Authorize spending of tokens'
+      )
+    })
   })
 
   test('uses the standard ERC-2612 Permit descriptor for an unregistered Monerium token', async () => {

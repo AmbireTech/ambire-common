@@ -1,4 +1,4 @@
-import { hexlify, MaxUint256, parseEther, toUtf8Bytes } from 'ethers'
+import { hexlify, MaxUint256, parseEther, toUtf8Bytes, ZeroAddress } from 'ethers'
 
 import { beforeEach, describe, expect } from '@jest/globals'
 
@@ -6,16 +6,31 @@ import { Message, TypedMessageUserRequest } from '../../interfaces/userRequest'
 import { ENTRY_POINT_AUTHORIZATION_REQUEST_ID } from '../userOperation/userOperation'
 import { suppressConsole } from '../../../test/helpers/console'
 import { humanizeMessage } from './index'
-import { HumanizerTypedMessage } from './interfaces'
+import { PANCAKE_SWAP_PERMIT_2_ADDRESS } from '../../consts/addresses'
+import {
+  HumanizerRow,
+  HumanizerStructuredVisualization,
+  HumanizerTypedMessage,
+  HumanizerVisualization
+} from './interfaces'
 import { getTypedMessageHumanizer } from './messageModules'
-import { compareVisualizations } from './testHelpers'
+import {
+  SEAPORT_CHANGING_AMOUNTS_WARNING_CODE,
+  SEAPORT_NOTHING_IN_RETURN_WARNING_CODE,
+  SEAPORT_OFFERER_NOT_ACCOUNT_WARNING_CODE,
+  SEAPORT_OTHER_PARTY_CHOOSES_WARNING_CODE
+} from './messageModules/openseaModule'
+import { compareVisualizations, stripVisualizationIds } from './testHelpers'
 import {
   APP_DEFINED_STRUCT_TYPE,
   getAction,
   getAddressVisualization,
   getDeadline,
+  getDeadlineText,
   getLabel,
   getDeclaredDomain,
+  getRowValues,
+  getText,
   getToken,
   isExactTypedData
 } from './utils'
@@ -428,6 +443,27 @@ describe('typed message tests', () => {
     expect(fullVisualization).toBeTruthy()
     compareVisualizations(fullVisualization!, expectedVisualization)
   })
+  const getRow = (label: string, value: HumanizerVisualization): HumanizerRow => ({
+    content: { type: 'single', label, value }
+  })
+  /** Checks the title and the rows of a visualization that a module built with rows */
+  const expectRows = (
+    fullVisualization: HumanizerStructuredVisualization | undefined,
+    action: string,
+    expectedRows: HumanizerRow[]
+  ) => {
+    expect(stripVisualizationIds(fullVisualization?.intent)).toEqual(
+      stripVisualizationIds([getAction(action)])
+    )
+    expect(stripVisualizationIds(fullVisualization?.fields)).toEqual(
+      stripVisualizationIds(expectedRows)
+    )
+  }
+  const DAI_GRANT_ROWS = [
+    getRow('Spender', getAddressVisualization(address2)),
+    getRow('Amount', getToken(DAI_ADDRESS, MaxUint256))
+  ]
+
   const setDaiPermitMessage = (message: Record<string, any>) => {
     ;(messageTemplate.content as TypedMessageUserRequest['meta']['params']).types = {
       EIP712Domain: EIP712_DOMAIN_FIELDS,
@@ -437,65 +473,59 @@ describe('typed message tests', () => {
   }
 
   test('erc20 module with DAI-style permit (grant)', () => {
-    const expectedVisualization = [
-      getAction('Grant approval'),
-      getLabel('for'),
-      getToken(DAI_ADDRESS, MaxUint256),
-      getLabel('to'),
-      getAddressVisualization(address2),
-      getDeadline(968187600n)
-    ]
-
     setDaiPermitMessage(typedMessages.daiPermit[0]!)
     ;(
       messageTemplate.content as TypedMessageUserRequest['meta']['params']
     ).domain.verifyingContract = DAI_ADDRESS
-    const { fullVisualization } = humanize(messageTemplate)
-    expect(fullVisualization).toBeTruthy()
-    compareVisualizations(fullVisualization!, expectedVisualization)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', [
+      ...DAI_GRANT_ROWS,
+      getRow('Approval expiration', getDeadline(968187600n))
+    ])
   })
   test('erc20 module with DAI-style permit (grant, no expiry)', () => {
-    const expectedVisualization = [
-      getAction('Grant approval'),
-      getLabel('for'),
-      getToken(DAI_ADDRESS, MaxUint256),
-      getLabel('to'),
-      getAddressVisualization(address2)
-    ]
-
     setDaiPermitMessage(typedMessages.daiPermit[1]!)
     ;(
       messageTemplate.content as TypedMessageUserRequest['meta']['params']
     ).domain.verifyingContract = DAI_ADDRESS
-    const { fullVisualization } = humanize(messageTemplate)
-    expect(fullVisualization).toBeTruthy()
-    compareVisualizations(fullVisualization!, expectedVisualization)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', [
+      ...DAI_GRANT_ROWS,
+      getRow('Approval expiration', getText('No expiration date'))
+    ])
+  })
+  test('erc20 module with DAI-style permit (grant, no expiry written as a string)', () => {
+    // Apps send the numbers of a typed message as strings, also as hex
+    ;['0', '0x0'].forEach((expiry) => {
+      setDaiPermitMessage({ ...typedMessages.daiPermit[1]!, expiry })
+      ;(
+        messageTemplate.content as TypedMessageUserRequest['meta']['params']
+      ).domain.verifyingContract = DAI_ADDRESS
+      expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', [
+        ...DAI_GRANT_ROWS,
+        getRow('Approval expiration', getText('No expiration date'))
+      ])
+    })
+  })
+  test('erc20 module with DAI-style permit (grant, already expired)', () => {
+    setDaiPermitMessage({ ...typedMessages.daiPermit[0]!, expiry: 1n })
+    ;(
+      messageTemplate.content as TypedMessageUserRequest['meta']['params']
+    ).domain.verifyingContract = DAI_ADDRESS
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', [
+      ...DAI_GRANT_ROWS,
+      getRow('Approval expiration', getDeadline(1n))
+    ])
   })
   test('erc20 module with DAI-style permit (revoke)', () => {
-    const expectedVisualization = [
-      getAction('Revoke approval'),
-      getToken(DAI_ADDRESS, 0n),
-      getLabel('for'),
-      getAddressVisualization(address2)
-    ]
-
     setDaiPermitMessage(typedMessages.daiPermit[2]!)
     ;(
       messageTemplate.content as TypedMessageUserRequest['meta']['params']
     ).domain.verifyingContract = DAI_ADDRESS
-    const { fullVisualization } = humanize(messageTemplate)
-    expect(fullVisualization).toBeTruthy()
-    compareVisualizations(fullVisualization!, expectedVisualization)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Revoke approval', [
+      getRow('Spender', getAddressVisualization(address2)),
+      getRow('Token', getToken(DAI_ADDRESS, 0n))
+    ])
   })
   test('erc20 module shows a DAI-style permit with unsigned EIP-2612 keys as unlimited', () => {
-    const expectedVisualization = [
-      getAction('Grant approval'),
-      getLabel('for'),
-      getToken(DAI_ADDRESS, MaxUint256),
-      getLabel('to'),
-      getAddressVisualization(address2)
-    ]
-
     // `owner`, `value` and `deadline` are not in the DAI Permit type, so they are not signed
     setDaiPermitMessage({
       ...typedMessages.daiPermit[1]!,
@@ -506,7 +536,10 @@ describe('typed message tests', () => {
     ;(
       messageTemplate.content as TypedMessageUserRequest['meta']['params']
     ).domain.verifyingContract = DAI_ADDRESS
-    compareVisualizations(humanize(messageTemplate).fullVisualization, expectedVisualization)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', [
+      ...DAI_GRANT_ROWS,
+      getRow('Approval expiration', getText('No expiration date'))
+    ])
   })
   test('erc721 module', () => {
     const expectedVisualization = [
@@ -554,14 +587,24 @@ describe('typed message tests', () => {
     expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
   })
 
+  // `typedMessages.permit2[0]`: one token, its approval and the signature end at 968187600
+  const PERMIT2_SINGLE_ROWS = [
+    getRow('Spender', getAddressVisualization(address2)),
+    getRow('Amount', getToken(WETH_ADDRESS, 1000000000000000000n)),
+    getRow('Approval expiration', getDeadline(968187600n)),
+    getRow('Signature expiration', getDeadline(968187600n))
+  ]
+  // `typedMessages.permit2[1]`: each token is followed by the expiration of its own approval
+  const PERMIT2_BATCH_ROWS = [
+    getRow('Spender', getAddressVisualization(address2)),
+    getRow('Amount', getToken(WETH_ADDRESS, 1000000000000000000n)),
+    getRow('Approval expiration', getDeadline(968187600n)),
+    getRow('Amount', getToken(WETH_ADDRESS, 500000000000000000n)),
+    getRow('Approval expiration', getDeadline(969187600n)),
+    getRow('Signature expiration', getDeadline(968187600n))
+  ]
+
   test('permit2 single module', () => {
-    const expectedSingleVisualization = [
-      getAction('Approve'),
-      getAddressVisualization(address2),
-      getLabel('to use'),
-      getToken(WETH_ADDRESS, 1000000000000000000n),
-      getDeadline(968187600n)
-    ]
     ;(messageTemplate.content as TypedMessageUserRequest['meta']['params']).types = {
       EIP712Domain: EIP712_DOMAIN_FIELDS,
       ...PERMIT2_PERMIT_SINGLE_TYPES
@@ -572,23 +615,10 @@ describe('typed message tests', () => {
       messageTemplate.content as TypedMessageUserRequest['meta']['params']
     ).domain.verifyingContract = '0x000000000022d473030f116ddee9f6b43ac78ba3'
     messageTemplate.content.message = typedMessages.permit2[0]!
-    const { fullVisualization } = humanize(messageTemplate)
-    expect(fullVisualization).toBeTruthy()
-    compareVisualizations(fullVisualization!, expectedSingleVisualization)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', PERMIT2_SINGLE_ROWS)
   })
 
   test('permit2 module batch permit', () => {
-    const expectedBatchVisualization = [
-      getAction('Approve'),
-      getAddressVisualization(address2),
-      getLabel('to use'),
-      getToken(WETH_ADDRESS, 1000000000000000000n),
-      getLabel('and'),
-      getAddressVisualization(address2),
-      getLabel('to use'),
-      getToken(WETH_ADDRESS, 500000000000000000n),
-      getDeadline(968187600n)
-    ]
     ;(messageTemplate.content as TypedMessageUserRequest['meta']['params']).types = {
       EIP712Domain: EIP712_DOMAIN_FIELDS,
       ...PERMIT2_PERMIT_BATCH_TYPES
@@ -599,9 +629,7 @@ describe('typed message tests', () => {
       messageTemplate.content as TypedMessageUserRequest['meta']['params']
     ).domain.verifyingContract = '0x000000000022d473030f116ddee9f6b43ac78ba3'
     messageTemplate.content.message = typedMessages.permit2[1]!
-    const { fullVisualization } = humanize(messageTemplate)
-    expect(fullVisualization).toBeTruthy()
-    compareVisualizations(fullVisualization!, expectedBatchVisualization)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', PERMIT2_BATCH_ROWS)
   })
 
   test('permit2 module permit transfer from', () => {
@@ -789,13 +817,6 @@ describe('typed message tests', () => {
   })
 
   test('permit2 single with a type that it does not use is humanized, because that type is not signed', () => {
-    const expectedVisualization = [
-      getAction('Approve'),
-      getAddressVisualization(address2),
-      getLabel('to use'),
-      getToken(WETH_ADDRESS, 1000000000000000000n),
-      getDeadline(968187600n)
-    ]
     setPermit2WitnessMessage(
       {
         ...PERMIT2_PERMIT_SINGLE_TYPES,
@@ -803,27 +824,83 @@ describe('typed message tests', () => {
       },
       typedMessages.permit2[0]!
     )
-    compareVisualizations(humanize(messageTemplate).fullVisualization, expectedVisualization)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', PERMIT2_SINGLE_ROWS)
   })
 
-  const PERMIT2_SINGLE_VISUALIZATION = [
-    getAction('Approve'),
-    getAddressVisualization(address2),
-    getLabel('to use'),
-    getToken(WETH_ADDRESS, 1000000000000000000n),
-    getDeadline(968187600n)
+  /** The rows of `typedMessages.permit2[0]` with other details of its one token */
+  const getPermit2SingleRows = (amount: bigint, approvalExpiration: HumanizerVisualization) => [
+    getRow('Spender', getAddressVisualization(address2)),
+    getRow('Amount', getToken(WETH_ADDRESS, amount)),
+    getRow('Approval expiration', approvalExpiration),
+    getRow('Signature expiration', getDeadline(968187600n))
   ]
-  const PERMIT2_BATCH_VISUALIZATION = [
-    getAction('Approve'),
-    getAddressVisualization(address2),
-    getLabel('to use'),
-    getToken(WETH_ADDRESS, 1000000000000000000n),
-    getLabel('and'),
-    getAddressVisualization(address2),
-    getLabel('to use'),
-    getToken(WETH_ADDRESS, 500000000000000000n),
-    getDeadline(968187600n)
-  ]
+  const setPermit2SingleDetails = (details: Record<string, unknown>) =>
+    setPermit2WitnessMessage(PERMIT2_PERMIT_SINGLE_TYPES, {
+      ...typedMessages.permit2[0]!,
+      details: { ...(typedMessages.permit2[0]!.details as object), ...details }
+    })
+
+  test('permit2 single with an expiration of 0 ends the approval right after it is used', () => {
+    // Permit2 stores an expiration of 0 as the time of the transaction that uses the permit
+    ;[0n, 0, '0', '0x0'].forEach((expiration) => {
+      setPermit2SingleDetails({ expiration })
+      expectRows(
+        humanize(messageTemplate).fullVisualization,
+        'Grant approval',
+        getPermit2SingleRows(1000000000000000000n, getText('Right after it is used'))
+      )
+    })
+  })
+
+  test('permit2 single with the largest expiration and amount shows no expiration date and no limit', () => {
+    const maxUint48 = 2n ** 48n - 1n
+    const maxUint160 = 2n ** 160n - 1n
+    setPermit2SingleDetails({ amount: maxUint160, expiration: maxUint48 })
+    const { fullVisualization } = humanize(messageTemplate)
+
+    expectRows(
+      fullVisualization,
+      'Grant approval',
+      getPermit2SingleRows(maxUint160, getDeadline(maxUint48))
+    )
+    // The UI shows the text of the deadline, which must not be a date in the far future
+    const approvalExpiration = getRowValues(fullVisualization!.fields[2]!)[0]!
+    expect(approvalExpiration.type).toBe('deadline')
+    expect(getDeadlineText(approvalExpiration.value as bigint)).toBe('No expiration date')
+  })
+
+  test('permit2 single with an expired approval shows that it already expired', () => {
+    setPermit2SingleDetails({ expiration: 1n })
+    expectRows(
+      humanize(messageTemplate).fullVisualization,
+      'Grant approval',
+      getPermit2SingleRows(1000000000000000000n, getDeadline(1n))
+    )
+  })
+
+  test('permit2 single for the PancakeSwap Permit2 contract is humanized the same way', () => {
+    setPermit2WitnessMessage(PERMIT2_PERMIT_SINGLE_TYPES, typedMessages.permit2[0]!)
+    ;(
+      messageTemplate.content as TypedMessageUserRequest['meta']['params']
+    ).domain.verifyingContract = PANCAKE_SWAP_PERMIT_2_ADDRESS
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', PERMIT2_SINGLE_ROWS)
+  })
+
+  test('permit2 single for a contract that is not Permit2 is not humanized', () => {
+    setPermit2WitnessMessage(PERMIT2_PERMIT_SINGLE_TYPES, typedMessages.permit2[0]!)
+    ;(
+      messageTemplate.content as TypedMessageUserRequest['meta']['params']
+    ).domain.verifyingContract = address3
+    expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
+  })
+
+  test('permit2 batch with no tokens is not humanized', () => {
+    setPermit2WitnessMessage(PERMIT2_PERMIT_BATCH_TYPES, {
+      ...typedMessages.permit2[1]!,
+      details: []
+    })
+    expect(humanize(messageTemplate).fullVisualization).toBeUndefined()
+  })
 
   test('permit2 single with unsigned keys shows only the signed values', () => {
     // `permitted`, `nonce` and `deadline` are not part of PermitSingle, so they are not signed
@@ -833,7 +910,7 @@ describe('typed message tests', () => {
       nonce: 1n,
       deadline: 1n
     })
-    compareVisualizations(humanize(messageTemplate).fullVisualization, PERMIT2_SINGLE_VISUALIZATION)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', PERMIT2_SINGLE_ROWS)
   })
 
   test('permit2 single with an unsigned key in a nested struct shows only the signed values', () => {
@@ -841,7 +918,7 @@ describe('typed message tests', () => {
       ...typedMessages.permit2[0]!,
       details: { ...(typedMessages.permit2[0]!.details as object), recipient: address3 }
     })
-    compareVisualizations(humanize(messageTemplate).fullVisualization, PERMIT2_SINGLE_VISUALIZATION)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', PERMIT2_SINGLE_ROWS)
   })
 
   test('permit2 batch with an unsigned key in one array item shows only the signed values', () => {
@@ -850,7 +927,7 @@ describe('typed message tests', () => {
       ...typedMessages.permit2[1]!,
       details: [firstDetails, { ...secondDetails, recipient: address3 }]
     })
-    compareVisualizations(humanize(messageTemplate).fullVisualization, PERMIT2_BATCH_VISUALIZATION)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', PERMIT2_BATCH_ROWS)
   })
 
   test('permit2 single without a declared field is not humanized', () => {
@@ -917,16 +994,318 @@ describe('typed message tests', () => {
     messageTemplate.content.message = message
   }
 
+  const getSeaportRow = (label: string, value: HumanizerVisualization): HumanizerRow => ({
+    content: { type: 'single', label, value }
+  })
+  // `getSeaportOrder` is valid from second 1 until 968187600
+  const SEAPORT_ORDER_TIME_ROWS = [
+    getSeaportRow('Valid from', getText(new Date(1000).toLocaleString())),
+    getSeaportRow('Expires', getDeadline(968187600n))
+  ]
+  /** Humanizes a single Seaport order (`OrderComponents`) with the given changes */
+  const humanizeSeaportOrder = (changes: Record<string, any> = {}) => {
+    setSeaportMessage('OrderComponents', SEAPORT_ORDER_TYPES, {
+      ...getSeaportOrder('1'),
+      ...changes
+    })
+    return humanize(messageTemplate)
+  }
+  const expectSeaportRows = (
+    { fullVisualization }: ReturnType<typeof humanize>,
+    expectedRows: HumanizerRow[]
+  ) => {
+    expect(stripVisualizationIds(fullVisualization?.intent)).toEqual(
+      stripVisualizationIds([getAction('Make offer to swap')])
+    )
+    expect(stripVisualizationIds(fullVisualization?.fields)).toEqual(
+      stripVisualizationIds(expectedRows)
+    )
+  }
+
   test('opensea module single Seaport order', () => {
-    const expectedVisualization = [
-      getAction('Make offer to swap'),
-      getToken(NFT_ADDRESS, 1n),
-      getLabel('for'),
-      getToken(WETH_ADDRESS, 1000n)
-    ]
-    setSeaportMessage('OrderComponents', SEAPORT_ORDER_TYPES, getSeaportOrder('1'))
-    const { fullVisualization } = humanize(messageTemplate)
-    compareVisualizations(fullVisualization!, expectedVisualization)
+    const humanization = humanizeSeaportOrder()
+    expectSeaportRows(humanization, [
+      getSeaportRow('You give', getToken(NFT_ADDRESS, 1n)),
+      getSeaportRow('You receive', getToken(WETH_ADDRESS, 1000n)),
+      ...SEAPORT_ORDER_TIME_ROWS
+    ])
+    expect(humanization.warnings).toEqual([])
+  })
+
+  test('opensea module reads Seaport item values written as numbers, hex strings or bigints', () => {
+    const [nftItem] = getSeaportOrder('1').offer
+    const [wethItem] = getSeaportOrder('1').consideration
+    ;[
+      { itemType: 2, identifierOrCriteria: 1, startAmount: 1, endAmount: 1 },
+      { itemType: '0x02', identifierOrCriteria: '0x01', startAmount: '0x01', endAmount: '0x01' },
+      { itemType: 2n, identifierOrCriteria: 1n, startAmount: 1n, endAmount: 1n }
+    ].forEach((nftValues) => {
+      const humanization = humanizeSeaportOrder({
+        offer: [{ ...nftItem, ...nftValues }],
+        consideration: [{ ...wethItem, itemType: 1, startAmount: 1000, endAmount: 1000 }]
+      })
+      expectSeaportRows(humanization, [
+        getSeaportRow('You give', getToken(NFT_ADDRESS, 1n)),
+        getSeaportRow('You receive', getToken(WETH_ADDRESS, 1000n)),
+        ...SEAPORT_ORDER_TIME_ROWS
+      ])
+    })
+  })
+
+  test('opensea module shows every Seaport consideration item that goes to another address', () => {
+    const humanization = humanizeSeaportOrder({
+      consideration: [
+        // The native coin of the network, whatever the token address is
+        { ...getSeaportOrder('1').consideration[0], itemType: '0', token: WETH_ADDRESS },
+        {
+          ...getSeaportOrder('1').consideration[0],
+          startAmount: '25',
+          endAmount: '25',
+          recipient: address2
+        },
+        {
+          ...getSeaportOrder('1').consideration[0],
+          startAmount: '50',
+          endAmount: '50',
+          recipient: address3
+        }
+      ]
+    })
+    expectSeaportRows(humanization, [
+      getSeaportRow('You give', getToken(NFT_ADDRESS, 1n)),
+      getSeaportRow('You receive', getToken(ZeroAddress, 1000n)),
+      getSeaportRow('Others receive', getToken(WETH_ADDRESS, 25n)),
+      getSeaportRow('Recipient', getAddressVisualization(address2)),
+      getSeaportRow('Others receive', getToken(WETH_ADDRESS, 50n)),
+      getSeaportRow('Recipient', getAddressVisualization(address3)),
+      ...SEAPORT_ORDER_TIME_ROWS
+    ])
+  })
+
+  const getSeaportWarningCodes = ({ warnings }: ReturnType<typeof humanize>) =>
+    warnings?.map(({ code }) => code)
+
+  test('opensea module warns when the account gives Seaport items and gets nothing back', () => {
+    const [wethItem] = getSeaportOrder('1').consideration
+    const humanization = humanizeSeaportOrder({
+      consideration: [{ ...wethItem, recipient: address2 }]
+    })
+    expectSeaportRows(humanization, [
+      getSeaportRow('You give', getToken(NFT_ADDRESS, 1n)),
+      getSeaportRow('Others receive', getToken(WETH_ADDRESS, 1000n)),
+      getSeaportRow('Recipient', getAddressVisualization(address2)),
+      ...SEAPORT_ORDER_TIME_ROWS
+    ])
+    expect(humanization.warnings).toEqual([
+      expect.objectContaining({
+        code: SEAPORT_NOTHING_IN_RETURN_WARNING_CODE,
+        promptBefore: ['sign']
+      })
+    ])
+    // An amount of 0 for the account is nothing too
+    expect(
+      getSeaportWarningCodes(
+        humanizeSeaportOrder({
+          consideration: [{ ...wethItem, startAmount: '0', endAmount: '0' }]
+        })
+      )
+    ).toEqual([SEAPORT_NOTHING_IN_RETURN_WARNING_CODE])
+    // Nothing is given, so there is nothing to warn about
+    expect(
+      getSeaportWarningCodes(
+        humanizeSeaportOrder({ offer: [], consideration: [{ ...wethItem, recipient: address2 }] })
+      )
+    ).toEqual([])
+  })
+
+  test('opensea module shows the offerer of a Seaport order and warns when it is not the account', () => {
+    const [wethItem] = getSeaportOrder('1').consideration
+    const humanization = humanizeSeaportOrder({
+      offerer: address3,
+      consideration: [{ ...wethItem, recipient: address3 }]
+    })
+    expectSeaportRows(humanization, [
+      getSeaportRow('Offerer', getAddressVisualization(address3)),
+      getSeaportRow('Offerer gives', getToken(NFT_ADDRESS, 1n)),
+      getSeaportRow('Others receive', getToken(WETH_ADDRESS, 1000n)),
+      getSeaportRow('Recipient', getAddressVisualization(address3)),
+      ...SEAPORT_ORDER_TIME_ROWS
+    ])
+    // The account gives nothing, so only the offerer warning is shown
+    expect(humanization.warnings).toEqual([
+      expect.objectContaining({
+        code: SEAPORT_OFFERER_NOT_ACCOUNT_WARNING_CODE,
+        address: address3,
+        promptBefore: ['sign']
+      })
+    ])
+  })
+
+  test('opensea module compares Seaport addresses in any letter case', () => {
+    messageTemplate.accountAddr = `0x${address2.slice(2).toUpperCase()}`
+    setSeaportMessage('OrderComponents', SEAPORT_ORDER_TYPES, {
+      ...getSeaportOrder('1'),
+      offerer: address2,
+      consideration: [{ ...getSeaportOrder('1').consideration[0], recipient: address2 }]
+    })
+    const content = messageTemplate.content as TypedMessageUserRequest['meta']['params']
+    content.domain.verifyingContract = SEAPORT_ADDRESS.toLowerCase()
+    expectSeaportRows(humanize(messageTemplate), [
+      getSeaportRow('You give', getToken(NFT_ADDRESS, 1n)),
+      getSeaportRow('You receive', getToken(WETH_ADDRESS, 1000n)),
+      ...SEAPORT_ORDER_TIME_ROWS
+    ])
+  })
+
+  test('opensea module shows a Seaport collection offer', () => {
+    const [nftItem] = getSeaportOrder('1').offer
+    const [wethItem] = getSeaportOrder('1').consideration
+    // WETH for any NFT of the collection, as the other party chooses
+    const humanization = humanizeSeaportOrder({
+      offer: [{ ...wethItem, recipient: undefined }],
+      consideration: [
+        { ...nftItem, itemType: '4', identifierOrCriteria: '0', recipient: address1 },
+        { ...wethItem, startAmount: '25', endAmount: '25', recipient: address2 }
+      ]
+    })
+    expectSeaportRows(humanization, [
+      getSeaportRow('You give', getToken(WETH_ADDRESS, 1000n)),
+      getSeaportRow('You receive any NFT from', getAddressVisualization(NFT_ADDRESS)),
+      getSeaportRow('Others receive', getToken(WETH_ADDRESS, 25n)),
+      getSeaportRow('Recipient', getAddressVisualization(address2)),
+      ...SEAPORT_ORDER_TIME_ROWS
+    ])
+    expect(humanization.warnings).toEqual([])
+  })
+
+  test('opensea module warns when the other party chooses what a Seaport order gives', () => {
+    const [nftItem] = getSeaportOrder('1').offer
+    const humanization = humanizeSeaportOrder({
+      offer: [
+        { ...nftItem, itemType: '4', identifierOrCriteria: `0x${'ab'.repeat(32)}` },
+        { ...nftItem, itemType: '5', identifierOrCriteria: '0', startAmount: '3', endAmount: '3' },
+        // Seaport does not check that a criteria item is an NFT collection
+        { ...nftItem, itemType: 4, token: WETH_ADDRESS, identifierOrCriteria: 0 }
+      ]
+    })
+    expectSeaportRows(humanization, [
+      getSeaportRow('Other party can take any item from', getAddressVisualization(NFT_ADDRESS)),
+      getSeaportRow('Other party can take any item from', getAddressVisualization(NFT_ADDRESS)),
+      getSeaportRow('Quantity', getText('3')),
+      getSeaportRow('Other party can take any item from', getAddressVisualization(WETH_ADDRESS)),
+      getSeaportRow('You receive', getToken(WETH_ADDRESS, 1000n)),
+      ...SEAPORT_ORDER_TIME_ROWS
+    ])
+    // One warning for each address, to be confirmed before signing
+    expect(
+      humanization.warnings?.map(({ code, address, promptBefore }) => ({
+        code,
+        address,
+        promptBefore
+      }))
+    ).toEqual([
+      {
+        code: SEAPORT_OTHER_PARTY_CHOOSES_WARNING_CODE,
+        address: NFT_ADDRESS.toLowerCase(),
+        promptBefore: ['sign']
+      },
+      {
+        code: SEAPORT_OTHER_PARTY_CHOOSES_WARNING_CODE,
+        address: WETH_ADDRESS,
+        promptBefore: ['sign']
+      }
+    ])
+  })
+
+  test('opensea module shows the quantity of a Seaport ERC-1155 item', () => {
+    const humanization = humanizeSeaportOrder({
+      offer: [
+        {
+          ...getSeaportOrder('1').offer[0],
+          itemType: '3',
+          identifierOrCriteria: '7',
+          startAmount: '5',
+          endAmount: '5'
+        }
+      ]
+    })
+    expectSeaportRows(humanization, [
+      getSeaportRow('You give', getToken(NFT_ADDRESS, 7n)),
+      getSeaportRow('Quantity', getText('5')),
+      getSeaportRow('You receive', getToken(WETH_ADDRESS, 1000n)),
+      ...SEAPORT_ORDER_TIME_ROWS
+    ])
+  })
+
+  test('opensea module shows the worst Seaport amounts and warns when they change over time', () => {
+    const [nftItem] = getSeaportOrder('1').offer
+    const [wethItem] = getSeaportOrder('1').consideration
+    const humanization = humanizeSeaportOrder({
+      offer: [
+        { ...nftItem, itemType: '3', startAmount: '2', endAmount: '9' },
+        { ...wethItem, recipient: undefined, startAmount: '300', endAmount: '100' }
+      ],
+      consideration: [
+        { ...wethItem, startAmount: '1000', endAmount: '0' },
+        { ...wethItem, startAmount: '10', endAmount: '40', recipient: address2 }
+      ]
+    })
+    expectSeaportRows(humanization, [
+      getSeaportRow('You give', getToken(NFT_ADDRESS, 1n)),
+      getSeaportRow('Quantity', getText('9')),
+      getSeaportRow('You give', getToken(WETH_ADDRESS, 300n)),
+      getSeaportRow('You receive', getToken(WETH_ADDRESS, 0n)),
+      getSeaportRow('Others receive', getToken(WETH_ADDRESS, 10n)),
+      getSeaportRow('Recipient', getAddressVisualization(address2)),
+      ...SEAPORT_ORDER_TIME_ROWS
+    ])
+    // The account can get 0, which is nothing in return
+    expect(getSeaportWarningCodes(humanization)).toEqual([
+      SEAPORT_NOTHING_IN_RETURN_WARNING_CODE,
+      SEAPORT_CHANGING_AMOUNTS_WARNING_CODE
+    ])
+  })
+
+  test('opensea module shows a Seaport order that does not expire', () => {
+    const humanization = humanizeSeaportOrder({ endTime: MaxUint256.toString() })
+    expect(humanization.fullVisualization?.fields.at(-1)).toMatchObject({
+      content: { label: 'Expires', value: { type: 'deadline', value: MaxUint256 * 1000n } }
+    })
+  })
+
+  test('opensea module humanizes a Seaport order only for the version of its contract', () => {
+    const humanizeForContract = (verifyingContract: string, version: string) => {
+      setSeaportMessage('OrderComponents', SEAPORT_ORDER_TYPES, getSeaportOrder('1'))
+      const content = messageTemplate.content as TypedMessageUserRequest['meta']['params']
+      content.domain = { ...content.domain, verifyingContract, version }
+      return humanize(messageTemplate).fullVisualization
+    }
+
+    expect(humanizeForContract(SEAPORT_ADDRESS, '1.6')).toBeDefined()
+    expect(humanizeForContract('0x00000000000000ADc04C56Bf30aC9d3c0aAF14dC', '1.5')).toBeDefined()
+    expect(humanizeForContract('0x00000000006c3852cbEf3e08E8dF289169EdE581', '1.1')).toBeDefined()
+    expect(humanizeForContract(SEAPORT_ADDRESS, '1.5')).toBeUndefined()
+    expect(humanizeForContract('0x00000000000000ADc04C56Bf30aC9d3c0aAF14dC', '1.6')).toBeUndefined()
+    // The Seaport conduit controller is not a Seaport contract
+    expect(humanizeForContract('0x00000000F9490004C11Cef243f5400493c00Ad63', '1.6')).toBeUndefined()
+  })
+
+  test('opensea module does not humanize a Seaport order with an item it cannot read', () => {
+    const [nftItem] = getSeaportOrder('1').offer
+    const [wethItem] = getSeaportOrder('1').consideration
+    ;[
+      { offer: [{ ...nftItem, itemType: '6' }] },
+      { offer: [{ ...nftItem, itemType: 2.5 }] },
+      { offer: [{ ...nftItem, startAmount: 'one' }] },
+      { offer: [{ ...nftItem, token: 'not an address' }] },
+      { consideration: [{ ...wethItem, endAmount: '-1' }] },
+      { consideration: [{ ...wethItem, itemType: true }] },
+      { consideration: [{ ...wethItem, recipient: 'not an address' }] },
+      { endTime: 'soon' },
+      { offerer: 'not an address' }
+    ].forEach((changes) => {
+      expect(humanizeSeaportOrder(changes).fullVisualization).toBeUndefined()
+    })
   })
 
   test('opensea module ignores unsigned top-level order keys in a Seaport bulk order', () => {
@@ -1169,13 +1548,6 @@ describe('typed message tests', () => {
   })
 
   test('permit2 single with an unused witness type and unsigned keys shows the signed details', () => {
-    const expectedVisualization = [
-      getAction('Approve'),
-      getAddressVisualization(address2),
-      getLabel('to use'),
-      getToken(WETH_ADDRESS, 1000000000000000000n),
-      getDeadline(968187600n)
-    ]
     // PermitWitnessTransferFrom, `permitted` and `deadline` are not part of PermitSingle,
     // so they are not signed and must not change what is shown
     setPermit2WitnessMessage(
@@ -1190,8 +1562,7 @@ describe('typed message tests', () => {
         deadline: 1n
       }
     )
-    const { fullVisualization } = humanize(messageTemplate)
-    compareVisualizations(fullVisualization!, expectedVisualization)
+    expectRows(humanize(messageTemplate).fullVisualization, 'Grant approval', PERMIT2_SINGLE_ROWS)
   })
 
   const withoutDomainField = (fieldName: string) =>
