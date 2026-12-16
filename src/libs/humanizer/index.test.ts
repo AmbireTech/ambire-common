@@ -2733,6 +2733,40 @@ describe('ERC-7730 descriptors', () => {
     })
   })
 
+  test('names the token of an unlimited approval that the bundled registry describes', async () => {
+    const usdc = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
+    const permit2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3'
+    const spender = '0x46705dfff24256421a05d056c29e81bdc09723b8'
+    const maxUint160 = 2n ** 160n - 1n
+    const permit2AccountOp: AccountOp = {
+      ...accountOp,
+      chainId: 8453n,
+      calls: [
+        {
+          to: permit2,
+          value: 0n,
+          data: new ethers.Interface([
+            'function approve(address token, address spender, uint160 amount, uint48 expiration)'
+          ]).encodeFunctionData('approve', [usdc, spender, maxUint160, 1781335603])
+        }
+      ]
+    }
+    const descriptors = await getTestErc7730Descriptors(permit2AccountOp, BUNDLED_ERC7730_REGISTRY)
+    const [irCall] = humanizeAccountOp(permit2AccountOp, {
+      erc7730Descriptors: descriptors
+    }).calls
+
+    expect(descriptors[0]?.path).toBe('registry/uniswap/calldata-Permit2.json')
+    expect(irCall!.fullVisualization?.fields[1]).toMatchObject({
+      content: {
+        type: 'single',
+        label: 'Amount',
+        value: { type: 'token', address: usdc, value: maxUint160, chainId: 8453n }
+      }
+    })
+    expect(irCall!.warnings).toEqual([getUnlimitedApprovalWarning(spender)])
+  })
+
   test('uses revoke wording for standard ERC-7730 ERC-20 approvals with a zero amount', async () => {
     const usdt = '0xdac17f958d2ee523a2206206994597c13d831ec7'
     const spender = '0x46705dfff24256421a05d056c29e81bdc09723b8'

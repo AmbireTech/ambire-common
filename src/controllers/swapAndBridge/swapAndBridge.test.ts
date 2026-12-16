@@ -183,6 +183,9 @@ providersCtrl = new ProvidersController({
 
 const keystore = new KeystoreController('default', storageCtrl, {}, uiCtrl)
 
+// Before the accounts controller loads them: the supported chains are fetched only once the user
+// has an account, as nothing is downloaded during onboarding
+storage.set('accounts', accounts)
 storage.set('selectedAccount', accounts[0]!.addr)
 
 const accountsCtrl = new AccountsController(
@@ -312,6 +315,7 @@ const phishingCtrl = new PhishingController({
   fetch,
   storage: storageCtrl,
   addressBook: addressBookCtrl,
+  accounts: accountsCtrl,
   ui: uiCtrl,
   featureFlags: featureFlagsCtrl
 })
@@ -1118,8 +1122,8 @@ describe('SwapAndBridge Controller', () => {
     await swapAndBridgeController.updatePortfolioTokenList(PORTFOLIO_TOKENS)
   })
   test('should keep a to token added by address when a slower provider answers later', async () => {
-    // A network no other test fetches the list of, so the list is never cached
-    const toChainId = 534352
+    // A network no other test fetches the list of, so the list is never cached (Gnosis)
+    const toChainId = 100
     const createToken = (address: string, symbol: string): SocketAPIToken => ({
       address,
       chainId: toChainId,
@@ -1369,7 +1373,7 @@ describe('SwapAndBridge Controller', () => {
     })
 
     test('is selected from the new list when the from token network changes while the list loads', async () => {
-      const toChainId = 534352
+      const toChainId = 143
       const fromToken = PORTFOLIO_TOKENS[2]! // ETH on Optimism
       const fromTokenOnAnotherChain = PORTFOLIO_TOKENS[1]! // cbBTC on Base
       const { requested, release } = holdToTokenList()

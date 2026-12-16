@@ -82,6 +82,12 @@ export interface FeatureFlags {
    * synced, and owner signatures aren't shared with the other owners.
    */
   safeApi: boolean
+  /**
+   * Allow the user to opt out of the app catalog in Explore. When disabled, the catalog is not
+   * downloaded from DefiLlama, and the catalog apps (and so their icons, which load from other
+   * servers) are hidden. The apps the user connected to, added or starred stay.
+   */
+  dappCatalog: boolean
 }
 
 export const defaultFeatureFlags: FeatureFlags = {
@@ -102,7 +108,8 @@ export const defaultFeatureFlags: FeatureFlags = {
   walletStakingWithdrawalsLookup: true,
   emailVault: true,
   ambireAnalytics: true,
-  safeApi: true
+  safeApi: true,
+  dappCatalog: true
 }
 
 /** The names of all feature flags */

@@ -3,6 +3,7 @@ import { Interface, ZeroAddress } from 'ethers'
 import IERC20 from '../../../contracts/compiled/IERC20.json'
 import IERC721 from '../../../contracts/compiled/IERC721.json'
 import { FEE_COLLECTOR } from '../../consts/addresses'
+import { CITREA_CHAIN_ID } from '../../consts/networks'
 import { TransferNft } from '../../interfaces/transfer'
 import { PaymasterService } from '../erc7677/types'
 import { TokenResult } from '../portfolio'
@@ -15,8 +16,8 @@ const ACCOUNT_ADDR = '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'
 const RECIPIENT_ADDR = '0xe5a4Dad2Ea987215460379Ab285DF87136E83BEA'
 const ETHEREUM_CHAIN_ID = 1n
 const WETH_ETHEREUM = '0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2'
-// Ink - not a predefined network, so it has no known wrapped native token
-const CUSTOM_CHAIN_ID = 57073n
+// Not a predefined network, so it has no known wrapped native token
+const CUSTOM_CHAIN_ID = 987654321n
 const USDC_ETHEREUM = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
 
 const getToken = (overrides: Partial<TokenResult>): TokenResult => ({
@@ -65,9 +66,10 @@ describe('getTransferRequestParams', () => {
 
     expect(result).not.toBeNull()
     expect(result!.calls).toHaveLength(2)
-    expect(result!.calls[0]!.to).toBe(WETH_ETHEREUM)
+    // The case of the address doesn't matter, and the network config has it lowercase
+    expect(result!.calls[0]!.to?.toLowerCase()).toBe(WETH_ETHEREUM.toLowerCase())
     expect(result!.calls[0]!.value).toBe(10n ** 18n)
-    expect(result!.calls[1]!.to).toBe(WETH_ETHEREUM)
+    expect(result!.calls[1]!.to?.toLowerCase()).toBe(WETH_ETHEREUM.toLowerCase())
     expect(result!.calls[1]!.value).toBe(0n)
     expect(result!.calls[1]!.data).toBe(
       ERC20.encodeFunctionData('transfer', [FEE_COLLECTOR.toLowerCase(), 10n ** 18n])
@@ -92,6 +94,25 @@ describe('getTransferRequestParams', () => {
     expect(result!.calls[0]!.data).toBe('0x')
     expect(result!.meta.chainId).toBe(CUSTOM_CHAIN_ID)
     // the transfer isn't recorded as a top up, so it must not be counted towards the gas tank
+    expect(result!.meta.topUpAmount).toBeUndefined()
+  })
+
+  test('should send a native transfer to the fee collector on a predefined network without a wrapped token', () => {
+    const result = getTransferRequestParams({
+      amount: '0.5',
+      amountInFiat: AMOUNT_IN_FIAT,
+      selectedToken: getToken({ chainId: CITREA_CHAIN_ID }),
+      selectedAccount: ACCOUNT_ADDR,
+      recipientAddress: FEE_COLLECTOR,
+      recipientDomain: undefined
+    })
+
+    expect(result).not.toBeNull()
+    // Never a deposit to the zero address, which would lose the amount
+    expect(result!.calls).toHaveLength(1)
+    expect(result!.calls[0]!.to).toBe(FEE_COLLECTOR.toLowerCase())
+    expect(result!.calls[0]!.value).toBe(5n * 10n ** 17n)
+    expect(result!.calls[0]!.data).toBe('0x')
     expect(result!.meta.topUpAmount).toBeUndefined()
   })
 
