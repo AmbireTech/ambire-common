@@ -591,14 +591,18 @@ const NEGLIGIBLE_RECEIVE_BALANCE_DIVISOR = 1_000_000n
 export const NEGLIGIBLE_RECEIVE_USD_VALUE = 0.01
 
 /**
- * Whether the simulation only adds dust to a token the account already holds, so it isn't worth
- * showing as received. Interest-bearing and share-based tokens (e.g. Aave's aTokens, stkWALLET)
- * grow a little on every interaction with their pool, even when the transaction doesn't send
- * them to the account.
+ * Whether the simulation only adds dust to a DeFi position token the account already holds, so it
+ * isn't worth showing as received. Interest-bearing and share-based tokens (e.g. Aave's aTokens,
+ * stETH, stkWALLET) grow a little on every interaction with their pool, even when the transaction
+ * doesn't send them to the account.
+ * Other tokens are never negligible, so a small real receive (e.g. while testing with small
+ * amounts, or with a wrong price) is still shown.
  * Sent amounts are never negligible, so the user always sees what leaves the account.
  */
 export const isNegligibleSimulationReceive = (token: TokenResult): boolean => {
   const { simulationAmount, amount } = token
+  // `AssetType.Liquidity` is 0, so check for undefined instead of a falsy value
+  if (token.flags.defiTokenType === undefined) return false
   if (!simulationAmount || simulationAmount < 0n || amount <= 0n) return false
 
   if (simulationAmount < amount / NEGLIGIBLE_RECEIVE_BALANCE_DIVISOR) return true

@@ -4,6 +4,7 @@ import { describe, expect, test } from '@jest/globals'
 
 import { suppressConsole } from '../../../test/helpers/console'
 import { networks } from '../../consts/networks'
+import { AssetType } from '../defiPositions/types'
 import {
   erc721CollectionToLearnedAssetKeys,
   formatExternalHintsAPIResponse,
@@ -1009,7 +1010,8 @@ describe('getTokenAmount', () => {
 
 describe('isNegligibleSimulationReceive', () => {
   const ONE_TOKEN = 10n ** 18n
-  // stkWALLET grows a little when a WALLET staking pool is entered or left
+  // stkWALLET grows a little when a WALLET staking pool is entered or left.
+  // The portfolio marks it as the collateral of the "stk-wallet" DeFi position
   const stkWallet = {
     symbol: 'stkWALLET',
     name: 'Staked WALLET',
@@ -1019,8 +1021,35 @@ describe('isNegligibleSimulationReceive', () => {
     amount: 1000n * ONE_TOKEN,
     priceIn: [{ baseCurrency: 'usd', price: 0.015 }],
     marketDataIn: [],
-    flags: { onGasTank: false, rewardsType: null, canTopUpGasTank: false, isFeeToken: false }
+    flags: {
+      onGasTank: false,
+      rewardsType: null,
+      canTopUpGasTank: false,
+      isFeeToken: false,
+      defiTokenType: AssetType.Collateral,
+      defiPositionId: 'stk-wallet'
+    }
   }
+  test('a token that is not part of a DeFi position is never negligible', () => {
+    expect(
+      isNegligibleSimulationReceive({
+        ...stkWallet,
+        flags: { ...stkWallet.flags, defiTokenType: undefined, defiPositionId: undefined },
+        simulationAmount: 3000000n
+      })
+    ).toBe(false)
+  })
+
+  test('a liquidity position token counts as a DeFi token', () => {
+    // `AssetType.Liquidity` is 0, so a falsy check would skip it
+    expect(
+      isNegligibleSimulationReceive({
+        ...stkWallet,
+        flags: { ...stkWallet.flags, defiTokenType: AssetType.Liquidity },
+        simulationAmount: 3000000n
+      })
+    ).toBe(true)
+  })
 
   test('a tiny share of the held balance is negligible', () => {
     expect(isNegligibleSimulationReceive({ ...stkWallet, simulationAmount: 3000000n })).toBe(true)
