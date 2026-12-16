@@ -201,7 +201,8 @@ export class PortfolioController
   /**
    * The account's invite key for the Ambire Mobile app, returned by the relayer's
    * `portfolio-additional` endpoint. Present only for accounts the relayer has generated
-   * one for; used to let the user activate the same account in the mobile app.
+   * one for. It used to let the user activate the same account in the mobile app, which no
+   * longer needs an invite code, so the app doesn't read it anymore.
    */
   #mobileInviteKeys: { [accountAddr: string]: string } = {}
 
@@ -430,6 +431,7 @@ export class PortfolioController
     await this.#featureFlags.initialLoadPromise
 
     if (
+      !this.#isListDownloadAllowed ||
       !this.#featureFlags.isFeatureEnabled('tokenPrices') ||
       this.#exchangeState.isLoading ||
       this.#exchangeState.retryCount >= EXCHANGE_LIST_MAX_RETRIES
@@ -509,7 +511,33 @@ export class PortfolioController
     return this.#defiPositionsCountOnDisabledNetworks[accountAddr] || {}
   }
 
+  /**
+   * Whether the token scam list and the exchange list may be downloaded: once the user has an
+   * account. Before that the user is in onboarding, whose privacy setup may turn them off (e.g. by
+   * picking max privacy), so they aren't requested until the choice is made.
+   */
+  get #isListDownloadAllowed() {
+    return !!this.#accounts.accounts.length
+  }
+
+  /**
+   * Downloads the token scam list and the exchange list if they are missing or the scam list is
+   * stale. The `MainController` calls it when the first account is added, as both are held back
+   * during onboarding, see `#isListDownloadAllowed`.
+   */
+  async downloadListsIfNeeded() {
+    const isBlacklistStale =
+      !this.#blacklist.updatedAt ||
+      Date.now() - this.#blacklist.updatedAt > BLACKLIST_UPDATE_INTERVAL
+    await Promise.all([
+      isBlacklistStale ? this.fetchBlacklist() : undefined,
+      this.#exchangeState.exchanges ? undefined : this.updateExchangeList()
+    ])
+  }
+
   private async fetchBlacklist(): Promise<void> {
+    // Not during onboarding, see `#isListDownloadAllowed`
+    if (!this.#isListDownloadAllowed) return
     if (!this.#featureFlags.isFeatureEnabled('scamAndPhishingChecker')) return
 
     try {

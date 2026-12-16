@@ -17,8 +17,8 @@ import {
   normalizeHostname
 } from '../../libs/dapps/helpers'
 import { KeyIterator } from '../../libs/keyIterator/keyIterator'
-import { isSortedUnique, toSortedUnique } from '../../libs/sortedList/sortedList'
 import { LegacyTokenPreference } from '../../libs/portfolio/customToken'
+import { isSortedUnique, toSortedUnique } from '../../libs/sortedList/sortedList'
 import {
   getShouldMigrateKeystoreSeedsWithoutHdPath,
   migrateCustomTokens,
@@ -107,6 +107,8 @@ export class StorageController extends EventEmitter implements IStorageControlle
       await this.#removeTokenRecordsWithoutChainId() // As of the Manage Tokens crash fix
       await this.#removeErc7730RegistryCache() // As of the bundled ERC-7730 registry release
       await this.#removeClearSigningFeatureFlag() // As of the bundled ERC-7730 registry release
+      // Runs before #removeUnknownFeatureFlags, which would drop the old names as unknown flags
+      await this.#renameFeatureFlags() // As of the domains privacy opt-outs release
       await this.#removeUnknownFeatureFlags() // As of the MainController options release
     } catch (error) {
       // Reported, because a failed migration skips all the ones after it on every start — and
@@ -271,6 +273,25 @@ export class StorageController extends EventEmitter implements IStorageControlle
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
       const { clearSigning, ...currentFlags } = flags
       await this.#storage.set('flags', currentFlags)
+    }
+
+    await this.#markMigrationPassed(MIGRATION_KEY)
+  }
+
+  /**
+   * Moves the stored value of `keepEnsProfilesUpToDate` to its new name, `domainsLookupAllAccounts`.
+   */
+  async #renameFeatureFlags() {
+    const MIGRATION_KEY = 'renameFeatureFlags'
+    if (this.#passedMigrations.has(MIGRATION_KEY)) return
+
+    const flags: Record<string, unknown> | null = await this.#storage.get('flags', null)
+    if (flags && Object.prototype.hasOwnProperty.call(flags, 'keepEnsProfilesUpToDate')) {
+      const { keepEnsProfilesUpToDate, ...currentFlags } = flags
+      await this.#storage.set('flags', {
+        domainsLookupAllAccounts: keepEnsProfilesUpToDate,
+        ...currentFlags
+      })
     }
 
     await this.#markMigrationPassed(MIGRATION_KEY)

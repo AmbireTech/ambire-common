@@ -39,7 +39,7 @@ export type ExtraReverseData = { avatar: string | null; expiry: NameExpiry | nul
 type ReverseLookupOptions = {
   /**
    * Decides when a reverse lookup is allowed to hit the network. Ignored when
-   * `keepEnsProfilesUpToDate` is true (the opt-out), which forces `whenStale` everywhere.
+   * the `domainsLookupAllAccounts` flag is on, which forces `whenStale` everywhere.
    * whenStale - Refresh once the cached value is older than the TTL.
    * never - Never trigger a lookup; serve from cache only (used for address lists to avoid linking accounts)
    */

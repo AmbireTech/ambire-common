@@ -57,6 +57,7 @@ type TimerEvent =
   | 'txnSent'
   | 'providersChange'
   | 'activityChange'
+  | 'exploreDownloadsRequested'
 
 export type TimerName =
   | 'portfolio'
@@ -196,7 +197,11 @@ export class ContinuousUpdatesController extends EventEmitter {
       trendingTokens: this.#createTimer('trendingTokens', {
         run: this.#updateTrendingTokens,
         intervals: { inUse: TRENDING_TOKENS_ACTIVE_UPDATE_INTERVAL },
-        runOnStart: true
+        runOnStart: true,
+        // Not during onboarding, where the user may still opt out of it, see
+        // `DappsController.startExploreDownloads`
+        hasWork: () => this.#main.dapps.areExploreDownloadsRequested,
+        checkOn: ['exploreDownloadsRequested']
       }),
       safeTxns: this.#createTimer('safeTxns', {
         run: this.#pollConfirmedSafeTxns,
@@ -273,6 +278,14 @@ export class ContinuousUpdatesController extends EventEmitter {
 
     this.#main.providers.onUpdate(() => this.#onEvent('providersChange'), 'continuous-update')
     this.#main.activity.onUpdate(() => this.#onEvent('activityChange'), 'continuous-update')
+    let wereExploreDownloadsRequested = this.#main.dapps.areExploreDownloadsRequested
+    this.#main.dapps.onUpdate(() => {
+      const areExploreDownloadsRequested = this.#main.dapps.areExploreDownloadsRequested
+      if (areExploreDownloadsRequested === wereExploreDownloadsRequested) return
+
+      wereExploreDownloadsRequested = areExploreDownloadsRequested
+      this.#onEvent('exploreDownloadsRequested')
+    }, 'continuous-update')
 
     this.initialLoadPromise = this.#load().finally(() => {
       this.initialLoadPromise = undefined

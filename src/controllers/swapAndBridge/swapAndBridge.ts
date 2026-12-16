@@ -909,8 +909,8 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     // Fetch the supported networks in the beginning so we can disable the
     // swap and bridge button of unsupported tokens on the dashboard, even if
     // the user hasn't yet opened the swap and bridge screen
-    // (forceEmit true is crucial here)
-    this.#fetchSupportedChainsIfNeeded(true)
+    // (forceEmit true is crucial here). On a fresh install, the first account added fetches them
+    this.fetchSupportedChainsIfNeeded(true)
   }
 
   // The token in portfolio is the source of truth for the amount, it updates
@@ -1205,7 +1205,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     this.isTokenListLoading = false
     // Do not await on purpose as it's not critical for the controller state to be ready
     // eslint-disable-next-line @typescript-eslint/no-floating-promises
-    this.#fetchSupportedChainsIfNeeded()
+    this.fetchSupportedChainsIfNeeded()
 
     if (activeRouteIdToDelete) {
       await this.removeFailedRouteAndHideBanner(activeRouteIdToDelete)
@@ -1345,7 +1345,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
   async #refreshAfterProviderSettingsUpdate(providerSettingsUpdateId: number) {
     try {
       await Promise.all([
-        this.#fetchSupportedChainsIfNeeded(),
+        this.fetchSupportedChainsIfNeeded(),
         this.updateToTokenList(false),
         this.updateQuote({ skipQuoteUpdateOnSameValues: false })
       ])
@@ -1362,7 +1362,14 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     }
   }
 
-  #fetchSupportedChainsIfNeeded = async (forceUpdate?: boolean) => {
+  /**
+   * Fetches the chains the swap providers support, unless they were fetched recently. Not before
+   * the user has an account: during onboarding the user may still turn off what sends requests,
+   * so the `MainController` calls it again when the first account is added.
+   */
+  async fetchSupportedChainsIfNeeded(forceUpdate?: boolean) {
+    if (!this.#accounts.accounts.length) return
+
     const shouldNotReFetchSupportedChains =
       this.#cachedSupportedChains.data.length &&
       Date.now() - this.#cachedSupportedChains.lastFetched < SUPPORTED_CHAINS_CACHE_THRESHOLD

@@ -17,6 +17,9 @@ const RPC_BATCH_CONFIG: Record<string, number> = {
 }
 
 const viemClientByProvider = new WeakMap<RPCProvider, PublicClient>()
+// A second cache only for the CCIP read option is a bit dirty. It goes away once we finally
+// migrate from the ethers providers to viem ones.
+const viemClientWithoutCcipReadByProvider = new WeakMap<RPCProvider, PublicClient>()
 
 /** Some RPCs limit batching which causes immediate failures on our end, so configure the known ones */
 const getBatchCountFromUrl = (rpcUrl: string): number | undefined => {
@@ -67,17 +70,27 @@ const getProviderConnectionUrl = (network: NetworkInterface) => {
   return network.selectedRpcUrl
 }
 
-const getViemClientForProvider = (provider: RPCProvider): PublicClient => {
-  const cached = viemClientByProvider.get(provider)
+/**
+ * A cached viem client that sends its requests through the given provider. With `ccipRead: false`
+ * the client never contacts the offchain servers (EIP-3668) a contract points to, and the calls
+ * that need them revert instead.
+ */
+const getViemClientForProvider = (
+  provider: RPCProvider,
+  { ccipRead = true }: { ccipRead?: boolean } = {}
+): PublicClient => {
+  const clients = ccipRead ? viemClientByProvider : viemClientWithoutCcipReadByProvider
+  const cached = clients.get(provider)
   if (cached) return cached
 
   const client = createPublicClient({
     transport: custom({
       request: ({ method, params }) => provider.send(method, params || [])
-    })
+    }),
+    ...(!ccipRead && { ccipRead: false as const })
   })
 
-  viemClientByProvider.set(provider, client)
+  clients.set(provider, client)
   return client
 }
 

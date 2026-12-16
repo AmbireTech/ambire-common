@@ -118,7 +118,7 @@ import {
 import { AccountOpStatus } from '@/libs/accountOp/types'
 import { HumanizerMeta } from '@/libs/humanizer/interfaces'
 import { KeyIterator, MAX_BULK_PRIVATE_KEYS } from '@/libs/keyIterator/keyIterator'
-import { getAccountKeysCount } from '@/libs/keys/keys'
+import { getAccountKeysCount, getAccountRemovalKeys } from '@/libs/keys/keys'
 import { getEnabledResolvers } from '@/libs/main/main'
 import { PrivacyPoolsProverFactory } from '@/libs/privacyPools/prover'
 import { BindedRelayerCall, relayerCall } from '@/libs/relayerCall/relayerCall'
@@ -358,6 +358,12 @@ export class MainController extends EventEmitter implements IMainController {
       onReady: async () => {
         await this.providers.init({ networks: this.networks.allNetworks })
       },
+      // Not during onboarding, see `#startDownloadsHeldDuringOnboarding`. The accounts load waits
+      // for the networks one, so this is asked only once that is done.
+      isRelayerSyncAllowed: async () => {
+        await this.accounts.initialLoadPromise
+        return !!this.accounts.accounts.length
+      },
       featureFlags: this.featureFlags
     })
 
@@ -447,6 +453,11 @@ export class MainController extends EventEmitter implements IMainController {
       this.networks,
       this.keystore,
       async (accounts) => {
+        // Every account of the wallet is among the added ones, so it had none before (or the user
+        // added all of them again, which is harmless, as each download skips what is fresh)
+        const addedAddrs = new Set(accounts.map(({ addr }) => addr))
+        const isFirstAdd = this.accounts.accounts.every(({ addr }) => addedAddrs.has(addr))
+        if (isFirstAdd) this.#startDownloadsHeldDuringOnboarding()
         const defaultSelectedAccount = getDefaultSelectedAccount(accounts)
         if (defaultSelectedAccount) {
           await this.#selectAccount(defaultSelectedAccount.addr)
@@ -608,6 +619,7 @@ export class MainController extends EventEmitter implements IMainController {
       fetch: this.fetch,
       storage: this.storage,
       addressBook: this.addressBook,
+      accounts: this.accounts,
       ui: this.ui,
       featureFlags: this.featureFlags
     })
@@ -988,9 +1000,9 @@ export class MainController extends EventEmitter implements IMainController {
 
     if (selectedAccountAddr) {
       // Passively bulk-resolving ENS for all accounts links them together, so we
-      // only do it when the user opts out of privacy. Otherwise accounts are
+      // only do it when the user turns on `domainsLookupAllAccounts`. Otherwise accounts are
       // refreshed on interaction (see DomainsController).
-      if (this.featureFlags.isFeatureEnabled('keepEnsProfilesUpToDate')) {
+      if (this.featureFlags.isFeatureEnabled('domainsLookupAllAccounts')) {
         this.domains.batchReverseLookup(
           this.accounts.accounts.map((a) => a.addr),
           this.selectedAccount.account ? [this.selectedAccount.account.addr] : []
@@ -1013,6 +1025,40 @@ export class MainController extends EventEmitter implements IMainController {
         maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE
       })
     }
+  }
+
+  /**
+   * Nothing is downloaded during onboarding, as its privacy setup may turn the downloads off (e.g.
+   * by picking max privacy). Each controller holds its downloads back until the user has an
+   * account, and this starts them once the first one is added. Each skips what is still fresh.
+   */
+  #startDownloadsHeldDuringOnboarding() {
+    // Does nothing before the scam list is loaded from storage (on mobile, until the dashboard),
+    // as its load downloads it
+    this.phishing
+      .continuouslyUpdatePhishing()
+      .catch((error) =>
+        this.emitError({ level: 'silent', message: 'Failed to update the scam list.', error })
+      )
+    this.portfolio
+      .downloadListsIfNeeded()
+      .catch((error) =>
+        this.emitError({ level: 'silent', message: 'Failed to update the token lists.', error })
+      )
+    this.networks.synchronizeNetworks().catch((error) =>
+      this.emitError({
+        level: 'silent',
+        message: 'Failed to refresh the networks configuration from the Relayer.',
+        error
+      })
+    )
+    this.swapAndBridge.fetchSupportedChainsIfNeeded(true).catch((error) =>
+      this.emitError({
+        level: 'silent',
+        message: 'Failed to fetch the chains Swap & Bridge supports.',
+        error
+      })
+    )
   }
 
   async #load(): Promise<void> {
@@ -1042,9 +1088,9 @@ export class MainController extends EventEmitter implements IMainController {
     await this.domains.init(this.addressBook.contacts)
 
     this.updateSelectedAccountPortfolio()
-    // Only passively bulk-resolve ENS for all accounts when the user opts out of
-    // privacy (see onPopupOpen and DomainsController for the default behaviour).
-    if (this.featureFlags.isFeatureEnabled('keepEnsProfilesUpToDate')) {
+    // Only passively bulk-resolve ENS for all accounts when the user turns on
+    // `domainsLookupAllAccounts` (see onPopupOpen and DomainsController for the default behaviour).
+    if (this.featureFlags.isFeatureEnabled('domainsLookupAllAccounts')) {
       this.domains.batchReverseLookup(
         this.accounts.accounts.map((a) => a.addr),
         this.selectedAccount.account ? [this.selectedAccount.account.addr] : []
@@ -2268,19 +2314,24 @@ export class MainController extends EventEmitter implements IMainController {
     await this.networks.updateNetwork({ areContractsDeployed: true }, network.chainId)
   }
 
-  // remove all keys that have this addr, including the ones this device can't sign with
-  #removeAccountKeyData(address: Account['addr']) {
-    ;[...this.keystore.keys, ...this.keystore.unsupportedKeys]
-      .filter((key) => key.addr === address)
-      .forEach((key) => {
-        this.keystore.removeKey(key.addr, key.type).catch((e) => {
-          throw new EmittableError({
-            level: 'major',
-            message: 'Failed to remove account key',
-            error: e
-          })
-        })
-      })
+  // remove the keys no other account signs with, including the ones this device can't sign with
+  async #removeAccountKeyData(address: Account['addr'], accountsToAdd: Account[]) {
+    const account = this.accounts.accounts.find((acc) => acc.addr === address)
+    if (!account) return
+
+    const { keysToRemove } = getAccountRemovalKeys({
+      account,
+      // The accounts about to be added need their keys too
+      accounts: [...this.accounts.accounts, ...accountsToAdd],
+      accountStates: this.accounts.accountStates,
+      keys: [...this.keystore.keys, ...this.keystore.unsupportedKeys]
+    })
+    if (!keysToRemove.length) return
+
+    // One at a time, as each removal writes all keys to the storage
+    for (const key of keysToRemove) {
+      await this.keystore.removeKey(key.addr, key.type)
+    }
     // the keystore doesn't update after key removals so we
     // force update it here. Main controller updates don't propagate
     // to the keystore
@@ -2288,9 +2339,9 @@ export class MainController extends EventEmitter implements IMainController {
     this.keystore.forceEmitUpdate()
   }
 
-  async #removeAccount(address: Account['addr']) {
+  async #removeAccount(address: Account['addr'], accountsToAdd: Account[] = []) {
     try {
-      this.#removeAccountKeyData(address)
+      await this.#removeAccountKeyData(address, accountsToAdd)
       // Remove account data from sub-controllers
       this.accounts.removeAccountData(address)
       this.portfolio.removeAccountData(address)
@@ -2365,7 +2416,7 @@ export class MainController extends EventEmitter implements IMainController {
       const normalizedAddress = address.toLowerCase()
       if (!importedAddresses.has(normalizedAddress) || addressesToAdd.has(normalizedAddress))
         continue
-      await this.#removeAccount(address)
+      await this.#removeAccount(address, accountsToAdd)
     }
 
     // Add accounts as a final step, because some of the next steps check if accounts have keys.

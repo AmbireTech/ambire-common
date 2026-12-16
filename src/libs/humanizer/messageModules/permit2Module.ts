@@ -3,6 +3,7 @@ import { isAddress, zeroAddress } from 'viem'
 import { PANCAKE_SWAP_PERMIT_2_ADDRESS, PERMIT_2_ADDRESS } from '../../../consts/addresses'
 import {
   HumanizerMessageResult,
+  HumanizerRow,
   HumanizerTypedMessage,
   HumanizerTypedMessageFunction,
   HumanizerVisualization,
@@ -18,6 +19,7 @@ import {
   getDeclaredFieldType,
   getLabel,
   getRecipientText,
+  getText,
   getToken,
   getWarning,
   isExactTypedData,
@@ -263,29 +265,58 @@ export const humanizePermit2Transfer: HumanizerTypedMessageFunction = (message) 
   }
 }
 
+/** A token and an amount, and when the approval of that amount ends, from Permit2 `PermitDetails` */
+interface AllowanceDetails extends TokenAmount {
+  expiration: bigint
+}
+
+/**
+ * When the approval of one token ends. Permit2 stores an `expiration` of 0 as the time of the
+ * transaction that uses the permit, so the approval ends right after that transaction
+ */
+const getApprovalExpiration = (expiration: bigint): HumanizerVisualization =>
+  BigInt(expiration) === 0n ? getText('Right after it is used') : getDeadline(expiration)
+
+/**
+ * Shows a Permit2 allowance as rows: the spender, each token followed by when its approval ends,
+ * then when the signature ends. Preferred over the ERC-7730 descriptor, which shows all the amounts
+ * before all the expirations, shows an expiration of 0 as a date in 1970 and hides the signature
+ * expiration
+ */
 const humanizePermit2Allowance = (
   message: HumanizerTypedMessage,
-  details: TokenAmount[]
+  details: AllowanceDetails[]
 ): HumanizerMessageResult | null => {
   if (!details.length) return null
 
   const { spender, sigDeadline } = message.content.message
-  const permitVisualizations = details
-    .map(({ token, amount }) => [
-      getAddressVisualization(spender),
-      getLabel('to use'),
-      getToken(token, amount),
-      getLabel('and')
-    ])
-    .flat()
-    .slice(0, -1)
+  const tokenRows: HumanizerRow[] = details.flatMap(({ token, amount, expiration }) => [
+    { content: { type: 'single', label: 'Amount', value: getToken(token, amount) } },
+    {
+      content: {
+        type: 'single',
+        label: 'Approval expiration',
+        value: getApprovalExpiration(expiration)
+      }
+    }
+  ])
 
   return {
-    fullVisualization: getStructuredVisualization([
-      getAction('Approve'),
-      ...permitVisualizations,
-      getDeadline(sigDeadline) as HumanizerVisualization
-    ])
+    fullVisualization: getStructuredVisualization(
+      [getAction('Grant approval')],
+      [
+        { content: { type: 'single', label: 'Spender', value: getAddressVisualization(spender) } },
+        ...tokenRows,
+        {
+          content: {
+            type: 'single',
+            label: 'Signature expiration',
+            value: getDeadline(sigDeadline)
+          }
+        }
+      ]
+    ),
+    preferredOverErc7730: true
   }
 }
 

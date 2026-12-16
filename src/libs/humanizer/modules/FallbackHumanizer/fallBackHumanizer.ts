@@ -81,13 +81,14 @@ export const fallbackHumanizer: HumanizerCallModule = (
               ]
             : [getAction('Interacting'), getLabel('with'), getAddressVisualization(call.to!)]
         )
-      if (
-        call.value &&
-        !call.showsCallValue &&
-        !['Swap', 'Bridge', 'Swap/Bridge', 'Supply', 'Deposit', 'Supply to vault', 'Wrap'].includes(
-          fullVisualization.intent[0]?.content || ''
+      // A module that writes one of these action names shows the sent amount itself. A name that
+      // the fallback takes from the function signature shows no amount, so it gets the sent amount
+      const moduleShowsCallValue =
+        !!call.fullVisualization &&
+        ['Swap', 'Bridge', 'Swap/Bridge', 'Supply', 'Deposit', 'Supply to vault', 'Wrap'].includes(
+          call.fullVisualization.intent[0]?.content || ''
         )
-      ) {
+      if (call.value && !call.showsCallValue && !moduleShowsCallValue) {
         fullVisualization = {
           ...fullVisualization,
           intent: [

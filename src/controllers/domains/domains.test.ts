@@ -3,6 +3,7 @@ import { getAddress } from 'ethers'
 import { expect, jest } from '@jest/globals'
 
 import { suppressConsole } from '../../../test/helpers/console'
+import { FeatureFlags } from '../../consts/featureFlags'
 import { networks } from '../../consts/networks'
 import { Network } from '../../interfaces/network'
 // Must match the direct-file import used in domains.ts (not the barrel) — jest.spyOn
@@ -95,11 +96,14 @@ const makeStorage = (initial: Record<string, any> = {}) => {
     })
   } as any
 }
-// Only `keepEnsProfilesUpToDate` varies per test
-const makeFeatureFlags = (keepEnsProfilesUpToDate: boolean) =>
+// `domainsLookupAllAccounts` varies per test, the other flags are on unless given
+const makeFeatureFlags = (
+  domainsLookupAllAccounts: boolean,
+  otherFlags: Partial<Record<keyof FeatureFlags, boolean>> = {}
+) =>
   ({
-    isFeatureEnabled: (flag: string) =>
-      flag === 'keepEnsProfilesUpToDate' ? keepEnsProfilesUpToDate : true
+    isFeatureEnabled: (flag: keyof FeatureFlags) =>
+      flag === 'domainsLookupAllAccounts' ? domainsLookupAllAccounts : (otherFlags[flag] ?? true)
   }) as any
 const mainnetProvider = () => getRpcProvider(networks.find((n) => n.chainId === 1n)!.rpcUrls, 1n)
 
@@ -749,7 +753,7 @@ describe('Domains', () => {
     const controller = new DomainsController({
       providers: { ['1']: mainnetProvider() },
       storage: makeStorage(),
-      featureFlags: makeFeatureFlags(false),
+      featureFlags: makeFeatureFlags(false, { domainsAvatars: false }),
       getNetwork: allNetworksEnabled
     })
 
@@ -782,7 +786,7 @@ describe('Domains', () => {
     getEnsAvatarSpy.mockRestore()
   })
 
-  it('privacy mode: resolves a domain without requesting or storing its avatar', async () => {
+  it('domainsAvatars off: resolves a domain without requesting or storing its avatar', async () => {
     const domain = 'private.eth'
     const address = getAddress('0x1234567890123456789012345678901234567890')
     const resolveSpy = jest.fn(async () => ({
@@ -804,7 +808,7 @@ describe('Domains', () => {
     }
     const controller = new DomainsController({
       providers: { ['1']: mainnetProvider() },
-      featureFlags: makeFeatureFlags(false),
+      featureFlags: makeFeatureFlags(false, { domainsAvatars: false }),
       resolvers: [resolver],
       getNetwork: allNetworksEnabled
     })
@@ -815,7 +819,71 @@ describe('Domains', () => {
     expect(controller.domains[address]!.avatar).toBeNull()
   })
 
-  it('opt-out (keepEnsProfilesUpToDate): passively refreshes after the TTL', async () => {
+  describe('name privacy flags', () => {
+    const domain = 'flags.eth'
+    const address = getAddress('0x1234567890123456789012345678901234567890')
+    const avatar = 'https://example.com/avatar.png'
+
+    const resolveWithFlags = async (featureFlags: ReturnType<typeof makeFeatureFlags>) => {
+      const resolveSpy = jest.fn<NameResolver['resolve']>(async () => ({
+        address,
+        avatar,
+        expiry: null
+      }))
+      const resolver: NameResolver = {
+        id: 'ens',
+        label: 'ENS',
+        isFallback: true,
+        capabilities: { reverse: true, avatar: true, expiry: false },
+        matches: () => true,
+        normalize: (name: string) => name,
+        requiredChainId: () => '1',
+        resolve: resolveSpy,
+        reverse: async () => ({}),
+        getAvatar: async () => null
+      }
+      const controller = new DomainsController({
+        providers: { ['1']: mainnetProvider() },
+        featureFlags,
+        resolvers: [resolver],
+        getNetwork: allNetworksEnabled
+      })
+
+      await controller.resolveDomain({ domain })
+
+      return { controller, resolveSpy }
+    }
+
+    it('skips the avatar when avatars are off, even if all accounts are looked up', async () => {
+      const { controller, resolveSpy } = await resolveWithFlags(
+        makeFeatureFlags(true, { domainsAvatars: false })
+      )
+
+      expect(resolveSpy).toHaveBeenCalledWith(domain, expect.anything(), { resolveAvatar: false })
+      expect(controller.domains[address]!.avatar).toBeNull()
+    })
+
+    it('resolves the avatar when avatars are on, even if all accounts are not looked up', async () => {
+      const { controller, resolveSpy } = await resolveWithFlags(makeFeatureFlags(false))
+
+      expect(resolveSpy).toHaveBeenCalledWith(domain, expect.anything(), { resolveAvatar: true })
+      expect(controller.domains[address]!.avatar).toBe(avatar)
+    })
+
+    it('tells the resolver not to contact offchain servers when domainsCcipRead is off', async () => {
+      const { resolveSpy } = await resolveWithFlags(
+        makeFeatureFlags(false, { domainsCcipRead: false })
+      )
+
+      expect(resolveSpy).toHaveBeenCalledWith(
+        domain,
+        expect.objectContaining({ ccipRead: false }),
+        expect.anything()
+      )
+    })
+  })
+
+  it('opt-out (domainsLookupAllAccounts): passively refreshes after the TTL', async () => {
     const controller = new DomainsController({
       providers: { ['1']: mainnetProvider() },
       storage: makeStorage(),

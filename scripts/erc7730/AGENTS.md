@@ -10,7 +10,9 @@ change here as a security change.
 - `npm run humanizer:update:erc7730Registry` builds `src/consts/erc7730/registry.json` from the
   newest commit of the upstream registry (https://github.com/ethereum/clear-signing-erc7730-registry)
   that is at least 14 days old and comes after the commit of the bundled registry (see
-  `commit.ts`), then applies Ambire's changes (see `amend.ts`). The indexes are built from the `deployments` of
+  `commit.ts`), then applies Ambire's changes (see `amend.ts`). When there is no such commit, it
+  builds the registry again from the commit of the bundled registry, so a change of Ambire's is
+  applied without waiting for upstream. The indexes are built from the `deployments` of
   the descriptors in `registry/<project>/` (`calldata-*.json`, `eip712-*.json`), not read from
   upstream's `index.*.json`, which a bot writes. The build fails if two descriptors claim the same
   contract (for typed messages: the same format of the same contract), or if a file of `registry/`

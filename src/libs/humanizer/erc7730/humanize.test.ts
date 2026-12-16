@@ -557,3 +557,100 @@ describe('ERC-7730 token maps', () => {
     ])
   })
 })
+
+describe('token amounts over the threshold of the descriptor', () => {
+  const permit2Abi = parseAbi([
+    'function approve(address token, address spender, uint160 amount, uint48 expiration)'
+  ])
+  const PERMIT2 = '0x000000000022D473030F116dDEE9F6B43aC78BA3'
+  const SPENDER = '0x66a9893cc07d91d95644aedd05d03f95e1dba8af'
+  const MAX_UINT160 = 2n ** 160n - 1n
+  const MAX_UINT160_HEX = `0x${'f'.repeat(40)}`
+
+  // Mirrors registry/uniswap/calldata-Permit2.json
+  const getDescriptor = (amountField: Erc7730Field): Erc7730Descriptor => ({
+    display: {
+      formats: {
+        'approve(address token, address spender, uint160 amount, uint48 expiration)': {
+          intent: 'Approve through Permit2',
+          fields: [amountField]
+        }
+      }
+    }
+  })
+
+  const getAmountValues = (amount: bigint, amountField: Erc7730Field) => {
+    const visualization = humanizeCallWithErc7730(
+      {
+        to: PERMIT2,
+        value: 0n,
+        data: encodeFunctionData({
+          abi: permit2Abi,
+          args: [USDC_ON_BASE, SPENDER, amount, 1_800_000_000]
+        })
+      },
+      8453n as AccountOp['chainId'],
+      RECEIVER,
+      { descriptor: getDescriptor(amountField) }
+    )?.fullVisualization
+
+    return getRowValues(visualization!.fields[0]!)
+  }
+
+  const amountField: Erc7730Field = {
+    path: 'amount',
+    label: 'Amount',
+    format: 'tokenAmount',
+    params: { tokenPath: 'token', threshold: MAX_UINT160_HEX, message: 'Unlimited' }
+  }
+
+  test('shows an unlimited approval as the token, so the token is seen and the approval can be edited', () => {
+    expect(getAmountValues(MAX_UINT160, amountField)).toEqual([
+      expect.objectContaining({
+        type: 'token',
+        address: USDC_ON_BASE.toLowerCase(),
+        value: MAX_UINT160
+      })
+    ])
+  })
+
+  test("shows the descriptor's text for an amount over the threshold that is not the largest one", () => {
+    const lowThresholdField: Erc7730Field = {
+      ...amountField,
+      params: { tokenPath: 'token', threshold: '0x1000', message: 'Unlimited' }
+    }
+
+    expect(getAmountValues(0x2000n, lowThresholdField)).toEqual([
+      expect.objectContaining({ type: 'text', content: 'Unlimited' })
+    ])
+  })
+
+  test("shows the descriptor's text for an unlimited amount of a token it does not name", () => {
+    const fieldWithoutToken: Erc7730Field = {
+      ...amountField,
+      params: { threshold: MAX_UINT160_HEX, message: 'Unlimited' }
+    }
+
+    expect(getAmountValues(MAX_UINT160, fieldWithoutToken)).toEqual([
+      expect.objectContaining({ type: 'text', content: 'Unlimited' })
+    ])
+  })
+
+  test("shows the descriptor's text when it gives the largest amount another meaning", () => {
+    // e.g. "All" for withdrawing the whole balance, which is not an unlimited amount of the token
+    const withdrawAllField: Erc7730Field = {
+      ...amountField,
+      params: { tokenPath: 'token', threshold: MAX_UINT160_HEX, message: 'All' }
+    }
+
+    expect(getAmountValues(MAX_UINT160, withdrawAllField)).toEqual([
+      expect.objectContaining({ type: 'text', content: 'All' })
+    ])
+  })
+
+  test('shows an amount under the threshold as the token', () => {
+    expect(getAmountValues(5n, amountField)).toEqual([
+      expect.objectContaining({ type: 'token', address: USDC_ON_BASE.toLowerCase(), value: 5n })
+    ])
+  })
+})
