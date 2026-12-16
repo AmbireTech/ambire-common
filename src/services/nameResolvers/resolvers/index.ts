@@ -2,11 +2,13 @@ import { NameResolver } from '../types'
 import { EnsResolver } from './EnsResolver'
 import { GnsResolver } from './GnsResolver'
 import { NamoshiResolver } from './NamoshiResolver'
+import { WnsResolver } from './WnsResolver'
 
 export * from './EnsCompatibleResolver'
 export * from './EnsResolver'
 export * from './NamoshiResolver'
 export * from './GnsResolver'
+export * from './WnsResolver'
 
 /**
  * All name services the wallet resolves, in display-priority order (first match wins when an address
@@ -15,5 +17,6 @@ export * from './GnsResolver'
 export const DEFAULT_RESOLVERS: NameResolver[] = [
   new EnsResolver(),
   new NamoshiResolver(),
-  new GnsResolver()
+  new GnsResolver(),
+  new WnsResolver()
 ]

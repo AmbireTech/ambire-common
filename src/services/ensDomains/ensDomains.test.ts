@@ -11,12 +11,11 @@ import { normalize } from 'viem/ens'
 import { expect, jest } from '@jest/globals'
 
 import { suppressConsole } from '../../../test/helpers/console'
-import EmittableError from '../../classes/EmittableError'
 import { networks } from '../../consts/networks'
 import { RPCProvider } from '../../interfaces/provider'
 import * as deploylessModule from '../../libs/deployless/deployless'
 import * as providerModule from '../provider'
-import { getEnsExpiry, resolveENSDomain, reverseLookupEns } from './ensDomains'
+import { getEnsExpiry, OffchainNameError, resolveENSDomain, reverseLookupEns } from './ensDomains'
 
 const STUB_PROVIDER = {} as RPCProvider
 
@@ -404,8 +403,7 @@ describe('resolveENSDomain', () => {
       options: { ccipRead: false, expiry: null }
     })
 
-    await expect(resolution).rejects.toBeInstanceOf(EmittableError)
-    await expect(resolution).rejects.toThrow('This name is stored offchain')
+    await expect(resolution).rejects.toBeInstanceOf(OffchainNameError)
   })
 
   it('keeps other resolution errors as they are when CCIP read is off', async () => {

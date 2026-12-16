@@ -752,7 +752,11 @@ describe('getRpcTokenPrices', () => {
 
     test('gives no price to scam tokens priced only by a drained pool, unlike real tokens', async () => {
       const baseNetwork = networks.find(({ chainId }) => chainId === 8453n)!
-      const provider = getRpcProvider(baseNetwork.rpcUrls, baseNetwork.chainId)
+      const provider = getRpcProvider(
+        baseNetwork.rpcUrls,
+        baseNetwork.chainId,
+        baseNetwork.selectedRpcUrl
+      )
       // Each trades only in a Uniswap v2 pool left with 0.00001 WETH (about $0.02)
       const FORTUNE = '0x1c0c8DF96D723872Df5f84a580b033f6C13F1740'
       const CZ = '0x7F146f07C4247C490f50A09b00aa2F0d6388C90d'
