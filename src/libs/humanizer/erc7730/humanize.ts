@@ -38,6 +38,7 @@ import {
   getText,
   getToken,
   getWarning,
+  isUnlimitedAmount,
   toBigIntOrNull,
   uintToAddress
 } from '../utils'
@@ -647,6 +648,23 @@ const getEnumValue = (
 /** Shown for an encrypted field when its descriptor does not give a `fallbackLabel` */
 const DEFAULT_ENCRYPTED_VALUE_LABEL = '[Hidden value]'
 
+/**
+ * Whether an amount over a descriptor's threshold is shown as the token rather than the
+ * descriptor's text. Only when that text says it's unlimited: the UI shows the largest amounts of
+ * the uint256 and uint160 (Permit2) types as "unlimited" next to the token, so the user still sees
+ * which token it is, and it can only offer to edit an approval next to its token. Other texts give
+ * the largest amount another meaning, e.g. "All" to withdraw the whole balance, so they stay.
+ */
+const isShownAsUnlimitedToken = (
+  amount: bigint | null,
+  tokenAddress: string | null,
+  thresholdMessage: string
+) =>
+  amount !== null &&
+  !!tokenAddress &&
+  thresholdMessage.trim().toLowerCase() === 'unlimited' &&
+  (isUnlimitedAmount(amount) || isUnlimitedAmount(amount, 160))
+
 const formatFieldValue = (
   field: Erc7730Field,
   value: unknown,
@@ -673,14 +691,20 @@ const formatFieldValue = (
   if (field.format === 'tokenAmount') {
     const threshold = toBigIntOrNull(field.params?.threshold)
     const amount = toBigIntOrNull(value)
-    if (threshold !== null && amount !== null && amount >= threshold && field.params?.message) {
-      return [getText(valueToText(field.params.message))]
-    }
-
     const tokenAddress =
       amount !== null && isSentNativeAmount(field, amount, context)
         ? ZeroAddress
         : getTokenAddressFromField(field, context, base)
+    const isOverThreshold = threshold !== null && amount !== null && amount >= threshold
+    const thresholdMessage = field.params?.message ? valueToText(field.params.message) : ''
+    if (
+      isOverThreshold &&
+      thresholdMessage &&
+      !isShownAsUnlimitedToken(amount, tokenAddress, thresholdMessage)
+    ) {
+      return [getText(thresholdMessage)]
+    }
+
     if (amount !== null && tokenAddress) {
       return [getToken(tokenAddress, amount, getChainIdFromField(field, context, base))]
     }

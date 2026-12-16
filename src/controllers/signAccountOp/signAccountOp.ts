@@ -575,6 +575,14 @@ export class SignAccountOpController
   #isSigningCancelledByUser = false
 
   /**
+   * The signers with a cleanup this op got for signing, which `#hwCleanup` stops. Emptied by each
+   * cleanup, not when signing ends, as a new signing can start before a cancelled one ends.
+   * Signers without a cleanup (e.g. of an internal key, which holds the decrypted private key)
+   * are not kept
+   */
+  #signersInUse = new Set<KeystoreSignerInterface>()
+
+  /**
    * An earlier sent op that is not confirmed yet and holds a nonce this op needs, and the
    * account op to replace it with, when this op can (see `replacePendingAccountOp`). Null when
    * nothing holds this op back, and during a speed up or a cancel, as they take no new nonce.
@@ -1331,12 +1339,17 @@ export class SignAccountOpController
     if (!this.accountOp.signingKeyAddr || !this.accountOp.signingKeyType)
       throw new Error('signing not set')
 
-    const signer = await this.#keystore.getSigner(
-      this.accountOp.signingKeyAddr,
-      this.accountOp.signingKeyType
-    )
+    return this.#getSignerForSigning(this.accountOp.signingKeyAddr, this.accountOp.signingKeyType)
+  }
 
-    if (signer.init) signer.init(this.#externalSignerControllers[this.accountOp.signingKeyType])
+  /**
+   * Gets the signer of a key, connected to its device's controller. One with a cleanup is kept in
+   * `#signersInUse`, so the cleanup stops its requests on the device
+   */
+  async #getSignerForSigning(keyAddr: Key['addr'], keyType: Key['type']) {
+    const signer = await this.#keystore.getSigner(keyAddr, keyType)
+    if (signer.init) signer.init(this.#externalSignerControllers[keyType])
+    if (signer.signingCleanup) this.#signersInUse.add(signer)
     return signer
   }
 
@@ -4532,7 +4545,7 @@ export class SignAccountOpController
     // by changing the status to InProgress. Check update() for more info
     this.status = { type: SigningStatus.InProgress }
 
-    this.#hwCleanup()
+    this.#cleanUpDevicesBeforeSigning()
 
     const isSafeDeploy = !!this.accountOp.meta?.isSafeDeploy
     const signingKeyAddr = this.accountOp.signingKeyAddr
@@ -4787,8 +4800,7 @@ export class SignAccountOpController
     const { signingKeyAddr, signingKeyType } = this.accountOp
     if (!signingKeyAddr || !signingKeyType) throw new Error('signing not set')
 
-    const safeSigner = await this.#keystore.getSigner(signingKeyAddr, signingKeyType)
-    if (safeSigner.init) safeSigner.init(this.#externalSignerControllers[signingKeyType])
+    const safeSigner = await this.#getSignerForSigning(signingKeyAddr, signingKeyType)
 
     const { safeTxn, typedData, safeTxnHash, signingRequest } =
       this.#getSafeSigningData(accountState)
@@ -5298,13 +5310,10 @@ export class SignAccountOpController
           return this.throwBroadcastAccountOp({ message: pq1BroadcastBlocker, accountState })
         }
         const { gasFeePayment } = accountOp
-        const signer = await this.#keystore.getSigner(
+        const signer = await this.#getSignerForSigning(
           accountOp.signingKeyAddr,
           accountOp.signingKeyType
         )
-        if (signer.init) {
-          signer.init(this.#externalSignerControllers[accountOp.signingKeyType])
-        }
         if (!signer.broadcastAccountOp) {
           return this.throwBroadcastAccountOp({
             message: `Signer for key type ${accountOp.signingKeyType} does not implement broadcastAccountOp`,
@@ -5382,13 +5391,10 @@ export class SignAccountOpController
           return this.throwBroadcastAccountOp({ message })
         }
 
-        const signer = await this.#keystore.getSigner(
+        const signer = await this.#getSignerForSigning(
           gasFeePayment.paidBy,
           gasFeePayment.paidByKeyType
         )
-        if (signer.init) {
-          signer.init(this.#externalSignerControllers[gasFeePayment.paidByKeyType])
-        }
 
         const txnLength = this.baseAccount.shouldBroadcastCallsSeparately(accountOp)
           ? accountOp.calls.length
@@ -5770,9 +5776,50 @@ export class SignAccountOpController
     }
   }
 
+  /**
+   * Runs a device cleanup without waiting for it, logging its failure, whether it rejects or
+   * throws right away, so the cleanup that called it (e.g. `destroy`) always runs to its end
+   */
+  #runDeviceCleanup(cleanup: () => Promise<void> | undefined, failureMessage: string) {
+    const logFailure = (error: unknown) => {
+      console.error(`signAccountOp: ${failureMessage}`, error)
+    }
+    try {
+      Promise.resolve(cleanup()).catch(logFailure)
+    } catch (error) {
+      logFailure(error)
+    }
+  }
+
+  /**
+   * Stops the requests of this op's signers on their devices (see `#signersInUse`). An op that
+   * never signed has none, so it leaves alone a device signing another op or a message (e.g. a
+   * swap quote refresh destroys an op that never signed). How much a signer's cleanup stops
+   * depends on its device: the Lattice1's stops only that signer's request, while e.g. a Ledger's
+   * or Trezor's stops whatever the device has pending
+   */
   #hwCleanup() {
     this.hardwareWalletSigningRequest = null
     this.activeSigningKeyType = null
+
+    const signers = [...this.#signersInUse]
+    this.#signersInUse.clear()
+    signers.forEach((signer) => {
+      this.#runDeviceCleanup(
+        () => signer.signingCleanup?.(),
+        'failed to stop the signing on the device'
+      )
+    })
+  }
+
+  /**
+   * Before signing: stops this op's earlier signing, and whatever is pending on the devices of its
+   * signing keys (e.g. a Ledger's request or a Trezor's popup), as `sign()` always did. Unlike
+   * `#hwCleanup`, this goes to the device controllers, so it also stops a request another op or
+   * message has waiting on the same device.
+   */
+  #cleanUpDevicesBeforeSigning() {
+    this.#hwCleanup()
 
     const paidByKeyType = this.accountOp.gasFeePayment?.paidByKeyType
     const uniqueSigningKeys = [...new Set([this.accountOp.signingKeyType, paidByKeyType])]
@@ -5781,7 +5828,10 @@ export class SignAccountOpController
     uniqueSigningKeys.forEach((keyType) => {
       if (!keyType || keyType === 'internal') return
 
-      this.#externalSignerControllers[keyType]?.signingCleanup?.()
+      this.#runDeviceCleanup(
+        () => this.#externalSignerControllers[keyType]?.signingCleanup?.(),
+        'failed to clean up the device before signing'
+      )
     })
   }
 

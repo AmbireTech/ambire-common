@@ -40,4 +40,15 @@ describe('Guild', () => {
     )
     compareHumanizerVisualizations(irCalls, expectedVisualization)
   })
+
+  test('does not describe the calls when they go to another contract', () => {
+    const irCalls = transactions.map((call) =>
+      OneInchModule(
+        accountOp,
+        { ...call, to: '0x1234567890123456789012345678901234567890' },
+        humanizerInfo as HumanizerMeta
+      )
+    )
+    irCalls.forEach((irCall) => expect(irCall.fullVisualization).toBeUndefined())
+  })
 })

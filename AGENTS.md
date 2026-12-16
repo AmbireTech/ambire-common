@@ -51,7 +51,7 @@ This repository is public. Anyone can read the code comments, test names, log me
 - Comments of reusable functions, types and constants should be public to allow reading them on hover (but don't edit existing comments that are outside of the scope of the task).
 
 ## Tests:
-- ALWAYS write test cases that cover positive, negative, edge cases and security implications of the code you change or add.
+- ALWAYS cover the positive, negative, edge-case and security behaviour of the code you change or add, with the fewest tests that would go red on a real regression. Assert several outcomes of one scenario in one test, and split only when the setup differs.
 - Before adding a new testing pattern, inspect nearby *.test.ts files or tests for a similar controller/library and follow the local style.
 - NEVER cover up bugs and security issues by writing tests that expect buggy behaviour. If you find a bug, write a test that fails because of it, prefix it with `BUG:`, and report it to the human in your answer.
 - `console.warn` is silenced in all tests (`test/silenceConsoleWarn.ts`), so a warning logged in a test never shows up in the output.

@@ -150,6 +150,7 @@ export type StorageProps = {
   isPinned: boolean
   isPrivacyModeEnabled: boolean
   isSidePanelModeEnabled: boolean
+  areNotificationsEnabled: boolean
   phishing: {
     version: number
     updatedAt: number

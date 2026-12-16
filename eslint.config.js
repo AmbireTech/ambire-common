@@ -85,6 +85,8 @@ module.exports = [
       'react-hooks/exhaustive-deps': 'warn',
       'react/react-in-jsx-scope': 'off',
       '@typescript-eslint/no-floating-promises': 'warn',
+      // Without await, a rejection skips the catch and the finally runs too early
+      '@typescript-eslint/return-await': ['error', 'in-try-catch'],
       '@typescript-eslint/no-explicit-any': 'off',
       semi: ['error', 'never'],
       'import/no-cycle': 'error',
