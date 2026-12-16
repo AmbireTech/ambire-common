@@ -24,6 +24,9 @@ interface ISellCheckerSolidlyPool {
 interface ISellCheckerConcentratedPool {
   function token0() external view returns (address);
 
+  /// Returns more than the price, how much more depending on the fork. Only the price is read.
+  function slot0() external view returns (uint160 sqrtPriceX96);
+
   function swap(
     address recipient,
     bool zeroForOne,
@@ -31,6 +34,18 @@ interface ISellCheckerConcentratedPool {
     uint160 sqrtPriceLimitX96,
     bytes calldata data
   ) external returns (int256 amount0, int256 amount1);
+}
+
+/// A token that stands for a deposit in a lending pool: Aave's aTokens, and its forks' (e.g. Spark)
+interface ISellCheckerDepositToken {
+  function POOL() external view returns (address);
+
+  function UNDERLYING_ASSET_ADDRESS() external view returns (address);
+}
+
+/// The lending pool of a deposit token
+interface ISellCheckerLendingPool {
+  function withdraw(address asset, uint256 amount, address to) external returns (uint256);
 }
 
 /**
@@ -42,6 +57,10 @@ interface ISellCheckerConcentratedPool {
  * It catches tokens that block selling (e.g. by reverting their transfers into the pool), and the
  * ones that keep part of what is sold, by measuring what arrives in the pool. It can't catch a
  * token that blocks only some sellers chosen later, or whose selling fee is raised later.
+ *
+ * A lending deposit (e.g. an aToken) can fail to be sold while it secures a loan, though the
+ * account can withdraw it. So when no sale of one goes through, a part of it is withdrawn and what
+ * comes out is sold instead.
  */
 contract SellChecker is PoolFinder {
   // Each sale gets at most this much gas, so one token can't use up the gas of the others
@@ -55,10 +74,21 @@ contract SellChecker is PoolFinder {
   uint256 private constant GAS_RESERVE = 200_000;
   // The most gas reading the owner's balance of a token may take
   uint256 private constant BALANCE_GAS_LIMIT = 100_000;
+  // The most gas reading an address from a token may take
+  uint256 private constant ADDRESS_GAS_LIMIT = 100_000;
+  // The most gas withdrawing a lending deposit and selling what comes out may take: finding the
+  // pools of what comes out (see MIN_TOKEN_GAS), the withdrawal and a sale
+  uint256 private constant WITHDRAWAL_GAS_LIMIT = 4_000_000;
+  // The share of a lending deposit that is withdrawn, 1%. Small, as the rest may secure a loan.
+  uint256 private constant WITHDRAWN_SHARE = 100;
   // The lowest and highest prices a Uniswap v3 swap can move to, plus and minus one
   uint160 private constant MIN_SQRT_PRICE_LIMIT = 4295128740;
   uint160 private constant MAX_SQRT_PRICE_LIMIT =
     1461446703485210103287273052203988822378723970341;
+  // How far a sale can move the square root of a concentrated liquidity pool's price: 10 times,
+  // so the price itself 100 times. Without a limit, a sale into a pool with little or no liquidity
+  // goes through every price there is, which takes about all of SALE_GAS_LIMIT, or more.
+  uint256 private constant MAX_SQRT_PRICE_MOVE = 10;
   // A Uniswap v2 pair's fee is 0.3%, and the forks' fees are mostly lower. The sale asks for what
   // a 1% fee leaves, so that a fork with a higher fee doesn't reject it.
   uint256 private constant V2_AMOUNT_IN_AFTER_FEE = 990;
@@ -76,9 +106,9 @@ contract SellChecker is PoolFinder {
     /// The account holds none of the token, the token has no pool to be sold into, or no sale
     /// could tell (e.g. too little to sell)
     Unknown,
-    /// A sale went through
+    /// A sale went through, of the token or of what a part of it was withdrawn for
     Sold,
-    /// Every sale that was tried failed
+    /// Every sale that was tried failed, and the token isn't a lending deposit that can be withdrawn
     Failed
   }
 
@@ -92,7 +122,9 @@ contract SellChecker is PoolFinder {
   /// A sale that tells nothing about the token, e.g. one too small to get anything back
   error InconclusiveSale();
   error TransferFailed();
+  error WithdrawalFailed();
   error NotCalledBySelf();
+  error NotCalledByOwner();
   error UnexpectedCallback();
 
   // The sale into a concentrated liquidity pool in progress, which the pool's callback pays for
@@ -101,7 +133,8 @@ contract SellChecker is PoolFinder {
   address private activeToken;
 
   /**
-   * @param owner the account whose tokens are sold. It must have approved this contract.
+   * @param owner the account whose tokens are sold. It must have approved this contract and be the
+   * caller, so that nothing the check calls can start another one and change its results.
    * @param tokens the tokens to sell
    * @param amounts how much of each token to sell at most, in the order of `tokens`. Less is sold
    * when the owner holds less, e.g. when the transaction that brought them in now gets fewer.
@@ -116,6 +149,8 @@ contract SellChecker is PoolFinder {
     uint256[] calldata amounts,
     PoolSearch calldata search
   ) external returns (SaleCheck[] memory checks, uint256 checkedCount) {
+    if (msg.sender != owner) revert NotCalledByOwner();
+
     checks = new SaleCheck[](tokens.length);
 
     for (; checkedCount < tokens.length; checkedCount++) {
@@ -127,14 +162,18 @@ contract SellChecker is PoolFinder {
         amounts[checkedCount],
         search
       );
-      if (!isChecked) break;
+      // Asking again for the first token wouldn't give it more gas, so when its sales failed and
+      // only the gas for the withdrawal is missing, it stays a failed one
+      bool isFailedWithAllGas = checkedCount == 0 && check.status == SaleStatus.Failed;
+      if (!isChecked && !isFailedWithAllGas) break;
 
       checks[checkedCount] = check;
     }
   }
 
   /**
-   * Sells the token into its pools, deepest first, until a sale goes through
+   * Sells the token into its pools, deepest first, until a sale goes through. When they all fail,
+   * tries to withdraw it as a lending deposit.
    * @return check what selling the token did
    * @return isChecked false when the gas ran low before a sale could tell, so the token should
    * be asked for again in a call with more gas
@@ -185,8 +224,63 @@ contract SellChecker is PoolFinder {
       hasFailedSale = true;
     }
 
-    if (hasFailedSale) check.status = SaleStatus.Failed;
+    if (!hasFailedSale) return (check, true);
+
+    return checkWithdrawal(owner, token, amountToSell, search);
+  }
+
+  /**
+   * Withdraws a part of a token that couldn't be sold from the lending pool it names, and sells
+   * what comes out. Neither the token nor the pool is trusted: the check passes only when what was
+   * withdrawn arrives and can be sold.
+   * @return check `Sold` when it could, with the selling fee of what came out, `Failed` otherwise,
+   * also when there's not enough gas left to tell
+   * @return isChecked false when there's not enough gas left to tell, so the token should be asked
+   * for again in a call with more gas
+   */
+  function checkWithdrawal(
+    address owner,
+    address token,
+    uint256 amount,
+    PoolSearch calldata search
+  ) internal returns (SaleCheck memory check, bool isChecked) {
+    check.status = SaleStatus.Failed;
+
+    address lendingPool = readAddress(token, ISellCheckerDepositToken.POOL.selector);
+    if (lendingPool == address(0)) return (check, true);
+    address underlying = readAddress(
+      token,
+      ISellCheckerDepositToken.UNDERLYING_ASSET_ADDRESS.selector
+    );
+    if (underlying == address(0)) return (check, true);
+
+    // A call can pass on at most 63/64 of the gas that is left
+    if (gasleft() < (WITHDRAWAL_GAS_LIMIT * 64) / 63 + GAS_RESERVE) return (check, false);
+
+    (bool isSold, bytes32 result, ) = callWithShortResult(
+      address(this),
+      WITHDRAWAL_GAS_LIMIT,
+      abi.encodeCall(
+        this.withdrawAndSell,
+        (owner, token, amount / WITHDRAWN_SHARE, lendingPool, underlying, search)
+      ),
+      false
+    );
+    if (isSold) check = SaleCheck({ status: SaleStatus.Sold, sellFeeBps: uint256(result) });
     return (check, true);
+  }
+
+  /// The address a getter without arguments returns, or no address when it doesn't return one
+  function readAddress(address target, bytes4 selector) internal returns (address) {
+    (bool success, bytes32 result, uint256 resultSize) = callWithShortResult(
+      target,
+      ADDRESS_GAS_LIMIT,
+      abi.encodeWithSelector(selector),
+      true
+    );
+    if (!success || resultSize < 32) return address(0);
+
+    return address(uint160(uint256(result)));
   }
 
   /**
@@ -262,6 +356,66 @@ contract SellChecker is PoolFinder {
     return sellToPair(owner, token, amount, pool);
   }
 
+  /**
+   * Takes `amount` of the owner's lending deposit, withdraws it from the lending pool and sells
+   * what comes out, unless that's already what tokens are sold for. Called only by this contract,
+   * so that a failed withdrawal is undone.
+   * @return sellFeeBps the share, in basis points, of what came out that didn't reach the pool it
+   * was sold into
+   */
+  function withdrawAndSell(
+    address owner,
+    address token,
+    uint256 amount,
+    address lendingPool,
+    address underlying,
+    PoolSearch calldata search
+  ) external returns (uint256 sellFeeBps) {
+    if (msg.sender != address(this)) revert NotCalledBySelf();
+
+    transferFrom(token, owner, address(this), amount);
+    uint256 deposited = ISellCheckerToken(token).balanceOf(address(this));
+    uint256 balanceBefore = ISellCheckerToken(underlying).balanceOf(address(this));
+    ISellCheckerLendingPool(lendingPool).withdraw(underlying, deposited, address(this));
+    uint256 withdrawn = ISellCheckerToken(underlying).balanceOf(address(this)) - balanceBefore;
+    // A deposit is withdrawn one for one, so what comes out is compared with what was taken from
+    // the owner, not with what the token says has arrived. 1% is left for rounding.
+    if (withdrawn == 0 || withdrawn < amount - amount / 100) revert WithdrawalFailed();
+
+    if (isPairedToken(underlying, search)) return 0;
+
+    // The sale takes what it sells with `transferFrom`, from this contract too
+    // solhint-disable-next-line avoid-low-level-calls
+    (bool isApproved, ) = underlying.call(
+      abi.encodeWithSignature('approve(address,uint256)', address(this), type(uint256).max)
+    );
+    if (!isApproved) revert WithdrawalFailed();
+
+    SalePool[] memory pools = findSalePools(underlying, search);
+    for (uint256 i = 0; i < pools.length; i++) {
+      if (pools[i].pool == address(0)) continue;
+
+      try this.sell(address(this), underlying, withdrawn, pools[i]) returns (uint256 feeBps) {
+        return feeBps;
+      } catch {}
+    }
+
+    revert WithdrawalFailed();
+  }
+
+  /// Whether the token is one of those the others are sold for
+  function isPairedToken(
+    address token,
+    PoolSearch calldata search
+  ) internal pure returns (bool) {
+    if (token == search.wrappedNative) return true;
+
+    for (uint256 i = 0; i < search.stablecoins.length; i++) {
+      if (token == search.stablecoins[i]) return true;
+    }
+    return false;
+  }
+
   function sellToPair(
     address owner,
     address token,
@@ -326,7 +480,7 @@ contract SellChecker is PoolFinder {
       address(this),
       zeroForOne,
       int256(amountToSell),
-      zeroForOne ? MIN_SQRT_PRICE_LIMIT : MAX_SQRT_PRICE_LIMIT,
+      getSqrtPriceLimit(pool.pool, zeroForOne),
       ''
     );
     activePool = address(0);
@@ -337,6 +491,25 @@ contract SellChecker is PoolFinder {
     // The pool takes only the exact amount it asks for, so a token that keeps part of it can't
     // get here
     return 0;
+  }
+
+  /// The price the sale stops at (see MAX_SQRT_PRICE_MOVE)
+  function getSqrtPriceLimit(address pool, bool zeroForOne) internal view returns (uint160) {
+    uint256 sqrtPrice = ISellCheckerConcentratedPool(pool).slot0();
+    // The pool was created but never given a price, or its price can't move further, e.g. as all
+    // its liquidity was bought. Nothing can be sold into it, whatever the token is.
+    bool canMove = zeroForOne
+      ? sqrtPrice > MIN_SQRT_PRICE_LIMIT
+      : sqrtPrice != 0 && sqrtPrice < MAX_SQRT_PRICE_LIMIT;
+    if (!canMove) revert InconclusiveSale();
+
+    if (zeroForOne) {
+      uint256 lowest = sqrtPrice / MAX_SQRT_PRICE_MOVE;
+      return lowest < MIN_SQRT_PRICE_LIMIT ? MIN_SQRT_PRICE_LIMIT : uint160(lowest);
+    }
+
+    uint256 highest = sqrtPrice * MAX_SQRT_PRICE_MOVE;
+    return highest > MAX_SQRT_PRICE_LIMIT ? MAX_SQRT_PRICE_LIMIT : uint160(highest);
   }
 
   function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata) external {
