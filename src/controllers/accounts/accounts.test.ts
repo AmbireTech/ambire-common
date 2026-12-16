@@ -13,6 +13,7 @@ import {
   SafeAccountCreation
 } from '../../interfaces/account'
 import { ErrorRef } from '../../interfaces/eventEmitter'
+import { Fetch } from '../../interfaces/fetch'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
 import { IKeystoreController } from '../../interfaces/keystore'
 import { INetworksController } from '../../interfaces/network'
@@ -156,10 +157,13 @@ const makeAccountsController = async ({
     // Disabled smart accounts stop the identity intervals, so no Relayer calls run
     isFeatureEnabled: () => false
   } as unknown as IFeatureFlagsController,
-  awaitInitialLoad = true
+  awaitInitialLoad = true,
+  fetch = jest.fn<any>()
 }: {
   sendUiMessage?: UiManager['message']['sendUiMessage']
   featureFlags?: IFeatureFlagsController
+  /** Answers the Relayer calls */
+  fetch?: Fetch
   /** Set to `false` to check the controller while it is still loading */
   awaitInitialLoad?: boolean
 } = {}) => {
@@ -196,8 +200,8 @@ const makeAccountsController = async ({
     () => {},
     updateProviderIsWorking,
     () => {},
-    '',
-    jest.fn<any>(),
+    'https://relayer.test',
+    fetch,
     undefined,
     featureFlags,
     sendUiMessage
@@ -408,6 +412,72 @@ describe('AccountsController account state fetching', () => {
     expect(fetches[1]?.accounts[0]?.safeCreation).toEqual(safeCreation)
     fetches[1]!.resolve([makeAccountState(ADDR_A, 11n)])
     await forced
+  })
+
+  test('fetches the states of an account again once it gets new keys', async () => {
+    const { accountsCtrl, fetches } = ctrl
+    const accountA = accountsCtrl.accounts.find(({ addr }) => addr === ADDR_A)!
+    const newKey = '0x7777777777777777777777777777777777777777'
+    const fetchesBefore = fetches.length
+
+    await accountsCtrl.addAccounts([
+      { ...accountA, associatedKeys: [...accountA.associatedKeys, newKey] }
+    ])
+    await flushPromises()
+
+    const newFetches = fetches.slice(fetchesBefore)
+    expect(newFetches.map(({ chainId }) => chainId).sort()).toEqual(
+      [ETHEREUM.chainId, BASE.chainId].sort()
+    )
+    newFetches.forEach(({ accounts: fetchedAccounts }) =>
+      expect(fetchedAccounts[0]?.associatedKeys).toContain(newKey)
+    )
+  })
+
+  test('fetches the states of an account again once the Relayer gives it other keys', async () => {
+    jest.restoreAllMocks()
+    let areSmartAccountsEnabled = false
+    const relayerKey = '0x7777777777777777777777777777777777777777'
+    const relayerFetch = jest.fn<any>(async (url: string) => ({
+      status: url.endsWith(ADDR_A) ? 200 : 404,
+      text: async () =>
+        JSON.stringify(url.endsWith(ADDR_A) ? { associatedKeys: { [relayerKey]: '0x01' } } : {})
+    }))
+    const { accountsCtrl, fetches } = await makeAccountsController({
+      fetch: relayerFetch,
+      // Enabled only once loaded, so the identity is fetched only when the test asks for it
+      featureFlags: {
+        initialLoadPromise: Promise.resolve(),
+        isFeatureEnabled: () => areSmartAccountsEnabled
+      } as unknown as IFeatureFlagsController
+    })
+    const fetchesBefore = fetches.length
+
+    areSmartAccountsEnabled = true
+    await accountsCtrl.setViewOnlyAccountIdentitiesIfNeeded()
+    await flushPromises()
+
+    expect(accountsCtrl.accounts.find(({ addr }) => addr === ADDR_A)?.associatedKeys).toEqual([
+      relayerKey
+    ])
+    const newFetches = fetches.slice(fetchesBefore)
+    expect(newFetches.map(({ chainId }) => chainId).sort()).toEqual(
+      [ETHEREUM.chainId, BASE.chainId].sort()
+    )
+    newFetches.forEach(({ accounts: fetchedAccounts }) =>
+      expect(fetchedAccounts.map(({ addr }) => addr)).toEqual([ADDR_A])
+    )
+  })
+
+  test('does not fetch the states of an account added again with the same keys', async () => {
+    const { accountsCtrl, fetches } = ctrl
+    const accountA = accountsCtrl.accounts.find(({ addr }) => addr === ADDR_A)!
+    const fetchesBefore = fetches.length
+
+    await accountsCtrl.addAccounts([accountA])
+    await flushPromises()
+
+    expect(fetches.length).toBe(fetchesBefore)
   })
 
   test('the last update after the jobs end reports that nothing is loading', async () => {

@@ -45,6 +45,7 @@ import {
   parseSafeMessageOrigin,
   toSafeTx
 } from './helpers'
+import { getSafeOwnerChangeCalls, isSafeOwnerChangeCall } from './ownerChanges'
 import {
   canHotOwnersMeetSafeThreshold,
   decodeSetupData,
@@ -55,6 +56,7 @@ import {
   getMessage,
   getNewSafeAccount,
   getNewSafeCreation,
+  getImportedSafeAssociatedKeys,
   getPendingTransactions,
   getSafeAccountByOwner,
   getSafeApprovedHashSignature,
@@ -87,6 +89,7 @@ import type { RPCProvider } from '../../interfaces/provider'
 const OWNER: Hex = '0xD8293ad21678c6F09Da139b4B62D38e514a03B78'
 const OTHER_OWNER = '0x94b0080A00579C1307B0eF2C499AD98A8ce58e58'
 const SAFE_ADDRESS: Hex = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
+const CREATION_OWNER: Hex = '0x1111111111111111111111111111111111111111'
 
 const buildSafeTransaction = (
   overrides: Partial<SafeMultisigTransactionResponse>
@@ -142,7 +145,7 @@ const getSafeCreationInfo = (): SafeCreationInfoResponse => ({
   creator: OWNER,
   factoryAddress: '0x1234567890123456789012345678901234567890',
   saltNonce: '1',
-  setupData: '0x1234',
+  setupData: getNewSafeCreation([OWNER], 1).setupData,
   singleton: '0x2345678901234567890123456789012345678901',
   transactionHash: `0x${'1'.repeat(64)}`,
   userOperation: null
@@ -160,9 +163,20 @@ describe('isSafeWithImportedOwner', () => {
   const withKeys = (count: number) => ({ getAccountKeys: () => Array(count).fill({}) })
 
   test('is true only for a Safe with an owner key in the wallet', () => {
-    expect(isSafeWithImportedOwner(safe, withKeys(1))).toBe(true)
-    expect(isSafeWithImportedOwner(safe, withKeys(0))).toBe(false)
-    expect(isSafeWithImportedOwner({ ...safe, safeCreation: undefined }, withKeys(1))).toBe(false)
+    expect(isSafeWithImportedOwner(safe, withKeys(1), undefined)).toBe(true)
+    expect(isSafeWithImportedOwner(safe, withKeys(0), undefined)).toBe(false)
+    expect(
+      isSafeWithImportedOwner({ ...safe, safeCreation: undefined }, withKeys(1), undefined)
+    ).toBe(false)
+  })
+
+  test('looks the keys up by the owners the Safe has on each network', () => {
+    const networkStates = { '1': { isDeployed: true, associatedKeys: [OWNER] } } as any
+    const getAccountKeys = jest.fn<(...args: unknown[]) => object[]>(() => [{}])
+
+    isSafeWithImportedOwner(safe, { getAccountKeys } as any, networkStates)
+
+    expect(getAccountKeys).toHaveBeenCalledWith(safe, networkStates)
   })
 })
 
@@ -827,6 +841,31 @@ describe('toCallsUserRequest', () => {
     expect(getCalls({ to: multiSendAddr, operation: 1, data })).toEqual([
       { to: multiSendAddr, value: 0n, data }
     ])
+  })
+
+  test('splits an owner change batched in the Safe app into calls the wallet recognizes', () => {
+    // The Safe app batches more than one owner change through multiSend
+    const ownerChangeCalls = getSafeOwnerChangeCalls({
+      safeAddr: SAFE_ADDRESS,
+      current: { owners: [RECIPIENT], threshold: 1 },
+      next: { owners: [OTHER_RECIPIENT], threshold: 1 }
+    }).concat(
+      getSafeOwnerChangeCalls({
+        safeAddr: SAFE_ADDRESS,
+        current: { owners: [OTHER_RECIPIENT], threshold: 1 },
+        next: { owners: [OTHER_RECIPIENT, RECIPIENT], threshold: 2 }
+      })
+    )
+    const calls = getCalls({
+      to: multiSendAddr,
+      operation: 1,
+      data: encodeMultiSend(
+        ownerChangeCalls.map(({ to, value, data }) => ({ to: to!, value, data }))
+      )
+    })
+
+    expect(calls).toHaveLength(ownerChangeCalls.length)
+    calls.forEach((call) => expect(isSafeOwnerChangeCall(SAFE_ADDRESS, call)).toBe(true))
   })
 
   test('shows a batch with bytes left after its calls as it will be sent', () => {
@@ -1521,6 +1560,20 @@ describe('getSafeAccountByOwner', () => {
     expect(result.failed).toBe(false)
   })
 
+  test('saves the owners the Safe was created with, which can differ from the ones it has now', async () => {
+    // Created with CREATION_OWNER alone, which was later replaced with OWNER
+    const api = createApi([OWNER])
+    api.getSafeCreationInfo.mockResolvedValue({
+      ...getSafeCreationInfo(),
+      setupData: getNewSafeCreation([CREATION_OWNER], 1).setupData
+    })
+
+    const result = await getSafeAccountByOwner(SAFE_ADDRESS, OWNER, [1n], () => api)
+
+    expect(result.account?.associatedKeys).toEqual([CREATION_OWNER])
+    expect(result.account?.initialPrivileges).toEqual([[CREATION_OWNER, '0x01']])
+  })
+
   test('does not return an account when no deployed network includes the owner', async () => {
     const api = createApi([OTHER_OWNER])
 
@@ -1529,6 +1582,25 @@ describe('getSafeAccountByOwner', () => {
     expect(api.getSafeInfo).toHaveBeenCalledTimes(2)
     expect(api.getSafeCreationInfo).not.toHaveBeenCalled()
     expect(result).toEqual({ account: null, failed: false })
+  })
+})
+
+describe('getImportedSafeAssociatedKeys', () => {
+  test('are the owners the Safe was created with, checksummed', () => {
+    const { setupData } = getNewSafeCreation([CREATION_OWNER, OWNER], 1)
+
+    expect(getImportedSafeAssociatedKeys(setupData, [SAFE_ADDRESS])).toEqual([
+      CREATION_OWNER,
+      OWNER
+    ])
+  })
+
+  test('are the owners the Safe has now when its setup data cannot be read', () => {
+    const { restore } = suppressConsole()
+
+    expect(getImportedSafeAssociatedKeys('0x1234', [OWNER.toLowerCase()])).toEqual([OWNER])
+    expect(getImportedSafeAssociatedKeys('0x', [OWNER])).toEqual([OWNER])
+    restore()
   })
 })
 
