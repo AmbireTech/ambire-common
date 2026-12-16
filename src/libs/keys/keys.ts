@@ -1,5 +1,6 @@
 import { Account, AccountId, AccountStates } from '../../interfaces/account'
 import { Key, StoredKey } from '../../interfaces/keystore'
+import { getSigningKeyAddrs } from '../../utils/accounts'
 
 /**
  * The id of the saved recovery phrase a key was derived from, if any. Only internal keys can come
@@ -25,18 +26,25 @@ export const getExistingKeyLabel = (keys: Key[], addr: string, accountPickerType
   return key?.label
 }
 
+/** How many imported keys sign for the account, see `getSigningKeyAddrs` */
 export const getAccountKeysCount = ({
   accountAddr,
   accounts,
-  keys
+  keys,
+  accountStates
 }: {
   accountAddr: AccountId
   accounts: Account[]
   keys: Key[]
+  /** As a Safe's owners can change after it's created */
+  accountStates: AccountStates
 }) => {
   const account = accounts.find((x) => x.addr === accountAddr)
+  if (!account) return 0
 
-  return keys.filter((x) => account?.associatedKeys.includes(x.addr)).length
+  const signingKeyAddrs = getSigningKeyAddrs(account, accountStates[account.addr])
+
+  return keys.filter((x) => signingKeyAddrs.includes(x.addr)).length
 }
 
 /**

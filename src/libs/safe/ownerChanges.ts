@@ -1,4 +1,4 @@
-import { getAddress, Interface, ZeroAddress } from 'ethers'
+import { FunctionFragment, getAddress, Interface, ZeroAddress } from 'ethers'
 
 import { SAFE_SENTINEL_OWNER } from '../../consts/safe'
 import type { Call } from '../accountOp/types'
@@ -11,6 +11,22 @@ const safeOwnerManagerInterface = new Interface([
   'function changeThreshold(uint256 _threshold)',
   'function swapOwner(address prevOwner, address oldOwner, address newOwner)'
 ])
+
+/** The selectors of the Safe functions that change its owners or its approvals needed */
+const OWNER_CHANGE_SELECTORS = safeOwnerManagerInterface.fragments.flatMap((fragment) =>
+  fragment instanceof FunctionFragment ? [fragment.selector] : []
+)
+
+/**
+ * Whether the call changes the owners or the approvals needed of the Safe, e.g. one of
+ * `getSafeOwnerChangeCalls`, or one made elsewhere, such as in the Safe app. A batch of them
+ * made there (a multiSend) becomes these calls in its request, see `getSafeTxCalls`
+ */
+export function isSafeOwnerChangeCall(safeAddr: string, call: Pick<Call, 'to' | 'data'>): boolean {
+  if (!call.to || call.to.toLowerCase() !== safeAddr.toLowerCase()) return false
+
+  return OWNER_CHANGE_SELECTORS.includes(call.data.slice(0, 10).toLowerCase())
+}
 
 /** The owners and the approvals needed of a Safe on one network, as read from it */
 export type SafeOwnerSetup = {

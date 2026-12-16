@@ -131,7 +131,7 @@ import { SocketV3API } from '@/services/socketv3/api'
 import { AmbireIdbDatabase } from '@/services/storage/idbDatabase'
 import { SwapProviderParallelExecutor } from '@/services/swapIntegrators/swapProviderParallelExecutor'
 import { UniswapAPI } from '@/services/uniswap/api'
-import { getIsViewOnly } from '@/utils/accounts'
+import { getIsViewOnly, getSigningKeyAddrs } from '@/utils/accounts'
 import { getHdPathFromTemplate } from '@/utils/hdPath'
 import { getReceiptBlockNumberByChainId } from '@/utils/nonce'
 import { generateUuid } from '@/utils/uuid'
@@ -518,7 +518,8 @@ export class MainController extends EventEmitter implements IMainController {
           getAccountKeysCount({
             accountAddr: currentSelectedAcc.addr,
             keys: this.keystore.keys,
-            accounts: this.accounts.accounts
+            accounts: this.accounts.accounts,
+            accountStates: this.accounts.accountStates
           }) > 0
         return {
           status: 'has-selected-account',
@@ -1366,7 +1367,11 @@ export class MainController extends EventEmitter implements IMainController {
           ({ addr }) => addr.toLowerCase() === accountAddr.toLowerCase()
         )
         if (!depositor) throw privacyPoolsErrors.ragequitDepositorNotInWallet()
-        if (getIsViewOnly(this.keystore.keys, depositor.associatedKeys))
+        const depositorKeyAddrs = getSigningKeyAddrs(
+          depositor,
+          this.accounts.accountStates[depositor.addr]
+        )
+        if (getIsViewOnly(this.keystore.keys, depositorKeyAddrs))
           throw privacyPoolsErrors.ragequitDepositorViewOnly()
 
         // What the request is built from, loaded before the account is switched, so a failure

@@ -7,6 +7,7 @@ import { Call } from '../accountOp/types'
 import {
   getSafeOwnerChangeCalls,
   getSafeOwnerGroups,
+  isSafeOwnerChangeCall,
   SafeOwnerSetup,
   validateSafeOwnerSetup
 } from './ownerChanges'
@@ -390,5 +391,47 @@ describe('getSafeOwnerGroups', () => {
 
   test('returns no groups when the Safe is active nowhere', () => {
     expect(getSafeOwnerGroups([])).toEqual([])
+  })
+})
+
+describe('isSafeOwnerChangeCall', () => {
+  const OWNER = getAddress('0x2222222222222222222222222222222222222222')
+  const ownerChangeCalls = getSafeOwnerChangeCalls({
+    safeAddr: SAFE_ADDR,
+    current: { owners: [OWNER], threshold: 1 },
+    next: {
+      owners: [OWNER, getAddress('0x3333333333333333333333333333333333333333')],
+      threshold: 2
+    }
+  })
+
+  test('is true for a call that changes the owners or the approvals needed of the Safe', () => {
+    expect(ownerChangeCalls.length).toBeGreaterThan(0)
+    ownerChangeCalls.forEach((call) => expect(isSafeOwnerChangeCall(SAFE_ADDR, call)).toBe(true))
+
+    const changeThresholdData = new Interface([
+      'function changeThreshold(uint256 _threshold)'
+    ]).encodeFunctionData('changeThreshold', [1])
+    expect(
+      isSafeOwnerChangeCall(SAFE_ADDR.toLowerCase(), { to: SAFE_ADDR, data: changeThresholdData })
+    ).toBe(true)
+  })
+
+  test('is false for the same call to another address', () => {
+    const otherAddr = '0x4444444444444444444444444444444444444444'
+
+    expect(isSafeOwnerChangeCall(otherAddr, ownerChangeCalls[0]!)).toBe(false)
+  })
+
+  test('is false for any other call to the Safe, and for a call without an address', () => {
+    const transferData = new Interface([
+      'function transfer(address to, uint256 amount)'
+    ]).encodeFunctionData('transfer', [OWNER, 1])
+
+    expect(isSafeOwnerChangeCall(SAFE_ADDR, { to: SAFE_ADDR, data: transferData })).toBe(false)
+    expect(isSafeOwnerChangeCall(SAFE_ADDR, { to: SAFE_ADDR, data: '0x' })).toBe(false)
+    expect(isSafeOwnerChangeCall(SAFE_ADDR, { to: undefined, data: transferData } as any)).toBe(
+      false
+    )
   })
 })
