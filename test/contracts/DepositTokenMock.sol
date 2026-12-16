@@ -8,8 +8,9 @@ interface IDepositTokenMockAsset {
 /**
  * A token that names a lending pool like Aave's aTokens do, and refuses to be moved to
  * `blockedRecipient`. It can be its own lending pool, which pays out `paidPercent` of what is
- * withdrawn. `receivedPercent` of what is taken with `transferFrom` arrives. Has no constructor,
- * so its code can be set at an address in a simulation.
+ * withdrawn. `receivedPercent` of what is taken with `transferFrom` arrives, and no more than
+ * `maxTransfer` can be moved at once, when it's set. Has no constructor, so its code can be set at
+ * an address in a simulation.
  */
 contract DepositTokenMock {
   mapping(address => uint256) public balanceOf;
@@ -19,6 +20,7 @@ contract DepositTokenMock {
   address public blockedRecipient;
   uint256 public paidPercent;
   uint256 public receivedPercent;
+  uint256 public maxTransfer;
 
   function configure(
     address pool,
@@ -32,6 +34,10 @@ contract DepositTokenMock {
     blockedRecipient = blocked;
     paidPercent = paid;
     receivedPercent = received;
+  }
+
+  function setMaxTransfer(uint256 max) external {
+    maxTransfer = max;
   }
 
   function mint(address to, uint256 amount) external {
@@ -63,6 +69,7 @@ contract DepositTokenMock {
 
   function move(address from, address to, uint256 amount) internal {
     require(to != blockedRecipient, 'blocked');
+    require(maxTransfer == 0 || amount <= maxTransfer, 'too much');
     balanceOf[from] -= amount;
     balanceOf[to] += amount;
   }

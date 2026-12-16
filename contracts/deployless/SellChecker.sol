@@ -85,10 +85,11 @@ contract SellChecker is PoolFinder {
   uint160 private constant MIN_SQRT_PRICE_LIMIT = 4295128740;
   uint160 private constant MAX_SQRT_PRICE_LIMIT =
     1461446703485210103287273052203988822378723970341;
-  // How far a sale can move the square root of a concentrated liquidity pool's price: 10 times,
-  // so the price itself 100 times. Without a limit, a sale into a pool with little or no liquidity
-  // goes through every price there is, which takes about all of SALE_GAS_LIMIT, or more.
-  uint256 private constant MAX_SQRT_PRICE_MOVE = 10;
+  // How far a sale can move the square root of a concentrated liquidity pool's price, in basis
+  // points: 0.5%, so the price itself by about 1%. Every price a sale goes through takes gas, so
+  // without a limit, a sale that is large for the pool, or into a pool with little or no
+  // liquidity, takes more than SALE_GAS_LIMIT.
+  uint256 private constant MAX_SQRT_PRICE_MOVE_BPS = 50;
   // A Uniswap v2 pair's fee is 0.3%, and the forks' fees are mostly lower. The sale asks for what
   // a 1% fee leaves, so that a fork with a higher fee doesn't reject it.
   uint256 private constant V2_AMOUNT_IN_AFTER_FEE = 990;
@@ -131,6 +132,7 @@ contract SellChecker is PoolFinder {
   address private activePool;
   address private activeOwner;
   address private activeToken;
+  uint256 private activeAmount;
 
   /**
    * @param owner the account whose tokens are sold. It must have approved this contract and be the
@@ -466,16 +468,19 @@ contract SellChecker is PoolFinder {
     uint256 amount,
     SalePool memory pool
   ) internal returns (uint256) {
-    // 0.1% is held back to pay with, as tokens that move a wei or two less than asked (e.g. stETH)
-    // would otherwise get the payment rejected
-    uint256 amountToSell = amount - amount / 1000;
-    if (amountToSell == 0) revert InconclusiveSale();
+    // 0.1% and two wei are held back to pay with, as tokens that move a wei or two less than asked
+    // (e.g. stETH) would otherwise get the payment rejected
+    uint256 heldBack = amount / 1000 + 2;
+    if (amount <= heldBack) revert InconclusiveSale();
+    uint256 amountToSell = amount - heldBack;
 
     bool zeroForOne = ISellCheckerConcentratedPool(pool.pool).token0() == token;
     uint256 pairedBalanceBefore = ISellCheckerToken(pool.pairedToken).balanceOf(address(this));
     activePool = pool.pool;
     activeOwner = owner;
     activeToken = token;
+    activeAmount = amount;
+    uint256 poolBalanceBefore = ISellCheckerToken(token).balanceOf(pool.pool);
     ISellCheckerConcentratedPool(pool.pool).swap(
       address(this),
       zeroForOne,
@@ -488,12 +493,15 @@ contract SellChecker is PoolFinder {
     if (ISellCheckerToken(pool.pairedToken).balanceOf(address(this)) <= pairedBalanceBefore)
       revert InconclusiveSale();
 
-    // The pool takes only the exact amount it asks for, so a token that keeps part of it can't
-    // get here
+    // A DEX router pays the pool the exact amount it asks for, so the pool rejects the sale of a
+    // token that keeps part of it
+    uint256 arrived = ISellCheckerToken(token).balanceOf(pool.pool) - poolBalanceBefore;
+    if (arrived < amountToSell) revert TransferFailed();
+
     return 0;
   }
 
-  /// The price the sale stops at (see MAX_SQRT_PRICE_MOVE)
+  /// The price the sale stops at (see MAX_SQRT_PRICE_MOVE_BPS)
   function getSqrtPriceLimit(address pool, bool zeroForOne) internal view returns (uint160) {
     uint256 sqrtPrice = ISellCheckerConcentratedPool(pool).slot0();
     // The pool was created but never given a price, or its price can't move further, e.g. as all
@@ -504,31 +512,30 @@ contract SellChecker is PoolFinder {
     if (!canMove) revert InconclusiveSale();
 
     if (zeroForOne) {
-      uint256 lowest = sqrtPrice / MAX_SQRT_PRICE_MOVE;
+      uint256 lowest = (sqrtPrice * (BPS - MAX_SQRT_PRICE_MOVE_BPS)) / BPS;
       return lowest < MIN_SQRT_PRICE_LIMIT ? MIN_SQRT_PRICE_LIMIT : uint160(lowest);
     }
 
-    uint256 highest = sqrtPrice * MAX_SQRT_PRICE_MOVE;
+    uint256 highest = (sqrtPrice * (BPS + MAX_SQRT_PRICE_MOVE_BPS)) / BPS;
     return highest > MAX_SQRT_PRICE_LIMIT ? MAX_SQRT_PRICE_LIMIT : uint160(highest);
   }
 
-  function uniswapV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata) external {
-    payForSwap(amount0Delta, amount1Delta);
+  function uniswapV3SwapCallback(int256, int256, bytes calldata) external {
+    payForSwap();
   }
 
-  function pancakeV3SwapCallback(int256 amount0Delta, int256 amount1Delta, bytes calldata) external {
-    payForSwap(amount0Delta, amount1Delta);
+  function pancakeV3SwapCallback(int256, int256, bytes calldata) external {
+    payForSwap();
   }
 
-  function payForSwap(int256 amount0Delta, int256 amount1Delta) internal {
+  /**
+   * Pays with all that is sold, though the pool asks for less when the sale stops at the price
+   * limit, so that a token that refuses to be sold in that amount doesn't go unnoticed
+   */
+  function payForSwap() internal {
     if (msg.sender != activePool || activePool == address(0)) revert UnexpectedCallback();
 
-    uint256 owed = uint256(amount0Delta > 0 ? amount0Delta : amount1Delta);
-    uint256 slack = owed / 1000 + 2;
-    uint256 ownerBalance = ISellCheckerToken(activeToken).balanceOf(activeOwner);
-    if (owed + slack > ownerBalance) slack = ownerBalance > owed ? ownerBalance - owed : 0;
-
-    transferFrom(activeToken, activeOwner, msg.sender, owed + slack);
+    transferFrom(activeToken, activeOwner, msg.sender, activeAmount);
   }
 
   /// Like a DEX router, reverting when the token refuses the transfer
