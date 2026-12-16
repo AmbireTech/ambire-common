@@ -120,7 +120,7 @@ export async function getSafeAccountByOwner(
       const address = getAddress(safeAddr.toLowerCase())
       const owners = safeInfo.owners.map((safeOwner: string) => getAddress(safeOwner.toLowerCase()))
       if (!owners.some((safeOwner) => safeOwner === owner)) {
-        return getAccountFromChain(remainingChainIds, hasRequestFailed)
+        return await getAccountFromChain(remainingChainIds, hasRequestFailed)
       }
 
       const safeCreationInfo = await withTimeout(() => apiKit.getSafeCreationInfo(safeAddr), {
