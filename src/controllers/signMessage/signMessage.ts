@@ -108,6 +108,14 @@ export class SignMessageController
   // controller state or be signed under a previous approval.
   #signingGeneration = 0
 
+  /**
+   * Bumped when the user cancels the signing. Each `sign()` captures it, like
+   * `#signingGeneration`: a signing whose value no longer matches stops at its next step, drops a
+   * signature the device gives after the cancel, and only logs its error. A counter, not a flag,
+   * so a signing started right after the cancel can't clear it for the cancelled one
+   */
+  #signingAttempt = 0
+
   signer?: KeystoreSignerInterface
 
   isInitialized: boolean = false
@@ -507,10 +515,14 @@ export class SignMessageController
    * replaced before the async operation is completed. The `signingGeneration` captured
    * at the start of the operation must still match, otherwise a same-kind request that
    * called init() mid-signing would get its payload signed under the previous approval.
+   * The `signingAttempt` must still match too, otherwise the user cancelled this signing.
    */
-  #isSigningOperationValidAfterAsyncOperation(signingGeneration: number) {
+  #isSigningOperationValidAfterAsyncOperation(signingGeneration: number, signingAttempt: number) {
     return (
-      this.isInitialized && !!this.messageToSign && this.#signingGeneration === signingGeneration
+      this.isInitialized &&
+      !!this.messageToSign &&
+      this.#signingGeneration === signingGeneration &&
+      this.#signingAttempt === signingAttempt
     )
   }
 
@@ -556,12 +568,16 @@ export class SignMessageController
 
   /*
    * ⚠️ IMPORTANT: If you make changes here and they involve async operations,
-   * make sure to check `isSigningOperationValidAfterAsyncOperation` afterwards
-   * to ensure you’re not acting on obsolete data.
+   * make sure to check `isSigningOperationValidAfterAsyncOperation` (through
+   * `isSigningStillValid`) afterwards to ensure you’re not acting on obsolete data.
    */
-  async #sign(signingGeneration: number) {
+  async #sign(signingGeneration: number, signingAttempt: number) {
     // The message was replaced or reset before signing started, so the approval was not for it
     if (this.#signingGeneration !== signingGeneration) return
+    // Cancelled while `withStatus` was starting it
+    if (this.#signingAttempt !== signingAttempt) return
+    const isSigningStillValid = () =>
+      this.#isSigningOperationValidAfterAsyncOperation(signingGeneration, signingAttempt)
 
     if (!this.isInitialized) {
       return SignMessageController.#throwNotInitialized()
@@ -580,8 +596,9 @@ export class SignMessageController
     // but it was too confusing, so we threw it away
     // the array of signers should be changed back to a single signer
     const signerKey = this.signers[0]!
+    let signer: KeystoreSignerInterface
     try {
-      this.signer = await this.#keystore.getSigner(signerKey.addr, signerKey.type)
+      signer = await this.#keystore.getSigner(signerKey.addr, signerKey.type)
     } catch (error: any) {
       // The UI picks from the account state, which still lists a removed key until it reloads
       if (this.#isKeyStored(signerKey)) throw error
@@ -589,13 +606,16 @@ export class SignMessageController
         'The key picked to sign this message was removed from the wallet. Pick another key, or import it again to sign.'
       return Promise.reject(new EmittableError({ level: 'major', message, error }))
     }
-    if (this.signer.init) {
-      this.signer.init(this.#externalSignerControllers[signerKey.type])
+    // Checked before the signer is set: a signing cancelled or replaced meanwhile would replace
+    // the signer of the signing started after it
+    if (!isSigningStillValid()) return
+    if (signer.init) {
+      signer.init(this.#externalSignerControllers[signerKey.type])
     }
+    this.signer = signer
     this.emitUpdate() // pass the signer to the UI
 
     try {
-      if (!this.#isSigningOperationValidAfterAsyncOperation(signingGeneration)) return
       if (!this.#account) {
         throw new Error(
           'Account details needed for the signing mechanism are not found. Please try again, re-import your account or contact support if nothing else helps.'
@@ -613,7 +633,7 @@ export class SignMessageController
           fallbackAfterMs: ACCOUNT_STATE_FETCH_FALLBACK_TIMEOUT_MS
         }
       )
-      if (!this.#isSigningOperationValidAfterAsyncOperation(signingGeneration)) return
+      if (!isSigningStillValid()) return
       if (!accountState) {
         throw new Error(`Account details missing. Please try again`)
       }
@@ -633,14 +653,14 @@ export class SignMessageController
             this.network,
             this.#account,
             accountState,
-            this.signer,
+            signer,
             this.#invite.isOG,
             (request, sign) => this.#withHardwareWalletSigningRequest(request, sign),
             provider
           )
           // Check before the push, as `signatures` and `signed` are shared with the message that
           // replaced this one, which would then resolve with this (wrong) signature
-          if (!this.#isSigningOperationValidAfterAsyncOperation(signingGeneration)) return
+          if (!isSigningStillValid()) return
           this.signatures.push(signed.signature)
           this.signed.push(signerKey.addr)
 
@@ -658,7 +678,7 @@ export class SignMessageController
             }
           }
 
-          if (!this.#isSigningOperationValidAfterAsyncOperation(signingGeneration)) return
+          if (!isSigningStillValid()) return
 
           // get the final signature
           signature =
@@ -682,7 +702,7 @@ export class SignMessageController
             this.messageToSign.content,
             this.#account,
             accountState,
-            this.signer,
+            signer,
             this.network,
             this.#invite.isOG,
             (request, sign) => this.#withHardwareWalletSigningRequest(request, sign),
@@ -691,7 +711,7 @@ export class SignMessageController
           )
           // Check before the push, as `signatures` and `signed` are shared with the message that
           // replaced this one, which would then resolve with this (wrong) signature
-          if (!this.#isSigningOperationValidAfterAsyncOperation(signingGeneration)) return
+          if (!isSigningStillValid()) return
           this.signatures.push(signed.signature)
           this.signed.push(signerKey.addr)
 
@@ -709,7 +729,7 @@ export class SignMessageController
             }
           }
 
-          if (!this.#isSigningOperationValidAfterAsyncOperation(signingGeneration)) return
+          if (!isSigningStillValid()) return
 
           signature =
             this.signatures.length === 1 || !signed.hash
@@ -774,7 +794,7 @@ export class SignMessageController
                 })
         }
         const isValidSignature = await verifyMessage(verifyMessageParams)
-        if (!this.#isSigningOperationValidAfterAsyncOperation(signingGeneration)) return
+        if (!isSigningStillValid()) return
 
         if (!isValidSignature) {
           throw new Error(
@@ -805,6 +825,23 @@ export class SignMessageController
       return this.signedMessage
     } catch (e: any) {
       const error = e instanceof Error ? e : new Error(`Signing failed. Error details: ${e}`)
+
+      // E.g. the device rejected the request when the user cancelled it, or when the message
+      // was closed or replaced (`reset` and `init` clean the device up). Nothing waits for this
+      // signature anymore, so its error is neither shown nor reported as a crash
+      if (
+        this.#signingAttempt !== signingAttempt ||
+        this.#signingGeneration !== signingGeneration
+      ) {
+        this.emitError({
+          level: 'silent',
+          message: 'The cancelled signing ended.',
+          error,
+          sendCrashReport: false
+        })
+        return
+      }
+
       const message =
         e?.message || 'Something went wrong while signing the message. Please try again.'
 
@@ -823,8 +860,10 @@ export class SignMessageController
   async sign() {
     // Bind this op to the current message before the first await, as `withStatus` waits before
     // it runs the op. If init() replaces the message during any await, the op aborts.
+    // Same for the attempt, which a cancel bumps
     const signingGeneration = this.#signingGeneration
-    await this.withStatus('sign', async () => this.#sign(signingGeneration))
+    const signingAttempt = this.#signingAttempt
+    await this.withStatus('sign', async () => this.#sign(signingGeneration, signingAttempt))
   }
 
   removeAccountData(address: Account['addr']) {
@@ -836,9 +875,15 @@ export class SignMessageController
   /**
    * Unbrick mechanism.
    * Use this only when you are sure there's no way to continue, or
-   * a promise waiting to resolve that might change the state
+   * a promise waiting to resolve that might change the state.
+   * Also stops the signer's request waiting on the device (e.g. a Lattice1 waiting to be
+   * connected), so the next signature doesn't find it still waiting. A signing that hasn't
+   * reached the signer yet (e.g. still loading the account state) stops before it does.
    */
   cancelSignReq() {
+    // Before the cleanup, which rejects the request waiting on the device
+    this.#signingAttempt += 1
+    this.#onAbortOperation()
     this.statuses.sign = 'INITIAL'
     this.hardwareWalletSigningRequest = null
     this.emitUpdate()
