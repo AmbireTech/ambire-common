@@ -21,7 +21,7 @@ export type Domains = {
     updatedAt?: number
     updateFailedAt?: number
     /**
-     * Registration expiry of the primary name (only ENS names have one today):
+     * Registration expiry of the primary name (only ENS and WNS names have one today):
      * - undefined: not fetched yet
      * - a value: fetched; the name has a registration expiry
      * - null: fetched, but not relevant (no expirable primary name / unregistered)
@@ -29,6 +29,12 @@ export type Domains = {
     expiry?: NameExpiry | null
   }
 }
+
+/** Why a name did not resolve, for the failures the user can fix from the address field. */
+export type ResolveDomainErrorId = 'name_stored_offchain'
+
+/** A resolution failure as shown to the user. */
+export type ResolveDomainFailure = { message: string; id?: ResolveDomainErrorId }
 
 export type ResolvedReverseEntry =
   | { address: string; failed: true }

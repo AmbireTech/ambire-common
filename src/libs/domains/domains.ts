@@ -1,5 +1,6 @@
 import EmittableError from '../../classes/EmittableError'
-import { Domains } from '../../interfaces/domains'
+import { Domains, ResolveDomainFailure } from '../../interfaces/domains'
+import { OffchainNameError } from '../../services/ensDomains/ensDomains'
 import { getPrimaryName, NameServiceId, ResolvedNames } from '../../services/nameResolvers'
 
 /**
@@ -7,8 +8,13 @@ import { getPrimaryName, NameServiceId, ResolvedNames } from '../../services/nam
  * user-facing resolution failure (a resolution mismatch or a disabled network for the owning
  * service). Every other failure (RPC/timeout) is a plain Error and surfaces the generic message.
  */
-export const getUserFacingResolutionError = (error: any) =>
-  error instanceof EmittableError ? error.message : undefined
+export const getUserFacingResolutionError = (error: unknown): ResolveDomainFailure | undefined => {
+  if (!(error instanceof EmittableError)) return undefined
+  if (error instanceof OffchainNameError)
+    return { message: error.message, id: 'name_stored_offchain' }
+
+  return { message: error.message }
+}
 
 /**
  * Keep the cached expiry only while the primary name it belongs to is unchanged; otherwise drop it

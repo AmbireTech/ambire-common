@@ -183,7 +183,7 @@ describe('Domains', () => {
       await controller.resolveDomain({ domain })
 
       expect(controller.resolveDomainsStatus[domain]).toBeUndefined()
-      expect(controller.resolveDomainsErrors[domain]).toBe(
+      expect(controller.resolveDomainsErrors[domain]?.message).toBe(
         `ENS resolution mismatch for ${domain}: RPC returned ${changedAddress}, Colibri returned ${resolvedAddress}`
       )
       expect(controller.verifiedDomainsStatus[domain]).toBeUndefined()
@@ -1107,7 +1107,7 @@ describe('Domains', () => {
     const domain = 'nemo.citrea'
     await controller.resolveDomain({ domain })
 
-    expect(controller.resolveDomainsErrors[domain]).toBe(
+    expect(controller.resolveDomainsErrors[domain]?.message).toBe(
       'Citrea Mainnet is disabled. Enable it to resolve Namoshi domains.'
     )
     // Nothing is cached, so a later resolve retries once the network is enabled.
@@ -1326,7 +1326,7 @@ describe('Domains - name service opt-out', () => {
 
     await controller.resolveDomain({ domain: 'ross.wei' })
 
-    expect(controller.resolveDomainsErrors['ross.wei']).toBe(
+    expect(controller.resolveDomainsErrors['ross.wei']?.message).toBe(
       'WNS names are turned off. You can turn them on in Settings > General > Name services.'
     )
     expect(ens.resolve).not.toHaveBeenCalled()
@@ -1393,6 +1393,19 @@ describe('Domains - name service opt-out', () => {
     expect(controller.domainToAddresses['ross.wei']).toBeUndefined()
   })
 
+  it('forgets the address of a name that no longer resolves', async () => {
+    const { controller, wns } = makeController()
+
+    await controller.resolveDomain({ domain: 'ross.wei' })
+    expect(controller.domainToAddresses['ross.wei']?.address).toBe(ADDRESS)
+
+    wns.resolve.mockResolvedValue({ address: '', avatar: null, expiry: null })
+    await controller.resolveDomain({ domain: 'ross.wei' })
+
+    expect(controller.domainToAddresses['ross.wei']).toBeUndefined()
+    expect(controller.resolveDomainsErrors['ross.wei']).toBeUndefined()
+  })
+
   it('fails a .wei resolution when WNS is turned off while it resolves', async () => {
     const { controller, wns } = makeController()
     let finishResolve: () => void = () => {}
@@ -1415,7 +1428,7 @@ describe('Domains - name service opt-out', () => {
 
     expect(controller.domainToAddresses['ross.wei']).toBeUndefined()
     expect(controller.domains[ADDRESS]).toBeUndefined()
-    expect(controller.resolveDomainsErrors['ross.wei']).toBe(
+    expect(controller.resolveDomainsErrors['ross.wei']?.message).toBe(
       'WNS names are turned off. You can turn them on in Settings > General > Name services.'
     )
   })

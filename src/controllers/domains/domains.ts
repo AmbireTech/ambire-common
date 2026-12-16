@@ -13,6 +13,7 @@ import {
   Domains,
   ExtraReverseData,
   IDomainsController,
+  ResolveDomainFailure,
   ResolvedReverseEntry,
   ReverseLookupOptions
 } from '../../interfaces/domains'
@@ -96,7 +97,7 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
 
   resolveDomainsStatus: { [domain: string]: 'LOADING' | 'RESOLVED' | 'FAILED' | undefined } = {}
 
-  resolveDomainsErrors: { [domain: string]: string | undefined } = {}
+  resolveDomainsErrors: { [domain: string]: ResolveDomainFailure | undefined } = {}
 
   verifiedDomainsStatus: { [domain: string]: 'VERIFIED' | undefined } = {}
 
@@ -408,12 +409,12 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
   }
 
   async #setResolveDomainFailure(domain: string, error: any) {
-    const message = getUserFacingResolutionError(error)
+    const failure = getUserFacingResolutionError(error)
 
-    if (message) {
+    if (failure) {
       this.resolveDomainsErrors = {
         ...this.resolveDomainsErrors,
-        [domain]: message
+        [domain]: failure
       }
     } else {
       delete this.resolveDomainsErrors[domain]
@@ -542,6 +543,9 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
             domain: name,
             type: resolver.id
           })
+        } else {
+          // The name may have expired or lost its address since it was last resolved
+          delete this.domainToAddresses[domain]
         }
         this.resolveDomainsStatus[domain] = 'RESOLVED'
         delete this.resolveDomainsErrors[domain]

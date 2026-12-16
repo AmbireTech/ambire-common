@@ -69,16 +69,24 @@ const hasOffchainLookupData = (error: unknown) => {
 export const isOffchainLookupError = (error: unknown) =>
   error instanceof BaseError && !!error.walk(hasOffchainLookupData)
 
+/** A name stored offchain was not resolved, as the user does not allow requests to its server. */
+export class OffchainNameError extends EmittableError {
+  constructor(error?: Error) {
+    super({
+      level: 'silent',
+      sendCrashReport: false,
+      message:
+        'This name needs a request to a third-party server, which can see your IP address and the name.',
+      error
+    })
+    this.name = 'OffchainNameError'
+  }
+}
+
 const throwOffchainNameError = (error: unknown): never => {
   if (!isOffchainLookupError(error)) throw error
 
-  throw new EmittableError({
-    level: 'silent',
-    sendCrashReport: false,
-    message:
-      "This name is stored offchain and needs an external request to resolve. To use it, turn on 'External requests to resolve names' in the privacy settings.",
-    error: error instanceof Error ? error : undefined
-  })
+  throw new OffchainNameError(error instanceof Error ? error : undefined)
 }
 
 const returnNullForOffchainName = (error: unknown): null => {
@@ -92,8 +100,8 @@ const returnNullForOffchainName = (error: unknown): null => {
  * registrar/NameWrapper, its registration expiry. The universal resolver to query defaults to the
  * ENS one; ENS-compatible services (Namoshi, GNS) pass their own.
  *
- * With `ccipRead: false`, a name stored offchain throws an `EmittableError` that tells the user
- * how to resolve it, and its avatar is null.
+ * With `ccipRead: false`, a name stored offchain throws an `OffchainNameError`, and its avatar is
+ * null.
  */
 async function resolveENSDomain({
   provider,
@@ -130,7 +138,10 @@ async function resolveENSDomain({
 
   const [address, avatar, expiry] = await Promise.all([
     getEnsAddress(client, { name: normalizedDomainName, universalResolverAddress }).catch(
-      throwOffchainNameError
+      (error) => {
+        if (options?.ccipRead !== false) throw error
+        return throwOffchainNameError(error)
+      }
     ),
     skipAvatar
       ? Promise.resolve(null)
