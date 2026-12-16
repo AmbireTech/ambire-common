@@ -16,6 +16,7 @@ import { Network } from '../../interfaces/network'
 import * as ensDomainsModule from '../../services/ensDomains/ensDomains'
 import { DEFAULT_RESOLVERS, NameResolver, NameServiceId } from '../../services/nameResolvers'
 import { getRpcProvider } from '../../services/provider'
+import { FeatureFlagsController } from '../featureFlags/featureFlags'
 import { DomainsController } from './domains'
 
 const citrea = {
@@ -103,7 +104,8 @@ const makeFeatureFlags = (
 ) =>
   ({
     isFeatureEnabled: (flag: keyof FeatureFlags) =>
-      flag === 'domainsLookupAllAccounts' ? domainsLookupAllAccounts : (otherFlags[flag] ?? true)
+      flag === 'domainsLookupAllAccounts' ? domainsLookupAllAccounts : (otherFlags[flag] ?? true),
+    onUpdate: () => () => {}
   }) as any
 const mainnetProvider = () => getRpcProvider(networks.find((n) => n.chainId === 1n)!.rpcUrls, 1n)
 
@@ -868,6 +870,51 @@ describe('Domains', () => {
 
       expect(resolveSpy).toHaveBeenCalledWith(domain, expect.anything(), { resolveAvatar: true })
       expect(controller.domains[address]!.avatar).toBe(avatar)
+    })
+
+    it('gets the avatars of all accounts once, on the first lookup after avatars are turned on', async () => {
+      const accounts = [address, getAddress(ENS2.address)]
+      const featureFlags = new FeatureFlagsController(makeStorage())
+      await featureFlags.setFeatureFlag('domainsAvatars', false)
+      const reverse = jest.fn<NameResolver['reverse']>(async (addresses) =>
+        Object.fromEntries(addresses.map((a) => [a, { name: domain, failed: false }]))
+      )
+      const getAvatar = jest.fn(async () => avatar)
+      const resolver: NameResolver = {
+        id: 'ens',
+        label: 'ENS',
+        isFallback: true,
+        capabilities: { reverse: true, avatar: true, expiry: false },
+        matches: () => true,
+        normalize: (name: string) => name,
+        requiredChainId: () => '1',
+        resolve: async () => null,
+        reverse,
+        getAvatar
+      }
+      const controller = new DomainsController({
+        providers: { ['1']: mainnetProvider() },
+        featureFlags,
+        resolvers: [resolver],
+        getNetwork: allNetworksEnabled
+      })
+      const getAvatars = () => accounts.map((a) => controller.domains[a]?.avatar)
+
+      await controller.batchReverseLookup(accounts)
+      expect(getAvatars()).toEqual([null, null])
+
+      await featureFlags.setFeatureFlag('domainsAvatars', true)
+      expect(reverse).toHaveBeenCalledTimes(1)
+      expect(getAvatar).not.toHaveBeenCalled()
+
+      await controller.batchReverseLookup(accounts)
+      expect(getAvatars()).toEqual([avatar, avatar])
+
+      // The names are fresh again, so nothing is asked twice
+      await controller.batchReverseLookup(accounts)
+      await Promise.all(accounts.map((a) => controller.reverseLookup(a)))
+      expect(reverse).toHaveBeenCalledTimes(2)
+      expect(getAvatar).toHaveBeenCalledTimes(2)
     })
 
     it('tells the resolver not to contact offchain servers when domainsCcipRead is off', async () => {

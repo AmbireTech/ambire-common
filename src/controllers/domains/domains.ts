@@ -45,6 +45,7 @@ import {
 } from '../../services/nameResolvers'
 import { withTimeout } from '../../utils/with-timeout'
 import EventEmitter from '../eventEmitter/eventEmitter'
+import { onFeatureFlagChange } from '../featureFlags/onFeatureFlagChange'
 
 /**
  * Domains controller- responsible for handling the reverse lookup of addresses to names across
@@ -136,6 +137,11 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
     this.#resolvers = resolvers ?? DEFAULT_RESOLVERS
     this.#getNetwork = getNetwork
     this.#initialLoadPromise = this.#loadDisabledNameServiceIds()
+
+    if (this.#featureFlags)
+      onFeatureFlagChange(this.#featureFlags, 'domainsAvatars', (isEnabled) => {
+        if (isEnabled) void this.#refetchAvatarsOnNextLookup()
+      })
   }
 
   async #loadDisabledNameServiceIds() {
@@ -316,6 +322,13 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
     Object.entries(this.domainToAddresses).forEach(([domain, { type }]) => {
       if (serviceIds.includes(type)) delete this.domainToAddresses[domain]
     })
+  }
+
+  /** The names saved while avatars were off have none. Turning avatars on sends no requests by itself. */
+  async #refetchAvatarsOnNextLookup() {
+    this.#markAllDomainsStale()
+    this.emitUpdate()
+    await this.#persistDomains()
   }
 
   #markAllDomainsStale() {
