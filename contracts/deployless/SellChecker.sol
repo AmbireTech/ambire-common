@@ -475,6 +475,13 @@ contract SellChecker is PoolFinder {
     uint256 amountToSell = amount - heldBack;
 
     bool zeroForOne = ISellCheckerConcentratedPool(pool.pool).token0() == token;
+    uint160 sqrtPriceLimit = getSqrtPriceLimit(pool.pool, zeroForOne);
+    if (sqrtPriceLimit == 0) {
+      // No token can be sold into the pool, but one that can't even be moved to it is still reported
+      transferFrom(token, owner, pool.pool, amount);
+      revert InconclusiveSale();
+    }
+
     uint256 pairedBalanceBefore = ISellCheckerToken(pool.pairedToken).balanceOf(address(this));
     activePool = pool.pool;
     activeOwner = owner;
@@ -485,7 +492,7 @@ contract SellChecker is PoolFinder {
       address(this),
       zeroForOne,
       int256(amountToSell),
-      getSqrtPriceLimit(pool.pool, zeroForOne),
+      sqrtPriceLimit,
       ''
     );
     activePool = address(0);
@@ -501,7 +508,7 @@ contract SellChecker is PoolFinder {
     return 0;
   }
 
-  /// The price the sale stops at (see MAX_SQRT_PRICE_MOVE_BPS)
+  /// The price the sale stops at (see MAX_SQRT_PRICE_MOVE_BPS), or 0 when the price can't move
   function getSqrtPriceLimit(address pool, bool zeroForOne) internal view returns (uint160) {
     uint256 sqrtPrice = ISellCheckerConcentratedPool(pool).slot0();
     // The pool was created but never given a price, or its price can't move further, e.g. as all
@@ -509,7 +516,7 @@ contract SellChecker is PoolFinder {
     bool canMove = zeroForOne
       ? sqrtPrice > MIN_SQRT_PRICE_LIMIT
       : sqrtPrice != 0 && sqrtPrice < MAX_SQRT_PRICE_LIMIT;
-    if (!canMove) revert InconclusiveSale();
+    if (!canMove) return 0;
 
     if (zeroForOne) {
       uint256 lowest = (sqrtPrice * (BPS - MAX_SQRT_PRICE_MOVE_BPS)) / BPS;

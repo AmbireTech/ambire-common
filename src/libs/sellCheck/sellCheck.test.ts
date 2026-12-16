@@ -648,7 +648,11 @@ describe('checkIncomingTokenSales', () => {
     })
 
     test.each<
-      [string, { maxTransfer?: bigint; receivedPercent?: number }, IncomingTokenSaleRisk['kind'][]]
+      [
+        string,
+        { maxTransfer?: bigint; receivedPercent?: number; isPoolDrained?: boolean },
+        IncomingTokenSaleRisk['kind'][]
+      ]
     >([
       ['nothing for a token without restrictions', {}, []],
       [
@@ -656,20 +660,35 @@ describe('checkIncomingTokenSales', () => {
         { maxTransfer: parseEther('50') },
         ['cannot-sell']
       ],
-      ['a token that keeps a part of each sale', { receivedPercent: 50 }, ['cannot-sell']]
+      ['a token that keeps a part of each sale', { receivedPercent: 50 }, ['cannot-sell']],
+      [
+        'nothing for a token without restrictions, though the pool is drained',
+        { isPoolDrained: true },
+        []
+      ],
+      [
+        'a token that cannot be moved to the pool, though the pool is drained',
+        { isPoolDrained: true, maxTransfer: parseEther('50') },
+        ['cannot-sell']
+      ]
     ])(
       'reports %s, in a Uniswap v3 pool smaller than the sale',
-      async (_, { maxTransfer = 0n, receivedPercent = 100 }, expectedKinds) => {
+      async (
+        _,
+        { maxTransfer = 0n, receivedPercent = 100, isPoolDrained = false },
+        expectedKinds
+      ) => {
         const { abi, binRuntime } = compile('DepositTokenMock', {
           contractsFolder: 'test/contracts'
         })
         const mockInterface = new Interface(abi)
         const wethInterface = new Interface([
           'function deposit() payable',
-          'function approve(address spender, uint256 amount)'
+          'function approve(address spender, uint256 amount)',
+          'function transfer(address to, uint256 amount)'
         ])
         const positionManagerInterface = new Interface([
-          'function createAndInitializePoolIfNecessary(address token0, address token1, uint24 fee, uint160 sqrtPriceX96)',
+          'function createAndInitializePoolIfNecessary(address token0, address token1, uint24 fee, uint160 sqrtPriceX96) returns (address pool)',
           'function mint((address token0, address token1, uint24 fee, int24 tickLower, int24 tickUpper, uint256 amount0Desired, uint256 amount1Desired, uint256 amount0Min, uint256 amount1Min, address recipient, uint256 deadline) params)'
         ])
         const toCall = (to: string, data: string, value = 0n) => ({ to, data, value })
@@ -687,6 +706,29 @@ describe('checkIncomingTokenSales', () => {
         const inPool = parseEther('5')
         const tokens = [{ address: TOKEN_1, amount: parseEther('100') }]
         const approval = [UNISWAP_V3_POSITION_MANAGER, MaxUint256]
+        const createPool = toCall(
+          UNISWAP_V3_POSITION_MANAGER,
+          positionManagerInterface.encodeFunctionData('createAndInitializePoolIfNecessary', [
+            TOKEN_1,
+            WETH,
+            3000,
+            // The lowest price a sale can move a pool to, or one token for one WETH
+            isPoolDrained ? 4295128740n : 2n ** 96n
+          ])
+        )
+        // What creating it would return, as it's not created until the transaction
+        const [pool] = positionManagerInterface.decodeFunctionResult(
+          'createAndInitializePoolIfNecessary',
+          await provider.call({ ...createPool, from: ACCOUNT })
+        )
+        const fillPool = isPoolDrained
+          ? toCall(WETH, wethInterface.encodeFunctionData('transfer', [pool, 1n]))
+          : toCall(
+              UNISWAP_V3_POSITION_MANAGER,
+              positionManagerInterface.encodeFunctionData('mint', [
+                [TOKEN_1, WETH, 3000, -887220, 887220, inPool, inPool, 0, 0, ACCOUNT, MaxUint256]
+              ])
+            )
         const request = getSellCheckRequest({
           accountOp: makeAccountOp([
             configure(100),
@@ -697,22 +739,8 @@ describe('checkIncomingTokenSales', () => {
             toCall(TOKEN_1, mockInterface.encodeFunctionData('approve', approval)),
             toCall(WETH, wethInterface.encodeFunctionData('deposit'), inPool),
             toCall(WETH, wethInterface.encodeFunctionData('approve', approval)),
-            toCall(
-              UNISWAP_V3_POSITION_MANAGER,
-              // One token for one WETH
-              positionManagerInterface.encodeFunctionData('createAndInitializePoolIfNecessary', [
-                TOKEN_1,
-                WETH,
-                3000,
-                2n ** 96n
-              ])
-            ),
-            toCall(
-              UNISWAP_V3_POSITION_MANAGER,
-              positionManagerInterface.encodeFunctionData('mint', [
-                [TOKEN_1, WETH, 3000, -887220, 887220, inPool, inPool, 0, 0, ACCOUNT, MaxUint256]
-              ])
-            ),
+            createPool,
+            fillPool,
             // Only once the pool is filled
             configure(receivedPercent),
             toCall(TOKEN_1, mockInterface.encodeFunctionData('setMaxTransfer', [maxTransfer]))
