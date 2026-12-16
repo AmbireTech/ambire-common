@@ -1,6 +1,7 @@
 import { ethErrors } from 'eth-rpc-errors'
 
 import EmittableError from '@/classes/EmittableError'
+import { ACCOUNT_DATA_DISPLAY_MAX_AGE, ACCOUNT_DATA_REFRESH_AGE } from '@/consts/account'
 import { CONFIRMED_BLOCK_WAIT_TIMEOUT_MS } from '@/consts/activity'
 import { AMBIRE_ACCOUNT_FACTORY } from '@/consts/deploy'
 import {
@@ -9,7 +10,6 @@ import {
 } from '@/consts/derivation'
 import { HARDWARE_WALLET_DEVICE_NAMES } from '@/consts/hardwareWallets'
 import humanizerInfo from '@/consts/humanizer/humanizerInfo.json'
-import { ACCOUNT_DATA_DISPLAY_MAX_AGE, ACCOUNT_DATA_REFRESH_AGE } from '@/consts/account'
 import { DEFAULT_MAIN_CONTROLLER_OPTIONS } from '@/consts/mainControllerOptions'
 import { PRIVACY_POOLS_RAGEQUIT_DEPOSITOR_STATE_TIMEOUT_MS } from '@/consts/privacyPools'
 import {
@@ -47,8 +47,8 @@ import { RequestsController } from '@/controllers/requests/requests'
 import { SafeController } from '@/controllers/safe/safe'
 import { SelectedAccountController } from '@/controllers/selectedAccount/selectedAccount'
 import { SignAccountOpType } from '@/controllers/signAccountOp/helper'
-import { OnBroadcastSuccessProps } from '@/controllers/signAccountOp/types'
 import { SignAccountOpPreferenceController } from '@/controllers/signAccountOp/signAccountOpPreference'
+import { OnBroadcastSuccessProps } from '@/controllers/signAccountOp/types'
 import { SignMessageController } from '@/controllers/signMessage/signMessage'
 import { StorageController } from '@/controllers/storage/storage'
 import { SurveyController } from '@/controllers/survey/survey'
@@ -119,7 +119,6 @@ import { AccountOpStatus } from '@/libs/accountOp/types'
 import { HumanizerMeta } from '@/libs/humanizer/interfaces'
 import { KeyIterator, MAX_BULK_PRIVATE_KEYS } from '@/libs/keyIterator/keyIterator'
 import { getAccountKeysCount, getAccountRemovalKeys } from '@/libs/keys/keys'
-import { getEnabledResolvers } from '@/libs/main/main'
 import { PrivacyPoolsProverFactory } from '@/libs/privacyPools/prover'
 import { BindedRelayerCall, relayerCall } from '@/libs/relayerCall/relayerCall'
 import { SafeResults, toCallsUserRequest, toSigMessageUserRequests } from '@/libs/safe/safe'
@@ -760,6 +759,15 @@ export class MainController extends EventEmitter implements IMainController {
       onBroadcastFailed: this.#handleBroadcastFailed.bind(this),
       ui: this.ui
     })
+    this.domains = new DomainsController({
+      eventEmitterRegistry,
+      providers: this.providers.providers,
+      verification: this.verification,
+      defaultNetworksMode: this.networks.defaultNetworksMode,
+      storage: this.storage,
+      featureFlags: this.featureFlags,
+      getNetwork: (chainId: bigint) => this.networks.allNetworks.find((n) => n.chainId === chainId)
+    })
     this.appDataSync = new AppDataSyncController({
       eventEmitterRegistry,
       keystore: this.keystore,
@@ -769,6 +777,7 @@ export class MainController extends EventEmitter implements IMainController {
       addressBook: this.addressBook,
       featureFlags: this.featureFlags,
       swapAndBridge: this.swapAndBridge,
+      domains: this.domains,
       ui: this.ui
     })
     this.transfer = new TransferController(
@@ -799,16 +808,6 @@ export class MainController extends EventEmitter implements IMainController {
       this.privacyPools,
       eventEmitterRegistry
     )
-    this.domains = new DomainsController({
-      eventEmitterRegistry,
-      providers: this.providers.providers,
-      verification: this.verification,
-      defaultNetworksMode: this.networks.defaultNetworksMode,
-      storage: this.storage,
-      featureFlags: this.featureFlags,
-      resolvers: getEnabledResolvers(mainOptions),
-      getNetwork: (chainId: bigint) => this.networks.allNetworks.find((n) => n.chainId === chainId)
-    })
 
     this.contractNames = new ContractNamesController({
       eventEmitterRegistry,

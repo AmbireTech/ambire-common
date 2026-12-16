@@ -38,8 +38,4 @@ export interface MainControllerOptions {
   withContinuousUpdatesController: boolean
   /** Start with the testnets instead of the mainnets */
   testnetMode: boolean
-  /** Resolve Namoshi names (.btc, .citrea) on Citrea */
-  namoshiDomains: boolean
-  /** Resolve GNS names (.gwei) on Ethereum */
-  gnsDomains: boolean
 }
