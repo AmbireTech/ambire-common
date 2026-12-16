@@ -24,8 +24,8 @@ import { IStorageController } from '../../interfaces/storage'
 import { IVerificationController } from '../../interfaces/verification'
 import {
   carryOverExpiry,
+  getMissingNameInGracePeriod,
   getUserFacingResolutionError,
-  keepPrimaryNameInGracePeriod,
   removeNamesOfServices
 } from '../../libs/domains/domains'
 // Import directly from ensDomains.ts, not the barrel (./index.ts). With tslib 2,
@@ -39,6 +39,7 @@ import {
   matchNameResolver,
   NameResolver,
   NameServiceId,
+  PrimaryName,
   ResolveContext,
   ResolvedNames
 } from '../../services/nameResolvers'
@@ -744,24 +745,31 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
         )
       )
 
-      // The highest-priority active service drives the per-address failure state (retry on failure).
-      const primaryResolverId = reverseResolvers[0]?.id
-
       const resolved: ResolvedReverseEntry[] = addressesToLookup.map((address) => {
-        const primaryEntry = byResolver.find(({ resolver }) => resolver.id === primaryResolverId)
-          ?.result[address]
-        if (!primaryEntry || primaryEntry.failed) return { address, failed: true as const }
+        // One unavailable service must not block the names of the others
+        const hasEveryServiceFailed = byResolver.every(
+          ({ result }) => result[address]?.failed ?? true
+        )
+        if (hasEveryServiceFailed) return { address, failed: true as const }
 
         const names: ResolvedNames = {}
+        const failedServiceIds: NameServiceId[] = []
         byResolver.forEach(({ resolver, result }) => {
           // The user may have turned the service off while the lookup was running. Skipped here so
           // its avatar and expiry are not fetched
           if (this.#isNameServiceDisabled(resolver.id)) return
           const entry = result[address]
-          names[resolver.id] = entry && !entry.failed ? entry.name : null
+          if (entry && !entry.failed) {
+            names[resolver.id] = entry.name
+            return
+          }
+
+          failedServiceIds.push(resolver.id)
+          const cachedName = this.domains[address]?.names[resolver.id]
+          if (cachedName !== undefined) names[resolver.id] = cachedName
         })
 
-        return { address, failed: false as const, names }
+        return { address, failed: false as const, names, failedServiceIds }
       })
 
       // Avatars (and, for the selected account, the ENS expiry) can't be resolved in the reverse-lookup
@@ -793,7 +801,13 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
         const now = Date.now()
         const existing = this.domains[address]
         const extra = extraDataByAddress[address]
-        const names = keepPrimaryNameInGracePeriod(existing, entry.names)
+        const heldName = extra?.heldName
+        const names = heldName ? { ...entry.names, [heldName.id]: heldName.name } : entry.names
+        // A service without a provider can't succeed on a retry
+        const shouldRetrySooner = entry.failedServiceIds.some((id) => {
+          const requiredChainId = this.#resolverById(id)?.requiredChainId(this.#defaultNetworksMode)
+          return !requiredChainId || !!ctx.getProvider(requiredChainId)
+        })
         // Checked again, as the user may have turned a service off while its avatar or expiry loaded
         const nextEntry = removeNamesOfServices(
           {
@@ -801,16 +815,22 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
             avatar: extra?.avatar ?? null,
             createdAt: existing?.createdAt ?? now,
             updatedAt: now,
+            // Retries sooner, to get the names of the services that failed
+            ...(shouldRetrySooner && { updateFailedAt: now }),
             expiry: extra?.expiry ?? carryOverExpiry(existing, names)
           },
           this.disabledNameServiceIds
         )
         this.domains[address] = nextEntry
 
-        // A name kept for its grace period no longer resolves, so it is not mapped to the address
+        // A name kept for its grace period no longer resolves, and a name of a failed service was not
+        // confirmed, so neither is mapped to the address
         const primary = getPrimaryName(nextEntry.names)
-        if (primary && entry.names[primary.id] === primary.name)
-          this.domainToAddresses[primary.name] = { address, type: primary.id }
+        const isPrimaryConfirmed =
+          !!primary &&
+          entry.names[primary.id] === primary.name &&
+          !entry.failedServiceIds.includes(primary.id)
+        if (isPrimaryConfirmed) this.domainToAddresses[primary.name] = { address, type: primary.id }
       }
     } catch (e: any) {
       console.warn('reverse name lookup failed', e)
@@ -830,22 +850,33 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
 
   /**
    * Resolves the avatar (and, when requested, the expiry) for the primary name of a reverse-lookup
-   * result, using that name's own service.
+   * result, using that name's own service. Also confirms an expired name the lookup did not return.
    */
   async #resolveExtraData(
     entry: ResolvedReverseEntry,
     ctx: ResolveContext,
     updateExpiry: boolean
   ): Promise<ExtraReverseData> {
-    if (entry.failed) return { avatar: null, expiry: undefined }
+    if (entry.failed) return { avatar: null, expiry: undefined, heldName: null }
 
+    const heldNamePromise = this.#getHeldNameInGracePeriod(entry.address, entry.names, ctx)
     const primary = getPrimaryName(entry.names)
-    if (!primary) return { avatar: null, expiry: undefined }
+    const resolver = primary && this.#resolverById(primary.id)
+    if (!resolver) return { avatar: null, expiry: undefined, heldName: await heldNamePromise }
 
-    const resolver = this.#resolverById(primary.id)
-    if (!resolver) return { avatar: null, expiry: undefined }
+    // The service is unavailable, so the cached avatar stays with the cached name
+    if (entry.failedServiceIds.includes(primary.id)) {
+      const existing = this.domains[entry.address]
+      const isSamePrimary = getPrimaryName(existing?.names)?.id === primary.id
 
-    const [avatar, expiry] = await Promise.all([
+      return {
+        avatar: (isSamePrimary && existing?.avatar) || null,
+        expiry: undefined,
+        heldName: await heldNamePromise
+      }
+    }
+
+    const [avatar, expiry, heldName] = await Promise.all([
       this.#shouldResolveAvatars && resolver.capabilities.avatar
         ? withTimeout(() => resolver.getAvatar(primary.name, ctx), {
             timeoutMs: REVERSE_LOOKUP_TIMEOUT_MS
@@ -853,10 +884,45 @@ export class DomainsController extends EventEmitter implements IDomainsControlle
         : Promise.resolve(null),
       updateExpiry && resolver.capabilities.expiry
         ? this.#fetchExpiryIfStale(entry.address, primary.name, resolver, ctx)
-        : Promise.resolve(undefined)
+        : Promise.resolve(undefined),
+      heldNamePromise
     ])
 
-    return { avatar, expiry }
+    return { avatar, expiry, heldName }
+  }
+
+  /**
+   * The cached name that expired and no longer resolves, if the address still holds it and can renew
+   * it. The expiry banner needs the name for the whole grace period. Null when the name is gone.
+   */
+  async #getHeldNameInGracePeriod(
+    address: string,
+    nextNames: ResolvedNames,
+    ctx: ResolveContext
+  ): Promise<PrimaryName | null> {
+    const missingName = getMissingNameInGracePeriod(this.domains[address], nextNames)
+    if (!missingName) return null
+
+    const resolver = this.#resolverById(missingName.id)
+    if (!resolver?.isHeldInGracePeriod) return null
+
+    try {
+      const isHeld = await withTimeout(
+        async () => resolver.isHeldInGracePeriod?.(missingName.name, address, ctx),
+        { timeoutMs: REVERSE_LOOKUP_TIMEOUT_MS }
+      )
+
+      return isHeld ? missingName : null
+    } catch (e) {
+      this.emitError({
+        error: e as Error,
+        message: `Failed to check who holds the expired name ${missingName.name}`,
+        level: 'silent'
+      })
+
+      // Unknown is not the same as gone. The next lookup checks again
+      return missingName
+    }
   }
 
   /**

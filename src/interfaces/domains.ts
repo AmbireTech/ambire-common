@@ -1,5 +1,5 @@
 import { NameExpiry } from '../services/ensDomains/ensDomains'
-import { NameServiceId, ResolvedNames } from '../services/nameResolvers'
+import { NameServiceId, PrimaryName, ResolvedNames } from '../services/nameResolvers'
 import { ControllerInterface } from './controller'
 
 export type IDomainsController = ControllerInterface<
@@ -32,9 +32,20 @@ export type Domains = {
 
 export type ResolvedReverseEntry =
   | { address: string; failed: true }
-  | { address: string; failed: false; names: ResolvedNames }
+  | {
+      address: string
+      failed: false
+      names: ResolvedNames
+      /** Services whose lookup failed. Their names in `names` are the cached ones. */
+      failedServiceIds: NameServiceId[]
+    }
 
-export type ExtraReverseData = { avatar: string | null; expiry: NameExpiry | null | undefined }
+export type ExtraReverseData = {
+  avatar: string | null
+  expiry: NameExpiry | null | undefined
+  /** An expired name that the address still holds and can renew, though it no longer resolves */
+  heldName: PrimaryName | null
+}
 
 type ReverseLookupOptions = {
   /**

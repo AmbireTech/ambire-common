@@ -4,6 +4,7 @@ import { NameExpiry, ReverseLookupResult } from '@/services/ensDomains/ensDomain
 import {
   getWnsAvatar,
   getWnsExpiry,
+  isWnsNameHeldInGracePeriod,
   resolveWnsDomain,
   reverseLookupWns
 } from '@/services/wnsDomains/wnsDomains'
@@ -67,7 +68,7 @@ export class WnsResolver implements NameResolver {
     return resolveWnsDomain({
       provider,
       domain,
-      options: { resolveAvatar: options?.resolveAvatar }
+      options: { resolveAvatar: options?.resolveAvatar, ccipRead: ctx.ccipRead }
     })
   }
 
@@ -89,7 +90,7 @@ export class WnsResolver implements NameResolver {
     const provider = this.#providerFor(ctx)
     if (!provider) return null
 
-    return getWnsAvatar(name, provider)
+    return getWnsAvatar(name, provider, { ccipRead: ctx.ccipRead })
   }
 
   async getExpiry(name: string, ctx: ResolveContext): Promise<NameExpiry | null> {
@@ -97,6 +98,13 @@ export class WnsResolver implements NameResolver {
     if (!provider) return null
 
     return getWnsExpiry(name, provider)
+  }
+
+  async isHeldInGracePeriod(name: string, address: string, ctx: ResolveContext): Promise<boolean> {
+    const provider = this.#providerFor(ctx)
+    if (!provider) return false
+
+    return isWnsNameHeldInGracePeriod(name, address, provider)
   }
 
   shouldRefetchExpiry(_name: string, cachedExpiry: NameExpiry | null | undefined): boolean {

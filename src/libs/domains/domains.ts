@@ -50,22 +50,21 @@ export const removeNamesOfServices = (
 }
 
 /**
- * Keeps the cached primary name when a lookup no longer returns it, but its owner can still renew it.
- * Some services (WNS) stop resolving a name on its expiry date, and the expiry banner needs the name
- * for the whole grace period.
+ * The cached primary name that a lookup no longer returns, while its cached expiry is in the grace
+ * period. The name may have moved since, so its service must confirm that the address still holds it.
+ * Null when there is no such name.
  */
-export const keepPrimaryNameInGracePeriod = (
+export const getMissingNameInGracePeriod = (
   existing: Domains[string] | undefined,
   nextNames: ResolvedNames
-): ResolvedNames => {
+) => {
   const previous = getPrimaryName(existing?.names)
   const expiry = existing?.expiry
   // Only null means the service was asked and returned no name
-  if (!previous || !expiry || nextNames[previous.id] !== null) return nextNames
+  if (!previous || !expiry || nextNames[previous.id] !== null) return null
 
   const now = Date.now()
   const isInGracePeriod = now > expiry.expiresAt && now <= expiry.gracePeriodEndsAt
-  if (!isInGracePeriod) return nextNames
 
-  return { ...nextNames, [previous.id]: previous.name }
+  return isInGracePeriod ? previous : null
 }

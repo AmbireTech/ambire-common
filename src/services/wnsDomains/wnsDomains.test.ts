@@ -1,3 +1,5 @@
+import { encodeAbiParameters, encodeErrorResult, parseAbi, toFunctionSelector } from 'viem'
+
 import { expect, jest } from '@jest/globals'
 
 import { suppressConsole } from '../../../test/helpers/console'
@@ -151,7 +153,7 @@ describe('WnsResolver', () => {
 
   it('resolves nothing on testnets, without marking reverse lookups as failed', async () => {
     const getProvider = jest.fn(() => STUB_PROVIDER)
-    const ctx = { getProvider, networkMode: 'testnet' as const }
+    const ctx = { getProvider, networkMode: 'testnet' as const, ccipRead: true }
 
     expect(await resolver.resolve('ross.wei', ctx)).toBeNull()
     expect(await resolver.reverse([ROSS.address], ctx)).toEqual({
@@ -161,11 +163,52 @@ describe('WnsResolver', () => {
   })
 
   it('marks reverse lookups failed when the Ethereum provider is missing, so they retry', async () => {
-    const ctx = { getProvider: () => undefined, networkMode: 'mainnet' as const }
+    const ctx = { getProvider: () => undefined, networkMode: 'mainnet' as const, ccipRead: true }
 
     expect(await resolver.reverse([ROSS.address], ctx)).toEqual({
       [ROSS.address]: { name: null, failed: true }
     })
     expect(await resolver.resolve('ross.wei', ctx)).toBeNull()
+  })
+
+  it('contacts the server of an offchain avatar only when external requests are allowed', async () => {
+    const NFT = '0x1111111111111111111111111111111111111111'
+    const textSelector = toFunctionSelector('text(bytes32,string)')
+    const offchainLookupRevert = encodeErrorResult({
+      abi: parseAbi([
+        'error OffchainLookup(address sender, string[] urls, bytes callData, bytes4 callbackFunction, bytes extraData)'
+      ]),
+      args: [NFT, ['https://offchain.example/{sender}/{data}'], '0x', '0x00000000', '0x']
+    })
+    const makeProvider = () =>
+      ({
+        send: async (_method: string, [{ data }]: [{ data: string }]) => {
+          if (data.startsWith(textSelector))
+            return encodeAbiParameters([{ type: 'string' }], [`eip155:1/erc721:${NFT}/1`])
+
+          throw Object.assign(new Error('execution reverted'), {
+            code: 3,
+            data: offchainLookupRevert
+          })
+        }
+      }) as unknown as RPCProvider
+    const fetchSpy = jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () => new Response('{}', { status: 500 }))
+    const getAvatar = (ccipRead: boolean) => {
+      const provider = makeProvider()
+      return resolver.getAvatar('ross.wei', {
+        getProvider: () => provider,
+        networkMode: 'mainnet',
+        ccipRead
+      })
+    }
+
+    expect(await getAvatar(false)).toBeNull()
+    expect(fetchSpy).not.toHaveBeenCalled()
+
+    await getAvatar(true)
+    expect(fetchSpy).toHaveBeenCalled()
+    fetchSpy.mockRestore()
   })
 })

@@ -5,6 +5,12 @@ interface IWns {
   function reverseResolve(address addr) external view returns (string memory);
 
   function expiresAt(uint256 id) external view returns (uint256);
+
+  function primaryName(address addr) external view returns (uint256);
+
+  function inGracePeriod(uint256 id) external view returns (bool);
+
+  function ownerOf(uint256 id) external view returns (address);
 }
 
 contract WnsGetter {
@@ -50,5 +56,18 @@ contract WnsGetter {
   function getExpiry(address wns, uint256 id) external view returns (ExpiryResult memory result) {
     result.blockTimestamp = block.timestamp;
     result.expiry = IWns(wns).expiresAt(id);
+  }
+
+  // WNS returns no name for an address once the name expires, so this reads the stored records.
+  // The owner is checked because a transfer leaves the primary name of the previous owner in place
+  function isHeldInGracePeriod(
+    address wns,
+    uint256 id,
+    address holder
+  ) external view returns (bool) {
+    return
+      IWns(wns).primaryName(holder) == id &&
+      IWns(wns).inGracePeriod(id) &&
+      IWns(wns).ownerOf(id) == holder;
   }
 }

@@ -1373,34 +1373,139 @@ describe('Domains - name service opt-out', () => {
     )
   })
 
-  it('keeps an expired primary name the service no longer returns until its grace period ends', async () => {
-    const { controller, ens, wns } = makeController()
-    ens.reverse.mockImplementation(returnNoNames)
-    wns.reverse.mockImplementation(returnNoNames)
-    const now = Date.now()
-    const inGracePeriod = { expiresAt: now - 1000, gracePeriodEndsAt: now + 1000, updatedAt: 1 }
-    controller.domains = {
-      [ADDRESS]: { names: { ens: null, wns: 'ross.wei' }, expiry: inGracePeriod, updatedAt: 0 }
+  describe('expired primary name the service no longer returns', () => {
+    const makeExpiry = (gracePeriodEndsAt: number) => ({
+      expiresAt: Date.now() - 2000,
+      gracePeriodEndsAt,
+      updatedAt: 1
+    })
+
+    const lookupExpiredName = async ({
+      isHeldInGracePeriod,
+      gracePeriodEndsAt = Date.now() + 60_000
+    }: {
+      isHeldInGracePeriod?: NameResolver['isHeldInGracePeriod']
+      gracePeriodEndsAt?: number
+    }) => {
+      const { controller, ens, wns } = makeController()
+      ens.reverse.mockImplementation(returnNoNames)
+      wns.reverse.mockImplementation(returnNoNames)
+      Object.assign(wns, { isHeldInGracePeriod })
+      controller.domains = {
+        [ADDRESS]: {
+          names: { ens: null, wns: 'ross.wei' },
+          expiry: makeExpiry(gracePeriodEndsAt),
+          updatedAt: 0
+        }
+      }
+
+      await controller.reverseLookup(ADDRESS)
+      return controller
     }
 
-    await controller.reverseLookup(ADDRESS)
+    it('stays with its expiry while the address still holds it', async () => {
+      const isHeldInGracePeriod = jest.fn<NonNullable<NameResolver['isHeldInGracePeriod']>>(
+        async () => true
+      )
+      const controller = await lookupExpiredName({ isHeldInGracePeriod })
 
-    expect(controller.domains[ADDRESS]).toEqual(
-      expect.objectContaining({ names: { ens: null, wns: 'ross.wei' }, expiry: inGracePeriod })
-    )
-    // It no longer resolves, so it must not be offered as a name to send to
-    expect(controller.domainToAddresses['ross.wei']).toBeUndefined()
+      expect(isHeldInGracePeriod).toHaveBeenCalledWith('ross.wei', ADDRESS, expect.anything())
+      expect(controller.domains[ADDRESS]?.names).toEqual({ ens: null, wns: 'ross.wei' })
+      expect(controller.domains[ADDRESS]?.expiry?.updatedAt).toBe(1)
+      // It no longer resolves, so it must not be offered as a name to send to
+      expect(controller.domainToAddresses['ross.wei']).toBeUndefined()
+    })
 
-    const afterGracePeriod = { expiresAt: now - 2000, gracePeriodEndsAt: now - 1000, updatedAt: 1 }
-    controller.domains[ADDRESS] = {
-      names: { ens: null, wns: 'ross.wei' },
-      expiry: afterGracePeriod,
-      updatedAt: 0
-    }
+    it('stays when the service could not say who holds it', async () => {
+      const { restore } = suppressConsole(true)
+      const controller = await lookupExpiredName({
+        isHeldInGracePeriod: async () => {
+          throw new Error('rpc down')
+        }
+      })
 
-    await controller.reverseLookup(ADDRESS)
+      expect(controller.domains[ADDRESS]?.names).toEqual({ ens: null, wns: 'ross.wei' })
+      restore()
+    })
 
-    expect(controller.domains[ADDRESS]?.names).toEqual({ ens: null, wns: null })
+    it('is dropped with its expiry when the address no longer holds it', async () => {
+      const controller = await lookupExpiredName({ isHeldInGracePeriod: async () => false })
+
+      expect(controller.domains[ADDRESS]?.names).toEqual({ ens: null, wns: null })
+      expect(controller.domains[ADDRESS]?.expiry).toBeUndefined()
+    })
+
+    it('is dropped when its service resolves names through the grace period, like ENS', async () => {
+      const controller = await lookupExpiredName({ isHeldInGracePeriod: undefined })
+
+      expect(controller.domains[ADDRESS]?.names).toEqual({ ens: null, wns: null })
+    })
+
+    it('is dropped after its grace period, without asking who holds it', async () => {
+      const isHeldInGracePeriod = jest.fn<NonNullable<NameResolver['isHeldInGracePeriod']>>(
+        async () => true
+      )
+      const controller = await lookupExpiredName({
+        isHeldInGracePeriod,
+        gracePeriodEndsAt: Date.now() - 1000
+      })
+
+      expect(isHeldInGracePeriod).not.toHaveBeenCalled()
+      expect(controller.domains[ADDRESS]?.names).toEqual({ ens: null, wns: null })
+    })
+  })
+
+  describe('unavailable service', () => {
+    const failLookup = async (addresses: string[]) =>
+      Object.fromEntries(addresses.map((a) => [a, { name: null, failed: true }]))
+
+    it('does not block the names of the others, and is asked again sooner', async () => {
+      const { controller, ens, wns } = makeController()
+      ens.reverse.mockImplementation(failLookup)
+
+      await controller.reverseLookup(ADDRESS)
+      expect(controller.domains[ADDRESS]?.names).toEqual({ wns: 'ross.wei' })
+
+      const now = Date.now()
+      const dateSpy = jest
+        .spyOn(Date, 'now')
+        .mockReturnValue(now + PERSIST_DOMAIN_FOR_FAILED_LOOKUP_IN_MS + 1000)
+      await controller.reverseLookup(ADDRESS)
+      dateSpy.mockRestore()
+
+      expect(wns.reverse).toHaveBeenCalledTimes(2)
+    })
+
+    it('keeps its cached name and avatar, but does not map the unconfirmed name', async () => {
+      const { controller, ens } = makeController()
+      ens.reverse.mockImplementation(failLookup)
+      controller.domains = {
+        [ADDRESS]: { names: { ens: 'cached.eth' }, avatar: 'cached.png', updatedAt: 0 }
+      }
+
+      await controller.reverseLookup(ADDRESS)
+
+      expect(controller.domains[ADDRESS]).toEqual(
+        expect.objectContaining({
+          names: { ens: 'cached.eth', wns: 'ross.wei' },
+          avatar: 'cached.png'
+        })
+      )
+      expect(controller.domainToAddresses['cached.eth']).toBeUndefined()
+    })
+
+    it('fails the lookup when every service is unavailable', async () => {
+      const { controller, ens, wns } = makeController()
+      ens.reverse.mockImplementation(failLookup)
+      wns.reverse.mockImplementation(failLookup)
+
+      await controller.reverseLookup(ADDRESS)
+
+      expect(controller.domains[ADDRESS]).toEqual({
+        names: {},
+        updateFailedAt: expect.any(Number)
+      })
+    })
   })
 
   it('does not save the names of a service turned off while its reverse lookup was running', async () => {

@@ -8,6 +8,9 @@ export type NetworkMode = 'mainnet' | 'testnet'
 /** Resolved primary names for an address, keyed by name service. */
 export type ResolvedNames = Partial<Record<NameServiceId, string | null>>
 
+/** The name to display for an address, with the service that owns it. */
+export type PrimaryName = { id: NameServiceId; name: string }
+
 export type ResolveContext = {
   /**
    * Access to the app's RPC providers (owned by `ProvidersController`). A resolver picks the
@@ -77,4 +80,10 @@ export interface NameResolver {
    * Only meaningful when `capabilities.expiry` is true.
    */
   shouldRefetchExpiry?(name: string, cachedExpiry: NameExpiry | null | undefined): boolean
+  /**
+   * Whether the address still holds an expired name that it can renew. Only for a service whose names
+   * stop resolving on their expiry date (WNS), where a lookup can't tell an expired name from a moved
+   * one. Throws when the read fails.
+   */
+  isHeldInGracePeriod?(name: string, address: string, ctx: ResolveContext): Promise<boolean>
 }

@@ -96,10 +96,17 @@ async function reverseLookupWns(
   return result
 }
 
-/** Reads the avatar text record of a .wei name and resolves it like an ENS avatar. Null when unset. */
-async function getWnsAvatar(name: string, provider: RPCProvider): Promise<string | null> {
+/**
+ * Reads the avatar text record of a .wei name and resolves it like an ENS avatar. Null when unset, or
+ * when it is stored offchain and `ccipRead` is false.
+ */
+async function getWnsAvatar(
+  name: string,
+  provider: RPCProvider,
+  options?: { ccipRead?: boolean }
+): Promise<string | null> {
   const normalizedName = normalize(name)
-  const client = getViemClientForProvider(provider)
+  const client = getViemClientForProvider(provider, { ccipRead: options?.ccipRead })
 
   const record = await client.readContract({
     address: WNS_CONTRACT,
@@ -138,6 +145,24 @@ async function getWnsExpiry(name: string, provider: RPCProvider): Promise<NameEx
   }
 }
 
+/**
+ * Whether an expired .wei name can still be renewed, and the address still owns it and has it as its
+ * primary name. Throws when the read fails.
+ */
+async function isWnsNameHeldInGracePeriod(
+  name: string,
+  address: string,
+  provider: RPCProvider
+): Promise<boolean> {
+  const id = BigInt(namehash(normalize(name)))
+
+  return fromDescriptor(provider, WnsGetter, true).call('isHeldInGracePeriod', [
+    WNS_CONTRACT,
+    id,
+    address
+  ])
+}
+
 /** Resolves a .wei name to its address, avatar and expiry. The address is '' when it has none. */
 async function resolveWnsDomain({
   provider,
@@ -149,6 +174,8 @@ async function resolveWnsDomain({
   options?: {
     /** Whether to resolve the avatar record. Defaults to true. */
     resolveAvatar?: boolean
+    /** Whether an avatar stored offchain may contact its server (EIP-3668). Defaults to true. */
+    ccipRead?: boolean
   }
 }): Promise<{ address: string; avatar: string | null; expiry: NameExpiry | null }> {
   const normalizedName = normalize(domain)
@@ -162,7 +189,9 @@ async function resolveWnsDomain({
       functionName: 'addr',
       args: [namehash(normalizedName)]
     }),
-    skipAvatar ? Promise.resolve(null) : getWnsAvatar(normalizedName, provider),
+    skipAvatar
+      ? Promise.resolve(null)
+      : getWnsAvatar(normalizedName, provider, { ccipRead: options?.ccipRead }),
     getWnsExpiry(normalizedName, provider)
   ])
 
@@ -173,4 +202,10 @@ async function resolveWnsDomain({
   }
 }
 
-export { getWnsAvatar, getWnsExpiry, resolveWnsDomain, reverseLookupWns }
+export {
+  getWnsAvatar,
+  getWnsExpiry,
+  isWnsNameHeldInGracePeriod,
+  resolveWnsDomain,
+  reverseLookupWns
+}
