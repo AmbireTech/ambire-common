@@ -650,19 +650,31 @@ describe('token amounts over the threshold of the descriptor', () => {
     ])
   })
 
-  test('reads a threshold that refers to a constant of the descriptor', () => {
+  test('reads a threshold and a message that refer to constants of the descriptor', () => {
     // e.g. Aave's withdraw and repay, which show "Max" and "All" for the largest amount
     const maxField: Erc7730Field = {
       ...amountField,
-      params: { tokenPath: 'token', threshold: '$.metadata.constants.max', message: 'Max' }
+      params: {
+        tokenPath: 'token',
+        threshold: '$.metadata.constants.max',
+        message: '$.metadata.constants.maxLabel'
+      }
     }
-    const metadata = { constants: { max: MAX_UINT160_HEX } }
+    const metadata = { constants: { max: MAX_UINT160_HEX, maxLabel: 'Max' } }
+    const missingMessageField: Erc7730Field = {
+      ...maxField,
+      params: { ...maxField.params, message: '$.metadata.constants.missing' }
+    }
 
     expect(getAmountValues(MAX_UINT160, maxField, metadata)).toEqual([
       expect.objectContaining({ type: 'token', value: MAX_UINT160, amountLabel: 'Max' })
     ])
     expect(getAmountValues(MAX_UINT160 - 1n, maxField, metadata)[0]).not.toHaveProperty(
       'amountLabel'
+    )
+    expect(getAmountValues(MAX_UINT160, missingMessageField, metadata)[0]).toHaveProperty(
+      'amountLabel',
+      'Unlimited'
     )
   })
 
