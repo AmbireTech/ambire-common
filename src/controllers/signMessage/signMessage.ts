@@ -23,6 +23,7 @@ import {
   KeystoreSignerInterface
 } from '../../interfaces/keystore'
 import { INetworksController, Network } from '../../interfaces/network'
+import { BlacklistedStatus, IPhishingController } from '../../interfaces/phishing'
 import { Platform } from '../../interfaces/platform'
 import { IProvidersController } from '../../interfaces/provider'
 import { ISafeController } from '../../interfaces/safe'
@@ -33,12 +34,14 @@ import {
   SignMessageUpdateParams
 } from '../../interfaces/signMessage'
 import { AuthorizationUserRequest, Message } from '../../interfaces/userRequest'
+import { getScamCheckableVisualizations, getScamCheckBanners } from '../../libs/banners/banners'
 import {
   getDappIdFromUrl,
   getUnauthenticatedDapps,
   isSigningAuthPlatform
 } from '../../libs/dapps/helpers'
 import { humanizeMessage } from '../../libs/humanizer'
+import { flattenHumanizerVisualizations, getAddressVisualization } from '../../libs/humanizer/utils'
 import { buildSafeMessageOrigin } from '../../libs/safe/helpers'
 import {
   canHotOwnersMeetSafeThreshold,
@@ -57,6 +60,7 @@ import {
   getPlainTextSignature,
   getSafeMessageTypedData,
   getVerifyMessageSignature,
+  getTypedMessageAddresses,
   isCallToSelfOrAmbireOp
 } from '../../libs/signMessage/signMessage'
 import { verifyMessage } from '../../libs/signMessage/verifyMessage'
@@ -67,7 +71,7 @@ import HumanizationController from '../humanization/humanization'
 import type { EIP712TypedData } from '@safe-global/types-kit'
 
 import type { HardwareWalletSigningRequest } from '../../interfaces/signAccountOp'
-import type { IrMessage } from '../../libs/humanizer/interfaces'
+import type { HumanizerVisualization, IrMessage } from '../../libs/humanizer/interfaces'
 /** The internal key if any, as it signs without a device, otherwise the first one */
 const getDefaultSigner = (keys: Key[]) => keys.find((k) => k.type === 'internal') || keys[0]
 
@@ -103,6 +107,8 @@ export class SignMessageController
    */
   #safe?: ISafeController
 
+  #phishing?: IPhishingController
+
   // Bumped when init() starts and whenever reset() is called; async operations
   // capture it and re-check after each await, so obsolete requests can't update
   // controller state or be signed under a previous approval.
@@ -134,6 +140,17 @@ export class SignMessageController
   humanizedMessage?: IrMessage
 
   isHumanizing = false
+
+  /**
+   * The scam check result of each address in the message, by lowercase address. Covers the
+   * addresses that the humanized message doesn't show too
+   */
+  addressesStatus: Record<string, BlacklistedStatus> = {}
+
+  /** The visualizations the scam check results are set on. Replaced by every new check */
+  #checkedVisualizations: HumanizerVisualization[] = []
+
+  #updateBlacklistedStatusPromise?: Promise<void>
 
   safeEip712Data: unknown | null = null
 
@@ -173,7 +190,8 @@ export class SignMessageController
     dapps?: IDappsController,
     erc7730?: IErc7730Controller,
     platform?: Platform,
-    safe?: ISafeController
+    safe?: ISafeController,
+    phishing?: IPhishingController
   ) {
     super(eventEmitterRegistry)
 
@@ -187,6 +205,7 @@ export class SignMessageController
     this.#erc7730 = erc7730
     this.#platform = platform
     this.#safe = safe
+    this.#phishing = phishing
     this.status = SignMessageStatus.Initial
 
     // `banners` is derived from DappsController state (the dapp verification status), so its
@@ -343,6 +362,9 @@ export class SignMessageController
     this.messageToSign = null
     this.humanizedMessage = undefined
     this.isHumanizing = false
+    this.addressesStatus = {}
+    this.#checkedVisualizations = []
+    this.#updateBlacklistedStatusPromise = undefined
     this.safeEip712Data = null
     this.hardwareWalletSigningRequest = null
     this.signedMessage = null
@@ -431,9 +453,60 @@ export class SignMessageController
 
     this.humanizedMessage = humanizedMessage
     this.isHumanizing = false
+    this.#checkAddresses()
     this.emitUpdate()
 
     return true
+  }
+
+  /**
+   * Checks the addresses of the message against the local scam list. They are also taken from the
+   * raw message, as the humanized one may leave some out or be missing altogether
+   */
+  #checkAddresses() {
+    if (!this.#phishing || !this.messageToSign) return
+
+    const { content, accountAddr } = this.messageToSign
+    const rawAddresses = content.kind === 'typedMessage' ? getTypedMessageAddresses(content) : []
+    const visualizations = getScamCheckableVisualizations(
+      [
+        ...rawAddresses.map(getAddressVisualization),
+        // Last, so that the banners call an address a token when the humanized message does
+        ...flattenHumanizerVisualizations(this.humanizedMessage?.fullVisualization)
+      ],
+      accountAddr
+    )
+
+    this.#checkedVisualizations = visualizations
+    this.#updateBlacklistedStatusPromise = undefined
+    if (!visualizations.length) return
+
+    const updateBlacklistedStatusPromise = this.#phishing
+      .updateAddressesBlacklistedStatus(
+        visualizations.map(({ address }) => address.toLowerCase()),
+        (addressesStatus) => {
+          // The message was replaced, closed or humanized again
+          if (this.#checkedVisualizations !== visualizations) return
+
+          this.addressesStatus = addressesStatus
+          visualizations.forEach((visualization) => {
+            visualization.verification = addressesStatus[visualization.address.toLowerCase()]
+          })
+          this.emitUpdate()
+        }
+      )
+      .finally(() => {
+        if (this.#updateBlacklistedStatusPromise !== updateBlacklistedStatusPromise) return
+
+        this.#updateBlacklistedStatusPromise = undefined
+        this.emitUpdate()
+      })
+    this.#updateBlacklistedStatusPromise = updateBlacklistedStatusPromise
+  }
+
+  /** Whether the addresses in the message are still being checked against the scam list */
+  get safetyChecksLoading() {
+    return !!this.#updateBlacklistedStatusPromise
   }
 
   #setFallbackHumanization(humanizationId: number) {
@@ -935,10 +1008,14 @@ export class SignMessageController
   }
 
   get banners(): DappVerificationBanner[] {
-    const banner = this.#getDappVerificationBanner()
-    if (!banner) return []
+    const banners: DappVerificationBanner[] = getScamCheckBanners(
+      this.#checkedVisualizations,
+      'message'
+    )
+    const dappVerificationBanner = this.#getDappVerificationBanner()
+    if (dappVerificationBanner) banners.push(dappVerificationBanner)
 
-    return [banner]
+    return banners
   }
 
   /**
@@ -986,6 +1063,7 @@ export class SignMessageController
       ...this,
       ...super.toJSON(),
       banners: this.banners,
+      safetyChecksLoading: this.safetyChecksLoading,
       isAutoLoginBlockedByScamChecker: this.isAutoLoginBlockedByScamChecker,
       signingAuthRequirement: this.signingAuthRequirement
     }

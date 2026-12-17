@@ -14,7 +14,6 @@ import {
 import { canBeTrustedByUser, PhishingController } from './phishing'
 import { SUSPICIOUS_HOSTING_DOMAINS } from './suspiciousHostingDomains'
 
-// Not one of the addresses the checks below look up, as the user's own accounts are always safe
 const TEST_ACCOUNT_ADDR = '0xA11Ce00000000000000000000000000000000000'
 const testAccount: Account = {
   addr: TEST_ACCOUNT_ADDR,

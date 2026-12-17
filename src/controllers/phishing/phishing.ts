@@ -8,7 +8,6 @@ import {
   PHISHING_LIST_WAIT_TIMEOUT
 } from '../../consts/intervals'
 import { IAccountsController } from '../../interfaces/account'
-import { IAddressBookController } from '../../interfaces/addressBook'
 import { IEventEmitterRegistryController } from '../../interfaces/eventEmitter'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
 import { Fetch } from '../../interfaces/fetch'
@@ -101,8 +100,6 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
   #storage: IStorageController
 
-  #addressBook: IAddressBookController
-
   #accounts: IAccountsController
 
   #ui: IUiController
@@ -156,7 +153,6 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     eventEmitterRegistry,
     fetch,
     storage,
-    addressBook,
     accounts,
     ui,
     featureFlags
@@ -164,7 +160,6 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     eventEmitterRegistry?: IEventEmitterRegistryController
     fetch: Fetch
     storage: IStorageController
-    addressBook: IAddressBookController
     accounts: IAccountsController
     ui: IUiController
     featureFlags: IFeatureFlagsController
@@ -173,7 +168,6 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
     this.#fetch = fetch
     this.#storage = storage
-    this.#addressBook = addressBook
     this.#accounts = accounts
     this.#ui = ui
     this.#featureFlags = featureFlags
@@ -599,22 +593,9 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
     if (!addresses.length) return
 
-    const addressesInAccounts = addresses.filter((addr) => {
-      if (this.#addressBook.contacts.find((c) => c.isWalletAccount && c.address === addr)) {
-        return true
-      }
-
-      return false
-    })
-
     addresses.forEach((addr) => {
       const status = this.getAddressBlacklistedStatus(addr)
       if (status) this.#addressesBlacklistedStatus.set(addr, status)
-    })
-
-    // always return verified for the added accounts
-    addressesInAccounts.forEach((addr) => {
-      this.#addressesBlacklistedStatus.set(addr, 'VERIFIED')
     })
 
     // always return verified for the zero address
