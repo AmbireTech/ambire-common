@@ -249,6 +249,23 @@ describe('FeatureFlagsController max privacy', () => {
       expect(restarted.flags).toEqual(exceptions)
     })
 
+    test('keeps the new features off after a restart, for a user who turned it on before they were saved apart', async () => {
+      const { ctrl, storage, data } = await makeLoadedController({
+        flags: maxPrivacyFeatureFlags,
+        maxPrivacy: true
+      })
+
+      await ctrl.leaveMaxPrivacy()
+
+      expect(data.newFeaturesOff).toBe(true)
+
+      const restarted = new FeatureFlagsController(storage)
+      await restarted.initialLoadPromise
+
+      expect(restarted.maxPrivacy).toBe(false)
+      expect(restarted.newFeaturesOff).toBe(true)
+    })
+
     test('keeps the features added later off', async () => {
       const { ctrl, data } = await makeLoadedController({
         flags: maxPrivacyFeatureFlags,

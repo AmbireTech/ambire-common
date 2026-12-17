@@ -198,8 +198,12 @@ export class FeatureFlagsController extends EventEmitter implements IFeatureFlag
     // They go first: if the app stops between the writes, the saved flags keep their values
     // whatever the rest is, while the new features off saved alone would turn off the flags not
     // saved yet
+    // The new features off are saved with every change of max privacy too: a user who turned max
+    // privacy on before they were saved apart has them only in max privacy, so turning it off
+    // alone would turn them back on after a restart
     await this.#storage.set('flags', this.#flags)
-    if (haveNewFeaturesOffChanged) await this.#storage.set('newFeaturesOff', this.newFeaturesOff)
+    if (haveNewFeaturesOffChanged || hasMaxPrivacyChanged)
+      await this.#storage.set('newFeaturesOff', this.newFeaturesOff)
     if (hasMaxPrivacyChanged) await this.#storage.set('maxPrivacy', this.maxPrivacy)
   }
 
