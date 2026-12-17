@@ -57,7 +57,9 @@ export type TokenToCheckSale = {
 
 /**
  * An incoming token that a simulated sale, right after the transaction, found risky:
- * - `cannot-sell`: no sale went through, or the token kept nearly all of it (CANNOT_SELL_FEE_BPS)
+ * - `cannot-sell`: no sale went through, or the token kept nearly all of it (CANNOT_SELL_FEE_BPS).
+ * Not for a lending deposit (e.g. an aToken) that can be withdrawn for a token that can be sold,
+ * as it may not be sold only because it secures a loan.
  * - `high-sell-fee`: the sale went through, but the token kept HIGH_SELL_FEE_BPS or more of it
  */
 export type IncomingTokenSaleRisk = {
