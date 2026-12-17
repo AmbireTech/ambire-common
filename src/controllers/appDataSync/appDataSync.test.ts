@@ -442,12 +442,97 @@ describe('AppDataSyncController', () => {
     const importingDevice = await makeImportingDevice({ withPassword: false })
     await importingDevice.appDataSync.importData({ payload, password: EXPORTING_PASS })
 
-    expect(importingDevice.featureFlags.maxPrivacy).toBe(true)
+    expect(importingDevice.featureFlags.newFeaturesOff).toBe(true)
+    expect(importingDevice.featureFlags.maxPrivacy).toBe(false)
     // The features that are on stay on, only the ones added later start off
     expect(importingDevice.featureFlags.flags).toEqual(exportingDevice.featureFlags.flags)
   })
 
-  test('under max privacy, turns off the flags the other device does not know', async () => {
+  test('syncs max privacy with the features turned back on as exceptions', async () => {
+    const exportingDevice = await makeExportingDevice()
+    await exportingDevice.featureFlags.setMaxPrivacy(true)
+    await exportingDevice.featureFlags.setFeatureFlag('safeApi', true)
+    const payload = await exportPayload(exportingDevice, [], {
+      includeSeeds: true,
+      appSettings: { themeType: 'dark' },
+      includeNetworks: false,
+      includeContacts: false
+    })
+
+    const importingDevice = await makeImportingDevice({ withPassword: false })
+    await importingDevice.appDataSync.importData({ payload, password: EXPORTING_PASS })
+
+    expect(importingDevice.featureFlags.maxPrivacy).toBe(true)
+    expect(importingDevice.featureFlags.newFeaturesOff).toBe(true)
+    expect(importingDevice.featureFlags.flags).toEqual(exportingDevice.featureFlags.flags)
+    expect(importingDevice.featureFlags.isFeatureEnabled('safeApi')).toBe(true)
+  })
+
+  test('sends the new features off under the name the older versions read', async () => {
+    const exportingDevice = await makeExportingDevice()
+    await exportingDevice.featureFlags.setMaxPrivacy(true)
+    // Leaving max privacy one option at a time keeps the new features off
+    await exportingDevice.featureFlags.leaveMaxPrivacy()
+    const payload = await exportPayload(exportingDevice, [], {
+      includeSeeds: true,
+      appSettings: { themeType: 'dark' },
+      includeNetworks: false,
+      includeContacts: false
+    })
+
+    const { settings } = parseAppDataSyncPayload(getBytes(payload))
+
+    // An older version sets its one setting from `maxPrivacy`, so it keeps the new features off
+    expect(settings!.maxPrivacy).toBe(true)
+    expect(settings!.isMaxPrivacyOn).toBe(false)
+  })
+
+  test('takes the new features off without max privacy from a newer version', async () => {
+    const exportingDevice = await makeExportingDevice()
+    await exportingDevice.featureFlags.setMaxPrivacy(true)
+    await exportingDevice.featureFlags.leaveMaxPrivacy()
+    const payload = await exportPayload(exportingDevice, [], {
+      includeSeeds: true,
+      appSettings: { themeType: 'dark' },
+      includeNetworks: false,
+      includeContacts: false
+    })
+
+    const importingDevice = await makeImportingDevice({ withPassword: false })
+    await importingDevice.featureFlags.setMaxPrivacy(true)
+    await importingDevice.appDataSync.importData({ payload, password: EXPORTING_PASS })
+
+    expect(importingDevice.featureFlags.maxPrivacy).toBe(false)
+    expect(importingDevice.featureFlags.newFeaturesOff).toBe(true)
+  })
+
+  test('takes max privacy from an older version, which had the new features in it', async () => {
+    const exportingDevice = await makeExportingDevice()
+    await exportingDevice.featureFlags.setMaxPrivacy(true)
+    const exported = parseAppDataSyncPayload(
+      getBytes(
+        await exportPayload(exportingDevice, [], {
+          includeSeeds: true,
+          appSettings: { themeType: 'dark' },
+          includeNetworks: false,
+          includeContacts: false
+        })
+      )
+    )
+    // As if the other device's version had max privacy and the new features as one setting
+    delete exported.settings!.isMaxPrivacyOn
+    delete exported.settings!.featureFlags.tokenPrices
+    const payload = serializeAppDataSyncPayload(exported)
+
+    const importingDevice = await makeImportingDevice({ withPassword: false })
+    await importingDevice.appDataSync.importData({ payload, password: EXPORTING_PASS })
+
+    expect(importingDevice.featureFlags.maxPrivacy).toBe(true)
+    expect(importingDevice.featureFlags.newFeaturesOff).toBe(true)
+    expect(importingDevice.featureFlags.isFeatureEnabled('tokenPrices')).toBe(false)
+  })
+
+  test('with the new features off, turns off the flags the other device does not know', async () => {
     const exportingDevice = await makeExportingDevice()
     await exportingDevice.featureFlags.setNewFeaturesOff(true)
     const exported = parseAppDataSyncPayload(
