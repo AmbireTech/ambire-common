@@ -381,7 +381,8 @@ export class PortfolioController
           const accountKeysCount = getAccountKeysCount({
             accountAddr,
             keys: this.#keystore.keys,
-            accounts: this.#accounts.accounts
+            accounts: this.#accounts.accounts,
+            accountStates: this.#accounts.accountStates
           })
           const totalBalance = Math.round(getAccountPortfolioTotal(this.#state[accountAddr]))
 
@@ -431,6 +432,7 @@ export class PortfolioController
     await this.#featureFlags.initialLoadPromise
 
     if (
+      !this.#isListDownloadAllowed ||
       !this.#featureFlags.isFeatureEnabled('tokenPrices') ||
       this.#exchangeState.isLoading ||
       this.#exchangeState.retryCount >= EXCHANGE_LIST_MAX_RETRIES
@@ -510,7 +512,33 @@ export class PortfolioController
     return this.#defiPositionsCountOnDisabledNetworks[accountAddr] || {}
   }
 
+  /**
+   * Whether the token scam list and the exchange list may be downloaded: once the user has an
+   * account. Before that the user is in onboarding, whose privacy setup may turn them off (e.g. by
+   * picking max privacy), so they aren't requested until the choice is made.
+   */
+  get #isListDownloadAllowed() {
+    return !!this.#accounts.accounts.length
+  }
+
+  /**
+   * Downloads the token scam list and the exchange list if they are missing or the scam list is
+   * stale. The `MainController` calls it when the first account is added, as both are held back
+   * during onboarding, see `#isListDownloadAllowed`.
+   */
+  async downloadListsIfNeeded() {
+    const isBlacklistStale =
+      !this.#blacklist.updatedAt ||
+      Date.now() - this.#blacklist.updatedAt > BLACKLIST_UPDATE_INTERVAL
+    await Promise.all([
+      isBlacklistStale ? this.fetchBlacklist() : undefined,
+      this.#exchangeState.exchanges ? undefined : this.updateExchangeList()
+    ])
+  }
+
   private async fetchBlacklist(): Promise<void> {
+    // Not during onboarding, see `#isListDownloadAllowed`
+    if (!this.#isListDownloadAllowed) return
     if (!this.#featureFlags.isFeatureEnabled('scamAndPhishingChecker')) return
 
     try {
@@ -1352,7 +1380,8 @@ export class PortfolioController
       const accountKeysCount = getAccountKeysCount({
         accountAddr: accountId,
         keys: this.#keystore.keys,
-        accounts: this.#accounts.accounts
+        accounts: this.#accounts.accounts,
+        accountStates: this.#accounts.accountStates
       })
       const sigsParam = accountKeysCount > 0 ? `?sigs=${accountKeysCount}` : ''
       try {

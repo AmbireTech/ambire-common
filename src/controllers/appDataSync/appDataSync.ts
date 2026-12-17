@@ -7,6 +7,7 @@ import { Account, IAccountsController } from '@/interfaces/account'
 import { IAccountPickerController } from '@/interfaces/accountPicker'
 import { IAddressBookController } from '@/interfaces/addressBook'
 import { IAppDataSyncController } from '@/interfaces/appDataSync'
+import { IDomainsController } from '@/interfaces/domains'
 import { IEventEmitterRegistryController, Statuses } from '@/interfaces/eventEmitter'
 import { IFeatureFlagsController } from '@/interfaces/featureFlags'
 import { IKeystoreController } from '@/interfaces/keystore'
@@ -49,6 +50,8 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
 
   #swapAndBridge: ISwapAndBridgeController
 
+  #domains: IDomainsController
+
   #ui: IUiController
 
   statuses: Statuses<keyof typeof STATUS_WRAPPED_METHODS> = STATUS_WRAPPED_METHODS
@@ -62,6 +65,7 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
     addressBook,
     featureFlags,
     swapAndBridge,
+    domains,
     ui
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
@@ -72,6 +76,7 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
     addressBook: IAddressBookController
     featureFlags: IFeatureFlagsController
     swapAndBridge: ISwapAndBridgeController
+    domains: IDomainsController
     ui: IUiController
   }) {
     super(eventEmitterRegistry)
@@ -83,6 +88,7 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
     this.#addressBook = addressBook
     this.#featureFlags = featureFlags
     this.#swapAndBridge = swapAndBridge
+    this.#domains = domains
     this.#ui = ui
   }
 
@@ -157,6 +163,7 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
             ),
             maxPrivacy: this.#featureFlags.maxPrivacy,
             disabledSwapProviderIds: this.#swapAndBridge.getDisabledSwapProviderIds(),
+            disabledNameServiceIds: [...this.#domains.disabledNameServiceIds],
             app: appSettings
           }
         }),
@@ -260,6 +267,9 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
         if (typeof settings.maxPrivacy === 'boolean')
           await this.#featureFlags.setNewFeaturesOff(settings.maxPrivacy)
         await this.#swapAndBridge.setDisabledSwapProviderIds(settings.disabledSwapProviderIds)
+        // A payload of an older version has none, and leaves it as it is
+        if (settings.disabledNameServiceIds)
+          await this.#domains.setDisabledNameServiceIds(settings.disabledNameServiceIds)
       }
     })
   }

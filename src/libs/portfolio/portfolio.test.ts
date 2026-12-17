@@ -9,6 +9,7 @@ import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
 import { PORTFOLIO_TESTS_V2 } from '../../consts/addresses'
 import { EOA_SIMULATION_NONCE } from '../../consts/deployless'
 import { networks } from '../../consts/networks'
+import { testNetworks } from '@test/helpers/networks'
 import { Account, AccountStates } from '../../interfaces/account'
 import { Network } from '../../interfaces/network'
 import { getRpcProvider } from '../../services/provider'
@@ -21,11 +22,14 @@ import { TokenResult } from './interfaces'
 import { Portfolio, PORTFOLIO_LIB_ERROR_NAMES } from './portfolio'
 
 const providers = Object.fromEntries(
-  networks.map((network) => [network.chainId, getRpcProvider(network.rpcUrls, network.chainId)])
+  networks.map((network) => [
+    network.chainId,
+    getRpcProvider(network.rpcUrls, network.chainId, network.selectedRpcUrl)
+  ])
 )
 const getAccountsInfo = async (accounts: Account[]): Promise<AccountStates> => {
   const result = await Promise.all(
-    networks.map((network) =>
+    testNetworks.map((network) =>
       getAccountState(providers[network.chainId.toString()], network, accounts, [])
     )
   )
@@ -33,7 +37,7 @@ const getAccountsInfo = async (accounts: Account[]): Promise<AccountStates> => {
     return [
       acc.addr,
       Object.fromEntries(
-        networks.map((network: Network, netIndex: number) => {
+        testNetworks.map((network: Network, netIndex: number) => {
           return [network.chainId.toString(), result[netIndex]![accIndex]]
         })
       )
