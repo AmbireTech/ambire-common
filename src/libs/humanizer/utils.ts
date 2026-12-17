@@ -321,7 +321,7 @@ export function getToken(
   _address: string,
   amount: bigint,
   chainId?: bigint,
-  { isTickerOnly }: { isTickerOnly?: boolean } = {}
+  { isTickerOnly, amountLabel }: { isTickerOnly?: boolean; amountLabel?: string } = {}
 ): HumanizerVisualization {
   const address = _address.toLowerCase()
   return {
@@ -330,7 +330,8 @@ export function getToken(
     value: BigInt(amount),
     id: randomId(),
     chainId,
-    ...(isTickerOnly && { isTickerOnly })
+    ...(isTickerOnly && { isTickerOnly }),
+    ...(amountLabel && { amountLabel })
   }
 }
 export function getTokenWithChain(
