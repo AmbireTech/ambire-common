@@ -1639,9 +1639,16 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
     accounts: DerivedAccountWithoutNetworkMeta[]
     page: number
   }): Promise<DerivedAccount[]> {
-    if (!this.shouldGetAccountsUsedOnNetworks) {
-      return accounts.map((a) => ({ ...a, account: { ...a.account, usedOnNetworks: null } }))
-    }
+    const accountsWithoutUsedOn = () =>
+      accounts.map((a) => ({ ...a, account: { ...a.account, usedOnNetworks: null } }))
+
+    if (!this.shouldGetAccountsUsedOnNetworks) return accountsWithoutUsedOn()
+
+    // Under max privacy, the accounts on the page are not checked on the networks: one check
+    // sends all their addresses together to each network's RPC, which can link them together.
+    // Waits for the saved settings, as max privacy reads as off until they are loaded
+    await this.#featureFlags?.initialLoadPromise
+    if (this.#featureFlags?.maxPrivacy) return accountsWithoutUsedOn()
 
     const accountsObj: { [key: Account['addr']]: DerivedAccount } = Object.fromEntries(
       accounts.map((a) => [a.account.addr, { ...a, account: { ...a.account, usedOnNetworks: [] } }])
@@ -1893,19 +1900,6 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
       this.#findAndSetLinkedAccountsAbortController = undefined
     })
     await this.findAndSetLinkedAccountsPromise
-  }
-
-  async enableAmbireSmartAccountsAndRescan() {
-    if (!this.#featureFlags) return
-
-    await this.#featureFlags.setFeatureFlag('ambireSmartAccounts', true)
-    this.#derivedAccounts = []
-    await this.setPage({
-      page: this.page,
-      pageSize: this.pageSize,
-      shouldSearchForLinkedAccounts: true,
-      shouldGetAccountsUsedOnNetworks: true
-    })
   }
 
   /**

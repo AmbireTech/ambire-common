@@ -117,15 +117,37 @@ const isQuoteRequestRefused = (failure: PPv1RelayerQuoteFailure) =>
   failure.reason === 'quote-failed' && failure.message.includes('(HTTP 400)')
 
 /**
+ * How the 0xBow relayer words its refusal (HTTP 400) of a quote whose fee would be above what the
+ * pool allows. Matched by wording: the SDK keeps only the refusal's text, without the fees.
+ *
+ * A temporary workaround: the relayer refuses such a quote itself instead of returning it, and the
+ * SDK (as of 0.1.0-alpha.41) reports the refusal as a failed quote. Remove it, and
+ * `isRelayerFeeRefusal` with it, once the SDK reads the relayer's refusal as `fee-too-high`, with
+ * the fees.
+ */
+const RELAYER_FEE_ABOVE_POOL_LIMIT_MESSAGE = "Quoted fee exceeds the pool's maximum relay fee"
+
+/** Whether a relayer turned the quote request down, saying its fee would be above the pool's limit. */
+const isRelayerFeeRefusal = (failure: PPv1RelayerQuoteFailure) =>
+  isQuoteRequestRefused(failure) && failure.message.includes(RELAYER_FEE_ABOVE_POOL_LIMIT_MESSAGE)
+
+/** Whether a relayer asked a higher fee than the pool allows, in its quote or in its refusal. */
+const isRelayerFeeTooHigh = (failure: PPv1RelayerQuoteFailure) =>
+  failure.reason === 'fee-too-high' || isRelayerFeeRefusal(failure)
+
+/**
+ * Whether a relayer could not be reached or failed on its side, rather than turning the request
+ * down, so retrying soon may help.
+ */
+const isRelayerUnavailable = (failure: PPv1RelayerQuoteFailure) =>
+  failure.reason === 'quote-failed' && !isQuoteRequestRefused(failure)
+
+/**
  * Whether at least one relayer asked a higher fee than the pool allows, and every other one turned
  * the request down too. Retrying soon won't help then, unlike when a relayer could not be reached.
  */
 const isEveryRelayerFeeTooHigh = ({ failures }: PPv1RelayerQuoteError) =>
-  failures.some(({ reason }: PPv1RelayerQuoteFailure) => reason === 'fee-too-high') &&
-  failures.every(
-    (failure: PPv1RelayerQuoteFailure) =>
-      failure.reason === 'fee-too-high' || isQuoteRequestRefused(failure)
-  )
+  failures.some(isRelayerFeeTooHigh) && !failures.some(isRelayerUnavailable)
 
 /** What a refused withdrawal is told against: its amount, and the token it is in. */
 type RefusedWithdrawal = {
@@ -135,8 +157,8 @@ type RefusedWithdrawal = {
 
 /**
  * The least amount the cheapest relayer that asked too much would take, or null when none said how
- * much. Its fee is mostly the network fee, a fixed sum, so its share of the amount shrinks as the
- * amount grows - down to what the pool allows.
+ * much, as a relayer that refused the quote does not. Its fee is mostly the network fee, a fixed
+ * sum, so its share of the amount shrinks as the amount grows - down to what the pool allows.
  */
 const getRelayedMinAmount = ({ failures }: PPv1RelayerQuoteError, amount: bigint) =>
   failures.reduce<bigint | null>((minAmount: bigint | null, failure: PPv1RelayerQuoteFailure) => {
