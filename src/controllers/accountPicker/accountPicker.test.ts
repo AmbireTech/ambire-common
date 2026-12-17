@@ -61,7 +61,8 @@ const prepareTest = async () => {
   await mainCtrl.keystore.initialLoadPromise
 
   return {
-    controller: mainCtrl.accountPicker
+    controller: mainCtrl.accountPicker,
+    featureFlags: mainCtrl.featureFlags
   }
 }
 
@@ -379,6 +380,170 @@ describe('AccountPicker', () => {
         expect(account.usedOnNetworks?.length).toBeGreaterThan(0)
         expect(account.usedOnNetworks?.map((n) => n.chainId)).not.toContain(TIMED_OUT_CHAIN_ID)
       })
+    })
+  })
+
+  describe('under max privacy', () => {
+    // Partial on purpose: the used on check reads only these fields
+    const getUsedAccountState = (accountAddr: string) =>
+      ({
+        accountAddr,
+        balance: 1n,
+        isEOA: true,
+        nonce: 0n,
+        eoaNonce: 0n,
+        erc4337Nonce: MAX_UINT256,
+        isDeployed: true
+      }) as AccountOnchainState
+
+    const mockAccountStateAsUsed = () =>
+      jest
+        .spyOn(accountStateLib, 'getAccountState')
+        .mockImplementation(async (_provider, _network, accounts) =>
+          accounts.map((acc) => getUsedAccountState(acc.addr))
+        )
+
+    const initAndLoadFirstPage = async (
+      controller: Awaited<ReturnType<typeof prepareTest>>['controller'],
+      keyIterator = new KeyIterator(process.env.SEED)
+    ) => {
+      await controller.setInitParams({
+        keyIterator,
+        pageSize: 2,
+        hdPathTemplate: BIP44_STANDARD_DERIVATION_TEMPLATE,
+        shouldGetAccountsUsedOnNetworks: true,
+        shouldSearchForLinkedAccounts: false,
+        shouldSelectNextAccountAutomatically: false
+      })
+      await controller.init()
+      await controller.setPage({ page: 1 })
+    }
+
+    afterEach(() => {
+      jest.restoreAllMocks()
+    })
+
+    test('should not check on the networks where the accounts on the page were used', async () => {
+      const { controller, featureFlags } = await prepareTest()
+      await featureFlags.setMaxPrivacy(true)
+      const getAccountStateSpy = mockAccountStateAsUsed()
+
+      await initAndLoadFirstPage(controller)
+
+      expect(getAccountStateSpy).not.toHaveBeenCalled()
+      expect(controller.accountsLoading).toBe(false)
+      expect(controller.smartAccountsLoading).toBe(false)
+      expect(controller.networksWithAccountStateError).toEqual([])
+      // Both the basic and the smart accounts are listed, without any used on information
+      expect(controller.accountsOnPage.some((a) => isSmartAccount(a.account))).toBe(true)
+      expect(controller.accountsOnPage.some((a) => !isSmartAccount(a.account))).toBe(true)
+      expect(controller.accountsOnPage.every((a) => a.account.usedOnNetworks === null)).toBe(true)
+    })
+
+    test('should not check the networks even when the user turned some features back on', async () => {
+      const { controller, featureFlags } = await prepareTest()
+      await featureFlags.setMaxPrivacy(true)
+      await featureFlags.setFeatureFlag('ambireSmartAccounts', true)
+      expect(featureFlags.maxPrivacy).toBe(true)
+      const getAccountStateSpy = mockAccountStateAsUsed()
+
+      await initAndLoadFirstPage(controller)
+
+      expect(getAccountStateSpy).not.toHaveBeenCalled()
+      expect(controller.accountsOnPage.every((a) => a.account.usedOnNetworks === null)).toBe(true)
+    })
+
+    test('should check the networks again after max privacy is turned off', async () => {
+      const { controller, featureFlags } = await prepareTest()
+      await featureFlags.setMaxPrivacy(true)
+      await featureFlags.setMaxPrivacy(false)
+      const getAccountStateSpy = mockAccountStateAsUsed()
+
+      await initAndLoadFirstPage(controller)
+
+      expect(getAccountStateSpy).toHaveBeenCalled()
+      expect(controller.accountsOnPage.length).toBeGreaterThan(0)
+      controller.accountsOnPage.forEach(({ account }) => {
+        expect(account.usedOnNetworks?.length).toBeGreaterThan(0)
+      })
+    })
+
+    const initAndLoadPrivateKeyPage = async (
+      controller: Awaited<ReturnType<typeof prepareTest>>['controller']
+    ) => {
+      const privateKey = getPrivateKeyFromSeed(
+        process.env.SEED,
+        null,
+        0,
+        BIP44_STANDARD_DERIVATION_TEMPLATE
+      )
+
+      await controller.setInitParams({
+        keyIterator: new KeyIterator([privateKey]),
+        pageSize: 1,
+        hdPathTemplate: BIP44_STANDARD_DERIVATION_TEMPLATE,
+        shouldGetAccountsUsedOnNetworks: true,
+        shouldSearchForLinkedAccounts: false,
+        shouldSelectNextAccountAutomatically: false
+      })
+      await controller.init()
+      await controller.setPage({ page: 1 })
+    }
+
+    test('should not preselect any private key account, as none is known to be used', async () => {
+      const { controller, featureFlags } = await prepareTest()
+      await featureFlags.setMaxPrivacy(true)
+      const getAccountStateSpy = mockAccountStateAsUsed()
+
+      await initAndLoadPrivateKeyPage(controller)
+
+      expect(getAccountStateSpy).not.toHaveBeenCalled()
+      expect(controller.accountsOnPage).toHaveLength(1)
+      expect(controller.selectedAccounts).toHaveLength(0)
+    })
+
+    test('should preselect a used private key account when max privacy is off', async () => {
+      const { controller } = await prepareTest()
+      const getAccountStateSpy = mockAccountStateAsUsed()
+
+      await initAndLoadPrivateKeyPage(controller)
+
+      expect(getAccountStateSpy).toHaveBeenCalled()
+      expect(controller.accountsOnPage).toHaveLength(1)
+      expect(controller.selectedAccounts.map((a) => a.account.addr)).toEqual([
+        controller.accountsOnPage[0]!.account.addr
+      ])
+    })
+
+    test('should wait for the saved settings before deciding whether to check the networks', async () => {
+      const { controller, featureFlags } = await prepareTest()
+      await featureFlags.setMaxPrivacy(true)
+      const getAccountStateSpy = mockAccountStateAsUsed()
+      // As right after the start: max privacy reads as off until the saved settings load
+      let finishLoadingSettings: () => void = () => {}
+      featureFlags.maxPrivacy = false
+      featureFlags.initialLoadPromise = new Promise<void>((resolve) => {
+        finishLoadingSettings = () => {
+          featureFlags.maxPrivacy = true
+          resolve()
+        }
+      })
+      // The basic accounts are checked before the smart account keys are requested, so the
+      // settings finish loading only after the check of the basic accounts has started
+      const keyIterator = new KeyIterator(process.env.SEED)
+      const retrieve = keyIterator.retrieve.bind(keyIterator)
+      jest.spyOn(keyIterator, 'retrieve').mockImplementation((indices, hdPathTemplate) => {
+        if ((indices[0]?.from || 0) >= SMART_ACCOUNT_SIGNER_KEY_DERIVATION_OFFSET) {
+          finishLoadingSettings()
+        }
+
+        return retrieve(indices, hdPathTemplate)
+      })
+
+      await initAndLoadFirstPage(controller, keyIterator)
+
+      expect(getAccountStateSpy).not.toHaveBeenCalled()
+      expect(controller.accountsOnPage.every((a) => a.account.usedOnNetworks === null)).toBe(true)
     })
   })
 
