@@ -656,13 +656,16 @@ const DEFAULT_NATIVE_AMOUNT_THRESHOLD_MESSAGE = 'All'
  * The text that ERC-7730 shows in place of an amount that is greater than or equal to the
  * `threshold` of its field: the field's `message`, or the default of its format when it has none.
  * Only the number is replaced: the token is still shown next to it, e.g. "Unlimited USDC".
+ * The threshold can be a number or a reference to one, e.g. `$.metadata.constants.max`.
  */
 const getThresholdAmountLabel = (
   field: Erc7730Field,
   amount: bigint | null,
-  defaultMessage: string
+  defaultMessage: string,
+  context: FormatContext,
+  base: unknown
 ): string | undefined => {
-  const threshold = toBigIntOrNull(field.params?.threshold)
+  const threshold = toBigIntOrNull(resolveParamValue(field.params?.threshold, context, base))
   if (threshold === null || amount === null || amount < threshold) return undefined
 
   return field.params?.message ? valueToText(field.params.message) : defaultMessage
@@ -700,7 +703,9 @@ const formatFieldValue = (
     const amountLabel = getThresholdAmountLabel(
       field,
       amount,
-      DEFAULT_TOKEN_AMOUNT_THRESHOLD_MESSAGE
+      DEFAULT_TOKEN_AMOUNT_THRESHOLD_MESSAGE,
+      context,
+      base
     )
 
     if (amount !== null && tokenAddress) {
@@ -731,7 +736,9 @@ const formatFieldValue = (
     const amountLabel = getThresholdAmountLabel(
       field,
       amount,
-      DEFAULT_NATIVE_AMOUNT_THRESHOLD_MESSAGE
+      DEFAULT_NATIVE_AMOUNT_THRESHOLD_MESSAGE,
+      context,
+      base
     )
     if (amount !== null) {
       return [

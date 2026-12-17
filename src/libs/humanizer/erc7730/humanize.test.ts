@@ -568,7 +568,11 @@ describe('token amounts over the threshold of the descriptor', () => {
   const MAX_UINT160_HEX = `0x${'f'.repeat(40)}`
 
   // Mirrors registry/uniswap/calldata-Permit2.json
-  const getDescriptor = (amountField: Erc7730Field): Erc7730Descriptor => ({
+  const getDescriptor = (
+    amountField: Erc7730Field,
+    metadata?: Erc7730Descriptor['metadata']
+  ): Erc7730Descriptor => ({
+    ...(metadata && { metadata }),
     display: {
       formats: {
         'approve(address token, address spender, uint160 amount, uint48 expiration)': {
@@ -579,7 +583,11 @@ describe('token amounts over the threshold of the descriptor', () => {
     }
   })
 
-  const getAmountValues = (amount: bigint, amountField: Erc7730Field) => {
+  const getAmountValues = (
+    amount: bigint,
+    amountField: Erc7730Field,
+    metadata?: Erc7730Descriptor['metadata']
+  ) => {
     const visualization = humanizeCallWithErc7730(
       {
         to: PERMIT2,
@@ -591,7 +599,7 @@ describe('token amounts over the threshold of the descriptor', () => {
       },
       8453n as AccountOp['chainId'],
       RECEIVER,
-      { descriptor: getDescriptor(amountField) }
+      { descriptor: getDescriptor(amountField, metadata) }
     )?.fullVisualization
 
     return getRowValues(visualization!.fields[0]!)
@@ -640,6 +648,22 @@ describe('token amounts over the threshold of the descriptor', () => {
     expect(getAmountValues(0x1000n, fieldWithoutMessage)).toEqual([
       expect.objectContaining({ type: 'token', value: 0x1000n, amountLabel: 'Unlimited' })
     ])
+  })
+
+  test('reads a threshold that refers to a constant of the descriptor', () => {
+    // e.g. Aave's withdraw and repay, which show "Max" and "All" for the largest amount
+    const maxField: Erc7730Field = {
+      ...amountField,
+      params: { tokenPath: 'token', threshold: '$.metadata.constants.max', message: 'Max' }
+    }
+    const metadata = { constants: { max: MAX_UINT160_HEX } }
+
+    expect(getAmountValues(MAX_UINT160, maxField, metadata)).toEqual([
+      expect.objectContaining({ type: 'token', value: MAX_UINT160, amountLabel: 'Max' })
+    ])
+    expect(getAmountValues(MAX_UINT160 - 1n, maxField, metadata)[0]).not.toHaveProperty(
+      'amountLabel'
+    )
   })
 
   test('shows an amount under the threshold as the token, with no message', () => {
