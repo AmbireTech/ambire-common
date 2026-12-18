@@ -152,6 +152,7 @@ export type StorageProps = {
   isPrivacyModeEnabled: boolean
   isSidePanelModeEnabled: boolean
   areNotificationsEnabled: boolean
+  /** The whole phishing list of older versions. Removed by the `removeStoredPhishingList` migration. */
   phishing: {
     version: number
     updatedAt: number

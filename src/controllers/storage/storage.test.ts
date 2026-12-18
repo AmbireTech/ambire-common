@@ -38,7 +38,8 @@ const ALL_MIGRATION_KEYS = [
   'removeErc7730RegistryCache',
   'removeClearSigningFeatureFlag',
   'renameFeatureFlags',
-  'removeUnknownFeatureFlags'
+  'removeUnknownFeatureFlags',
+  'removeStoredPhishingList'
 ]
 
 // Wraps a memory store and counts how many times each key is read and how many
@@ -544,6 +545,36 @@ describe('StorageController', () => {
     })
 
     test('marks the migration passed when there is no cache', async () => {
+      const storageCtrl = await bootWithPendingMigrations([MIGRATION_KEY], {})
+
+      expect(await storageCtrl.get('passedMigrations', [])).toContain(MIGRATION_KEY)
+    })
+  })
+
+  describe('removeStoredPhishingList', () => {
+    const MIGRATION_KEY = 'removeStoredPhishingList'
+
+    test('removes the whole stored list and keeps the stored list changes', async () => {
+      const phishingListChanges = {
+        baseVersion: 1,
+        version: 2,
+        addedDomains: [],
+        removedDomains: [],
+        addedAddresses: [],
+        removedAddresses: [],
+        updatedAt: 1
+      }
+      const storageCtrl = await bootWithPendingMigrations([MIGRATION_KEY], {
+        phishing: { version: 1, updatedAt: 1, domains: ['scam.example'], addresses: [] },
+        phishingListChanges
+      })
+
+      expect(await storageCtrl.get('phishing', null)).toBeNull()
+      expect(await storageCtrl.get('phishingListChanges', null)).toEqual(phishingListChanges)
+      expect(await storageCtrl.get('passedMigrations', [])).toContain(MIGRATION_KEY)
+    })
+
+    test('marks the migration passed when there is no stored list', async () => {
       const storageCtrl = await bootWithPendingMigrations([MIGRATION_KEY], {})
 
       expect(await storageCtrl.get('passedMigrations', [])).toContain(MIGRATION_KEY)
