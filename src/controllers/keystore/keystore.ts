@@ -44,7 +44,7 @@ import {
   DERIVATION_OPTIONS,
   HD_PATH_TEMPLATE_TYPE
 } from '../../consts/derivation'
-import { Account } from '../../interfaces/account'
+import { Account, AccountStates } from '../../interfaces/account'
 import { IEventEmitterRegistryController, Statuses } from '../../interfaces/eventEmitter'
 import { Hex } from '../../interfaces/hex'
 import { KeyIterator } from '../../interfaces/keyIterator'
@@ -86,6 +86,7 @@ import {
   PrivacyKeyScope
 } from '../../libs/privateAccount/privacyKeys'
 import { ScryptAdapter } from '../../libs/scrypt/scryptAdapter'
+import { getSigningKeyAddrs } from '../../utils/accounts'
 import shortenAddress from '../../utils/shortenAddress'
 import { generateUuid } from '../../utils/uuid'
 import wait from '../../utils/wait'
@@ -2342,8 +2343,14 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     return !!this.#tempSeed
   }
 
-  getAccountKeys(acc: Account): Key[] {
-    return this.keys.filter((key) => acc.associatedKeys.includes(key.addr))
+  /**
+   * The imported keys that sign for the account. Pass the account's states by network for a
+   * Safe, as its owners can change after it's created, see `getSigningKeyAddrs`
+   */
+  getAccountKeys(acc: Account, accountNetworkStates?: AccountStates[string]): Key[] {
+    const signingKeyAddrs = getSigningKeyAddrs(acc, accountNetworkStates)
+
+    return this.keys.filter((key) => signingKeyAddrs.includes(key.addr))
   }
 
   getFeePayerKey(

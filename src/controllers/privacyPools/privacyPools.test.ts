@@ -4280,6 +4280,17 @@ describe('PrivacyPoolsController', () => {
       message: 'Quote request failed (HTTP 400): Bad Request',
       reason: 'quote-failed'
     }
+    // As the SDK words the 0xBow relayer's refusal of a fee above what the pool allows
+    const FEE_REFUSED = {
+      ...QUOTE_REFUSED,
+      message:
+        "Quote request failed (HTTP 400): Quoted fee exceeds the pool's maximum relay fee; withdrawal amount is too small to cover relay costs"
+    }
+    const CLOAKED_QUOTE_REFUSED = {
+      ...QUOTE_REFUSED,
+      relayerId: 'cloaked',
+      relayerUrl: 'https://api.clkd.xyz/relayer'
+    }
     const FEE_TOO_HIGH = {
       relayerId: 'cloaked',
       relayerUrl: 'https://api.clkd.xyz/relayer',
@@ -4307,6 +4318,33 @@ describe('PrivacyPoolsController', () => {
       [
         'the only relayer that answered turned the request down',
         [QUOTE_REFUSED],
+        RELAYERS_UNAVAILABLE_ERROR
+      ],
+      // The refusal does not say how much the relayer would take for a larger amount
+      [
+        'every relayer turned the request down, one saying its fee is above what the pool allows',
+        [FEE_REFUSED, CLOAKED_QUOTE_REFUSED],
+        FEE_TOO_HIGH_WITHOUT_AMOUNT_ERROR
+      ],
+      [
+        'the only relayer turned the request down, saying its fee is above what the pool allows',
+        [FEE_REFUSED],
+        FEE_TOO_HIGH_WITHOUT_AMOUNT_ERROR
+      ],
+      [
+        'one relayer turned the request down for its fee and another asked too much',
+        [FEE_REFUSED, FEE_TOO_HIGH],
+        RELAYER_FEE_TOO_HIGH_ERROR
+      ],
+      [
+        'one relayer turned the request down for its fee and another could not be reached',
+        [FEE_REFUSED, QUOTE_FAILED],
+        RELAYERS_UNAVAILABLE_ERROR
+      ],
+      // Only a refusal of the request is read by its wording
+      [
+        'a relayer failed with a server error that words the fee refusal',
+        [{ ...FEE_REFUSED, message: FEE_REFUSED.message.replace('(HTTP 400)', '(HTTP 500)') }],
         RELAYERS_UNAVAILABLE_ERROR
       ]
     ])('explains when %s', async (_case, failures, error) => {

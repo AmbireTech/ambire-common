@@ -300,7 +300,7 @@ describe('Bundler fallback tests', () => {
     }
     const usedNetworks = [base]
     const providers = {
-      [base.chainId.toString()]: getRpcProvider(base.rpcUrls, base.chainId)
+      [base.chainId.toString()]: getRpcProvider(base.rpcUrls, base.chainId, base.selectedRpcUrl)
     }
     const accountStates = await getAccountsInfo(usedNetworks, providers, [smartAccDeployed])
 

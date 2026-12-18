@@ -13,7 +13,7 @@ import {
   LEGACY_POPULAR_DERIVATION_TEMPLATE
 } from '../../consts/derivation'
 import { PRIVACY_POOLS_SIGNING_KEY_PATH } from '../../consts/privacyPools'
-import { Account } from '../../interfaces/account'
+import { Account, AccountStates } from '../../interfaces/account'
 import { ErrorRef } from '../../interfaces/eventEmitter'
 import {
   ExternalKey,
@@ -2381,6 +2381,19 @@ describe('KeystoreController keys this device cannot sign with', () => {
     const account = { associatedKeys: [latticeAddr] } as Account
 
     expect(keystoreCtrl.getAccountKeys(account)).toEqual([])
+  })
+
+  test("finds a Safe's keys by the owners it has on each network, given its states", () => {
+    // Created with an owner whose key isn't here, then changed to one whose key is
+    const safe = { associatedKeys: [latticeAddr], safeCreation: {} } as Account
+    const networkStates = {
+      '1': { isDeployed: true, associatedKeys: [keyPublicAddress] }
+    } as unknown as AccountStates[string]
+
+    expect(keystoreCtrl.getAccountKeys(safe)).toEqual([])
+    expect(keystoreCtrl.getAccountKeys(safe, networkStates).map(({ type }) => type)).toEqual(
+      expect.arrayContaining(['internal', 'ledger'])
+    )
   })
 
   test('never signs with an unsupported key', async () => {

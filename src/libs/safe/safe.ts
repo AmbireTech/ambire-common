@@ -25,8 +25,8 @@ import { SignTypedDataVersion, TypedDataUtils } from '@metamask/eth-sig-util'
 import SafeApiKit from '@safe-global/api-kit'
 
 import SafeAbi from '../../../contracts/compiled/Safe.json'
-import { SAFE_API_TIMEOUT_MS, SAFE_SENTINEL_OWNER, SAFE_V1_4_1 } from '../../consts/safe'
-import { Account, SafeAccountCreation } from '../../interfaces/account'
+import { SAFE_API_TIMEOUT_MS, SAFE_V1_4_1 } from '../../consts/safe'
+import { Account, AccountStates, SafeAccountCreation } from '../../interfaces/account'
 import { Hex } from '../../interfaces/hex'
 import { IKeystoreController, Key } from '../../interfaces/keystore'
 import { RPCProvider } from '../../interfaces/provider'
@@ -38,6 +38,7 @@ import wait from '../../utils/wait'
 import { withTimeout } from '../../utils/with-timeout'
 import { getDefaultAccountPreferences } from '../account/account'
 import { Call } from '../accountOp/types'
+import { isAllowedSafeOwner } from './ownerChanges'
 import {
   adaptTypedMessageForMetaMaskSigUtil,
   getEIP712Hash,
@@ -128,11 +129,16 @@ export async function getSafeAccountByOwner(
         message: `Safe API: get Safe creation info timed out after ${SAFE_API_TIMEOUT_MS}ms`
       })
 
+      const associatedKeys = getImportedSafeAssociatedKeys(
+        safeCreationInfo.setupData as Hex,
+        owners
+      )
+
       return {
         account: {
           addr: address,
-          associatedKeys: owners,
-          initialPrivileges: owners.map((safeOwner) => [safeOwner, '0x01']),
+          associatedKeys,
+          initialPrivileges: associatedKeys.map((safeOwner) => [safeOwner, '0x01']),
           creation: null,
           safeCreation: {
             factoryAddr: safeCreationInfo.factoryAddress as Hex,
@@ -225,16 +231,16 @@ const safeSetupInterface = new Interface([
  */
 export function isSafeWithImportedOwner(
   account: Account,
-  keystore: Pick<IKeystoreController, 'getAccountKeys'>
+  keystore: Pick<IKeystoreController, 'getAccountKeys'>,
+  /** The Safe's states by network, as its owners can change after it's created */
+  accountNetworkStates: AccountStates[string] | undefined
 ): boolean {
-  return !!account.safeCreation && !!keystore.getAccountKeys(account).length
+  return !!account.safeCreation && !!keystore.getAccountKeys(account, accountNetworkStates).length
 }
 
-export function isAllowedSafeOwner(owner: string): boolean {
-  const normalizedOwner = owner.toLowerCase()
-
-  return normalizedOwner !== ZeroAddress && normalizedOwner !== SAFE_SENTINEL_OWNER
-}
+// Kept importable from here as before. It lives in `./ownerChanges`, which the UI can load
+// without the Safe API and contract code of this file
+export { isAllowedSafeOwner }
 
 /**
  * Builds the creation data of a new Safe v1.4.1 account with the given owners and threshold.
@@ -584,6 +590,21 @@ export function decodeSetupData(setupData: Hex): Hex[] {
   }
 
   return Object.keys(decoded[0]).map((key) => decoded[0][key])
+}
+
+/**
+ * The keys to save with an imported Safe: the owners it was created with, read from its setup
+ * data, as activating it on another network creates it with them. The owners it has now, which
+ * can differ, are read from each network it's active on. The owners it has now stand in when
+ * the setup data can't be read
+ */
+export function getImportedSafeAssociatedKeys(setupData: Hex, currentOwners: string[]): Hex[] {
+  // The Safe API may not have the setup data, which isn't an error to decode
+  const hasSetupData = !!setupData && setupData !== '0x'
+  const creationOwners = hasSetupData ? decodeSetupData(setupData) : []
+  const owners = creationOwners.length ? creationOwners : currentOwners
+
+  return owners.map((owner) => getAddress(owner) as Hex)
 }
 
 /**

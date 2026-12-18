@@ -4826,6 +4826,65 @@ describe('RequestsController ', () => {
       expect(controller.userRequests).toHaveLength(0)
     })
 
+    test('asks to switch only once for calls on several networks', async () => {
+      const { controller, selectedAccountCtrl, accountsCtrl } = await prepareTest()
+      const buildOnChain = (chainId: bigint) =>
+        controller.build({
+          type: 'calls',
+          params: {
+            allowAccountSwitch: true,
+            userRequestParams: {
+              calls: TRANSFER_CALLS,
+              meta: { accountAddr: OTHER_ACCOUNT_ADDR, chainId }
+            }
+          }
+        })
+
+      await buildOnChain(1n)
+      await buildOnChain(10n)
+
+      const switchAccountRequests = controller.userRequests.filter(
+        (r) => r.kind === 'switchAccount'
+      )
+      expect(switchAccountRequests).toHaveLength(1)
+      expect(controller.userRequestsWaitingAccountSwitch).toHaveLength(2)
+
+      await selectedAccountCtrl.select({
+        account: accountsCtrl.accounts.find((a) => a.addr === OTHER_ACCOUNT_ADDR)!
+      })
+      await controller.resolveUserRequest(null, switchAccountRequests[0]!.id)
+
+      const callsRequests = controller.userRequests.filter(
+        (r): r is CallsUserRequest => r.kind === 'calls'
+      )
+      expect(callsRequests.map((r) => r.meta.chainId).sort()).toEqual([1n, 10n])
+      expect(controller.userRequestsWaitingAccountSwitch).toHaveLength(0)
+
+      callsRequests.forEach((r) => r.signAccountOp.destroy())
+    })
+
+    test('refusing a shared switch leaves none of its calls behind', async () => {
+      const { controller } = await prepareTest()
+      for (const chainId of [1n, 10n]) {
+        await controller.build({
+          type: 'calls',
+          params: {
+            allowAccountSwitch: true,
+            userRequestParams: {
+              calls: TRANSFER_CALLS,
+              meta: { accountAddr: OTHER_ACCOUNT_ADDR, chainId }
+            }
+          }
+        })
+      }
+
+      const [switchAccountRequest] = controller.userRequests
+      await controller.rejectUserRequests('User rejected', [switchAccountRequest!.id])
+
+      expect(controller.userRequestsWaitingAccountSwitch).toHaveLength(0)
+      expect(controller.userRequests).toHaveLength(0)
+    })
+
     test('joins the batch the other account already has once the user switches', async () => {
       const { controller, selectedAccountCtrl, accountsCtrl, getCallsRequest } = await prepareTest()
       const existingBatch = await getCallsRequest({ addr: OTHER_ACCOUNT_ADDR, chainId: 1n })
@@ -5088,10 +5147,11 @@ describe('RequestsController ', () => {
       await controller.addUserRequests([startingAccountRequest], { executionType: 'queue' })
       await buildReplacementForPendingAccount(setup, { chainId: 1n })
       await buildReplacementForPendingAccount(setup, { chainId: 56n })
+      // Both wait for the same switch, so the user is asked to switch only once
       const switchRequestIds = controller.userRequests
         .filter((r) => r.kind === 'switchAccount')
         .map((r) => r.id)
-      expect(switchRequestIds).toHaveLength(2)
+      expect(switchRequestIds).toHaveLength(1)
       await mainCtrl.selectAccount(PENDING_ACCOUNT_ADDR)
       await controller.resolveUserRequest(null, switchRequestIds[0]!)
       const replacementRequestIds = controller.userRequests
