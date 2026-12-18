@@ -476,7 +476,7 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
 
       // Switching accounts drops nothing: each phrase keeps its plugins and notes, and a running
       // sync of the previous one still warms the chain's history
-      this.#selectedAccount.onUpdate((forceEmit) => {
+      this.#selectedAccount.onUpdate(() => {
         const selectedAccountId = this.#selectedAccount.privacyPoolsAccountId
         if (selectedAccountId === this.#selectedAccountId) return
 
@@ -486,7 +486,10 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
         this.#sendForm.clear()
         this.#withdrawal.dropPrivacyCheck()
         if (selectedAccountId) this.#syncOnOpen()
-        this.propagateUpdate(forceEmit)
+        // Forced, so the new account's state reaches the UI no later than the selection itself:
+        // the UI moves to the dashboard and refreshes the screens behind once the selection
+        // lands, and a state that comes after it would leave them showing the previous account
+        this.propagateUpdate(true)
       }, 'privacyPools'),
 
       this.#providers.onUpdate((forceEmit) => {

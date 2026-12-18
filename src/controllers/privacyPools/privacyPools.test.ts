@@ -1674,6 +1674,28 @@ describe('PrivacyPoolsController', () => {
       expect(protocols).toHaveLength(1)
     })
 
+    it('sends the new account state at once on a switch, before the selection reaches the UI', async () => {
+      const { controller, selectedAccount } = await prepareTest()
+
+      selectedAccount.select('seed-a')
+      const syncA = controller.syncChain('1')
+      await releaseSync('seed-a')
+      await syncA
+
+      const forcedHeldAmounts: bigint[][] = []
+      const unsubscribe = controller.onUpdate((forceEmit) => {
+        if (forceEmit) forcedHeldAmounts.push(getHeldAmounts(controller))
+      })
+
+      selectedAccount.select('seed-b')
+      // The same account again changes nothing the UI shows, so nothing is forced
+      selectedAccount.select('seed-b')
+      selectedAccount.select('seed-a')
+      unsubscribe()
+
+      expect(forcedHeldAmounts).toEqual([[], [10n]])
+    })
+
     it('does not bring back notes when a sync finishes after a lock', async () => {
       const { controller, keystore, selectedAccount } = await prepareTest()
 
