@@ -270,14 +270,16 @@ describe('AccountState', () => {
     })
   })
   test('should fetch the account state for a 7702 EOA', async () => {
+    // An EOA delegated to the Ambire 7702 contract on Ethereum
+    const ACCOUNT_7702_ADDR = '0xd6e371526cdaeE04cd8AF225D42e37Bc14688D9E'
     const account7702: Account = {
-      addr: '0xD8293ad21678c6F09Da139b4B62D38e514a03B78',
-      associatedKeys: ['0xD8293ad21678c6F09Da139b4B62D38e514a03B78'],
+      addr: ACCOUNT_7702_ADDR,
+      associatedKeys: [ACCOUNT_7702_ADDR],
       initialPrivileges: [],
       creation: null,
       preferences: {
         label: DEFAULT_ACCOUNT_LABEL,
-        pfp: '0xD8293ad21678c6F09Da139b4B62D38e514a03B78'
+        pfp: ACCOUNT_7702_ADDR
       }
     }
 
@@ -292,7 +294,7 @@ describe('AccountState', () => {
     expect(eoa7702.isDeployed).toBeTruthy()
     expect(eoa7702.isSmarterEoa).toBeTruthy()
     expect(eoa7702.isErc4337Enabled).toBeTruthy()
-    expect(eoa7702.associatedKeys[0]).toBe('0xD8293ad21678c6F09Da139b4B62D38e514a03B78')
+    expect(eoa7702.associatedKeys[0]).toBe(ACCOUNT_7702_ADDR)
     expect(eoa7702.threshold).toBe(0)
     expect(eoa7702.safeVersion).toBeNull()
   })

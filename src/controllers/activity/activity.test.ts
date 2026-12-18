@@ -1121,6 +1121,47 @@ describe('Activity Controller ', () => {
       })
     })
 
+    describe('Other accounts of the wallet that a confirmed op changes', () => {
+      const ERC20 = new Interface(['function transfer(address to, uint256 amount)'])
+      const TOKEN = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
+      const OTHER_WALLET_ACCOUNT = ACCOUNTS[0]!.addr
+      const EXTERNAL_ACCOUNT = '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'
+
+      const confirmTransfer = async ({ to, paidBy }: { to: string; paidBy: string }) => {
+        const { controller } = await prepareTest()
+        jest
+          .spyOn(mainCtrl.providers.providers['1']!, 'getTransactionReceipt')
+          .mockResolvedValue(buildMockReceipt())
+        const op = buildSubmittedAccountOp({
+          calls: [{ to: TOKEN, value: 0n, data: ERC20.encodeFunctionData('transfer', [to, 1n]) }],
+          gasFeePayment: { ...SUBMITTED_ACCOUNT_OP.gasFeePayment!, paidBy }
+        })
+        await controller.addAccountOp(op)
+
+        const result = await controller.updateAccountsOpsStatuses([op.accountAddr])
+
+        return result[op.accountAddr]!
+      }
+
+      test('marks the portfolio of a recipient, whose balance changed', async () => {
+        const { portfoliosToUpdate } = await confirmTransfer({
+          to: OTHER_WALLET_ACCOUNT,
+          paidBy: SUBMITTED_ACCOUNT_OP.accountAddr
+        })
+
+        expect(portfoliosToUpdate).toEqual({ [OTHER_WALLET_ACCOUNT]: [1n] })
+      })
+
+      test('marks the portfolio of a separate fee payer, but not of a recipient outside the wallet', async () => {
+        const { portfoliosToUpdate } = await confirmTransfer({
+          to: EXTERNAL_ACCOUNT,
+          paidBy: OTHER_WALLET_ACCOUNT.toLowerCase()
+        })
+
+        expect(portfoliosToUpdate).toEqual({ [OTHER_WALLET_ACCOUNT]: [1n] })
+      })
+    })
+
     describe('A batch sent as one txn per call', () => {
       const APPROVAL_TXN_ID = `0x${'a1'.repeat(32)}` as const
       const SWAP_TXN_ID = `0x${'a2'.repeat(32)}` as const
