@@ -3,9 +3,10 @@
  * between products. Options that a product sets for itself are `MainControllerOptions`, not flags.
  *
  * Adding a feature that sends requests to another service (Ambire's or anyone else's): it must
- * start off for the users with max privacy on (`FeatureFlagsController.maxPrivacy`). A new flag
- * does that on its own, as the flags those users haven't saved yet start off. A feature that is
- * not behind a flag must check `maxPrivacy` itself and stay off while it is on.
+ * start off for the users with the new features off (`FeatureFlagsController.newFeaturesOff`,
+ * always on under max privacy). A new flag does that on its own, as the flags those users haven't
+ * saved yet start off. A feature that is not behind a flag must check `newFeaturesOff` itself and
+ * stay off while it is on.
  */
 export interface FeatureFlags {
   tokenAndDefiAutoDiscovery: boolean
