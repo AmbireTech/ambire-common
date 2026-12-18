@@ -7,6 +7,7 @@ import { expect } from '@jest/globals'
 import { suppressConsole } from '../../../test/helpers/console'
 import { blacklistedDapp, makeDapp } from '../../../test/helpers/dapps'
 import { makeMainController } from '../../../test/helpers/mainController'
+import { makeBundledPhishingListLoader } from '../../../test/helpers/phishing'
 import { Session } from '../../classes/session'
 import { predefinedDapps } from '../../consts/dapps/dapps'
 import mockChains from '../../consts/dapps/mockChains'
@@ -23,13 +24,6 @@ import { WEBSITE_CONTENT_UPDATE_TIMEOUT_MS } from './dapps'
 
 const TRENDING_TOKENS_URL = 'https://cena.ambire.com/api/v3/trending/'
 const NOW = 1_700_000_000_000
-// A list with no entries counts as not loaded, so a stored one needs at least one domain
-const PLACEHOLDER_PHISHING_LIST = {
-  version: 1,
-  updatedAt: NOW,
-  domains: ['scam-list-placeholder.example'],
-  addresses: []
-}
 
 // Two valid entries plus one invalid (no price) to exercise normalization + filtering.
 // Mirrors the trimmed endpoint shape: a { tokens: [...] } wrapper of minimal coin objects
@@ -89,7 +83,9 @@ const prepareTest = async (
   // Return the controller before init() so a test can observe the pre-load state.
   skipInit = false,
   // Whether the app asked for the catalog download before init(), as it does on the dashboard
-  areExploreDownloadsRequested = true
+  areExploreDownloadsRequested = true,
+  // Reads the scam list the test app ships with. Empty by default, so every site passes the check
+  getBundledPhishingList: () => Promise<Uint8Array> = makeBundledPhishingListLoader()
 ) => {
   const mockFetch = jest.fn()
 
@@ -130,12 +126,6 @@ const prepareTest = async (
       if (storageInit) {
         await storageInit(storageCtrl)
       }
-      // Tests never download the scam list, so store a small one here. Without any list, no site
-      // is ever marked safe. Skipped when the test stores its own list or passes its own fetch.
-      const hasOwnPhishingList = !!(await storageCtrl.get('phishing', null))
-      if (!getMockFetchImplementation && !hasOwnPhishingList) {
-        await storageCtrl.set('phishing', PLACEHOLDER_PHISHING_LIST)
-      }
     },
     {
       awaitInitialLoad: false,
@@ -143,7 +133,8 @@ const prepareTest = async (
       skipDappsAndPhishingInit: skipInit,
       requestExploreDownloads: areExploreDownloadsRequested,
       overrides: {
-        fetch: mockFetch
+        fetch: mockFetch,
+        getBundledPhishingList
       }
     }
   )
@@ -4085,8 +4076,16 @@ describe('DappsController', () => {
       }
     }
 
-    const rebuildCatalogWhileSampling = async (localPhishingDomains: string[]) => {
+    const rebuildCatalogWhileSampling = async ({ isListReadLate }: { isListReadLate: boolean }) => {
       const scamCheckerRequestedUrls: string[] = []
+      // The list the app ships with, which has the app on it
+      const loadPhishingList = makeBundledPhishingListLoader({ domains: [AAVE_ID] })
+      let releasePhishingList = () => {}
+      const isPhishingListReleased = isListReadLate
+        ? new Promise<void>((resolve) => {
+            releasePhishingList = resolve
+          })
+        : Promise.resolve()
       const { controller, mainCtrl } = await prepareTest(
         async (storageCtrl) => {
           await storageCtrl.set('dappsV2', [
@@ -4110,14 +4109,6 @@ describe('DappsController', () => {
               preferences: { label: '', pfp: '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8' }
             }
           ])
-          if (localPhishingDomains.length) {
-            await storageCtrl.set('phishing', {
-              version: 1,
-              updatedAt: Date.now(),
-              domains: localPhishingDomains,
-              addresses: []
-            })
-          }
         },
         async (url: string) => {
           if (url === 'https://api.llama.fi/protocols') {
@@ -4132,35 +4123,46 @@ describe('DappsController', () => {
             await new Promise((resolve) => {
               setTimeout(resolve, 20)
             })
-            // The public phishing list, which has the app on it
+            // No changes since the bundled list
             return {
               ok: true,
               status: 200,
               url,
-              json: async () => ({ version: 1, domains: [AAVE_ID], addresses: [] })
+              json: async () => ({ toVersion: 1, domains: [], addresses: [] })
             }
           }
 
           return { ok: false, status: 500, json: async () => ({}) }
         },
-        true
+        true,
+        true,
+        async () => {
+          await isPhishingListReleased
+          return loadPhishingList()
+        }
       )
 
-      // makeMainController stubs the list update out, but with no stored list it is what answers
-      if (!localPhishingDomains.length) {
-        ;(
-          mainCtrl.phishing.continuouslyUpdatePhishing as unknown as jest.SpiedFunction<
-            typeof mainCtrl.phishing.continuouslyUpdatePhishing
-          >
-        ).mockRestore()
-      }
+      // makeMainController stubs the list update out, but this test checks what it sends
+      ;(
+        mainCtrl.phishing.continuouslyUpdatePhishing as unknown as jest.SpiedFunction<
+          typeof mainCtrl.phishing.continuouslyUpdatePhishing
+        >
+      ).mockRestore()
 
       const sampler = startStatusSampler(() => controller.getDapp(AAVE_ID)?.blacklisted)
-      // The local phishing list is read from storage long before the catalog finishes downloading
-      await mainCtrl.phishing.init()
+      // Usually the bundled list is read long before the catalog finishes downloading
+      const phishingLoadPromise = mainCtrl.phishing.init()
+      if (!isListReadLate) await phishingLoadPromise
       await controller.init()
       await controller.fetchAndUpdatePromise
-      // The checks that waited for the downloaded list finish after the catalog does
+      // The checks that waited for the list finish after the rebuilt catalog is live
+      while (isListReadLate && !controller.dapps.some((d) => d.name === 'Lido')) await wait(0)
+      // A turn for the sampler, as a slow read of the list would give
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve)
+      })
+      releasePhishingList()
+      await phishingLoadPromise
       await mainCtrl.phishing.updatePhishingInterval.promise
       await new Promise<void>((resolve) => {
         setImmediate(resolve)
@@ -4172,23 +4174,23 @@ describe('DappsController', () => {
     }
 
     test('an app checked against the local phishing list is never seen as LOADING', async () => {
-      const { controller, seenStatuses, scamCheckerRequestedUrls } =
-        await rebuildCatalogWhileSampling([AAVE_ID])
+      const { controller, seenStatuses } = await rebuildCatalogWhileSampling({
+        isListReadLate: false
+      })
 
       // The catalog was really rebuilt from the downloaded list
       expect(controller.dapps.some((d) => d.name === 'Lido')).toBe(true)
-      expect(scamCheckerRequestedUrls).toEqual([])
       expect(seenStatuses.has('LOADING')).toBe(false)
       expect(controller.getDapp(AAVE_ID)?.blacklisted).toBe('BLACKLISTED')
     })
 
     // Control: proves the sampler does catch LOADING when there is a window to catch
-    test('an app is seen as LOADING until the phishing list is downloaded, and its domain is never sent', async () => {
+    test('an app is seen as LOADING until the phishing list is read, and its domain is never sent', async () => {
       const { controller, seenStatuses, scamCheckerRequestedUrls } =
-        await rebuildCatalogWhileSampling([])
+        await rebuildCatalogWhileSampling({ isListReadLate: true })
 
-      // Only the public list was downloaded
-      expect(scamCheckerRequestedUrls).toEqual([`${SCAM_CHECKER_URL}/data`])
+      // Only the changes since the bundled list were asked for
+      expect(scamCheckerRequestedUrls).toEqual([`${SCAM_CHECKER_URL}/get_update?version=1`])
       expect(seenStatuses.has('LOADING')).toBe(true)
       expect(controller.getDapp(AAVE_ID)?.blacklisted).toBe('BLACKLISTED')
       expect(

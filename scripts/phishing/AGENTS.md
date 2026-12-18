@@ -8,6 +8,9 @@ addresses). Every build ships with it.
 - NEVER edit `snapshot.json` by hand. Always run the script.
 - NEVER import `snapshot.json` from app or library code. It must not go into a JS bundle: the build
   turns it into a binary file (`buildPhishingListBinary.js`).
+- The app keeps the changes downloaded since the bundle as plain strings (`libs/phishingList`), and
+  only the bundled list as hashes. Keep it one way. NEVER make the storage depend on the size of
+  the changes at runtime (for example hashing them above a limit).
 
 ## How to update it
 

@@ -8,6 +8,7 @@ import { expect, jest } from '@jest/globals'
 import { relayerUrl, velcroUrl } from '../../../test/config'
 import { produceMemoryStore } from '../../../test/helpers'
 import { suppressConsole } from '../../../test/helpers/console'
+import { makeBundledPhishingListLoader } from '../../../test/helpers/phishing'
 import { mockUiManager } from '../../../test/helpers/ui'
 import { EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
 import { waitForFnToBeCalledAndExecuted } from '../../../test/recurringTimeout'
@@ -316,7 +317,8 @@ const phishingCtrl = new PhishingController({
   storage: storageCtrl,
   accounts: accountsCtrl,
   ui: uiCtrl,
-  featureFlags: featureFlagsCtrl
+  featureFlags: featureFlagsCtrl,
+  getBundledPhishingList: makeBundledPhishingListLoader()
 })
 
 const socketAPIMock = new SocketAPIMock({ fetch, apiKey: '' })

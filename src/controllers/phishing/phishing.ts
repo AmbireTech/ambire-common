@@ -4,8 +4,7 @@ import { RecurringTimeout } from '../../classes/recurringTimeout/recurringTimeou
 import {
   PHISHING_ACTIVE_UPDATE_INTERVAL,
   PHISHING_FAILED_TO_GET_UPDATE_INTERVAL,
-  PHISHING_INACTIVE_UPDATE_INTERVAL,
-  PHISHING_LIST_WAIT_TIMEOUT
+  PHISHING_INACTIVE_UPDATE_INTERVAL
 } from '../../consts/intervals'
 import { IAccountsController } from '../../interfaces/account'
 import { IEventEmitterRegistryController } from '../../interfaces/eventEmitter'
@@ -20,11 +19,16 @@ import {
   getNormalizedHostnameFromUrl
 } from '../../libs/dapps/helpers'
 import {
-  applySortedDelta,
-  isSortedUnique,
-  sortedIncludes,
-  toSortedUnique
-} from '../../libs/sortedList/sortedList'
+  applyPhishingListDelta,
+  BundledPhishingList,
+  fromStoredPhishingListChanges,
+  getNoPhishingListChanges,
+  isPhishingAddressListed,
+  isPhishingDomainListed,
+  parseBundledPhishingList,
+  PhishingListChanges,
+  toStoredPhishingListChanges
+} from '../../libs/phishingList/phishingList'
 import { fetchWithTimeout } from '../../utils/fetch'
 import { forEachInSlices } from '../../utils/scheduler'
 import EventEmitter from '../eventEmitter/eventEmitter'
@@ -108,14 +112,13 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
   #isScamAndPhishingCheckerEnabled: boolean
 
-  // Both lists are kept sorted and free of duplicates, so lookups are a binary search. See
-  // libs/sortedList for why they are not Sets.
-  #domains: string[] = []
+  #getBundledPhishingList: () => Promise<Uint8Array>
 
-  #addresses: string[] = []
+  // The list the app ships with, and the changes downloaded since. Both stay null when the bundled
+  // list could not be read; there is no list to check against then. See libs/phishingList.
+  #bundle: BundledPhishingList | null = null
 
-  // Local versioning, used for requesting incremental phishing list updates.
-  #version: number = 0
+  #changes: PhishingListChanges | null = null
 
   #updatedAt: number | null = null
 
@@ -128,9 +131,6 @@ export class PhishingController extends EventEmitter implements IPhishingControl
   #shouldSyncDapps: boolean = false
 
   #continuouslyUpdatePhishingPromise?: Promise<void>
-
-  // Domain checks that arrived while the local list was empty, waiting for it to be downloaded
-  #listSettledListeners = new Set<() => void>()
 
   get updatePhishingInterval() {
     return this.#updatePhishingInterval
@@ -155,7 +155,8 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     storage,
     accounts,
     ui,
-    featureFlags
+    featureFlags,
+    getBundledPhishingList
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
     fetch: Fetch
@@ -163,6 +164,12 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     accounts: IAccountsController
     ui: IUiController
     featureFlags: IFeatureFlagsController
+    /**
+     * Reads the phishing list file the app ships with (built by
+     * `scripts/phishing/buildPhishingListBinary.js`). Only the platform knows where it is: a file
+     * in the extension package, a native asset in the mobile app.
+     */
+    getBundledPhishingList: () => Promise<Uint8Array>
   }) {
     super(eventEmitterRegistry)
 
@@ -171,6 +178,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     this.#accounts = accounts
     this.#ui = ui
     this.#featureFlags = featureFlags
+    this.#getBundledPhishingList = getBundledPhishingList
     this.#isScamAndPhishingCheckerEnabled =
       this.#featureFlags.isFeatureEnabled('scamAndPhishingChecker')
 
@@ -260,8 +268,8 @@ export class PhishingController extends EventEmitter implements IPhishingControl
   }
 
   /**
-   * Not called immediately on construction because the data in storage is huge and overwhelming
-   * for the mobile app.
+   * Not called immediately on construction because the list is large and kept off the boot path
+   * of the mobile app. A check that comes first loads it on demand.
    */
   async init() {
     if (this.initialLoadPromise) return this.initialLoadPromise
@@ -277,59 +285,87 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     // Decides whether the list may be downloaded, see `#isListDownloadAllowed`
     await this.#accounts.initialLoadPromise
 
-    const phishing = await this.#storage.get('phishing', {
-      version: 0,
-      updatedAt: 0,
-      domains: [],
-      addresses: []
-    })
+    try {
+      this.#bundle = parseBundledPhishingList(await this.#getBundledPhishingList())
+    } catch (error: any) {
+      // The list ships with the app, so this is a broken build or package. Checks end as
+      // FAILED_TO_GET, and nothing can be downloaded, since updates are changes to this list.
+      this.emitError({
+        level: 'silent',
+        message: 'The built-in scam and phishing list could not be read.',
+        error: error instanceof Error ? error : new Error(`Bundled phishing list error: ${error}`)
+      })
+    }
 
-    this.#version = phishing.version
-    this.#updatedAt = phishing.updatedAt
-
-    // The stored lists are sorted - by the PhishingController when it stores them, and by the
-    // sortPhishingLists storage migration for lists stored before that. The check is kept anyway
-    // because it is cheap, and the migration runs last, so a failing earlier migration skips it -
-    // an unsorted list would then make the binary search silently miss listed domains and
-    // addresses.
-    const areDomainsSorted = isSortedUnique(phishing.domains)
-    const areAddressesSorted = isSortedUnique(phishing.addresses)
-    this.#domains = areDomainsSorted ? phishing.domains : toSortedUnique(phishing.domains)
-    this.#addresses = areAddressesSorted ? phishing.addresses : toSortedUnique(phishing.addresses)
+    if (this.#bundle) {
+      try {
+        this.#changes = await this.#readStoredChanges(this.#bundle)
+      } catch (error: any) {
+        // The storage failed. The checks then use the bundled list alone, and the next update asks
+        // for the changes since it and stores them in place of what could not be read or removed.
+        this.emitError({
+          level: 'silent',
+          message: 'The saved updates of the scam and phishing list could not be loaded.',
+          error: error instanceof Error ? error : new Error(`Phishing list changes error: ${error}`)
+        })
+        this.#changes = getNoPhishingListChanges(this.#bundle)
+      }
+    }
 
     if (this.#featureFlags.isFeatureEnabled('scamAndPhishingChecker')) {
       this.updatePhishingInterval.start({ runImmediately: true })
     }
 
     this.isReady = true
-    // A list read from storage answers the checks that were waiting for it right away. An empty
-    // one is waited for until the update that init() started has downloaded it.
-    if (this.#isListLoaded) this.#notifyListSettled()
     this.emitUpdate()
   }
 
-  /** The local list is loaded when it has at least one domain or one address. */
-  get #isListLoaded(): boolean {
-    return !!(this.#domains.length || this.#addresses.length)
+  /**
+   * The changes stored for this bundled list, or none. Changes made for another bundled version -
+   * the app was updated since - mean nothing on top of this one, so they are dropped and the next
+   * update asks for the changes since the bundled version.
+   */
+  async #readStoredChanges(bundle: BundledPhishingList): Promise<PhishingListChanges> {
+    const stored = await this.#storage.get('phishingListChanges', null)
+    if (!stored) return getNoPhishingListChanges(bundle)
+
+    try {
+      const changes = fromStoredPhishingListChanges(stored)
+      if (changes.baseVersion === bundle.version) {
+        this.#updatedAt = typeof stored.updatedAt === 'number' ? stored.updatedAt : null
+        return changes
+      }
+    } catch (error: any) {
+      this.emitError({
+        level: 'silent',
+        message: 'The saved updates of the scam and phishing list could not be read.',
+        error
+      })
+    }
+
+    await this.#storage.remove('phishingListChanges')
+
+    return getNoPhishingListChanges(bundle)
   }
 
   /**
-   * Resolves once the local list can answer a domain or address check: it was read from storage, or
-   * the update that downloads it has finished (or failed). Also resolves after
-   * PHISHING_LIST_WAIT_TIMEOUT, so a check never stays LOADING if no update ever runs.
+   * The list is loaded once both the bundled list and the stored changes are read. A check that
+   * comes between the two must wait, as `#isDomainListed` finds no domain while the changes are
+   * not read.
    */
-  #waitForListToSettle(): Promise<void> {
-    if (this.#isListLoaded) return Promise.resolve()
+  get #isListLoaded(): boolean {
+    return !!this.#bundle && !!this.#changes
+  }
 
-    return new Promise((resolve) => {
-      const settle = () => {
-        clearTimeout(timeoutId)
-        this.#listSettledListeners.delete(settle)
-        resolve()
-      }
-      const timeoutId = setTimeout(settle, PHISHING_LIST_WAIT_TIMEOUT)
-      this.#listSettledListeners.add(settle)
-    })
+  /**
+   * Resolves once a domain or address check can be answered: the list is loaded, or its load
+   * finished without a list. Starts the load if nothing did yet, so a check that comes before the
+   * app's own init() (e.g. a connect request while the mobile app is starting) does not wait for it.
+   */
+  async #waitForListToLoad(): Promise<void> {
+    if (this.#isListLoaded || this.isReady) return
+
+    await this.init()
   }
 
   #getNormalUpdateInterval() {
@@ -340,10 +376,6 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     return hasActiveViewOpen ? PHISHING_ACTIVE_UPDATE_INTERVAL : PHISHING_INACTIVE_UPDATE_INTERVAL
   }
 
-  #notifyListSettled() {
-    Array.from(this.#listSettledListeners).forEach((settle) => settle())
-  }
-
   /**
    * Wrapper around #continuouslyUpdatePhishing that:
    * 1) deduplicates concurrent triggers via a shared promise
@@ -352,8 +384,8 @@ export class PhishingController extends EventEmitter implements IPhishingControl
   async continuouslyUpdatePhishing() {
     if (!this.#featureFlags.isFeatureEnabled('scamAndPhishingChecker')) return
 
-    // The update decides between a full snapshot and a delta based on the version, so it must not
-    // run before the version is read from storage. init() starts the interval once it is.
+    // The update asks for the changes since the version it has, so it must not run before the
+    // bundled list and the stored changes are read. init() starts the interval once they are.
     if (!this.isReady) return
     // Not during onboarding, see `#isListDownloadAllowed`
     if (!this.#isListDownloadAllowed) return
@@ -373,14 +405,17 @@ export class PhishingController extends EventEmitter implements IPhishingControl
       })
       .finally(() => {
         this.#continuouslyUpdatePhishingPromise = undefined
-        // Whether the download succeeded or failed, the checks waiting for it have their answer
-        this.#notifyListSettled()
       })
 
     await this.#continuouslyUpdatePhishingPromise
   }
 
   async #continuouslyUpdatePhishing() {
+    // Updates are changes to the bundled list, so without it there is nothing to apply them to
+    const bundle = this.#bundle
+    const currentChanges = this.#changes
+    if (!bundle || !currentChanges) return
+
     // This prevents redundant requests to the relayer
     // when the extension reloads multiple times within a short period.
     const timeSinceLastUpdate = this.#updatedAt ? Date.now() - this.#updatedAt : null
@@ -399,16 +434,14 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
     // NOTE: used for debugging only
     // console.log(
-    //   `[PhishingController] Fetch update (version=${this.#version}, timeout=${Math.floor(this.updatePhishingInterval.currentTimeout / 1000)}s)`
+    //   `[PhishingController] Fetch update (version=${currentChanges.version}, timeout=${Math.floor(this.updatePhishingInterval.currentTimeout / 1000)}s)`
     // )
 
-    // version=0 means no local snapshot yet -> fetch full data.
-    // version>0 means we have a checkpoint -> fetch only the delta since that version.
+    // Always the changes since the version we have - the bundled one on a new install. There is
+    // no full download: the bundled list is refreshed with every release.
     const res = await fetchWithTimeout(
       this.#fetch,
-      this.#version
-        ? `${SCAMCHECKER_BASE_URL}/get_update?version=${this.#version}`
-        : `${SCAMCHECKER_BASE_URL}/data`,
+      `${SCAMCHECKER_BASE_URL}/get_update?version=${currentChanges.version}`,
       {},
       60000
     )
@@ -420,67 +453,47 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     const phishing = await res.json()
     const { domains, addresses } = getListsFromPhishingResponse(phishing, res.url)
 
-    if (this.#version) {
-      // Incremental update: apply add/remove operations on top of local lists.
-      // Validated before anything is applied, and the version is only moved forward once the whole
-      // delta is in. A partly applied delta whose checkpoint had moved would drop those entries for
-      // good, since no later delta repeats them.
-      const invalidEntryCount =
-        domains.filter((entry) => !isValidDeltaEntry(entry, 'domain')).length +
-        addresses.filter((entry) => !isValidDeltaEntry(entry, 'address')).length
-      if (invalidEntryCount)
-        throw new Error(
-          `Phishing delta holds ${invalidEntryCount} malformed entries (url: ${res.url})`
+    // Validated before anything is applied, and the version is only moved forward once the whole
+    // delta is in. A partly applied delta whose checkpoint had moved would drop those entries for
+    // good, since no later delta repeats them.
+    const invalidEntryCount =
+      domains.filter((entry) => !isValidDeltaEntry(entry, 'domain')).length +
+      addresses.filter((entry) => !isValidDeltaEntry(entry, 'address')).length
+    if (invalidEntryCount)
+      throw new Error(
+        `Phishing delta holds ${invalidEntryCount} malformed entries (url: ${res.url})`
+      )
+    if (!Number.isInteger(phishing.toVersion) || phishing.toVersion < currentChanges.version)
+      throw new Error(`Phishing delta has no valid version to move to (url: ${res.url})`)
+
+    // Addresses are matched as bytes, so the casing the relayer used does not matter
+    const { changes, skippedAddressCount } = applyPhishingListDelta(bundle, currentChanges, {
+      toVersion: phishing.toVersion,
+      domains,
+      addresses
+    })
+    if (skippedAddressCount) {
+      this.emitError({
+        level: 'silent',
+        message: 'Some entries of the scam and phishing list update were skipped.',
+        error: new Error(
+          `Phishing delta holds ${skippedAddressCount} addresses that are not addresses (url: ${res.url})`
         )
-      if (typeof phishing.toVersion !== 'number')
-        throw new Error(`Phishing delta has no version to move to (url: ${res.url})`)
-
-      this.#domains = applySortedDelta(
-        this.#domains,
-        domains.map(({ op, domain }: PhishingDeltaEntry) => ({ op, value: domain! }))
-      )
-      this.#addresses = applySortedDelta(
-        this.#addresses,
-        addresses.map(({ op, address }: PhishingDeltaEntry) => ({
-          op,
-          // Normalized to lowercase so getAddressBlacklistedStatus can do a plain lookup,
-          // regardless of the casing the relayer used.
-          value: address!.toLowerCase()
-        }))
-      )
-
-      this.#version = phishing.toVersion
-    } else {
-      // Initial/full update: replace local lists with the server snapshot.
-      if (typeof phishing.version !== 'number')
-        throw new Error(`Phishing snapshot has no version (url: ${res.url})`)
-      if (domains.some((domain) => typeof domain !== 'string'))
-        throw new Error(`Phishing snapshot holds domains that are not strings (url: ${res.url})`)
-      if (addresses.some((address) => typeof address !== 'string'))
-        throw new Error(`Phishing snapshot holds addresses that are not strings (url: ${res.url})`)
-
-      this.#version = phishing.version
-      this.#domains = toSortedUnique(domains)
-      // Normalized to lowercase so getAddressBlacklistedStatus can do a plain lookup, regardless
-      // of the casing the relayer used.
-      this.#addresses = toSortedUnique(addresses.map((address: string) => address.toLowerCase()))
+      })
     }
 
+    this.#changes = changes
     this.#shouldSyncDapps = true
     this.emitUpdate()
-    // Not after the storage write below, which can be slow with a big list: the checks only need
-    // the lists in memory
-    this.#notifyListSettled()
 
     const updatedAt = Date.now()
     this.#updatedAt = updatedAt
 
-    // The lists are replaced, never mutated, so they can be handed to storage without a copy
-    await this.#storage.set('phishing', {
-      version: this.#version,
-      updatedAt,
-      domains: this.#domains,
-      addresses: this.#addresses
+    // Only the changes since the bundled list, which stay small, never the whole list. They are
+    // written whole each time, and a new release starts them over.
+    await this.#storage.set('phishingListChanges', {
+      ...toStoredPhishingListChanges(changes),
+      updatedAt
     })
 
     if (this.updatePhishingInterval.currentTimeout === PHISHING_FAILED_TO_GET_UPDATE_INTERVAL) {
@@ -489,7 +502,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
     // NOTE: used for debugging only
     // console.log(
-    //   `[PhishingController] Update applied (version=${this.#version}, domains=${this.#domains.length}, addresses=${this.#addresses.length})`
+    //   `[PhishingController] Update applied (version=${changes.version}, baseVersion=${changes.baseVersion})`
     // )
   }
 
@@ -510,8 +523,9 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     await forEachInSlices(urls, (url) => dappsData.push({ dappId: getDappIdFromUrl(url), url }))
 
     // Priority: BLACKLISTED (phishing DB) > SUSPICIOUS_HOSTING > VERIFIED.
+    const isListLoaded = this.#isListLoaded
     await forEachInSlices(dappsData, ({ url, dappId }) => {
-      if (this.#domains.length && this.#isDomainListed(dappId)) {
+      if (isListLoaded && this.#isDomainListed(dappId)) {
         this.#domainsBlacklistedStatus.set(dappId, 'BLACKLISTED')
         return
       }
@@ -519,11 +533,11 @@ export class PhishingController extends EventEmitter implements IPhishingControl
         this.#domainsBlacklistedStatus.set(dappId, 'SUSPICIOUS_HOSTING')
         return
       }
-      if (this.#domains.length) this.#domainsBlacklistedStatus.set(dappId, 'VERIFIED')
+      if (isListLoaded) this.#domainsBlacklistedStatus.set(dappId, 'VERIFIED')
     })
 
     // The visited domains are never sent to a server. Without the local list a domain can only be
-    // resolved once the list is downloaded, so it stays LOADING until then.
+    // resolved once the bundled list is loaded, so it stays LOADING until then.
     const dappsAwaitingList = dappsData.filter(({ dappId }) => {
       const status = this.#domainsBlacklistedStatus.get(dappId)
       if (!status) return true
@@ -544,11 +558,11 @@ export class PhishingController extends EventEmitter implements IPhishingControl
       )
     this.emitUpdate()
 
-    if (!dappsAwaitingList.length) return // there will be dappsAwaitingList only if this.#domains is still empty
+    if (!dappsAwaitingList.length) return // there will be dappsAwaitingList only if the list is not loaded yet
 
     // Not awaited: callers like the app catalog update and the connect prompt must not be held up
-    // by the download of the whole list. The callback delivers the final status once it is here.
-    this.#resolveDomainsOnceListSettles(dappsAwaitingList, dappsData, callback).catch((error) =>
+    // by the load of the list. The callback delivers the final status once it is here.
+    this.#resolveDomainsOnceListLoads(dappsAwaitingList, dappsData, callback).catch((error) =>
       this.emitError({
         message: 'Failed to resolve the domains blacklisted status after the list was loaded',
         error,
@@ -557,14 +571,14 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     )
   }
 
-  async #resolveDomainsOnceListSettles(
+  async #resolveDomainsOnceListLoads(
     dappsAwaitingList: { dappId: string; url: string }[],
     dappsData: { dappId: string; url: string }[],
     callback?: (res: { [dappId: string]: BlacklistedStatus }) => void
   ) {
-    await this.#waitForListToSettle()
+    await this.#waitForListToLoad()
 
-    // A list that still is not here (the download failed or timed out) leaves the domain
+    // A list that still is not here (the bundled list could not be read) leaves the domain
     // unchecked, which is reported as FAILED_TO_GET rather than left LOADING forever.
     dappsAwaitingList.forEach(({ dappId, url }) => {
       this.#domainsBlacklistedStatus.set(
@@ -604,7 +618,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     }
 
     // The addresses are never sent to a server. Without the local list an address can only be
-    // resolved once the list is downloaded, so it stays LOADING until then.
+    // resolved once the bundled list is loaded, so it stays LOADING until then.
     const addressesAwaitingList = addresses.filter((addr) => {
       const status = this.#addressesBlacklistedStatus.get(addr)
       if (!status) return true
@@ -624,11 +638,11 @@ export class PhishingController extends EventEmitter implements IPhishingControl
       )
     this.emitUpdate()
 
-    if (!addressesAwaitingList.length) return // there will be addressesAwaitingList only if this.#addresses is still empty
+    if (!addressesAwaitingList.length) return // there will be addressesAwaitingList only if the list is not loaded yet
 
-    await this.#waitForListToSettle()
+    await this.#waitForListToLoad()
 
-    // A list that still is not here (the download failed or timed out) leaves the address
+    // A list that still is not here (the bundled list could not be read) leaves the address
     // unchecked, which is reported as FAILED_TO_GET rather than left LOADING forever.
     addressesAwaitingList.forEach((addr) => {
       this.#addressesBlacklistedStatus.set(
@@ -695,7 +709,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     if (!dappId) return undefined
 
     // BLACKLISTED (phishing DB) always takes highest priority.
-    if (this.#domains.length) {
+    if (this.#isListLoaded) {
       if (this.#isDomainListed(dappId)) return 'BLACKLISTED'
       if (isSuspiciousHostingDomain(url)) return 'SUSPICIOUS_HOSTING'
       return 'VERIFIED'
@@ -711,17 +725,24 @@ export class PhishingController extends EventEmitter implements IPhishingControl
    * "not blacklisted" apart from "not checked yet".
    */
   getAddressBlacklistedStatus(address: string): BlacklistedStatus | undefined {
-    if (!this.#isListLoaded) return undefined
+    if (!this.#bundle || !this.#changes) return undefined
 
-    return sortedIncludes(this.#addresses, address.toLowerCase()) ? 'BLACKLISTED' : 'VERIFIED'
+    return isPhishingAddressListed(this.#bundle, this.#changes, address)
+      ? 'BLACKLISTED'
+      : 'VERIFIED'
   }
 
   /** Whether the dApp's hostname or its registrable domain is on the phishing list. */
   #isDomainListed(dappId: string): boolean {
-    if (sortedIncludes(this.#domains, dappId)) return true
+    if (!this.#bundle || !this.#changes) return false
+    if (isPhishingDomainListed(this.#bundle, this.#changes, dappId)) return true
 
     const registrableDomain = getCachedDomain(dappId)
-    return !!registrableDomain && sortedIncludes(this.#domains, registrableDomain)
+    return (
+      !!registrableDomain &&
+      registrableDomain !== dappId &&
+      isPhishingDomainListed(this.#bundle, this.#changes, registrableDomain)
+    )
   }
 
   toJSON() {

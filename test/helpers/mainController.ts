@@ -16,6 +16,7 @@ import { SocketV3API } from '../../src/services/socketv3/api'
 import wait from '../../src/utils/wait'
 import { relayerUrl, velcroUrl } from '../config'
 import { produceMemoryStore } from '../helpers'
+import { makeBundledPhishingListLoader } from './phishing'
 import { mockUiManager } from './ui'
 
 import type { FeatureFlags } from '../../src/consts/featureFlags'
@@ -77,6 +78,8 @@ export interface MakeMainControllerOpts {
     relayerUrl?: string
     velcroUrl?: string
     fetch?: any
+    /** The phishing list the test app ships with. Default: an empty list. */
+    getBundledPhishingList?: () => Promise<Uint8Array>
   }
 }
 
@@ -209,6 +212,7 @@ export const makeMainController = async (
     uiManager,
     eventEmitterRegistry,
     privacyPoolsCircuitsBaseUrl: '',
+    getBundledPhishingList: overrides.getBundledPhishingList ?? makeBundledPhishingListLoader(),
     options: {
       withContinuousUpdatesController: !skipContinuousUpdates,
       ...overrides.options

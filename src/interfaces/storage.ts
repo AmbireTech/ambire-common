@@ -6,6 +6,7 @@ import { FeatureFlags } from '../consts/featureFlags'
 import { FeePayersHistory, SentToHistory, SignedMessage } from '../controllers/activity/types'
 import { SubmittedAccountOp, SubmittedAccountOpLike } from '../libs/accountOp/submittedAccountOp'
 import { NetworksWithPositionsByAccounts } from '../libs/defiPositions/types'
+import { StoredPhishingListChanges } from '../libs/phishingList/phishingList'
 import { CustomToken, TokenPreference } from '../libs/portfolio/customToken'
 import { WalletStakingRelayerLog } from '../libs/walletStaking/pendingWithdrawal'
 import { NameServiceId } from '../services/nameResolvers/types'
@@ -157,6 +158,8 @@ export type StorageProps = {
     domains: string[]
     addresses: string[]
   }
+  /** The phishing list changes downloaded since the list the app ships with (see `libs/phishingList`) */
+  phishingListChanges: StoredPhishingListChanges & { updatedAt: number }
   swapAndBridgeActiveRoutes: SwapAndBridgeActiveRoute[]
   disabledSwapProviderIds: string[]
   // Name services the user turned off (see `DomainsController.disabledNameServiceIds`)

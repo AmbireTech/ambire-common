@@ -283,6 +283,7 @@ export class MainController extends EventEmitter implements IMainController {
     privacyPoolsProverFactory,
     privacyPoolsMerkleTreeBuilder,
     idb,
+    getBundledPhishingList,
     options
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
@@ -306,6 +307,8 @@ export class MainController extends EventEmitter implements IMainController {
     /** Where to build Privacy Pools' large Merkle trees if not here - see `PrivacyPoolsController`. */
     privacyPoolsMerkleTreeBuilder?: MerkleTreeBuilder
     idb?: AmbireIdbDatabase
+    /** Reads the phishing list file the app ships with, a build asset only the platform knows. */
+    getBundledPhishingList: () => Promise<Uint8Array>
     /** Overrides `DEFAULT_MAIN_CONTROLLER_OPTIONS` */
     options?: Partial<MainControllerOptions>
   }) {
@@ -620,7 +623,8 @@ export class MainController extends EventEmitter implements IMainController {
       storage: this.storage,
       accounts: this.accounts,
       ui: this.ui,
-      featureFlags: this.featureFlags
+      featureFlags: this.featureFlags,
+      getBundledPhishingList
     })
     this.dapps = new DappsController({
       eventEmitterRegistry,
