@@ -8,6 +8,7 @@ import { getRpcProvider } from '../../services/provider'
 import SellChecker from '../../../contracts/compiled/SellChecker.json'
 import { AccountOp } from '../accountOp/accountOp'
 import { AssetType } from '../defiPositions/types'
+import { compile } from '../deployless/compile'
 import { TokenResult } from '../portfolio/interfaces'
 import {
   APPROVAL_GAS_LIMIT,
@@ -16,6 +17,7 @@ import {
   getIncomingTokenSalesCheckKey,
   getIncomingTokensToCheckSales,
   getSellCheckRequest,
+  IncomingTokenSaleRisk,
   parseSellCheckResponse,
   SELL_CHECK_BLOCKS_LATER,
   SELL_CHECK_SECONDS_LATER,
@@ -39,6 +41,10 @@ const PEPE = '0x6982508145454Ce325dDbE47a25d4ec3d2311933'
 const FLOP = '0x81347C1C0A79c32ED57d57EBb0fc63334b1E44Fa'
 const UNI = '0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984'
 const UNISWAP_V2_ROUTER = '0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D'
+const UNISWAP_V3_POSITION_MANAGER = '0xC36442b4a4522E871399CD717aBDD847Ab11FE88'
+const BASE_CBBTC = '0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf'
+/** Aave's deposit token of cbBTC on Base, which holds all the cbBTC deposited in Aave */
+const BASE_CBBTC_HOLDER = '0xBdb9300b7CDE636d9cD4AFF00f6F009fFBBc8EE6'
 const TOKEN_1 = '0x1111111111111111111111111111111111111111'
 const TOKEN_2 = '0x2222222222222222222222222222222222222222'
 
@@ -612,5 +618,145 @@ describe('checkIncomingTokenSales', () => {
         error: null
       })
     })
+
+    test('reports nothing for a sale that is large for the pools, which goes through many prices', async () => {
+      const base = networks.find(({ chainId }) => chainId === 8453n)!
+      const baseProvider = getRpcProvider([base.selectedRpcUrl], base.chainId)
+      const tokens = [{ address: BASE_CBBTC, amount: 165n * 10n ** 8n }]
+      const request = getSellCheckRequest({
+        accountOp: { ...makeAccountOp([]), chainId: base.chainId },
+        tokens,
+        spotPrices: RPC_TOKEN_PRICE_CONFIGS['8453']!.spotPrices!,
+        latestBlock: (await baseProvider.getBlock('latest'))!
+      })!
+      request[0].blockStateCalls[0]!.calls = [
+        {
+          from: BASE_CBBTC_HOLDER,
+          to: BASE_CBBTC,
+          value: '0x0',
+          data: new Interface(['function transfer(address to, uint256 amount)']).encodeFunctionData(
+            'transfer',
+            [ACCOUNT, tokens[0]!.amount]
+          )
+        }
+      ]
+      const response: SimulatedBlock[] = await baseProvider.send('eth_simulateV1', request)
+
+      expect(response[0]!.calls[0]!.status).toBe('0x1')
+      expect(response.at(-1)!.calls.at(-1)!.status).toBe('0x1')
+      expect(parseSellCheckResponse(response, tokens)).toEqual({ risks: [], checkedCount: 1 })
+    })
+
+    test.each<
+      [
+        string,
+        { maxTransfer?: bigint; receivedPercent?: number; isPoolDrained?: boolean },
+        IncomingTokenSaleRisk['kind'][]
+      ]
+    >([
+      ['nothing for a token without restrictions', {}, []],
+      [
+        'a token that cannot be sold in the amount the account gets',
+        { maxTransfer: parseEther('50') },
+        ['cannot-sell']
+      ],
+      ['a token that keeps a part of each sale', { receivedPercent: 50 }, ['cannot-sell']],
+      [
+        'nothing for a token without restrictions, though the pool is drained',
+        { isPoolDrained: true },
+        []
+      ],
+      [
+        'a token that cannot be moved to the pool, though the pool is drained',
+        { isPoolDrained: true, maxTransfer: parseEther('50') },
+        ['cannot-sell']
+      ]
+    ])(
+      'reports %s, in a Uniswap v3 pool smaller than the sale',
+      async (
+        _,
+        { maxTransfer = 0n, receivedPercent = 100, isPoolDrained = false },
+        expectedKinds
+      ) => {
+        const { abi, binRuntime } = compile('DepositTokenMock', {
+          contractsFolder: 'test/contracts'
+        })
+        const mockInterface = new Interface(abi)
+        const wethInterface = new Interface([
+          'function deposit() payable',
+          'function approve(address spender, uint256 amount)',
+          'function transfer(address to, uint256 amount)'
+        ])
+        const positionManagerInterface = new Interface([
+          'function createAndInitializePoolIfNecessary(address token0, address token1, uint24 fee, uint160 sqrtPriceX96) returns (address pool)',
+          'function mint((address token0, address token1, uint24 fee, int24 tickLower, int24 tickUpper, uint256 amount0Desired, uint256 amount1Desired, uint256 amount0Min, uint256 amount1Min, address recipient, uint256 deadline) params)'
+        ])
+        const toCall = (to: string, data: string, value = 0n) => ({ to, data, value })
+        const configure = (received: number) =>
+          toCall(
+            TOKEN_1,
+            mockInterface.encodeFunctionData('configure', [
+              ZeroAddress,
+              ZeroAddress,
+              ZeroAddress,
+              0,
+              received
+            ])
+          )
+        const inPool = parseEther('5')
+        const tokens = [{ address: TOKEN_1, amount: parseEther('100') }]
+        const approval = [UNISWAP_V3_POSITION_MANAGER, MaxUint256]
+        const createPool = toCall(
+          UNISWAP_V3_POSITION_MANAGER,
+          positionManagerInterface.encodeFunctionData('createAndInitializePoolIfNecessary', [
+            TOKEN_1,
+            WETH,
+            3000,
+            // The lowest price a sale can move a pool to, or one token for one WETH
+            isPoolDrained ? 4295128740n : 2n ** 96n
+          ])
+        )
+        // What creating it would return, as it's not created until the transaction
+        const [pool] = positionManagerInterface.decodeFunctionResult(
+          'createAndInitializePoolIfNecessary',
+          await provider.call({ ...createPool, from: ACCOUNT })
+        )
+        const fillPool = isPoolDrained
+          ? toCall(WETH, wethInterface.encodeFunctionData('transfer', [pool, 1n]))
+          : toCall(
+              UNISWAP_V3_POSITION_MANAGER,
+              positionManagerInterface.encodeFunctionData('mint', [
+                [TOKEN_1, WETH, 3000, -887220, 887220, inPool, inPool, 0, 0, ACCOUNT, MaxUint256]
+              ])
+            )
+        const request = getSellCheckRequest({
+          accountOp: makeAccountOp([
+            configure(100),
+            toCall(
+              TOKEN_1,
+              mockInterface.encodeFunctionData('mint', [ACCOUNT, tokens[0]!.amount + inPool])
+            ),
+            toCall(TOKEN_1, mockInterface.encodeFunctionData('approve', approval)),
+            toCall(WETH, wethInterface.encodeFunctionData('deposit'), inPool),
+            toCall(WETH, wethInterface.encodeFunctionData('approve', approval)),
+            createPool,
+            fillPool,
+            // Only once the pool is filled
+            configure(receivedPercent),
+            toCall(TOKEN_1, mockInterface.encodeFunctionData('setMaxTransfer', [maxTransfer]))
+          ]),
+          tokens,
+          spotPrices: ethereumSpotPrices,
+          latestBlock: (await provider.getBlock('latest'))!
+        })!
+        request[0].blockStateCalls[0]!.stateOverrides![TOKEN_1] = { code: binRuntime }
+        const response: SimulatedBlock[] = await provider.send('eth_simulateV1', request)
+
+        expect(response[0]!.calls.every(({ status }) => status === '0x1')).toBe(true)
+        expect(parseSellCheckResponse(response, tokens).risks.map(({ kind }) => kind)).toEqual(
+          expectedKinds
+        )
+      }
+    )
   })
 })

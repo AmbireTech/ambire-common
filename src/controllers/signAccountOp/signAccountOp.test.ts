@@ -3552,7 +3552,7 @@ describe('throwBroadcastAccountOp', () => {
     expect(controller.gasFeeChangedConfirmationRequired).toBe(false)
     expect(controller.previousFee).toBe(null)
   })
-  it('fee changed with custom gas prices keeps the original error and no soft confirmation', async () => {
+  it('fee changed with custom gas prices asks for a higher fee and shows no soft confirmation', async () => {
     const { controller } = await init(
       eoaAccount,
       createEOAAccountOp(eoaAccount),
@@ -3589,15 +3589,13 @@ describe('throwBroadcastAccountOp', () => {
     }
     expect(controller.hasCustomGasPrices).toBe(true)
 
-    const originalMessage =
+    const error = new Error(
       'Transaction fee underpriced. Min expected: 0.03700292154970737. Please select a higher fee and try again'
-    const error = new Error(originalMessage)
+    )
 
-    try {
-      await controller.throwBroadcastAccountOp({ error })
-    } catch (e: any) {
-      expect(e.message).toBe(originalMessage)
-    }
+    expect(() => controller.throwBroadcastAccountOp({ error })).toThrow(
+      'The network fee you set is too low. Please increase it and try again.'
+    )
 
     expect(controller.gasFeeChangedConfirmationRequired).toBe(false)
 
@@ -5323,6 +5321,30 @@ describe('broadcasting a batch one transaction at a time', () => {
       expect(updateAccountState).toHaveBeenCalledWith(eoaAccount.addr, 'pending', [1n], {
         force: true
       })
+    })
+
+    test('a partly sent batch says in plain words why the rest was refused, without the signed txn', async () => {
+      const { controller } = await initBatch()
+      const { broadcastTransaction } = mockBroadcastChain(null)
+      broadcastTransaction
+        .mockImplementationOnce(async () => ({ hash: '0xhash1' }) as any)
+        .mockRejectedValueOnce(nodeError('insufficient funds for gas * price + value'))
+
+      await controller.signAndBroadcast().catch(() => {})
+
+      expect(getPartialBroadcastError(controller)?.message).toBe(
+        'Only 1 of 3 transactions in this batch was sent. The remaining 2 could not be sent: The transaction cannot be broadcast because of insufficient funds for the transaction fee. Please add more fee tokens to your account and try again. You can send them again.'
+      )
+    })
+
+    test('a custom fee that is too low gets a plain message, without the signed txn', async () => {
+      const controller = await initRawTxn()
+      controller.customGasPrices = batchGasPrices
+
+      expect(() =>
+        controller.throwBroadcastAccountOp({ error: nodeError('transaction underpriced') })
+      ).toThrow('The network fee you set is too low. Please increase it and try again.')
+      expect(controller.gasFeeChangedConfirmationRequired).toBe(false)
     })
   })
 
