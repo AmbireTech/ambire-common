@@ -13,8 +13,8 @@ on:
       - main
       - 'release/*'
     types: [opened, synchronize, reopened, ready_for_review]
-  # Called by `update-erc7730-registry.yml`, as a PR opened with the workflow's token doesn't start
-  # the workflows of the PR
+  # Called by `update-erc7730-registry.yml` and `update-phishing-snapshot.yml`, as a PR opened with
+  # the workflow's token doesn't start the workflows of the PR
   workflow_call:
     inputs:
       ref:

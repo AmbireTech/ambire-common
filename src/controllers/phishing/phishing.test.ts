@@ -1,16 +1,24 @@
+import { createHash } from 'crypto'
 import fetch from 'node-fetch'
 
 import { expect, jest } from '@jest/globals'
 
 import { suppressConsole } from '../../../test/helpers/console'
 import { makeMainController } from '../../../test/helpers/mainController'
+import { makeBundledPhishingListLoader, TestPhishingList } from '../../../test/helpers/phishing'
+import {
+  PHISHING_ACTIVE_UPDATE_INTERVAL,
+  PHISHING_INACTIVE_UPDATE_INTERVAL
+} from '../../consts/intervals'
 import { Account } from '../../interfaces/account'
 import { IStorageController } from '../../interfaces/storage'
 import {
-  PHISHING_ACTIVE_UPDATE_INTERVAL,
-  PHISHING_INACTIVE_UPDATE_INTERVAL,
-  PHISHING_LIST_WAIT_TIMEOUT
-} from '../../consts/intervals'
+  applyPhishingListDelta,
+  getNoPhishingListChanges,
+  parseBundledPhishingList,
+  PhishingListDelta,
+  toStoredPhishingListChanges
+} from '../../libs/phishingList/phishingList'
 import { canBeTrustedByUser, PhishingController } from './phishing'
 import { SUSPICIOUS_HOSTING_DOMAINS } from './suspiciousHostingDomains'
 
@@ -22,32 +30,73 @@ const testAccount: Account = {
   creation: null,
   preferences: { label: '', pfp: TEST_ACCOUNT_ADDR }
 }
+const SCAMCHECKER_BASE_URL = 'https://cena.ambire.com/api/v3/scamchecker'
+// Any timestamp far enough in the past that the "skip a recent update" guard lets the update run.
+const STALE_UPDATED_AT = 1
 
 // The list is downloaded only once the user has an account, i.e. after onboarding
 const seedAccount = async (storageCtrl: IStorageController) => {
   await storageCtrl.set('accounts', [testAccount])
 }
 
-// Seeds the phishing DB (domains + addresses) so #domains and #addresses are populated.
+/** Stores the changes `delta` makes to the bundled `list`, as an earlier update would have. */
+const seedListChanges = async (
+  storageCtrl: IStorageController,
+  list: TestPhishingList,
+  delta: PhishingListDelta,
+  baseVersion?: number
+) => {
+  const bundle = parseBundledPhishingList(await makeBundledPhishingListLoader(list)())
+  const { changes } = applyPhishingListDelta(bundle, getNoPhishingListChanges(bundle), delta)
+  await storageCtrl.set('phishingListChanges', {
+    ...toStoredPhishingListChanges(changes),
+    baseVersion: baseVersion ?? changes.baseVersion,
+    updatedAt: STALE_UPDATED_AT
+  })
+}
+
+/** Serves the scamchecker requests locally and records them; the rest goes to the real fetch. */
+const makeScamcheckerFetch = (
+  getResponse: (url: string) => { ok: boolean; status: number; body: any }
+) => {
+  const requests: { url: string; body?: string }[] = []
+  const mockFetch = jest.fn((url: string, options?: any) => {
+    if (!url.startsWith(SCAMCHECKER_BASE_URL)) return (fetch as any)(url, options)
+
+    requests.push({ url, body: options?.body })
+    const { ok, status, body } = getResponse(url)
+
+    return Promise.resolve({ ok, status, url, json: async () => body })
+  })
+
+  return { mockFetch, requests }
+}
+
+// makeMainController stubs the update out for every other test
+const restoreListUpdates = () => {
+  ;(
+    PhishingController.prototype.continuouslyUpdatePhishing as unknown as jest.SpiedFunction<
+      PhishingController['continuouslyUpdatePhishing']
+    >
+  ).mockRestore()
+}
+
+// The test app ships with a list of these domains and addresses.
 const prepareTest = async (
   phishingDomains: string[] = [],
   phishingAddresses: string[] = [],
   // Return the controller before init() so a test can observe the pre-load state.
   skipInit = false
 ) => {
-  const { mainCtrl } = await makeMainController(
-    async (storageCtrl) => {
-      if (phishingDomains.length || phishingAddresses.length) {
-        await storageCtrl.set('phishing', {
-          version: 1,
-          updatedAt: Date.now(),
-          domains: phishingDomains,
-          addresses: phishingAddresses
-        })
-      }
-    },
-    { skipDappsAndPhishingInit: skipInit }
-  )
+  const { mainCtrl } = await makeMainController(undefined, {
+    skipDappsAndPhishingInit: skipInit,
+    overrides: {
+      getBundledPhishingList: makeBundledPhishingListLoader({
+        domains: phishingDomains,
+        addresses: phishingAddresses
+      })
+    }
+  })
 
   return { controller: mainCtrl.phishing, ui: mainCtrl.ui, mainCtrl }
 }
@@ -76,35 +125,45 @@ describe('PhishingController', () => {
     expect(controller.updatePhishingInterval.running).toBe(true)
   })
 
-  test('should resolve domain checks without fetching and skip address checks when the checker is disabled', async () => {
-    const fetchMock = jest.fn()
-    const { mainCtrl } = await makeMainController(undefined, {
+  test('checks domains and addresses against the bundled list, and downloads nothing, when list updates are turned off', async () => {
+    const scamAddress = '0x20a9ff01b49cd8967cdd8081c547236eed1d1a4e'
+    const { mockFetch, requests } = makeScamcheckerFetch(() => ({
+      ok: true,
+      status: 200,
+      body: { toVersion: 2, domains: [{ op: 'add', domain: 'example.com' }], addresses: [] }
+    }))
+    const { mainCtrl } = await makeMainController(seedAccount, {
       skipDappsAndPhishingInit: true,
       overrides: {
-        fetch: fetchMock,
-        featureFlags: { scamAndPhishingChecker: false }
+        fetch: mockFetch,
+        featureFlags: { scamAndPhishingChecker: false },
+        getBundledPhishingList: makeBundledPhishingListLoader({
+          domains: ['foourmemez.com'],
+          addresses: [scamAddress]
+        })
       }
     })
+    restoreListUpdates()
     const controller = mainCtrl.phishing
 
     await controller.init()
     expect(controller.updatePhishingInterval.running).toBe(false)
 
-    jest.restoreAllMocks()
-    fetchMock.mockClear()
     const domainCallback = jest.fn()
     const addressCallback = jest.fn()
-
     await controller.continuouslyUpdatePhishing()
-    await controller.updateDomainsBlacklistedStatus(['https://example.com'], domainCallback)
-    await controller.updateAddressesBlacklistedStatus(
-      ['0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'],
-      addressCallback
+    await controller.updateDomainsBlacklistedStatus(
+      ['https://foourmemez.com', 'https://example.com'],
+      domainCallback
     )
+    await controller.updateAddressesBlacklistedStatus([scamAddress], addressCallback)
 
-    expect(fetchMock).not.toHaveBeenCalled()
-    expect(domainCallback).toHaveBeenCalledWith({ 'example.com': 'FAILED_TO_GET' })
-    expect(addressCallback).not.toHaveBeenCalled()
+    expect(requests).toEqual([])
+    expect(domainCallback).toHaveBeenLastCalledWith({
+      'foourmemez.com': 'BLACKLISTED',
+      'example.com': 'VERIFIED'
+    })
+    expect(addressCallback).toHaveBeenLastCalledWith({ [scamAddress]: 'BLACKLISTED' })
   })
 
   test('should check addresses when the checker is enabled', async () => {
@@ -144,16 +203,24 @@ describe('PhishingController', () => {
       expect(controller.isReady).toBe(true)
     })
 
-    test('init() is idempotent: concurrent and repeat calls read storage once', async () => {
-      const { controller, mainCtrl } = await prepareTest(['foourmemez.com'], [], true)
-
+    test('init() is idempotent: concurrent and repeat calls read the list and the stored changes once', async () => {
+      const loadBundledList = makeBundledPhishingListLoader({ domains: ['foourmemez.com'] })
+      const loaderSpy = jest.fn(loadBundledList)
+      const { mainCtrl } = await makeMainController(undefined, {
+        skipDappsAndPhishingInit: true,
+        overrides: { getBundledPhishingList: loaderSpy }
+      })
+      const controller = mainCtrl.phishing
       const storageGetSpy = jest.spyOn(mainCtrl.storage, 'get')
 
       await Promise.all([controller.init(), controller.init(), controller.init()])
       await controller.init()
 
-      const phishingReads = storageGetSpy.mock.calls.filter(([key]) => key === 'phishing')
-      expect(phishingReads).toHaveLength(1)
+      expect(loaderSpy).toHaveBeenCalledTimes(1)
+      const changesReads = storageGetSpy.mock.calls.filter(([key]) => key === 'phishingListChanges')
+      expect(changesReads).toHaveLength(1)
+      // The whole list of older versions is never read again
+      expect(storageGetSpy.mock.calls.some(([key]) => key === 'phishing')).toBe(false)
 
       storageGetSpy.mockRestore()
     })
@@ -165,56 +232,31 @@ describe('PhishingController', () => {
     expect(controller.getDomainBlacklistedStatus('https://rewards.ambire.com')).toBe('VERIFIED')
   })
 
+  test('looks domains up with the SHA-256 the app passes', async () => {
+    const computeSha256 = jest.fn((text: string) =>
+      createHash('sha256').update(text, 'utf8').digest()
+    )
+    const { mainCtrl } = await makeMainController(undefined, {
+      overrides: {
+        getBundledPhishingList: makeBundledPhishingListLoader({ domains: ['scam.example'] }),
+        computeSha256
+      }
+    })
+    const controller = mainCtrl.phishing
+    await controller.init()
+
+    expect(controller.getDomainBlacklistedStatus('https://app.scam.example')).toBe('BLACKLISTED')
+    expect(controller.getDomainBlacklistedStatus('https://uniswap.org')).toBe('VERIFIED')
+    // The hostname, then its registrable domain
+    expect(computeSha256).toHaveBeenCalledWith('app.scam.example')
+    expect(computeSha256).toHaveBeenCalledWith('scam.example')
+    controller.updatePhishingInterval.stop()
+  })
+
   test('should blacklist subdomains of a listed domain', async () => {
     const { controller } = await prepareTest(['foourmemez.com'])
     expect(controller.getDomainBlacklistedStatus('https://app.foourmemez.com')).toBe('BLACKLISTED')
     expect(controller.getDomainBlacklistedStatus('https://foourmemez.com.evil.io')).toBe('VERIFIED')
-  })
-
-  describe('sorted lists', () => {
-    const UNSORTED_DOMAINS = ['zz-scam.io', 'foourmemez.com', 'aa-scam.org', 'foourmemez.com']
-    const UNSORTED_ADDRESSES = [
-      '0x77777777789a8bbee6c64381e5e89e501fb0e4c8',
-      '0x20a9ff01b49cd8967cdd8081c547236eed1d1a4e'
-    ]
-
-    // The sortPhishingLists storage migration normally sorts the stored lists, but a failing
-    // earlier migration skips it, and then the check on load is the only thing standing between an
-    // unsorted list and lookups that silently show listed scams as safe.
-    test('a list the storage migration did not sort is still looked up correctly', async () => {
-      const { controller } = await prepareTest(UNSORTED_DOMAINS, UNSORTED_ADDRESSES)
-
-      UNSORTED_DOMAINS.forEach((domain) =>
-        expect(controller.getDomainBlacklistedStatus(`https://${domain}`)).toBe('BLACKLISTED')
-      )
-      UNSORTED_ADDRESSES.forEach((address) =>
-        expect(controller.getAddressBlacklistedStatus(address)).toBe('BLACKLISTED')
-      )
-      expect(controller.getDomainBlacklistedStatus('https://mm-safe.com')).toBe('VERIFIED')
-    })
-
-    test('a list the storage migration did not sort is sorted in memory, not written on load', async () => {
-      const { controller, mainCtrl } = await prepareTest(UNSORTED_DOMAINS, UNSORTED_ADDRESSES, true)
-      const storageSetSpy = jest.spyOn(mainCtrl.storage, 'set')
-
-      await controller.init()
-
-      expect(storageSetSpy.mock.calls.filter(([key]) => key === 'phishing')).toHaveLength(0)
-      expect(controller.getDomainBlacklistedStatus('https://aa-scam.org')).toBe('BLACKLISTED')
-    })
-
-    test('a list stored sorted is not written again on load', async () => {
-      const { controller, mainCtrl } = await prepareTest(
-        ['aa-scam.org', 'foourmemez.com'],
-        ['0x20a9ff01b49cd8967cdd8081c547236eed1d1a4e'],
-        true
-      )
-      const storageSetSpy = jest.spyOn(mainCtrl.storage, 'set')
-
-      await controller.init()
-
-      expect(storageSetSpy.mock.calls.filter(([key]) => key === 'phishing')).toHaveLength(0)
-    })
   })
 
   test('should get addresses blacklisted status', async () => {
@@ -246,8 +288,8 @@ describe('PhishingController', () => {
       expect(controller.getAddressBlacklistedStatus('')).toBe('VERIFIED')
     })
 
-    test('should return undefined while the list is empty, so that callers can tell it apart from a checked address', async () => {
-      const { controller } = await prepareTest()
+    test('should return undefined while the list is not loaded, so that callers can tell it apart from a checked address', async () => {
+      const { controller } = await prepareTest([], [LOWERCASE_SCAM_ADDRESS], true)
       expect(controller.getAddressBlacklistedStatus(LOWERCASE_SCAM_ADDRESS)).toBeUndefined()
     })
   })
@@ -294,101 +336,67 @@ describe('PhishingController', () => {
   })
 
   describe('update on boot', () => {
-    const STORED_SCAM_ADDRESS = '0x20a9ff01b49cd8967cdd8081c547236eed1d1a4e'
+    const BUNDLED_SCAM_ADDRESS = '0x20a9ff01b49cd8967cdd8081c547236eed1d1a4e'
     const CHECKSUMMED_DELTA_SCAM_ADDRESS = '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'
-    const SNAPSHOT_SCAM_ADDRESS = '0x1a633538b169b41052bfc40b0c973ac1bff31a4e'
-    const STORED_SCAM_DOMAIN = 'foourmemez.com'
+    const BUNDLED_SCAM_DOMAIN = 'foourmemez.com'
     const DELTA_SCAM_DOMAIN = 'wallet-premium.org'
-    const SNAPSHOT_SCAM_DOMAIN = 'listandvoting.digital'
-    const SCAMCHECKER_BASE_URL = 'https://cena.ambire.com/api/v3/scamchecker'
-    const STORED_VERSION = 1
+    const BUNDLED_VERSION = 1
     const SERVER_VERSION = 2
-    // Any timestamp far enough in the past that the "skip a recent update" guard lets the update run.
-    const STALE_UPDATED_AT = 1
 
-    // The full snapshot the relayer serves at /data. Domains and addresses are plain strings here,
-    // unlike the {op, domain} / {op, address} entries of a delta - which is exactly what made the
-    // boot race throw: a snapshot parsed by the delta branch destructures `address` to undefined.
-    const dataResponse = {
-      version: SERVER_VERSION,
-      domains: [SNAPSHOT_SCAM_DOMAIN],
-      addresses: [SNAPSHOT_SCAM_ADDRESS]
-    }
     const getUpdateResponse = {
-      fromVersion: STORED_VERSION,
+      fromVersion: BUNDLED_VERSION,
       toVersion: SERVER_VERSION,
       domains: [{ op: 'add', domain: DELTA_SCAM_DOMAIN }],
       addresses: [{ op: 'add', address: CHECKSUMMED_DELTA_SCAM_ADDRESS }]
     }
 
     /**
-     * Builds a controller whose phishing storage read is held back until the returned
-     * `releaseStorageRead` is called, so a test can act on it while init() is still loading.
+     * Builds a controller whose bundled list read is held back until the returned
+     * `releaseBundledList` is called, so a test can act on it while init() is still loading.
      */
-    const prepareBootRaceTest = async ({ seedStorage }: { seedStorage: boolean }) => {
-      // Only the scamchecker calls are served locally. Everything else the main controller fetches
-      // on boot goes to the real fetch, so this test changes nothing for the other controllers.
-      const fetchedUrls: string[] = []
-      const mockFetch = jest.fn((url: string, options?: any) => {
-        if (!url.startsWith(SCAMCHECKER_BASE_URL)) return (fetch as any)(url, options)
-
-        fetchedUrls.push(url)
-
-        return Promise.resolve({
-          ok: true,
-          status: 200,
-          url,
-          json: async () => (url.includes('/get_update') ? getUpdateResponse : dataResponse)
-        })
+    const prepareBootRaceTest = async () => {
+      const { mockFetch, requests } = makeScamcheckerFetch(() => ({
+        ok: true,
+        status: 200,
+        body: getUpdateResponse
+      }))
+      let releaseBundledList: () => void = () => {}
+      const bundledListGate = new Promise<void>((resolve) => {
+        releaseBundledList = resolve
+      })
+      const loadBundledList = makeBundledPhishingListLoader({
+        version: BUNDLED_VERSION,
+        domains: [BUNDLED_SCAM_DOMAIN],
+        addresses: [BUNDLED_SCAM_ADDRESS]
       })
 
-      const { mainCtrl } = await makeMainController(
-        async (storageCtrl) => {
-          await seedAccount(storageCtrl)
-          if (!seedStorage) return
-
-          await storageCtrl.set('phishing', {
-            version: STORED_VERSION,
-            updatedAt: STALE_UPDATED_AT,
-            domains: [STORED_SCAM_DOMAIN],
-            addresses: [STORED_SCAM_ADDRESS]
-          })
-        },
-        { skipDappsAndPhishingInit: true, overrides: { fetch: mockFetch } }
-      )
+      const { mainCtrl } = await makeMainController(seedAccount, {
+        skipDappsAndPhishingInit: true,
+        overrides: {
+          fetch: mockFetch,
+          getBundledPhishingList: async () => {
+            await bundledListGate
+            return loadBundledList()
+          }
+        }
+      })
+      restoreListUpdates()
 
       const controller = mainCtrl.phishing
-      // makeMainController stubs the update out for every other test, but this one is about it.
-      const updateSpy = PhishingController.prototype
-        .continuouslyUpdatePhishing as unknown as jest.SpiedFunction<
-        PhishingController['continuouslyUpdatePhishing']
-      >
-      updateSpy.mockRestore()
+      const getFetchedUrls = () => requests.map(({ url }) => url)
 
-      let releaseStorageRead: () => void = () => {}
-      const storageReadGate = new Promise<void>((resolve) => {
-        releaseStorageRead = resolve
-      })
-      const originalGet = mainCtrl.storage.get.bind(mainCtrl.storage)
-      const storageGetSpy = jest
-        .spyOn(mainCtrl.storage, 'get')
-        .mockImplementation(async (key: string, defaults?: any) => {
-          if (key === 'phishing') await storageReadGate
-
-          return originalGet(key, defaults)
-        })
-
-      const cleanup = () => {
-        controller.updatePhishingInterval.stop()
-        storageGetSpy.mockRestore()
+      return {
+        controller,
+        ui: mainCtrl.ui,
+        getFetchedUrls,
+        releaseBundledList,
+        cleanup: () => controller.updatePhishingInterval.stop()
       }
-
-      return { controller, ui: mainCtrl.ui, fetchedUrls, releaseStorageRead, cleanup }
     }
 
     test('a view added before init() only arms the active interval and fetches nothing', async () => {
-      const { controller, ui, fetchedUrls, releaseStorageRead, cleanup } =
-        await prepareBootRaceTest({ seedStorage: true })
+      const { controller, ui, getFetchedUrls, releaseBundledList, cleanup } =
+        await prepareBootRaceTest()
 
       removeAllViews(ui)
       ui.addView({
@@ -399,119 +407,353 @@ describe('PhishingController', () => {
       })
       await flushMicrotaskQueue()
 
-      // The view used to restart the interval right here, which ran an update with version 0: it
-      // pulled the full list and then parsed it as a delta, once init() had set the version.
+      // An update here would not know which version to ask the changes from
       expect(controller.isReady).toBe(false)
       expect(controller.updatePhishingInterval.running).toBe(false)
       expect(controller.updatePhishingInterval.currentTimeout).toBe(PHISHING_ACTIVE_UPDATE_INTERVAL)
-      expect(fetchedUrls).toHaveLength(0)
+      expect(getFetchedUrls()).toHaveLength(0)
 
-      releaseStorageRead()
+      releaseBundledList()
       await controller.init()
       await controller.updatePhishingInterval.promise
 
-      // init() starts the interval, so the update finally runs - with the stored version, and on
+      // init() starts the interval, so the update finally runs - from the bundled version, and on
       // the active timeout the view asked for.
       expect(controller.updatePhishingInterval.currentTimeout).toBe(PHISHING_ACTIVE_UPDATE_INTERVAL)
-      expect(fetchedUrls).toEqual([`${SCAMCHECKER_BASE_URL}/get_update?version=${STORED_VERSION}`])
+      expect(getFetchedUrls()).toEqual([
+        `${SCAMCHECKER_BASE_URL}/get_update?version=${BUNDLED_VERSION}`
+      ])
       expect(controller.getDomainBlacklistedStatus(`https://${DELTA_SCAM_DOMAIN}`)).toBe(
         'BLACKLISTED'
       )
-      // The stored entries survive a delta, and the added one is matched whatever its casing.
-      expect(controller.getDomainBlacklistedStatus(`https://${STORED_SCAM_DOMAIN}`)).toBe(
+      // The bundled entries survive a delta, and the added one is matched whatever its casing.
+      expect(controller.getDomainBlacklistedStatus(`https://${BUNDLED_SCAM_DOMAIN}`)).toBe(
         'BLACKLISTED'
       )
       expect(controller.getAddressBlacklistedStatus(CHECKSUMMED_DELTA_SCAM_ADDRESS)).toBe(
         'BLACKLISTED'
       )
-      expect(controller.getAddressBlacklistedStatus(STORED_SCAM_ADDRESS)).toBe('BLACKLISTED')
+      expect(controller.getAddressBlacklistedStatus(BUNDLED_SCAM_ADDRESS)).toBe('BLACKLISTED')
 
       cleanup()
     })
 
-    test('an update called while init() is loading fetches nothing, and init() runs it with the stored version', async () => {
-      const { controller, fetchedUrls, releaseStorageRead, cleanup } = await prepareBootRaceTest({
-        seedStorage: true
-      })
+    test('an update called while init() is loading fetches nothing, and init() runs it from the bundled version', async () => {
+      const { controller, getFetchedUrls, releaseBundledList, cleanup } =
+        await prepareBootRaceTest()
 
       const initPromise = controller.init()
       await controller.continuouslyUpdatePhishing()
 
-      // The early call returns without fetching, since init() has not read the version yet.
+      // The early call returns without fetching, since init() has not read the list yet.
       expect(controller.isReady).toBe(false)
-      expect(fetchedUrls).toHaveLength(0)
+      expect(getFetchedUrls()).toHaveLength(0)
 
-      releaseStorageRead()
+      releaseBundledList()
       await initPromise
       await controller.updatePhishingInterval.promise
 
-      // Only the update init() starts runs, and it asks for a delta from the stored version.
-      expect(fetchedUrls).toEqual([`${SCAMCHECKER_BASE_URL}/get_update?version=${STORED_VERSION}`])
+      // Only the update init() starts runs, and it asks for the changes since the bundled version.
+      expect(getFetchedUrls()).toEqual([
+        `${SCAMCHECKER_BASE_URL}/get_update?version=${BUNDLED_VERSION}`
+      ])
 
       cleanup()
     })
 
     test('an update called before init() was ever called fetches nothing', async () => {
-      const { controller, fetchedUrls, releaseStorageRead, cleanup } = await prepareBootRaceTest({
-        seedStorage: true
-      })
+      const { controller, getFetchedUrls, releaseBundledList, cleanup } =
+        await prepareBootRaceTest()
 
-      releaseStorageRead()
+      releaseBundledList()
       await controller.continuouslyUpdatePhishing()
       await flushMicrotaskQueue()
 
-      // Running here would ask for the full list with version 0 and later parse it as a delta.
       expect(controller.initialLoadPromise).toBeUndefined()
       expect(controller.isReady).toBe(false)
       expect(controller.updatePhishingInterval.running).toBe(false)
-      expect(fetchedUrls).toHaveLength(0)
+      expect(getFetchedUrls()).toHaveLength(0)
 
       await controller.init()
       await controller.updatePhishingInterval.promise
 
-      expect(fetchedUrls).toEqual([`${SCAMCHECKER_BASE_URL}/get_update?version=${STORED_VERSION}`])
-      expect(controller.getAddressBlacklistedStatus(STORED_SCAM_ADDRESS)).toBe('BLACKLISTED')
+      expect(getFetchedUrls()).toEqual([
+        `${SCAMCHECKER_BASE_URL}/get_update?version=${BUNDLED_VERSION}`
+      ])
+      expect(controller.getAddressBlacklistedStatus(BUNDLED_SCAM_ADDRESS)).toBe('BLACKLISTED')
 
       cleanup()
     })
   })
 
-  // The visited domains must never reach a server. While the local list is empty a check waits for
-  // the list to be downloaded, and must always end up with a final status - never stay LOADING.
-  describe('list download during onboarding', () => {
-    const SCAMCHECKER_BASE_URL = 'https://cena.ambire.com/api/v3/scamchecker'
+  // An update stores only the changes since the bundled list. They mean something only on top of
+  // the list they were made for, so a new app version starts again from its own bundled list.
+  describe('stored list changes', () => {
+    const BUNDLED_VERSION = 10
+    const BUNDLED_DOMAIN = 'bundled-scam.example'
+    const ADDED_DOMAIN = 'added-scam.example'
+    const ADDED_ADDRESS = '0x1a633538b169b41052bfc40b0c973ac1bff31a4e'
+    const BUNDLED_LIST: TestPhishingList = { version: BUNDLED_VERSION, domains: [BUNDLED_DOMAIN] }
+    // Lists one domain, and unlists the bundled one
+    const STORED_DELTA: PhishingListDelta = {
+      toVersion: 12,
+      domains: [
+        { op: 'add', domain: ADDED_DOMAIN },
+        { op: 'remove', domain: BUNDLED_DOMAIN }
+      ],
+      addresses: []
+    }
+
+    const prepareChangesTest = async ({
+      seedStorage,
+      updateBody = { toVersion: 13, domains: [], addresses: [] }
+    }: {
+      seedStorage?: (storageCtrl: IStorageController) => Promise<void>
+      updateBody?: any
+    }) => {
+      const { mockFetch, requests } = makeScamcheckerFetch(() => ({
+        ok: true,
+        status: 200,
+        body: updateBody
+      }))
+      const { mainCtrl } = await makeMainController(
+        async (storageCtrl) => {
+          await seedAccount(storageCtrl)
+          await seedStorage?.(storageCtrl)
+        },
+        {
+          skipDappsAndPhishingInit: true,
+          overrides: {
+            fetch: mockFetch,
+            getBundledPhishingList: makeBundledPhishingListLoader(BUNDLED_LIST)
+          }
+        }
+      )
+      restoreListUpdates()
+      const controller = mainCtrl.phishing
+      const storageSetSpy = jest.spyOn(mainCtrl.storage, 'set')
+      const storageRemoveSpy = jest.spyOn(mainCtrl.storage, 'remove')
+
+      const initAndUpdate = async () => {
+        await controller.init()
+        await controller.updatePhishingInterval.promise?.catch(() => {})
+        controller.updatePhishingInterval.stop()
+      }
+
+      return {
+        controller,
+        storage: mainCtrl.storage,
+        requests,
+        storageSetSpy,
+        storageRemoveSpy,
+        initAndUpdate
+      }
+    }
+
+    test('uses the changes stored for the bundled list, and asks for the changes since them', async () => {
+      const { controller, requests, initAndUpdate } = await prepareChangesTest({
+        seedStorage: (storageCtrl) => seedListChanges(storageCtrl, BUNDLED_LIST, STORED_DELTA)
+      })
+
+      await initAndUpdate()
+
+      expect(controller.getDomainBlacklistedStatus(`https://${ADDED_DOMAIN}`)).toBe('BLACKLISTED')
+      expect(controller.getDomainBlacklistedStatus(`https://${BUNDLED_DOMAIN}`)).toBe('VERIFIED')
+      expect(requests.map(({ url }) => url)).toEqual([
+        `${SCAMCHECKER_BASE_URL}/get_update?version=${STORED_DELTA.toVersion}`
+      ])
+    })
+
+    test('drops the changes stored for another bundled list and starts again from this one', async () => {
+      const { controller, requests, storage, initAndUpdate } = await prepareChangesTest({
+        // Made by an older app version, on top of the list it shipped with
+        seedStorage: (storageCtrl) =>
+          seedListChanges(storageCtrl, BUNDLED_LIST, STORED_DELTA, BUNDLED_VERSION - 5)
+      })
+
+      await initAndUpdate()
+
+      expect(controller.getDomainBlacklistedStatus(`https://${ADDED_DOMAIN}`)).toBe('VERIFIED')
+      expect(controller.getDomainBlacklistedStatus(`https://${BUNDLED_DOMAIN}`)).toBe('BLACKLISTED')
+      expect(requests.map(({ url }) => url)).toEqual([
+        `${SCAMCHECKER_BASE_URL}/get_update?version=${BUNDLED_VERSION}`
+      ])
+      // Replaced by the changes the update made on top of this list
+      expect(await storage.get('phishingListChanges', null)).toMatchObject({
+        baseVersion: BUNDLED_VERSION,
+        version: 13
+      })
+    })
+
+    test('drops damaged stored changes and starts again from the bundled list', async () => {
+      const { restore } = suppressConsole()
+      const { controller, requests, storageRemoveSpy, initAndUpdate } = await prepareChangesTest({
+        seedStorage: async (storageCtrl) => {
+          await storageCtrl.set('phishingListChanges', {
+            baseVersion: BUNDLED_VERSION,
+            version: 12,
+            // The same domain both added and removed, which no update writes
+            addedDomains: [ADDED_DOMAIN],
+            removedDomains: [ADDED_DOMAIN],
+            addedAddresses: [],
+            removedAddresses: [],
+            updatedAt: STALE_UPDATED_AT
+          })
+        }
+      })
+
+      await initAndUpdate()
+      restore()
+
+      expect(storageRemoveSpy).toHaveBeenCalledWith('phishingListChanges')
+      expect(controller.getDomainBlacklistedStatus(`https://${BUNDLED_DOMAIN}`)).toBe('BLACKLISTED')
+      expect(requests.map(({ url }) => url)).toEqual([
+        `${SCAMCHECKER_BASE_URL}/get_update?version=${BUNDLED_VERSION}`
+      ])
+    })
+
+    test('a check waits for the stored changes, and never answers VERIFIED for a bundled domain while they load', async () => {
+      const { controller, storage, initAndUpdate } = await prepareChangesTest({})
+      let markChangesRequested: () => void = () => {}
+      const changesRequested = new Promise<void>((resolve) => {
+        markChangesRequested = resolve
+      })
+      let releaseChanges: () => void = () => {}
+      const changesGate = new Promise<void>((resolve) => {
+        releaseChanges = resolve
+      })
+      const readStorage = storage.get.bind(storage)
+      jest.spyOn(storage, 'get').mockImplementation(async (key: any, defaultValue: any) => {
+        if (key === 'phishingListChanges') {
+          markChangesRequested()
+          await changesGate
+        }
+        return readStorage(key, defaultValue)
+      })
+      const callback = jest.fn()
+
+      const loading = initAndUpdate()
+      // The bundled list is read, the stored changes are not yet
+      await changesRequested
+      expect(controller.getDomainBlacklistedStatus(`https://${BUNDLED_DOMAIN}`)).toBeUndefined()
+      await controller.updateDomainsBlacklistedStatus([`https://${BUNDLED_DOMAIN}`], callback)
+      expect(callback).toHaveBeenLastCalledWith({ [BUNDLED_DOMAIN]: 'LOADING' })
+
+      releaseChanges()
+      await loading
+      await flushPendingWork()
+
+      expect(callback).toHaveBeenLastCalledWith({ [BUNDLED_DOMAIN]: 'BLACKLISTED' })
+      expect(callback).not.toHaveBeenCalledWith({ [BUNDLED_DOMAIN]: 'VERIFIED' })
+      expect(controller.getDomainBlacklistedStatus(`https://${BUNDLED_DOMAIN}`)).toBe('BLACKLISTED')
+    })
+
+    test('a storage failure while reading the stored changes leaves the checks on the bundled list', async () => {
+      const { restore } = suppressConsole()
+      const { controller, requests, storageRemoveSpy, initAndUpdate } = await prepareChangesTest({
+        // Made by an older app version, so the load removes them
+        seedStorage: (storageCtrl) =>
+          seedListChanges(storageCtrl, BUNDLED_LIST, STORED_DELTA, BUNDLED_VERSION - 5)
+      })
+      storageRemoveSpy.mockImplementation(async () => {
+        throw new Error('The storage failed in this test')
+      })
+      const callback = jest.fn()
+
+      await expect(initAndUpdate()).resolves.toBeUndefined()
+      await controller.updateDomainsBlacklistedStatus([`https://${BUNDLED_DOMAIN}`], callback)
+      restore()
+
+      expect(controller.isReady).toBe(true)
+      expect(callback).toHaveBeenLastCalledWith({ [BUNDLED_DOMAIN]: 'BLACKLISTED' })
+      // The changes of the older bundle are not used
+      expect(controller.getDomainBlacklistedStatus(`https://${ADDED_DOMAIN}`)).toBe('VERIFIED')
+      expect(controller.emittedErrors.map(({ message }) => message)).toContain(
+        'The saved updates of the scam and phishing list could not be loaded.'
+      )
+      // The update starts again from the bundled list
+      expect(requests.map(({ url }) => url)).toEqual([
+        `${SCAMCHECKER_BASE_URL}/get_update?version=${BUNDLED_VERSION}`
+      ])
+    })
+
+    test('an update stores only the changes since the bundled list, never the whole list', async () => {
+      const { controller, storage, storageSetSpy, initAndUpdate } = await prepareChangesTest({
+        updateBody: {
+          toVersion: 11,
+          domains: [{ op: 'add', domain: ADDED_DOMAIN }],
+          addresses: [{ op: 'add', address: ADDED_ADDRESS.toUpperCase().replace('0X', '0x') }]
+        }
+      })
+
+      await initAndUpdate()
+
+      expect(controller.getDomainBlacklistedStatus(`https://${ADDED_DOMAIN}`)).toBe('BLACKLISTED')
+      expect(controller.getAddressBlacklistedStatus(ADDED_ADDRESS)).toBe('BLACKLISTED')
+      const writtenKeys = storageSetSpy.mock.calls.map(([key]) => key)
+      expect(writtenKeys).toContain('phishingListChanges')
+      expect(writtenKeys).not.toContain('phishing')
+      const stored = await storage.get('phishingListChanges', null)
+      expect(stored).toMatchObject({
+        baseVersion: BUNDLED_VERSION,
+        version: 11,
+        addedDomains: [ADDED_DOMAIN],
+        removedDomains: [],
+        addedAddresses: [ADDED_ADDRESS.toLowerCase()],
+        removedAddresses: []
+      })
+    })
+
+    test('an update that would move the version back changes nothing', async () => {
+      const { restore } = suppressConsole()
+      const { controller, storageSetSpy, initAndUpdate } = await prepareChangesTest({
+        seedStorage: (storageCtrl) => seedListChanges(storageCtrl, BUNDLED_LIST, STORED_DELTA),
+        updateBody: {
+          toVersion: 11,
+          domains: [{ op: 'add', domain: 'other.example' }],
+          addresses: []
+        }
+      })
+
+      await initAndUpdate()
+      restore()
+
+      expect(storageSetSpy.mock.calls.some(([key]) => key === 'phishingListChanges')).toBe(false)
+      expect(controller.getDomainBlacklistedStatus('https://other.example')).toBe('VERIFIED')
+      expect(controller.getDomainBlacklistedStatus(`https://${ADDED_DOMAIN}`)).toBe('BLACKLISTED')
+    })
+  })
+
+  // The visited domains must never reach a server. The checks use the bundled list from the start;
+  // only the updates to it wait until the user has an account.
+  describe('list updates during onboarding', () => {
+    const BUNDLED_SCAM_DOMAIN = 'bundled-scam.example'
 
     const prepareOnboardingTest = async ({
       isScamCheckerEnabled = true
     }: { isScamCheckerEnabled?: boolean } = {}) => {
-      const scamcheckerRequests: string[] = []
-      const mockFetch = jest.fn((url: string, options?: any) => {
-        if (!url.startsWith(SCAMCHECKER_BASE_URL)) return (fetch as any)(url, options)
-
-        scamcheckerRequests.push(url)
-
-        return Promise.resolve({
-          ok: true,
-          status: 200,
-          url,
-          json: async () => ({ version: 1, domains: ['wallet-premium.org'], addresses: [] })
-        })
-      })
+      const { mockFetch, requests } = makeScamcheckerFetch(() => ({
+        ok: true,
+        status: 200,
+        body: {
+          toVersion: 2,
+          domains: [{ op: 'add', domain: 'wallet-premium.org' }],
+          addresses: []
+        }
+      }))
 
       // No accounts stored: a fresh install, before the user added one
       const { mainCtrl } = await makeMainController(undefined, {
         skipDappsAndPhishingInit: true,
         overrides: {
           fetch: mockFetch,
+          getBundledPhishingList: makeBundledPhishingListLoader({
+            domains: [BUNDLED_SCAM_DOMAIN]
+          }),
           ...(isScamCheckerEnabled ? {} : { featureFlags: { scamAndPhishingChecker: false } })
         }
       })
-      // makeMainController stubs the update out for every other test, but this one is about it.
-      ;(
-        PhishingController.prototype.continuouslyUpdatePhishing as unknown as jest.SpiedFunction<
-          PhishingController['continuouslyUpdatePhishing']
-        >
-      ).mockRestore()
+      restoreListUpdates()
 
       const controller = mainCtrl.phishing
       // As when the user adds the first account at the end of onboarding. The update it starts
@@ -527,19 +769,20 @@ describe('PhishingController', () => {
         await controller.continuouslyUpdatePhishing()
         await flushPendingWork()
       }
+      const getRequestedUrls = () => requests.map(({ url }) => url)
 
       return {
         controller,
         ui: mainCtrl.ui,
-        scamcheckerRequests,
+        getRequestedUrls,
         addAccount,
         waitForUpdate,
         cleanup: () => controller.updatePhishingInterval.stop()
       }
     }
 
-    test('does not download the list before the user has an account', async () => {
-      const { controller, ui, scamcheckerRequests, cleanup } = await prepareOnboardingTest()
+    test('does not download updates before the user has an account, but checks with the bundled list', async () => {
+      const { controller, ui, getRequestedUrls, cleanup } = await prepareOnboardingTest()
 
       await controller.init()
       await controller.updatePhishingInterval.promise
@@ -550,52 +793,55 @@ describe('PhishingController', () => {
       await flushPendingWork()
 
       expect(controller.isReady).toBe(true)
-      expect(scamcheckerRequests).toEqual([])
-      expect(controller.getDomainBlacklistedStatus('https://wallet-premium.org')).toBeUndefined()
+      expect(getRequestedUrls()).toEqual([])
+      expect(controller.getDomainBlacklistedStatus(`https://${BUNDLED_SCAM_DOMAIN}`)).toBe(
+        'BLACKLISTED'
+      )
+      expect(controller.getDomainBlacklistedStatus('https://wallet-premium.org')).toBe('VERIFIED')
 
       cleanup()
     })
 
-    test('downloads the list right away when the first account is added', async () => {
-      const { controller, scamcheckerRequests, addAccount, waitForUpdate, cleanup } =
+    test('downloads the updates right away when the first account is added', async () => {
+      const { controller, getRequestedUrls, addAccount, waitForUpdate, cleanup } =
         await prepareOnboardingTest()
 
       await controller.init()
       await controller.updatePhishingInterval.promise
-      expect(scamcheckerRequests).toEqual([])
+      expect(getRequestedUrls()).toEqual([])
 
       await addAccount()
-      expect(scamcheckerRequests).toEqual([`${SCAMCHECKER_BASE_URL}/data`])
+      expect(getRequestedUrls()).toEqual([`${SCAMCHECKER_BASE_URL}/get_update?version=1`])
       await waitForUpdate()
 
       expect(controller.getDomainBlacklistedStatus('https://wallet-premium.org')).toBe(
         'BLACKLISTED'
       )
 
-      // Adding accounts again doesn't download it again while it is fresh
+      // Adding accounts again doesn't download them again while the list is fresh
       await addAccount()
       await waitForUpdate()
-      expect(scamcheckerRequests).toHaveLength(1)
+      expect(getRequestedUrls()).toHaveLength(1)
 
       cleanup()
     })
 
-    test('an account added before init() lets init() download the list', async () => {
-      const { controller, scamcheckerRequests, addAccount, cleanup } = await prepareOnboardingTest()
+    test('an account added before init() lets init() download the updates', async () => {
+      const { controller, getRequestedUrls, addAccount, cleanup } = await prepareOnboardingTest()
 
       await addAccount()
-      expect(scamcheckerRequests).toEqual([])
+      expect(getRequestedUrls()).toEqual([])
 
       await controller.init()
       await controller.updatePhishingInterval.promise
 
-      expect(scamcheckerRequests).toEqual([`${SCAMCHECKER_BASE_URL}/data`])
+      expect(getRequestedUrls()).toEqual([`${SCAMCHECKER_BASE_URL}/get_update?version=1`])
 
       cleanup()
     })
 
-    test('does not download the list when the user turned the checker off during onboarding', async () => {
-      const { controller, scamcheckerRequests, addAccount, cleanup } = await prepareOnboardingTest({
+    test('does not download updates when the user turned them off during onboarding', async () => {
+      const { controller, getRequestedUrls, addAccount, cleanup } = await prepareOnboardingTest({
         isScamCheckerEnabled: false
       })
 
@@ -603,41 +849,17 @@ describe('PhishingController', () => {
       await addAccount()
       await flushPendingWork()
 
-      expect(scamcheckerRequests).toEqual([])
+      expect(getRequestedUrls()).toEqual([])
       expect(controller.updatePhishingInterval.running).toBe(false)
+      expect(controller.getDomainBlacklistedStatus(`https://${BUNDLED_SCAM_DOMAIN}`)).toBe(
+        'BLACKLISTED'
+      )
 
       cleanup()
     })
-
-    test('a domain check during onboarding still ends with a final status', async () => {
-      // CI runs with IS_TESTING, which makes the domain check answer VERIFIED without any list
-      const isTestingEnv = process.env.IS_TESTING
-      delete process.env.IS_TESTING
-      try {
-        const { controller, scamcheckerRequests, cleanup } = await prepareOnboardingTest()
-        await controller.init()
-        const callback = jest.fn()
-        // After the setup, which waits on real timers
-        jest.useFakeTimers()
-
-        await controller.updateDomainsBlacklistedStatus(['https://aave.com'], callback)
-        expect(callback).toHaveBeenLastCalledWith({ 'aave.com': 'LOADING' })
-
-        await jest.advanceTimersByTimeAsync(PHISHING_LIST_WAIT_TIMEOUT)
-
-        expect(scamcheckerRequests).toEqual([])
-        expect(callback).toHaveBeenLastCalledWith({ 'aave.com': 'FAILED_TO_GET' })
-
-        cleanup()
-      } finally {
-        jest.useRealTimers()
-        if (isTestingEnv !== undefined) process.env.IS_TESTING = isTestingEnv
-      }
-    })
   })
 
-  describe('domain checks without a local list', () => {
-    const SCAMCHECKER_BASE_URL = 'https://cena.ambire.com/api/v3/scamchecker'
+  describe('checks before the list is loaded', () => {
     const SCAM_DOMAIN = 'wallet-premium.org'
     const SAFE_DOMAIN = 'aave.com'
     const urls: string[] = [`https://${SCAM_DOMAIN}`, `https://${SAFE_DOMAIN}`]
@@ -645,54 +867,39 @@ describe('PhishingController', () => {
     const SAFE_ADDRESS = '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'
     const addresses = [SCAM_ADDRESS, SAFE_ADDRESS]
 
-    afterEach(() => {
-      jest.useRealTimers()
-    })
-
-    const prepareNoListTest = async ({
-      isListDownloadFailing = false,
-      storedDomains = [],
-      storedAddresses = [SCAM_ADDRESS]
+    const prepareListLoadTest = async ({
+      isListReadFailing = false,
+      bundledAddresses = [SCAM_ADDRESS]
     }: {
-      isListDownloadFailing?: boolean
-      storedDomains?: string[]
-      storedAddresses?: string[]
+      isListReadFailing?: boolean
+      bundledAddresses?: string[]
     } = {}) => {
-      const scamcheckerRequests: { url: string; body?: string }[] = []
-      const mockFetch = jest.fn((url: string, options?: any) => {
-        if (!url.startsWith(SCAMCHECKER_BASE_URL)) return (fetch as any)(url, options)
-
-        scamcheckerRequests.push({ url, body: options?.body })
-
-        return Promise.resolve({
-          ok: !isListDownloadFailing,
-          status: isListDownloadFailing ? 500 : 200,
-          url,
-          json: async () => ({ version: 1, domains: [SCAM_DOMAIN], addresses: [SCAM_ADDRESS] })
-        })
+      const { mockFetch, requests } = makeScamcheckerFetch(() => ({
+        ok: true,
+        status: 200,
+        body: { toVersion: 1, domains: [], addresses: [] }
+      }))
+      let releaseBundledList: () => void = () => {}
+      const bundledListGate = new Promise<void>((resolve) => {
+        releaseBundledList = resolve
+      })
+      const loadBundledList = makeBundledPhishingListLoader({
+        domains: [SCAM_DOMAIN],
+        addresses: bundledAddresses
       })
 
-      const { mainCtrl } = await makeMainController(
-        async (storageCtrl) => {
-          await seedAccount(storageCtrl)
-          if (!storedDomains.length) return
-
-          await storageCtrl.set('phishing', {
-            version: 1,
-            // Recent, so the update does not run again and the stored list is all there is
-            updatedAt: Date.now(),
-            domains: storedDomains,
-            addresses: storedAddresses
-          })
-        },
-        { skipDappsAndPhishingInit: true, overrides: { fetch: mockFetch } }
-      )
-      // makeMainController stubs the update out for every other test, but this one is about it.
-      ;(
-        PhishingController.prototype.continuouslyUpdatePhishing as unknown as jest.SpiedFunction<
-          PhishingController['continuouslyUpdatePhishing']
-        >
-      ).mockRestore()
+      const { mainCtrl } = await makeMainController(seedAccount, {
+        skipDappsAndPhishingInit: true,
+        overrides: {
+          fetch: mockFetch,
+          getBundledPhishingList: async () => {
+            await bundledListGate
+            if (isListReadFailing) throw new Error('The bundled list is missing in this test')
+            return loadBundledList()
+          }
+        }
+      })
+      restoreListUpdates()
 
       const controller = mainCtrl.phishing
       const callback = jest.fn()
@@ -700,15 +907,18 @@ describe('PhishingController', () => {
       return {
         controller,
         callback,
-        scamcheckerRequests,
+        requests,
+        releaseBundledList,
         cleanup: () => controller.updatePhishingInterval.stop()
       }
     }
 
-    test('waits as LOADING for the downloaded list, resolves from it, and never sends the domains', async () => {
-      const { controller, callback, scamcheckerRequests, cleanup } = await prepareNoListTest()
+    test('waits as LOADING for the bundled list, loads it without init(), and never sends the domains', async () => {
+      const { controller, callback, requests, releaseBundledList, cleanup } =
+        await prepareListLoadTest()
 
-      // Returns without waiting for the list, so that its callers are not held up by the download
+      // Returns without waiting for the list, so that its callers are not held up by its load.
+      // init() is never called, as on mobile before the dashboard is shown
       await controller.updateDomainsBlacklistedStatus(urls, callback)
 
       expect(callback).toHaveBeenCalledTimes(1)
@@ -717,7 +927,8 @@ describe('PhishingController', () => {
         [SAFE_DOMAIN]: 'LOADING'
       })
 
-      await controller.init()
+      releaseBundledList()
+      await flushPendingWork()
       await controller.updatePhishingInterval.promise
       await flushPendingWork()
 
@@ -726,90 +937,42 @@ describe('PhishingController', () => {
         [SCAM_DOMAIN]: 'BLACKLISTED',
         [SAFE_DOMAIN]: 'VERIFIED'
       })
-      // Only the public list was downloaded - no request carries a visited domain
-      expect(scamcheckerRequests.map(({ url }) => url)).toEqual([`${SCAMCHECKER_BASE_URL}/data`])
-      expect(scamcheckerRequests.every(({ body }) => body === undefined)).toBe(true)
+      // Only the changes to the list were asked for - no request carries a visited domain
+      expect(requests.map(({ url }) => url)).toEqual([
+        `${SCAMCHECKER_BASE_URL}/get_update?version=1`
+      ])
+      expect(requests.every(({ body }) => body === undefined)).toBe(true)
       expect(controller.getDomainBlacklistedStatus(urls[0] as string)).toBe('BLACKLISTED')
 
       cleanup()
     })
 
-    test('ends as FAILED_TO_GET, not LOADING, when the list download fails', async () => {
+    test('ends as FAILED_TO_GET, not LOADING, and downloads nothing when the bundled list cannot be read', async () => {
       const { restore } = suppressConsole()
-      const { controller, callback, scamcheckerRequests, cleanup } = await prepareNoListTest({
-        isListDownloadFailing: true
-      })
+      const { controller, callback, requests, releaseBundledList, cleanup } =
+        await prepareListLoadTest({ isListReadFailing: true })
 
       await controller.updateDomainsBlacklistedStatus(urls, callback)
+      releaseBundledList()
       await controller.init()
-      await controller.updatePhishingInterval.promise?.catch(() => {})
       await flushPendingWork()
 
       expect(callback).toHaveBeenLastCalledWith({
         [SCAM_DOMAIN]: 'FAILED_TO_GET',
         [SAFE_DOMAIN]: 'FAILED_TO_GET'
       })
-      expect(scamcheckerRequests.map(({ url }) => url)).toEqual([`${SCAMCHECKER_BASE_URL}/data`])
+      // Updates are changes to the bundled list, so there is nothing to apply them to
+      expect(requests).toHaveLength(0)
 
       cleanup()
       restore()
     })
 
-    test('ends as FAILED_TO_GET, not LOADING, when no list download ever runs', async () => {
-      const { controller, callback, scamcheckerRequests } = await prepareNoListTest()
-      // After the setup, which waits on real timers
-      jest.useFakeTimers()
+    test('answers at once from a loaded list, with no LOADING', async () => {
+      const { controller, callback, requests, releaseBundledList, cleanup } =
+        await prepareListLoadTest()
 
-      // init() is never called, as on mobile before the dashboard is shown
-      await controller.updateDomainsBlacklistedStatus(urls, callback)
-      await jest.advanceTimersByTimeAsync(PHISHING_LIST_WAIT_TIMEOUT - 1)
-      expect(callback).toHaveBeenCalledTimes(1)
-      expect(callback).toHaveBeenLastCalledWith({
-        [SCAM_DOMAIN]: 'LOADING',
-        [SAFE_DOMAIN]: 'LOADING'
-      })
-
-      await jest.advanceTimersByTimeAsync(1)
-
-      expect(callback).toHaveBeenLastCalledWith({
-        [SCAM_DOMAIN]: 'FAILED_TO_GET',
-        [SAFE_DOMAIN]: 'FAILED_TO_GET'
-      })
-      expect(scamcheckerRequests).toHaveLength(0)
-    })
-
-    test('a check that waits does not leave its timer running once the list arrives', async () => {
-      const { controller, callback, cleanup } = await prepareNoListTest()
-      // After the setup, which waits on real timers
-      jest.useFakeTimers()
-      // The timer of the check itself, as the count of every timer depends on what else runs,
-      // e.g. the timeout of the download
-      const setTimeoutSpy = jest.spyOn(globalThis, 'setTimeout')
-      const clearTimeoutSpy = jest.spyOn(globalThis, 'clearTimeout')
-
-      await controller.updateDomainsBlacklistedStatus(urls, callback)
-      const waitTimerIndex = setTimeoutSpy.mock.calls.findIndex(
-        ([, delay]) => delay === PHISHING_LIST_WAIT_TIMEOUT
-      )
-      const waitTimerId = setTimeoutSpy.mock.results[waitTimerIndex]?.value
-      await controller.init()
-      // The list arrives with the download that init() started
-      await controller.updatePhishingInterval.promise
-      await jest.advanceTimersByTimeAsync(0)
-
-      cleanup()
-      const isWaitTimerCleared = clearTimeoutSpy.mock.calls.some(([id]) => id === waitTimerId)
-      setTimeoutSpy.mockRestore()
-      clearTimeoutSpy.mockRestore()
-      expect(waitTimerIndex).not.toBe(-1)
-      expect(isWaitTimerCleared).toBe(true)
-    })
-
-    test('answers at once from a list read from storage, with nothing sent and no LOADING', async () => {
-      const { controller, callback, scamcheckerRequests, cleanup } = await prepareNoListTest({
-        storedDomains: [SCAM_DOMAIN]
-      })
-
+      releaseBundledList()
       await controller.init()
       await controller.updateDomainsBlacklistedStatus(urls, callback)
 
@@ -818,13 +981,14 @@ describe('PhishingController', () => {
         [SCAM_DOMAIN]: 'BLACKLISTED',
         [SAFE_DOMAIN]: 'VERIFIED'
       })
-      expect(scamcheckerRequests).toHaveLength(0)
+      expect(requests.every(({ url }) => !url.includes(SCAM_DOMAIN))).toBe(true)
 
       cleanup()
     })
 
-    test('waits as LOADING for the downloaded list, resolves addresses from it, and never sends them', async () => {
-      const { controller, callback, scamcheckerRequests, cleanup } = await prepareNoListTest()
+    test('waits as LOADING for the bundled list, resolves addresses from it, and never sends them', async () => {
+      const { controller, callback, requests, releaseBundledList, cleanup } =
+        await prepareListLoadTest()
       // Resolves with the final status only once the list is here, so safety checks stay loading
       const addressesPromise = controller.updateAddressesBlacklistedStatus(addresses, callback)
       await flushPendingWork()
@@ -835,8 +999,7 @@ describe('PhishingController', () => {
         [SAFE_ADDRESS]: 'LOADING'
       })
 
-      await controller.init()
-      await controller.updatePhishingInterval.promise
+      releaseBundledList()
       await addressesPromise
 
       expect(callback).toHaveBeenCalledTimes(2)
@@ -844,71 +1007,38 @@ describe('PhishingController', () => {
         [SCAM_ADDRESS]: 'BLACKLISTED',
         [SAFE_ADDRESS]: 'VERIFIED'
       })
-      // Only the public list was downloaded - no request carries a checked address
-      expect(scamcheckerRequests.map(({ url }) => url)).toEqual([`${SCAMCHECKER_BASE_URL}/data`])
-      expect(scamcheckerRequests.every(({ body }) => body === undefined)).toBe(true)
+      await controller.updatePhishingInterval.promise
+      // No request carries a checked address
+      expect(requests.every(({ url, body }) => !url.includes(SCAM_ADDRESS) && !body)).toBe(true)
 
       cleanup()
     })
 
-    test('addresses end as FAILED_TO_GET, not LOADING, when the list download fails', async () => {
-      const { controller, callback, scamcheckerRequests, cleanup } = await prepareNoListTest({
-        isListDownloadFailing: true
+    test('addresses end as FAILED_TO_GET, not LOADING, when the bundled list cannot be read', async () => {
+      const { restore } = suppressConsole()
+      const { controller, callback, releaseBundledList, cleanup } = await prepareListLoadTest({
+        isListReadFailing: true
       })
 
       const addressesPromise = controller.updateAddressesBlacklistedStatus(addresses, callback)
-      await controller.init()
-      await controller.updatePhishingInterval.promise?.catch(() => {})
+      releaseBundledList()
       await addressesPromise
 
       expect(callback).toHaveBeenLastCalledWith({
         [SCAM_ADDRESS]: 'FAILED_TO_GET',
         [SAFE_ADDRESS]: 'FAILED_TO_GET'
       })
-      expect(scamcheckerRequests.map(({ url }) => url)).toEqual([`${SCAMCHECKER_BASE_URL}/data`])
 
       cleanup()
+      restore()
     })
 
-    test('addresses end as FAILED_TO_GET, not LOADING, when no list download ever runs', async () => {
-      const { controller, callback, scamcheckerRequests } = await prepareNoListTest()
-      jest.useFakeTimers()
-
-      const addressesPromise = controller.updateAddressesBlacklistedStatus(addresses, callback)
-      await jest.advanceTimersByTimeAsync(PHISHING_LIST_WAIT_TIMEOUT)
-      await addressesPromise
-
-      expect(callback).toHaveBeenLastCalledWith({
-        [SCAM_ADDRESS]: 'FAILED_TO_GET',
-        [SAFE_ADDRESS]: 'FAILED_TO_GET'
-      })
-      expect(scamcheckerRequests).toHaveLength(0)
-    })
-
-    test('addresses are answered at once from a list read from storage, with nothing sent', async () => {
-      const { controller, callback, scamcheckerRequests, cleanup } = await prepareNoListTest({
-        storedDomains: [SCAM_DOMAIN]
+    test('a list with domains and no addresses resolves addresses as VERIFIED', async () => {
+      const { controller, callback, releaseBundledList, cleanup } = await prepareListLoadTest({
+        bundledAddresses: []
       })
 
-      await controller.init()
-      await controller.updateAddressesBlacklistedStatus(addresses, callback)
-
-      expect(callback).toHaveBeenCalledTimes(1)
-      expect(callback).toHaveBeenCalledWith({
-        [SCAM_ADDRESS]: 'BLACKLISTED',
-        [SAFE_ADDRESS]: 'VERIFIED'
-      })
-      expect(scamcheckerRequests).toHaveLength(0)
-
-      cleanup()
-    })
-
-    test('a stored list with domains and no addresses resolves addresses as VERIFIED', async () => {
-      const { controller, callback, scamcheckerRequests, cleanup } = await prepareNoListTest({
-        storedDomains: [SCAM_DOMAIN],
-        storedAddresses: []
-      })
-
+      releaseBundledList()
       await controller.init()
       await controller.updateAddressesBlacklistedStatus(addresses, callback)
 
@@ -916,7 +1046,6 @@ describe('PhishingController', () => {
         [SCAM_ADDRESS]: 'VERIFIED',
         [SAFE_ADDRESS]: 'VERIFIED'
       })
-      expect(scamcheckerRequests).toHaveLength(0)
 
       cleanup()
     })

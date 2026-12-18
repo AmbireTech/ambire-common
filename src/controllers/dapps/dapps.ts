@@ -184,8 +184,6 @@ export class DappsController extends EventEmitter implements IDappsController {
   // dApp's own hosting. The user's trust covers the hosting only, so it must not silence this.
   #dappToConnectContextStatus: BlacklistedStatus | undefined
 
-  #dappToConnectSession: Session | undefined
-
   /**
    * The well-known or connected app `dappToConnect` pretends to be, if any. Checked here, not in
    * the UI, because the check needs the icon the site declares, which the UI never gets (see
@@ -1947,25 +1945,6 @@ export class DappsController extends EventEmitter implements IDappsController {
     this.emitUpdate()
   }
 
-  /** Enables scam checking and immediately refreshes the pending connection request. */
-  async enableScamCheckerAndRefreshDappToConnect() {
-    const dapp = this.dappToConnect
-    const session = this.#dappToConnectSession
-
-    if (dapp) {
-      dapp.blacklisted = 'LOADING'
-      this.#dappToConnectContextStatus = undefined
-      this.dappToConnectImpersonation = null
-      this.emitUpdate()
-    }
-
-    await this.#featureFlags.setFeatureFlag('scamAndPhishingChecker', true)
-
-    if (!dapp || !session || this.dappToConnect?.id !== dapp.id) return
-
-    await this.#updateDappToConnectSecurityCheck(dapp, session)
-  }
-
   async setDappToConnectIfNeeded(currentRequest: UserRequest | null) {
     try {
       if (currentRequest && currentRequest.kind === 'dappConnect') {
@@ -1985,7 +1964,6 @@ export class DappsController extends EventEmitter implements IDappsController {
           delete this.dappToConnect.accountPreferences
           this.#dappToConnectContextStatus = undefined
           this.dappToConnectImpersonation = null
-          this.#dappToConnectSession = dappPromises[0].session
           const ensName = getEnsNameFromGatewayUrl(dapp.url)
           this.dappToConnectWebsiteContentUpdate = ensName ? { status: 'LOADING' } : null
           this.emitUpdate()
@@ -2005,7 +1983,6 @@ export class DappsController extends EventEmitter implements IDappsController {
         this.dappToConnect = null
         this.#dappToConnectContextStatus = undefined
         this.dappToConnectImpersonation = null
-        this.#dappToConnectSession = undefined
         this.dappToConnectWebsiteContentUpdate = null
         this.emitUpdate()
       }
@@ -2127,7 +2104,8 @@ export class DappsController extends EventEmitter implements IDappsController {
 
   /**
    * Returns the highest-priority dApp verification banner for the provided dApp URLs, or `null` if
-   * the scam checker is disabled or no banner applies.
+   * no banner applies. Also when the scam list updates are turned off, as the checks still run
+   * against the list the app has.
    *
    * Priority order:
    * 1) dApp is blacklisted (`BLACKLISTED`)
@@ -2147,8 +2125,6 @@ export class DappsController extends EventEmitter implements IDappsController {
       sessionId
     }: { includeDappNamesInText?: boolean; sessionId?: string } = {}
   ): DappVerificationBanner | null {
-    if (!this.#featureFlags.isFeatureEnabled('scamAndPhishingChecker')) return null
-
     const validDappUrls = dappUrls
       .map((url) => url?.toLowerCase())
       .filter((url): url is string => !!url)

@@ -15,6 +15,7 @@ import {
 } from '../../../test/helpers/dapps'
 import { suppressConsole } from '../../../test/helpers/console'
 import { makeMainController } from '../../../test/helpers/mainController'
+import { makeBundledPhishingListLoader, TestPhishingList } from '../../../test/helpers/phishing'
 import { mockUiManager } from '../../../test/helpers/ui'
 import { declareSupportedSchema } from '../../../test/mocks/erc7730Registry'
 import { InternalSigner } from '../../../test/keystore'
@@ -36,7 +37,6 @@ import { Erc7730Registry } from '../../libs/humanizer/erc7730/types'
 import { flattenHumanizerVisualizations } from '../../libs/humanizer/utils'
 import * as safeLib from '../../libs/safe/safe'
 import { Erc7730Controller } from '../erc7730/erc7730'
-import { PhishingController } from '../phishing/phishing'
 import { UiController } from '../ui/ui'
 import { SignMessageController } from './signMessage'
 
@@ -1653,12 +1653,7 @@ describe('SignMessageController', () => {
 
   describe('scam check of the addresses in the message', () => {
     const SCAM_ADDRESS = '0x20a9ff01b49cd8967cdd8081c547236eed1d1a4e'
-    const SCAM_LIST = {
-      version: 1,
-      updatedAt: Date.now(),
-      domains: [],
-      addresses: [SCAM_ADDRESS]
-    }
+    const SCAM_LIST: TestPhishingList = { addresses: [SCAM_ADDRESS] }
     const FLAGGED_BANNER = {
       id: ADDRESS_CHECK_BANNER_IDS.BLACKLISTED,
       type: 'error',
@@ -1704,10 +1699,12 @@ describe('SignMessageController', () => {
 
     const makeControllers = async ({
       scamList,
+      getBundledPhishingList = makeBundledPhishingListLoader(scamList),
       isListLoaded = true,
       otherAccounts = []
     }: {
-      scamList?: typeof SCAM_LIST
+      scamList?: TestPhishingList
+      getBundledPhishingList?: () => Promise<Uint8Array>
       isListLoaded?: boolean
       otherAccounts?: Account[]
     } = {}) => {
@@ -1715,14 +1712,14 @@ describe('SignMessageController', () => {
         async (storageCtrl) => {
           await storageCtrl.set('accounts', [account, ...otherAccounts])
           await storageCtrl.set('selectedAccount', account.addr)
-          if (scamList) await storageCtrl.set('phishing', scamList)
         },
         {
           skipDappsAndPhishingInit: true,
           overrides: {
             fetch: async () => {
               throw new Error('No network in this test')
-            }
+            },
+            getBundledPhishingList
           }
         }
       )
@@ -1776,7 +1773,7 @@ describe('SignMessageController', () => {
     test('calls a listed token a token, even though it is also an address of the raw message', async () => {
       const token = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
       const { controller } = await makeControllers({
-        scamList: { ...SCAM_LIST, addresses: [token] }
+        scamList: { addresses: [token] }
       })
 
       await controller.init({
@@ -1831,7 +1828,7 @@ describe('SignMessageController', () => {
 
     test('shows nothing when only the account that signs is listed', async () => {
       const { controller } = await makeControllers({
-        scamList: { ...SCAM_LIST, addresses: [SCAM_ADDRESS, account.addr.toLowerCase()].sort() }
+        scamList: { addresses: [SCAM_ADDRESS, account.addr] }
       })
 
       await controller.init({
@@ -1844,18 +1841,19 @@ describe('SignMessageController', () => {
       expect(controller.banners).toEqual([])
     })
 
-    test('warns that the addresses could not be checked when there is no scam list', async () => {
+    test('warns that the addresses could not be checked when the scam list cannot be read', async () => {
       const { restore } = suppressConsole()
-      const { controller, phishing } = await makeControllers({ isListLoaded: false })
-      // makeMainController stubs the download out, but this test is about it failing
-      jest.mocked(PhishingController.prototype.continuouslyUpdatePhishing).mockRestore()
+      const { controller } = await makeControllers({
+        getBundledPhishingList: async () => {
+          throw new Error('No scam list in this test')
+        },
+        isListLoaded: false
+      })
 
       await controller.init({ messageToSign: makePermit(SCAM_ADDRESS) })
       expect(controller.safetyChecksLoading).toBe(true)
-      // Starts the download of the list, which fails
-      await phishing.init()
+      // The check loads the list itself, which fails
       await waitForSafetyChecks(controller)
-      phishing.updatePhishingInterval.stop()
       restore()
 
       expect(controller.banners).toEqual([
@@ -1869,8 +1867,16 @@ describe('SignMessageController', () => {
     })
 
     test('a late result of a replaced message changes nothing on the next one', async () => {
+      const loadScamList = makeBundledPhishingListLoader(SCAM_LIST)
+      let releaseScamList!: () => void
+      const isScamListReleased = new Promise<void>((resolve) => {
+        releaseScamList = resolve
+      })
       const { controller, phishing } = await makeControllers({
-        scamList: SCAM_LIST,
+        getBundledPhishingList: async () => {
+          await isScamListReleased
+          return loadScamList()
+        },
         isListLoaded: false
       })
       const checkSpy = jest.spyOn(phishing, 'updateAddressesBlacklistedStatus')
@@ -1880,8 +1886,8 @@ describe('SignMessageController', () => {
       await controller.init({ messageToSign })
       expect(controller.safetyChecksLoading).toBe(false)
 
-      // The list arrives, so the check of the first message finishes
-      await phishing.init()
+      // The list is read, so the check of the first message finishes
+      releaseScamList()
       await checkSpy.mock.results[0]!.value
 
       expect(controller.messageToSign).toEqual(messageToSign)

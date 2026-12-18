@@ -1,0 +1,437 @@
+name: Update the phishing list snapshot
+
+# The wallet ships with a snapshot of the relayer's phishing list (scam domains and addresses). Every
+# Monday this regenerates `src/consts/phishing/snapshot.json` with `npm run phishing:update:snapshot`
+# (see `scripts/phishing/AGENTS.md`), then:
+#
+# - The snapshot changed: opens a PR with the changes (or updates the PR that is already open),
+#   runs the unit tests and the lint and type check on it, and merges it when all of them pass.
+#   An update that passes is not reviewed: the checks of the script are what stops an unexpected
+#   list. If a test or check fails, the PR stays open and the maintainers are tagged in a comment.
+# - The snapshot didn't change: closes the PR of an earlier run, which would only revert newer
+#   changes.
+# - The script (or opening the PR) failed: turns the PR into a draft "update failed" PR (or opens
+#   one) with an empty commit, the output of the script in its body, and a comment that tags the
+#   maintainers. Merging the PR failed: tags the maintainers on it. While the update fails, new
+#   builds ship an older snapshot, so fix it soon (see `scripts/phishing/AGENTS.md`) and run the
+#   workflow again by hand. A run whose script passes turns the draft back into an update PR, or
+#   closes it when there is nothing to update.
+#
+# So an open PR from `automation/update-phishing-snapshot` that the current run doesn't merge means
+# that someone needs to look at the update.
+#
+# Run it by hand with "Allow a smaller list" to save a list from which many domains or addresses
+# really were removed.
+#
+# `generate` only reads the repository, as it installs the dependencies and runs the script. The
+# jobs that write install nothing.
+#
+# A PR opened with the workflow's token doesn't start other workflows, so this calls the unit
+# tests and the lint and type check itself, on the commit of the PR. Requires "Allow GitHub Actions
+# to create and approve pull requests" in the repository's Actions settings.
+#
+# The commits are made through GitHub's API rather than `git commit`, so that GitHub signs them:
+# the base branch only accepts signed commits. The merge commit is made by GitHub too.
+#
+# The snapshot is about 13 MB, so its commit is made with the Git database API (a blob, a tree, a
+# commit, then the branch), not with the contents API of `update-erc7730-registry.yml`: GitHub
+# documents the contents API in full only for files of up to 1 MB and gives no size limit for its
+# writes, while it documents blobs of up to 100 MB. GitHub signs a commit made with the Git
+# database API too, as long as the request sets no author, committer or signature.
+
+on:
+  schedule:
+    # Every Monday at 07:00 UTC
+    - cron: '0 7 * * 1'
+  workflow_dispatch:
+    inputs:
+      allow_shrink:
+        description: 'Allow a smaller list (many domains or addresses really were removed)'
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+
+# `bash` runs with `pipefail`, so a failed command fails the step also when its output is piped
+# (`gh ... | head`, `npm run ... | tee`). The default shell is `bash -e`, without `pipefail`
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE_BRANCH: v2
+  PR_BRANCH: automation/update-phishing-snapshot
+  SNAPSHOT_PATH: src/consts/phishing/snapshot.json
+  ARTIFACT_NAME: phishing-snapshot
+  OUTPUT_ARTIFACT_NAME: phishing-snapshot-output
+  # Comma-separated GitHub logins: assigned to the PR and tagged when the update or its tests fail
+  MAINTAINERS: JIOjosBG,Oxbobby
+  PR_TITLE: 'Update: the phishing list snapshot'
+  FAILED_PR_TITLE: 'Failed: the update of the phishing list snapshot'
+
+jobs:
+  generate:
+    name: Generate the snapshot
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      base_sha: ${{ steps.changes.outputs.base_sha }}
+      changed: ${{ steps.changes.outputs.changed }}
+    steps:
+      # First, so that the output file exists for the failure report whichever step fails
+      - name: Prepare the output folder 🗂️
+        run: |
+          mkdir -p "$RUNNER_TEMP/phishing-snapshot"
+          touch "$RUNNER_TEMP/phishing-snapshot-output.log"
+
+      - name: Checkout code 🛎️
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+          persist-credentials: false
+
+      - name: Install Node.js ⚙️
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+
+      # The script runs with ts-node and imports from `src`
+      - name: Install NPM packages ♾️🕳️
+        run: npm ci
+
+      - name: Update the snapshot 🔄
+        env:
+          PHISHING_SNAPSHOT_SUMMARY_PATH: ${{ runner.temp }}/phishing-snapshot/summary.md
+          PHISHING_SNAPSHOT_ALLOW_SHRINK: ${{ inputs.allow_shrink && 'true' || '' }}
+        # The step fails when the script fails, as `pipefail` (see `defaults`) keeps the exit code
+        # of `tee` from hiding it
+        run: npm run phishing:update:snapshot 2>&1 | tee "$RUNNER_TEMP/phishing-snapshot-output.log"
+
+      - name: Check for changes 🔍
+        id: changes
+        run: |
+          base_sha=$(git rev-parse HEAD)
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+          # `git status` and not `git diff`, so that a snapshot that is not on the base branch yet
+          # counts as a change too
+          snapshot_status=$(git status --porcelain -- "$SNAPSHOT_PATH")
+          if [ -z "$snapshot_status" ]; then
+            echo "The snapshot hasn't changed"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Prepare the upload 🗂️
+        if: steps.changes.outputs.changed == 'true'
+        run: cp "$SNAPSHOT_PATH" "$RUNNER_TEMP/phishing-snapshot/snapshot.json"
+
+      - name: Upload the snapshot 📦
+        if: steps.changes.outputs.changed == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          # A single directory, so that the files are at the root of the artifact
+          path: ${{ runner.temp }}/phishing-snapshot
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload the output of the script 📦
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ env.OUTPUT_ARTIFACT_NAME }}
+          path: ${{ runner.temp }}/phishing-snapshot-output.log
+          if-no-files-found: error
+          retention-days: 7
+
+  pull-request:
+    name: Open, update or close the PR
+    needs: generate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      pr_number: ${{ steps.pr.outputs.pr_number }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Close the outdated PR 🧹
+        # The snapshot on the base branch is already up to date (e.g. it was updated by hand), so
+        # an open PR from an earlier run would only revert newer changes
+        if: needs.generate.outputs.changed == 'false'
+        run: |
+          open_pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$PR_BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[].number' | head -n 1)
+          if [ -n "$open_pr_number" ]; then
+            gh pr close "$open_pr_number" --repo "$GITHUB_REPOSITORY" --delete-branch \
+              --comment "The update passed, and the phishing list snapshot on $BASE_BRANCH is already up to date."
+          fi
+
+      - name: Download the snapshot 📦
+        if: needs.generate.outputs.changed == 'true'
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ runner.temp }}/phishing-snapshot
+
+      - name: Open or update the PR 📬
+        id: pr
+        if: needs.generate.outputs.changed == 'true'
+        env:
+          BASE_SHA: ${{ needs.generate.outputs.base_sha }}
+          WORKFLOW_PATH: .github/workflows/update-phishing-snapshot.yml
+        run: |
+          snapshot_file="$RUNNER_TEMP/phishing-snapshot/snapshot.json"
+          body_file="$RUNNER_TEMP/phishing-snapshot-pr-body.md"
+          # The script's summary gives the old and new version and the added and removed counts
+          {
+            cat "$RUNNER_TEMP/phishing-snapshot/summary.md"
+            echo
+            echo "---"
+            echo
+            echo "Opened by [\`$WORKFLOW_PATH\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$BASE_BRANCH/$WORKFLOW_PATH). The workflow merges this PR when the unit tests and the lint and type check pass on it. Don't push to this branch: the next run replaces it."
+          } > "$body_file"
+
+          # The blob of the snapshot. The request is passed as a file, as the base64 of the snapshot
+          # is longer than the limit of a single command-line argument
+          content_path="$RUNNER_TEMP/phishing-snapshot.base64"
+          blob_request_path="$RUNNER_TEMP/phishing-snapshot-blob.json"
+          base64 -w 0 "$snapshot_file" > "$content_path"
+          jq -n --rawfile content "$content_path" '{content: $content, encoding: "base64"}' \
+            > "$blob_request_path"
+          blob_sha=$(gh api -X POST "repos/$GITHUB_REPOSITORY/git/blobs" --input "$blob_request_path" --jq '.sha')
+          # A blob's sha is the hash of its bytes, so this fails if GitHub didn't store the
+          # generated file exactly (e.g. a cut upload)
+          expected_blob_sha=$(git hash-object --no-filters "$snapshot_file")
+          if [ "$blob_sha" != "$expected_blob_sha" ]; then
+            echo "GitHub stored the snapshot as the blob $blob_sha, but the generated file is $expected_blob_sha" >&2
+            exit 1
+          fi
+
+          # The tree of the commit the snapshot was generated from, with the new snapshot
+          base_tree_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$BASE_SHA" --jq '.tree.sha')
+          tree_request_path="$RUNNER_TEMP/phishing-snapshot-tree.json"
+          jq -n --arg base_tree "$base_tree_sha" --arg path "$SNAPSHOT_PATH" --arg sha "$blob_sha" \
+            '{base_tree: $base_tree, tree: [{path: $path, mode: "100644", type: "blob", sha: $sha}]}' \
+            > "$tree_request_path"
+          tree_sha=$(gh api -X POST "repos/$GITHUB_REPOSITORY/git/trees" --input "$tree_request_path" --jq '.sha')
+
+          # No author or committer, so that GitHub signs the commit
+          head_sha=$(gh api -X POST "repos/$GITHUB_REPOSITORY/git/commits" \
+            -f message="update: the phishing list snapshot" \
+            -f tree="$tree_sha" -f "parents[]=$BASE_SHA" --jq '.sha')
+
+          # The branch is moved to that commit on every run, so it only ever holds it. Looked up
+          # with `matching-refs`, which answers an empty list for a missing branch instead of an
+          # error, so that any other error of the API fails the step
+          branch_count=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/$PR_BRANCH" \
+            | jq --arg ref "refs/heads/$PR_BRANCH" '[.[] | select(.ref == $ref)] | length')
+          if [ "$branch_count" = "1" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/$PR_BRANCH" \
+              -f sha="$head_sha" -F force=true --silent
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/heads/$PR_BRANCH" -f sha="$head_sha" --silent
+          fi
+
+          open_pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$PR_BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[].number' | head -n 1)
+          if [ -n "$open_pr_number" ]; then
+            # Also turns the draft PR of an earlier failed update back into an update PR
+            gh pr edit "$open_pr_number" --repo "$GITHUB_REPOSITORY" --title "$PR_TITLE" --body-file "$body_file"
+            is_draft=$(gh pr view "$open_pr_number" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')
+            if [ "$is_draft" = "true" ]; then
+              gh pr ready "$open_pr_number" --repo "$GITHUB_REPOSITORY"
+            fi
+            pr_number="$open_pr_number"
+          else
+            pr_url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$PR_BRANCH" \
+              --title "$PR_TITLE" \
+              --body-file "$body_file")
+            pr_number="${pr_url##*/}"
+          fi
+
+          echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+
+  tests:
+    name: Unit tests
+    needs: [generate, pull-request]
+    if: needs.generate.outputs.changed == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/tests.yml
+    with:
+      ref: ${{ needs.pull-request.outputs.head_sha }}
+    secrets: inherit
+
+  checks:
+    name: Lint and type check
+    needs: [generate, pull-request]
+    if: needs.generate.outputs.changed == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/checks.yml
+    with:
+      ref: ${{ needs.pull-request.outputs.head_sha }}
+
+  merge:
+    name: Merge the PR
+    needs: [generate, pull-request, tests, checks]
+    if: needs.generate.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ needs.pull-request.outputs.pr_number }}
+      HEAD_SHA: ${{ needs.pull-request.outputs.head_sha }}
+    steps:
+      - name: Merge the PR 🔀
+        # Only the commit that was tested: the merge fails if the branch changed since
+        run: |
+          gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --merge --match-head-commit "$HEAD_SHA"
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$PR_BRANCH" --silent
+
+  report-failed-tests:
+    name: Report the failed tests on the PR
+    needs: [generate, pull-request, tests, checks]
+    if: >-
+      always() &&
+      needs.generate.outputs.changed == 'true' &&
+      needs.pull-request.result == 'success' &&
+      (needs.tests.result == 'failure' || needs.checks.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ needs.pull-request.outputs.pr_number }}
+      HEAD_SHA: ${{ needs.pull-request.outputs.head_sha }}
+      TESTS_RESULT: ${{ needs.tests.result }}
+      CHECKS_RESULT: ${{ needs.checks.result }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Comment on the PR 💬
+        run: |
+          mentions=""
+          for login in ${MAINTAINERS//,/ }; do mentions+="@$login "; done
+          body_file="$RUNNER_TEMP/comment.md"
+          {
+            echo "${mentions}the snapshot update was not merged, as the CI failed on $HEAD_SHA: $RUN_URL"
+            echo
+            echo "- Unit tests: $TESTS_RESULT"
+            echo "- Lint and type check: $CHECKS_RESULT"
+            echo
+            echo "Fix the code on \`$BASE_BRANCH\` and run the workflow again, or merge this PR by hand once it is fixed here."
+          } > "$body_file"
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$body_file"
+
+  report-failure:
+    name: Report the failure on the PR
+    needs: [generate, pull-request, merge]
+    if: >-
+      always() &&
+      (needs.generate.result == 'failure' || needs.pull-request.result == 'failure' || needs.merge.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GENERATE_RESULT: ${{ needs.generate.result }}
+      PULL_REQUEST_RESULT: ${{ needs.pull-request.result }}
+      MERGE_RESULT: ${{ needs.merge.result }}
+      PR_NUMBER: ${{ needs.pull-request.outputs.pr_number }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      DOCS_URL: ${{ github.server_url }}/${{ github.repository }}/blob/v2/scripts/phishing/AGENTS.md#when-the-update-fails
+    steps:
+      - name: Download the output of the script 📦
+        if: needs.generate.result == 'failure'
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ env.OUTPUT_ARTIFACT_NAME }}
+          path: ${{ runner.temp }}/phishing-snapshot-output
+
+      - name: Report on the PR 🚨
+        run: |
+          mentions=""
+          for login in ${MAINTAINERS//,/ }; do mentions+="@$login "; done
+          comment_file="$RUNNER_TEMP/comment.md"
+
+          # Only the merge failed: the PR holds the tested snapshot, so it is kept as it is
+          if [ "$PULL_REQUEST_RESULT" = "success" ] && [ -n "$PR_NUMBER" ]; then
+            echo "${mentions}the tests passed, but merging this PR failed: $RUN_URL" > "$comment_file"
+            gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$comment_file"
+            exit 0
+          fi
+
+          output_file="$RUNNER_TEMP/phishing-snapshot-output/phishing-snapshot-output.log"
+          body_file="$RUNNER_TEMP/pr-body.md"
+          {
+            echo "The update of the phishing list snapshot failed, so nothing was updated: $RUN_URL"
+            echo
+            echo "- Generate the snapshot: $GENERATE_RESULT"
+            echo "- Open, update or close the PR: $PULL_REQUEST_RESULT"
+            if [ -s "$output_file" ]; then
+              echo
+              echo "The last lines of the script's output:"
+              echo
+              echo '````text'
+              tail -n 40 "$output_file"
+              echo '````'
+            fi
+            echo
+            echo "While the update fails, new builds ship an older snapshot. See [what to do]($DOCS_URL). Fix it on \`$BASE_BRANCH\` if needed, then run the workflow again from the Actions tab. A run whose script passes turns this draft into an update PR, or closes it."
+            echo
+            echo "This draft holds only an empty commit, as GitHub doesn't open a PR without one. Don't merge it."
+          } > "$body_file"
+
+          # The branch holds only an empty commit on top of the base branch: a PR needs a commit,
+          # and the failed update has nothing to commit. Made through the API, so GitHub signs it
+          base_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BASE_BRANCH" --jq '.object.sha')
+          base_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$base_sha" --jq '.tree.sha')
+          empty_commit_sha=$(gh api -X POST "repos/$GITHUB_REPOSITORY/git/commits" \
+            -f message="chore: the update of the phishing list snapshot failed (see the PR)" \
+            -f tree="$base_tree" -f "parents[]=$base_sha" --jq '.sha')
+          # Looked up with `matching-refs`, which answers an empty list for a missing branch instead
+          # of an error, so that any other error of the API fails the step
+          branch_count=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/$PR_BRANCH" \
+            | jq --arg ref "refs/heads/$PR_BRANCH" '[.[] | select(.ref == $ref)] | length')
+          if [ "$branch_count" = "1" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/$PR_BRANCH" \
+              -f sha="$empty_commit_sha" -F force=true --silent
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/heads/$PR_BRANCH" -f sha="$empty_commit_sha" --silent
+          fi
+
+          open_pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$PR_BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[].number' | head -n 1)
+          if [ -n "$open_pr_number" ]; then
+            gh pr edit "$open_pr_number" --repo "$GITHUB_REPOSITORY" --title "$FAILED_PR_TITLE" \
+              --body-file "$body_file" --add-assignee "$MAINTAINERS"
+            is_draft=$(gh pr view "$open_pr_number" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')
+            if [ "$is_draft" = "false" ]; then
+              gh pr ready "$open_pr_number" --repo "$GITHUB_REPOSITORY" --undo
+            fi
+            pr_number="$open_pr_number"
+          else
+            pr_url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$PR_BRANCH" \
+              --draft --title "$FAILED_PR_TITLE" --body-file "$body_file" --assignee "$MAINTAINERS")
+            pr_number="${pr_url##*/}"
+          fi
+
+          # A comment on every failure, as editing the body notifies no one
+          echo "${mentions}the update of the phishing list snapshot failed: $RUN_URL (details in the description)" > "$comment_file"
+          gh pr comment "$pr_number" --repo "$GITHUB_REPOSITORY" --body-file "$comment_file"
