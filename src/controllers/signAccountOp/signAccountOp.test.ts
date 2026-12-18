@@ -64,6 +64,7 @@ import {
   ExternalSignerControllers,
   KeystoreSignerInterface
 } from '../../interfaces/keystore'
+import { ADDRESS_CHECK_BANNER_IDS } from '../../interfaces/phishing'
 import { Platform } from '../../interfaces/platform'
 import { IProvidersController } from '../../interfaces/provider'
 import { FeeSpeed, SigningStatus, TraceCallDiscoveryStatus } from '../../interfaces/signAccountOp'
@@ -108,7 +109,6 @@ import { generateUuid } from '../../utils/uuid'
 import wait from '../../utils/wait'
 import { AccountsController } from '../accounts/accounts'
 import { ActivityController } from '../activity/activity'
-import { AddressBookController } from '../addressBook/addressBook'
 import { AutoLoginController } from '../autoLogin/autoLogin'
 import { BannerController } from '../banner/banner'
 import {
@@ -656,7 +656,6 @@ const init = async (
     banner: bannerCtrl,
     ui: ui
   })
-  const addressBookCtrl = new AddressBookController(storageCtrl, accountsCtrl, selectedAccountCtrl)
   await accountsCtrl.initialLoadPromise
   await waitForAccountsCtrlFirstLoad(accountsCtrl)
   await networksCtrl.initialLoadPromise
@@ -709,7 +708,6 @@ const init = async (
   const phishing = new PhishingController({
     fetch,
     storage: storageCtrl,
-    addressBook: addressBookCtrl,
     accounts: accountsCtrl,
     ui,
     featureFlags: featureFlagsCtrl
@@ -4040,6 +4038,39 @@ describe('significant balance decrease banners', () => {
       secondaryText:
         'May be inaccurate when moving funds to another network or providing liquidity.'
     })
+  })
+})
+
+describe('scam check banners', () => {
+  test('checks every address except the account that signs', async () => {
+    const otherAccount: Account = {
+      ...eoaAccount,
+      addr: '0x20A9Ff01B49cD8967Cdd8081C547236EED1D1a4e',
+      associatedKeys: ['0x20A9Ff01B49cD8967Cdd8081C547236EED1D1a4e']
+    }
+    const { controller } = await initDappVerificationBannerTest(verifiedDapp, {
+      calls: [otherAccount.addr, eoaAccount.addr].map((to) => ({ to, value: 1n, data: '0x' })),
+      initialSetStorage: async (storageCtrl) => {
+        await storageCtrl.set('accounts', [eoaAccount, otherAccount])
+        await storageCtrl.set('phishing', {
+          version: 1,
+          updatedAt: Date.now(),
+          domains: [],
+          addresses: [otherAccount.addr, eoaAccount.addr].map((a) => a.toLowerCase()).sort()
+        })
+      }
+    })
+    while (controller.isHumanizing || controller.safetyChecksLoading) await wait(0)
+
+    // Says "address", not "2 of the addresses", as only the other account is flagged
+    expect(controller.banners).toEqual([
+      {
+        id: ADDRESS_CHECK_BANNER_IDS.BLACKLISTED,
+        type: 'error',
+        title: 'Potentially harmful transaction',
+        text: 'The destination address in this transaction was flagged as dangerous. Proceed at your own risk.'
+      }
+    ])
   })
 })
 

@@ -1,4 +1,4 @@
-import { Wallet, ZeroAddress } from 'ethers'
+import { getAddress, Wallet, ZeroAddress } from 'ethers'
 
 import { afterEach, describe, expect, jest, test } from '@jest/globals'
 
@@ -27,13 +27,16 @@ import { Hex } from '../../interfaces/hex'
 import { IInviteController } from '../../interfaces/invite'
 import { IKeystoreController, Key, KeystoreSignerInterface } from '../../interfaces/keystore'
 import { INetworksController } from '../../interfaces/network'
+import { ADDRESS_CHECK_BANNER_IDS } from '../../interfaces/phishing'
 import { IProvidersController } from '../../interfaces/provider'
 import { ISafeController } from '../../interfaces/safe'
 import { ISignMessageController } from '../../interfaces/signMessage'
 import { Message } from '../../interfaces/userRequest'
 import { Erc7730Registry } from '../../libs/humanizer/erc7730/types'
+import { flattenHumanizerVisualizations } from '../../libs/humanizer/utils'
 import * as safeLib from '../../libs/safe/safe'
 import { Erc7730Controller } from '../erc7730/erc7730'
+import { PhishingController } from '../phishing/phishing'
 import { UiController } from '../ui/ui'
 import { SignMessageController } from './signMessage'
 
@@ -1645,6 +1648,250 @@ describe('SignMessageController', () => {
       })
 
       expect(extensionSignMessageController.signingAuthRequirement).toBe(null)
+    })
+  })
+
+  describe('scam check of the addresses in the message', () => {
+    const SCAM_ADDRESS = '0x20a9ff01b49cd8967cdd8081c547236eed1d1a4e'
+    const SCAM_LIST = {
+      version: 1,
+      updatedAt: Date.now(),
+      domains: [],
+      addresses: [SCAM_ADDRESS]
+    }
+    const FLAGGED_BANNER = {
+      id: ADDRESS_CHECK_BANNER_IDS.BLACKLISTED,
+      type: 'error',
+      title: 'Potentially harmful message',
+      text: 'The address in this message was flagged as dangerous. Proceed at your own risk.'
+    }
+
+    const makePermit = (spender: string): Message => {
+      const permit = createPermitTypedMessage()
+      if (permit.content.kind !== 'typedMessage') throw new Error('The permit is not typed data')
+
+      permit.content.message.spender = spender
+      permit.content.types.EIP712Domain = [
+        { name: 'name', type: 'string' },
+        { name: 'version', type: 'string' },
+        { name: 'chainId', type: 'uint256' },
+        { name: 'verifyingContract', type: 'address' }
+      ]
+      return permit
+    }
+
+    /** A message no humanizer knows, with an address in a text field of a nested list */
+    const makeUnknownTypedMessage = (recipient: string): Message => ({
+      fromRequestId: 3,
+      accountAddr: account.addr,
+      chainId: 1n,
+      signature: null,
+      content: {
+        kind: 'typedMessage',
+        domain: { name: 'Unknown app' },
+        types: {
+          EIP712Domain: [{ name: 'name', type: 'string' }],
+          Payout: [
+            { name: 'destination', type: 'string' },
+            { name: 'amount', type: 'uint256' }
+          ],
+          UnknownBatch: [{ name: 'payouts', type: 'Payout[]' }]
+        },
+        primaryType: 'UnknownBatch',
+        message: { payouts: [{ destination: recipient, amount: '1' }] }
+      }
+    })
+
+    const makeControllers = async ({
+      scamList,
+      isListLoaded = true,
+      otherAccounts = []
+    }: {
+      scamList?: typeof SCAM_LIST
+      isListLoaded?: boolean
+      otherAccounts?: Account[]
+    } = {}) => {
+      const { mainCtrl } = await makeMainController(
+        async (storageCtrl) => {
+          await storageCtrl.set('accounts', [account, ...otherAccounts])
+          await storageCtrl.set('selectedAccount', account.addr)
+          if (scamList) await storageCtrl.set('phishing', scamList)
+        },
+        {
+          skipDappsAndPhishingInit: true,
+          overrides: {
+            fetch: async () => {
+              throw new Error('No network in this test')
+            }
+          }
+        }
+      )
+      if (isListLoaded) await mainCtrl.phishing.init()
+
+      const accounts = {
+        initialLoadPromise: Promise.resolve(),
+        accounts: [account],
+        getOrFetchAccountOnChainState: async () => accountOnchainState
+      } as unknown as IAccountsController
+      const controller = new SignMessageController(
+        mainCtrl.keystore,
+        mainCtrl.providers,
+        mainCtrl.networks,
+        accounts,
+        {},
+        mainCtrl.invite,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        mainCtrl.phishing
+      )
+
+      return { controller, phishing: mainCtrl.phishing }
+    }
+
+    const waitForSafetyChecks = async (controller: SignMessageController) => {
+      while (controller.safetyChecksLoading)
+        await new Promise((resolve) => {
+          setTimeout(resolve, 0)
+        })
+    }
+
+    test('flags a permit that lets a listed address spend a token', async () => {
+      const { controller } = await makeControllers({ scamList: SCAM_LIST })
+
+      await controller.init({ messageToSign: makePermit(SCAM_ADDRESS) })
+      expect(controller.safetyChecksLoading).toBe(true)
+      await waitForSafetyChecks(controller)
+
+      expect(controller.banners).toEqual([FLAGGED_BANNER])
+      // What the screen colors the spender with
+      const shownSpender = flattenHumanizerVisualizations(
+        controller.humanizedMessage?.fullVisualization
+      ).find(({ address }) => address === SCAM_ADDRESS)
+      expect(shownSpender).toMatchObject({ type: 'address', verification: 'BLACKLISTED' })
+    })
+
+    test('calls a listed token a token, even though it is also an address of the raw message', async () => {
+      const token = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
+      const { controller } = await makeControllers({
+        scamList: { ...SCAM_LIST, addresses: [token] }
+      })
+
+      await controller.init({
+        messageToSign: makePermit('0x77777777789A8BBEE6C64381e5E89E501fb0e4c8')
+      })
+      await waitForSafetyChecks(controller)
+
+      expect(controller.banners).toEqual([
+        {
+          ...FLAGGED_BANNER,
+          text: 'The token in this message was flagged as dangerous. Proceed at your own risk.'
+        }
+      ])
+    })
+
+    test.each([
+      { description: 'in lower case', recipient: SCAM_ADDRESS },
+      {
+        description: 'with a casing that breaks its checksum',
+        recipient: `0x${SCAM_ADDRESS.slice(2).toUpperCase()}`
+      }
+    ])(
+      'flags a listed address $description in a message that cannot be humanized',
+      async ({ recipient }) => {
+        const { controller } = await makeControllers({ scamList: SCAM_LIST })
+
+        await controller.init({ messageToSign: makeUnknownTypedMessage(recipient) })
+        await waitForSafetyChecks(controller)
+
+        expect(controller.humanizedMessage?.fullVisualization).toBeUndefined()
+        expect(controller.banners).toEqual([FLAGGED_BANNER])
+        expect(controller.addressesStatus).toEqual({ [SCAM_ADDRESS]: 'BLACKLISTED' })
+      }
+    )
+
+    test('checks the other accounts of the wallet too', async () => {
+      const otherAccount: Account = {
+        ...account,
+        addr: getAddress(SCAM_ADDRESS),
+        associatedKeys: [getAddress(SCAM_ADDRESS)]
+      }
+      const { controller } = await makeControllers({
+        scamList: SCAM_LIST,
+        otherAccounts: [otherAccount]
+      })
+
+      await controller.init({ messageToSign: makePermit(otherAccount.addr) })
+      await waitForSafetyChecks(controller)
+
+      expect(controller.banners).toEqual([FLAGGED_BANNER])
+    })
+
+    test('shows nothing when only the account that signs is listed', async () => {
+      const { controller } = await makeControllers({
+        scamList: { ...SCAM_LIST, addresses: [SCAM_ADDRESS, account.addr.toLowerCase()].sort() }
+      })
+
+      await controller.init({
+        messageToSign: makePermit('0x77777777789A8BBEE6C64381e5E89E501fb0e4c8')
+      })
+      await waitForSafetyChecks(controller)
+
+      // The account is the owner in the permit
+      expect(controller.addressesStatus).not.toHaveProperty(account.addr.toLowerCase())
+      expect(controller.banners).toEqual([])
+    })
+
+    test('warns that the addresses could not be checked when there is no scam list', async () => {
+      const { restore } = suppressConsole()
+      const { controller, phishing } = await makeControllers({ isListLoaded: false })
+      // makeMainController stubs the download out, but this test is about it failing
+      jest.mocked(PhishingController.prototype.continuouslyUpdatePhishing).mockRestore()
+
+      await controller.init({ messageToSign: makePermit(SCAM_ADDRESS) })
+      expect(controller.safetyChecksLoading).toBe(true)
+      // Starts the download of the list, which fails
+      await phishing.init()
+      await waitForSafetyChecks(controller)
+      phishing.updatePhishingInterval.stop()
+      restore()
+
+      expect(controller.banners).toEqual([
+        {
+          id: ADDRESS_CHECK_BANNER_IDS.FAILED_TO_GET,
+          type: 'warning',
+          title: 'Safety check unavailable',
+          text: "We couldn't check the addresses or tokens in this message for malicious activity. Proceed with caution."
+        }
+      ])
+    })
+
+    test('a late result of a replaced message changes nothing on the next one', async () => {
+      const { controller, phishing } = await makeControllers({
+        scamList: SCAM_LIST,
+        isListLoaded: false
+      })
+      const checkSpy = jest.spyOn(phishing, 'updateAddressesBlacklistedStatus')
+
+      await controller.init({ messageToSign: makePermit(SCAM_ADDRESS) })
+      expect(controller.safetyChecksLoading).toBe(true)
+      await controller.init({ messageToSign })
+      expect(controller.safetyChecksLoading).toBe(false)
+
+      // The list arrives, so the check of the first message finishes
+      await phishing.init()
+      await checkSpy.mock.results[0]!.value
+
+      expect(controller.messageToSign).toEqual(messageToSign)
+      expect(controller.banners).toEqual([])
+      expect(controller.addressesStatus).toEqual({})
+
+      // The same list does flag the first message, so the result above was dropped, not missing
+      await controller.init({ messageToSign: makePermit(SCAM_ADDRESS) })
+      await waitForSafetyChecks(controller)
+      expect(controller.banners).toEqual([FLAGGED_BANNER])
     })
   })
 

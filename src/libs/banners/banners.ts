@@ -5,8 +5,11 @@ import { NameServiceId } from '@/services/nameResolvers/types'
 import { Account, AccountId } from '../../interfaces/account'
 import { Banner, BannerType } from '../../interfaces/banner'
 import { Network } from '../../interfaces/network'
+import { ADDRESS_CHECK_BANNER_IDS } from '../../interfaces/phishing'
+import { SignAccountOpBanner } from '../../interfaces/signAccountOp'
 import { SwapAndBridgeActiveRoute } from '../../interfaces/swapAndBridge'
 import { CallsUserRequest, UserRequest } from '../../interfaces/userRequest'
+import isSameAddr from '../../utils/isSameAddr'
 import { PositionCountOnDisabledNetworks } from '../defiPositions/types'
 import { HumanizerVisualization } from '../humanizer/interfaces'
 import { getIsBridgeRoute, getIsIntentRoute } from '../swapAndBridge/swapAndBridge'
@@ -442,7 +445,13 @@ export const getDefiPositionsOnDisabledNetworksForTheSelectedAccount = ({
   return banners
 }
 
-export function getScamDetectedText(blacklistedItems: HumanizerVisualization[]) {
+/** What the user is asked to sign, as named in the scam check banners */
+type ScamCheckSubject = 'transaction' | 'message'
+
+function getScamDetectedText(
+  blacklistedItems: HumanizerVisualization[],
+  subject: ScamCheckSubject
+) {
   const blacklistedItemsCount = blacklistedItems.length
   const hasScamAddress = blacklistedItems.some((i) => i.type === 'address')
   const hasScamToken = blacklistedItems.some((i) => i.type === 'token')
@@ -459,11 +468,72 @@ export function getScamDetectedText(blacklistedItems: HumanizerVisualization[]) 
     label = isSingle ? 'token' : 'tokens'
   }
 
-  const prefix = isSingle
-    ? `The destination ${label}`
-    : `${blacklistedItemsCount} of the destination ${label}`
+  // A message has no destination, the address can be e.g. the one allowed to spend a token
+  if (subject === 'transaction') label = `destination ${label}`
 
-  return `${prefix} in this transaction ${
+  const prefix = isSingle ? `The ${label}` : `${blacklistedItemsCount} of the ${label}`
+
+  return `${prefix} in this ${subject} ${
     isSingle ? 'was' : 'were'
   } flagged as dangerous. Proceed at your own risk.`
+}
+
+type ScamCheckableVisualization = HumanizerVisualization & { address: string }
+
+const isScamCheckable = (
+  visualization: HumanizerVisualization
+): visualization is ScamCheckableVisualization =>
+  (visualization.type === 'token' || visualization.type === 'address') && !!visualization.address
+
+/**
+ * The addresses and tokens to look for in the scam list. Leaves out only the account that signs.
+ */
+export const getScamCheckableVisualizations = (
+  visualizations: HumanizerVisualization[],
+  signingAccountAddr: AccountId
+): ScamCheckableVisualization[] =>
+  visualizations
+    .filter(isScamCheckable)
+    .filter(({ address }) => !isSameAddr(address, signingAccountAddr))
+
+/**
+ * The banners for the scam check results set on the visualizations. Empty while the check still
+ * runs, and when it finds nothing.
+ */
+export function getScamCheckBanners(
+  visualizations: HumanizerVisualization[],
+  subject: ScamCheckSubject
+): SignAccountOpBanner[] {
+  // Keep only token/address types AND ensure uniqueness by address
+  const addressVisualizations = Array.from(
+    new Map(
+      visualizations.filter(isScamCheckable).map((v) => [v.address.toLowerCase(), v]) // key: address → value: visualization
+    ).values()
+  )
+
+  const blacklistedItems = addressVisualizations.filter((v) => v.verification === 'BLACKLISTED')
+
+  if (blacklistedItems.length) {
+    return [
+      {
+        id: ADDRESS_CHECK_BANNER_IDS.BLACKLISTED,
+        type: 'error',
+        title: `Potentially harmful ${subject}`,
+        text: getScamDetectedText(blacklistedItems, subject)
+      }
+    ]
+  }
+
+  if (addressVisualizations.some((v) => v.verification === 'FAILED_TO_GET')) {
+    return [
+      {
+        id: ADDRESS_CHECK_BANNER_IDS.FAILED_TO_GET,
+        type: 'warning',
+        title: 'Safety check unavailable',
+        text: `We couldn't check the addresses or tokens in this ${subject} for malicious activity. Proceed with caution.`
+      }
+    ]
+  }
+
+  return []
 }
