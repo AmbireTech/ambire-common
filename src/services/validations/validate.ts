@@ -22,7 +22,11 @@ export type Validation = {
    * - 'success' - Green confirmation message
    **/
   severity: 'info' | 'warning' | 'error' | 'success'
-  id?: 'insufficient_amount' | 'resolving_domain'
+  id?:
+    | 'insufficient_amount'
+    | 'resolving_domain'
+    | 'name_service_turned_off'
+    | 'name_stored_offchain'
 }
 
 export const validateAddress = (address: string): Validation => {

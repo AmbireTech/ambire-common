@@ -8,8 +8,5 @@ export const DEFAULT_MAIN_CONTROLLER_OPTIONS: Readonly<MainControllerOptions> = 
   withTransactionManagerController: false,
   withEmailVaultController: true,
   withContinuousUpdatesController: true,
-  testnetMode: false,
-  // @TODO: Introduce a setting and flip to false
-  namoshiDomains: true,
-  gnsDomains: true
+  testnetMode: false
 }

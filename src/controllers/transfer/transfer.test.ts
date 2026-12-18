@@ -9,10 +9,12 @@ import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
 import { FEE_COLLECTOR } from '../../consts/addresses'
 import { BIP44_STANDARD_DERIVATION_TEMPLATE } from '../../consts/derivation'
 import { networks } from '../../consts/networks'
+import { Account, AccountOnchainState } from '../../interfaces/account'
 import { StoredKey } from '../../interfaces/keystore'
 import { KeystoreSigner } from '../../libs/keystoreSigner/keystoreSigner'
 import { CollectionResult, TokenResult } from '../../libs/portfolio'
 import { getTokenAmount } from '../../libs/portfolio/helpers'
+import { getNewSafeCreation } from '../../libs/safe/safe'
 import {
   getDepositAmountWithVettingFee,
   getMaxDepositPoolValue
@@ -612,14 +614,16 @@ describe('Transfer Controller - address poisoning against own accounts', () => {
 
   const prepareOwnAccountsTest = async ({
     isOwnAccountViewOnly = false,
-    sentToRecipients = {}
+    sentToRecipients = {},
+    ownAccountOverrides = {}
   }: {
     isOwnAccountViewOnly?: boolean
     sentToRecipients?: { [toAddress: string]: number }
+    ownAccountOverrides?: Partial<Account>
   } = {}) => {
     const { mainCtrl } = await makeMainController(
       async (storageCtrl) => {
-        await storageCtrl.set('accounts', [account, ownAccount])
+        await storageCtrl.set('accounts', [account, { ...ownAccount, ...ownAccountOverrides }])
         await storageCtrl.set('selectedAccount', account.addr)
         await storageCtrl.set('keystoreKeys', isOwnAccountViewOnly ? [] : [ownAccountKey])
         await storageCtrl.set('sentToHistory', {
@@ -633,11 +637,11 @@ describe('Transfer Controller - address poisoning against own accounts', () => {
     await mainCtrl.selectedAccount.select({ account })
     mainCtrl.transfer.resetForm()
 
-    return mainCtrl.transfer
+    return { transferController: mainCtrl.transfer, mainCtrl }
   }
 
   const setRecipient = (
-    transferController: Awaited<ReturnType<typeof prepareOwnAccountsTest>>,
+    transferController: Awaited<ReturnType<typeof prepareOwnAccountsTest>>['transferController'],
     fieldValue: string
   ) =>
     transferController.update({
@@ -650,7 +654,7 @@ describe('Transfer Controller - address poisoning against own accounts', () => {
     })
 
   test('should warn about a lookalike of an own account that was never sent to', async () => {
-    const transferController = await prepareOwnAccountsTest()
+    const { transferController } = await prepareOwnAccountsTest()
 
     await setRecipient(transferController, OWN_ACCOUNT_LOOKALIKE)
 
@@ -667,8 +671,25 @@ describe('Transfer Controller - address poisoning against own accounts', () => {
     expect(transferController.validationFormMsgs.recipientAddress.shouldHold).toBe(true)
   })
 
+  test('should compare with a Safe whose owners now include an imported key', async () => {
+    // Created with another owner, so the imported key is an owner only on the network
+    const { transferController, mainCtrl } = await prepareOwnAccountsTest({
+      ownAccountOverrides: {
+        associatedKeys: ['0x1111111111111111111111111111111111111111'],
+        safeCreation: getNewSafeCreation(['0x1111111111111111111111111111111111111111'], 1)
+      }
+    })
+    mainCtrl.accounts.accountStates[OWN_ACCOUNT_ADDRESS] = {
+      '1': { isDeployed: true, associatedKeys: [OWN_ACCOUNT_ADDRESS] } as AccountOnchainState
+    }
+
+    await setRecipient(transferController, OWN_ACCOUNT_LOOKALIKE)
+
+    expect(transferController.addressPoisoningMatch?.matchedAddress).toBe(OWN_ACCOUNT_ADDRESS)
+  })
+
   test('should not compare with view-only accounts', async () => {
-    const transferController = await prepareOwnAccountsTest({ isOwnAccountViewOnly: true })
+    const { transferController } = await prepareOwnAccountsTest({ isOwnAccountViewOnly: true })
 
     await setRecipient(transferController, OWN_ACCOUNT_LOOKALIKE)
 
@@ -678,7 +699,7 @@ describe('Transfer Controller - address poisoning against own accounts', () => {
   test('should not warn about poisoning when sending to an own account', async () => {
     // The user once sent to a lookalike of their own account, so their own account now looks
     // like an address they have sent to before
-    const transferController = await prepareOwnAccountsTest({
+    const { transferController } = await prepareOwnAccountsTest({
       sentToRecipients: { [getAddress(OWN_ACCOUNT_LOOKALIKE)]: 1_700_000_000_000 }
     })
 
@@ -689,7 +710,7 @@ describe('Transfer Controller - address poisoning against own accounts', () => {
   })
 
   test('should still warn when sending to a view-only account that looks like a past recipient', async () => {
-    const transferController = await prepareOwnAccountsTest({
+    const { transferController } = await prepareOwnAccountsTest({
       isOwnAccountViewOnly: true,
       sentToRecipients: { [getAddress(OWN_ACCOUNT_LOOKALIKE)]: 1_700_000_000_000 }
     })

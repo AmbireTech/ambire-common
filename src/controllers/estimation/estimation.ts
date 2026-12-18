@@ -392,7 +392,7 @@ export class EstimationController extends EventEmitter {
       warnings.push({
         id: 'bundler-failure',
         title: 'Fee options are temporarily limited',
-        text: 'Use the "Retry" button to try again, or pay the fee with the native token"'
+        text: 'Use the "Retry" button to try again, or pay the fee with the native token'
       })
     }
 

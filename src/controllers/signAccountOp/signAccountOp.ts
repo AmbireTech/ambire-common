@@ -105,11 +105,12 @@ import {
   SubmittedAccountOp
 } from '../../libs/accountOp/submittedAccountOp'
 import { AccountOpStatus, Call } from '../../libs/accountOp/types'
-import { getScamDetectedText } from '../../libs/banners/banners'
+import { getScamCheckableVisualizations, getScamCheckBanners } from '../../libs/banners/banners'
 import {
   BROADCAST_OPTIONS,
   broadcastTransaction,
-  buildRawTransaction
+  buildRawTransaction,
+  isTxnAlreadyKnown
 } from '../../libs/broadcast/broadcast'
 import { getUnauthenticatedDapps, isSigningAuthPlatform } from '../../libs/dapps/helpers'
 import { withDecodedCalls } from '../../libs/decodeCall'
@@ -212,7 +213,6 @@ import {
   getUnknownTokenWarning,
   isNonceTooLow,
   isReplacementRefused,
-  isTxnAlreadyKnown,
   isUnderpriced,
   SignAccountOpType,
   toMevProtectionError
@@ -1711,25 +1711,23 @@ export class SignAccountOpController
     if (this.#humanization.length) {
       const updateBlacklistedStatusPromise = this.#phishing
         .updateAddressesBlacklistedStatus(
-          this.#humanization
-            .flatMap((call) =>
-              flattenHumanizerVisualizations(call.fullVisualization)
-                .filter((v) => v.type === 'token' || v.type === 'address')
-                .map((v) => v.address)
-            )
-            .filter((addr): addr is string => Boolean(addr)),
+          this.#humanization.flatMap((call) =>
+            getScamCheckableVisualizations(
+              flattenHumanizerVisualizations(call.fullVisualization),
+              this.accountOp.accountAddr
+            ).map((v) => v.address)
+          ),
           (addressesStatus) => {
             if (!this.isCurrentHumanization(currentHumanizationId)) return
 
             for (const call of this.#humanization) {
               if (!call.fullVisualization) continue
 
-              for (const vis of flattenHumanizerVisualizations(call.fullVisualization)) {
-                if (
-                  (vis.type === 'token' || vis.type === 'address') &&
-                  vis.address &&
-                  addressesStatus[vis.address]
-                ) {
+              for (const vis of getScamCheckableVisualizations(
+                flattenHumanizerVisualizations(call.fullVisualization),
+                this.accountOp.accountAddr
+              )) {
+                if (addressesStatus[vis.address]) {
                   vis.verification = addressesStatus[vis.address]
                 }
               }
@@ -5521,7 +5519,9 @@ export class SignAccountOpController
           // the rest of the batch looks sent when it never was.
           const sentCount = multipleTxnsBroadcastRes.length
           const notSentCount = accountOp.calls.length - sentCount
-          const reason = error?.message || 'the transaction could not be signed'
+          const reason = error?.message
+            ? getHumanReadableBroadcastError(error).message
+            : 'the transaction could not be signed'
           this.emitError({
             level: 'major',
             message: `Only ${sentCount} of ${accountOp.calls.length} transactions in this batch ${
@@ -5918,10 +5918,10 @@ export class SignAccountOpController
         // Checked against the service's own message only, so a bundler error that merely
         // echoes the user operation (with its fee fields) isn't mistaken for a fee change
         // and the user isn't stuck in a "Gas fee updated" loop for an error a retry can't fix
-        if (!this.hasCustomGasPrices) message = 'Transaction fees changed. Please try again'
-        else message = originalMessage
-
-        if (!this.hasCustomGasPrices) {
+        if (this.hasCustomGasPrices) {
+          message = 'The network fee you set is too low. Please increase it and try again.'
+        } else {
+          message = 'Transaction fees changed. Please try again'
           this.#requestGasFeeChangedConfirmation()
 
           // eslint-disable-next-line @typescript-eslint/no-floating-promises
@@ -6106,38 +6106,7 @@ export class SignAccountOpController
       flattenHumanizerVisualizations(call.fullVisualization)
     )
 
-    // Keep only token/address types AND ensure uniqueness by address
-    const addressVisualizations = Array.from(
-      new Map(
-        visualizations
-          .filter((v) => (v.type === 'token' || v.type === 'address') && v.address)
-          .map((v) => [v.address, v]) // key: address → value: visualization
-      ).values()
-    )
-
-    const blacklistedItems = addressVisualizations.filter((v) => v.verification === 'BLACKLISTED')
-
-    if (blacklistedItems.length) {
-      banners.push({
-        id: 'blacklisted-addresses-error-banner',
-        type: 'error',
-        title: 'Potentially harmful transaction',
-        text: getScamDetectedText(blacklistedItems)
-      })
-    } else {
-      const hasFailedToGet = visualizations.some(
-        (v) => (v.type === 'token' || v.type === 'address') && v.verification === 'FAILED_TO_GET'
-      )
-
-      if (hasFailedToGet) {
-        banners.push({
-          id: 'blacklisted-addresses-warning-banner',
-          type: 'warning',
-          title: 'Safety check unavailable',
-          text: "We couldn't check the addresses or tokens in this transaction for malicious activity. Proceed with caution."
-        })
-      }
-    }
+    banners.push(...getScamCheckBanners(visualizations, 'transaction'))
 
     const dappVerificationBanner = this.#getDappVerificationBanner()
     if (dappVerificationBanner) banners.push(dappVerificationBanner)

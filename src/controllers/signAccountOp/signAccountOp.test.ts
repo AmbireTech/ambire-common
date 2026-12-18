@@ -64,6 +64,7 @@ import {
   ExternalSignerControllers,
   KeystoreSignerInterface
 } from '../../interfaces/keystore'
+import { ADDRESS_CHECK_BANNER_IDS } from '../../interfaces/phishing'
 import { Platform } from '../../interfaces/platform'
 import { IProvidersController } from '../../interfaces/provider'
 import { FeeSpeed, SigningStatus, TraceCallDiscoveryStatus } from '../../interfaces/signAccountOp'
@@ -108,7 +109,6 @@ import { generateUuid } from '../../utils/uuid'
 import wait from '../../utils/wait'
 import { AccountsController } from '../accounts/accounts'
 import { ActivityController } from '../activity/activity'
-import { AddressBookController } from '../addressBook/addressBook'
 import { AutoLoginController } from '../autoLogin/autoLogin'
 import { BannerController } from '../banner/banner'
 import {
@@ -656,7 +656,6 @@ const init = async (
     banner: bannerCtrl,
     ui: ui
   })
-  const addressBookCtrl = new AddressBookController(storageCtrl, accountsCtrl, selectedAccountCtrl)
   await accountsCtrl.initialLoadPromise
   await waitForAccountsCtrlFirstLoad(accountsCtrl)
   await networksCtrl.initialLoadPromise
@@ -709,7 +708,6 @@ const init = async (
   const phishing = new PhishingController({
     fetch,
     storage: storageCtrl,
-    addressBook: addressBookCtrl,
     accounts: accountsCtrl,
     ui,
     featureFlags: featureFlagsCtrl
@@ -723,7 +721,7 @@ const init = async (
   const { op } = accountOp
   const network = networksCtrl.networks.find((x) => x.chainId === op.chainId)!
   await portfolio.updateSelectedAccount(account.addr, updateWholePortfolio ? undefined : [network])
-  const provider = getRpcProvider(network.rpcUrls, network.chainId)
+  const provider = getRpcProvider(network.rpcUrls, network.chainId, network.selectedRpcUrl)
 
   // Both are loaded live, from RPCs and the relayer. Stops here with the reason if either
   // failed to load, instead of failing later with an unrelated error
@@ -3554,7 +3552,7 @@ describe('throwBroadcastAccountOp', () => {
     expect(controller.gasFeeChangedConfirmationRequired).toBe(false)
     expect(controller.previousFee).toBe(null)
   })
-  it('fee changed with custom gas prices keeps the original error and no soft confirmation', async () => {
+  it('fee changed with custom gas prices asks for a higher fee and shows no soft confirmation', async () => {
     const { controller } = await init(
       eoaAccount,
       createEOAAccountOp(eoaAccount),
@@ -3591,15 +3589,13 @@ describe('throwBroadcastAccountOp', () => {
     }
     expect(controller.hasCustomGasPrices).toBe(true)
 
-    const originalMessage =
+    const error = new Error(
       'Transaction fee underpriced. Min expected: 0.03700292154970737. Please select a higher fee and try again'
-    const error = new Error(originalMessage)
+    )
 
-    try {
-      await controller.throwBroadcastAccountOp({ error })
-    } catch (e: any) {
-      expect(e.message).toBe(originalMessage)
-    }
+    expect(() => controller.throwBroadcastAccountOp({ error })).toThrow(
+      'The network fee you set is too low. Please increase it and try again.'
+    )
 
     expect(controller.gasFeeChangedConfirmationRequired).toBe(false)
 
@@ -4042,6 +4038,39 @@ describe('significant balance decrease banners', () => {
       secondaryText:
         'May be inaccurate when moving funds to another network or providing liquidity.'
     })
+  })
+})
+
+describe('scam check banners', () => {
+  test('checks every address except the account that signs', async () => {
+    const otherAccount: Account = {
+      ...eoaAccount,
+      addr: '0x20A9Ff01B49cD8967Cdd8081C547236EED1D1a4e',
+      associatedKeys: ['0x20A9Ff01B49cD8967Cdd8081C547236EED1D1a4e']
+    }
+    const { controller } = await initDappVerificationBannerTest(verifiedDapp, {
+      calls: [otherAccount.addr, eoaAccount.addr].map((to) => ({ to, value: 1n, data: '0x' })),
+      initialSetStorage: async (storageCtrl) => {
+        await storageCtrl.set('accounts', [eoaAccount, otherAccount])
+        await storageCtrl.set('phishing', {
+          version: 1,
+          updatedAt: Date.now(),
+          domains: [],
+          addresses: [otherAccount.addr, eoaAccount.addr].map((a) => a.toLowerCase()).sort()
+        })
+      }
+    })
+    while (controller.isHumanizing || controller.safetyChecksLoading) await wait(0)
+
+    // Says "address", not "2 of the addresses", as only the other account is flagged
+    expect(controller.banners).toEqual([
+      {
+        id: ADDRESS_CHECK_BANNER_IDS.BLACKLISTED,
+        type: 'error',
+        title: 'Potentially harmful transaction',
+        text: 'The destination address in this transaction was flagged as dangerous. Proceed at your own risk.'
+      }
+    ])
   })
 })
 
@@ -5292,6 +5321,30 @@ describe('broadcasting a batch one transaction at a time', () => {
       expect(updateAccountState).toHaveBeenCalledWith(eoaAccount.addr, 'pending', [1n], {
         force: true
       })
+    })
+
+    test('a partly sent batch says in plain words why the rest was refused, without the signed txn', async () => {
+      const { controller } = await initBatch()
+      const { broadcastTransaction } = mockBroadcastChain(null)
+      broadcastTransaction
+        .mockImplementationOnce(async () => ({ hash: '0xhash1' }) as any)
+        .mockRejectedValueOnce(nodeError('insufficient funds for gas * price + value'))
+
+      await controller.signAndBroadcast().catch(() => {})
+
+      expect(getPartialBroadcastError(controller)?.message).toBe(
+        'Only 1 of 3 transactions in this batch was sent. The remaining 2 could not be sent: The transaction cannot be broadcast because of insufficient funds for the transaction fee. Please add more fee tokens to your account and try again. You can send them again.'
+      )
+    })
+
+    test('a custom fee that is too low gets a plain message, without the signed txn', async () => {
+      const controller = await initRawTxn()
+      controller.customGasPrices = batchGasPrices
+
+      expect(() =>
+        controller.throwBroadcastAccountOp({ error: nodeError('transaction underpriced') })
+      ).toThrow('The network fee you set is too low. Please increase it and try again.')
+      expect(controller.gasFeeChangedConfirmationRequired).toBe(false)
     })
   })
 

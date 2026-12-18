@@ -97,6 +97,12 @@ export type HumanizerVisualization = (
        * then 0, which the UI already shows as the token's icon and symbol with no number
        */
       isTickerOnly?: boolean
+      /**
+       * Shown in place of the amount, next to the token, e.g. "Unlimited" for "Unlimited USDC". Set
+       * when the amount reaches the ERC-7730 `threshold` of its field. `value` stays the real
+       * amount, so the approval can still be edited and the token is still checked
+       */
+      amountLabel?: string
     }
 ) & {
   id: number

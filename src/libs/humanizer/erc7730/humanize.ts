@@ -38,7 +38,6 @@ import {
   getText,
   getToken,
   getWarning,
-  isUnlimitedAmount,
   toBigIntOrNull,
   uintToAddress
 } from '../utils'
@@ -648,22 +647,31 @@ const getEnumValue = (
 /** Shown for an encrypted field when its descriptor does not give a `fallbackLabel` */
 const DEFAULT_ENCRYPTED_VALUE_LABEL = '[Hidden value]'
 
+/** The ERC-7730 default `message` of a `tokenAmount` field, e.g. "Unlimited USDC" */
+const DEFAULT_TOKEN_AMOUNT_THRESHOLD_MESSAGE = 'Unlimited'
+/** The ERC-7730 default `message` of an `amount` (native currency) field */
+const DEFAULT_NATIVE_AMOUNT_THRESHOLD_MESSAGE = 'All'
+
 /**
- * Whether an amount over a descriptor's threshold is shown as the token rather than the
- * descriptor's text. Only when that text says it's unlimited: the UI shows the largest amounts of
- * the uint256 and uint160 (Permit2) types as "unlimited" next to the token, so the user still sees
- * which token it is, and it can only offer to edit an approval next to its token. Other texts give
- * the largest amount another meaning, e.g. "All" to withdraw the whole balance, so they stay.
+ * The text that ERC-7730 shows in place of an amount that is greater than or equal to the
+ * `threshold` of its field: the field's `message`, or the default of its format when it has none.
+ * Only the number is replaced: the token is still shown next to it, e.g. "Unlimited USDC".
+ * The threshold and the message can be values or references to them, e.g.
+ * `$.metadata.constants.max`. A message reference that finds nothing gets the default.
  */
-const isShownAsUnlimitedToken = (
+const getThresholdAmountLabel = (
+  field: Erc7730Field,
   amount: bigint | null,
-  tokenAddress: string | null,
-  thresholdMessage: string
-) =>
-  amount !== null &&
-  !!tokenAddress &&
-  thresholdMessage.trim().toLowerCase() === 'unlimited' &&
-  (isUnlimitedAmount(amount) || isUnlimitedAmount(amount, 160))
+  defaultMessage: string,
+  context: FormatContext,
+  base: unknown
+): string | undefined => {
+  const threshold = toBigIntOrNull(resolveParamValue(field.params?.threshold, context, base))
+  if (threshold === null || amount === null || amount < threshold) return undefined
+
+  const message = resolveParamValue(field.params?.message, context, base)
+  return message ? valueToText(message) : defaultMessage
+}
 
 const formatFieldValue = (
   field: Erc7730Field,
@@ -689,25 +697,26 @@ const formatFieldValue = (
   }
 
   if (field.format === 'tokenAmount') {
-    const threshold = toBigIntOrNull(field.params?.threshold)
     const amount = toBigIntOrNull(value)
     const tokenAddress =
       amount !== null && isSentNativeAmount(field, amount, context)
         ? ZeroAddress
         : getTokenAddressFromField(field, context, base)
-    const isOverThreshold = threshold !== null && amount !== null && amount >= threshold
-    const thresholdMessage = field.params?.message ? valueToText(field.params.message) : ''
-    if (
-      isOverThreshold &&
-      thresholdMessage &&
-      !isShownAsUnlimitedToken(amount, tokenAddress, thresholdMessage)
-    ) {
-      return [getText(thresholdMessage)]
-    }
+    const amountLabel = getThresholdAmountLabel(
+      field,
+      amount,
+      DEFAULT_TOKEN_AMOUNT_THRESHOLD_MESSAGE,
+      context,
+      base
+    )
 
     if (amount !== null && tokenAddress) {
-      return [getToken(tokenAddress, amount, getChainIdFromField(field, context, base))]
+      return [
+        getToken(tokenAddress, amount, getChainIdFromField(field, context, base), { amountLabel })
+      ]
     }
+    // With no token to show it next to, the text is shown alone
+    if (amountLabel) return [getText(amountLabel)]
   }
 
   // A token's ticker: its icon and symbol, with no amount. The zero address and 0xEeee… are the
@@ -726,8 +735,17 @@ const formatFieldValue = (
   if (field.format === 'amount') {
     const amount = toBigIntOrNull(value)
     const tokenAddress = getTokenAddressFromField(field, context, base) || ZeroAddress
+    const amountLabel = getThresholdAmountLabel(
+      field,
+      amount,
+      DEFAULT_NATIVE_AMOUNT_THRESHOLD_MESSAGE,
+      context,
+      base
+    )
     if (amount !== null) {
-      return [getToken(tokenAddress, amount, getChainIdFromField(field, context, base))]
+      return [
+        getToken(tokenAddress, amount, getChainIdFromField(field, context, base), { amountLabel })
+      ]
     }
   }
 

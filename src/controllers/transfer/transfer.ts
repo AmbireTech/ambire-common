@@ -73,7 +73,7 @@ import {
   validateSendTransferAmount,
   Validation
 } from '../../services/validations'
-import { getIsViewOnly } from '../../utils/accounts'
+import { getIsViewOnly, getSigningKeyAddrs } from '../../utils/accounts'
 import { getAddressFromAddressState, getDomainFromAddressState } from '../../utils/domains'
 import {
   convertTokenPriceToBigInt,
@@ -1150,7 +1150,10 @@ export class TransferController extends EventEmitter implements ITransferControl
     )
 
     if (recipientAccount) {
-      const isViewOnly = getIsViewOnly(this.#keystore.keys, recipientAccount.associatedKeys)
+      const isViewOnly = getIsViewOnly(
+        this.#keystore.keys,
+        getSigningKeyAddrs(recipientAccount, this.#accounts.accountStates[recipientAccount.addr])
+      )
       this.isRecipientAddressViewOnly = isViewOnly
     } else {
       this.isRecipientAddressViewOnly = false
@@ -1438,7 +1441,11 @@ export class TransferController extends EventEmitter implements ITransferControl
 
     // View-only accounts are left out: the user didn't create them, so one could be a lookalike
     const ownAccounts = this.#accounts.accounts.filter(
-      ({ associatedKeys }) => !getIsViewOnly(this.#keystore.keys, associatedKeys)
+      (account) =>
+        !getIsViewOnly(
+          this.#keystore.keys,
+          getSigningKeyAddrs(account, this.#accounts.accountStates[account.addr])
+        )
     )
     // Sending to your own account is safe, even if it looks like an address you sent to before
     const isRecipientOwnAccount = ownAccounts.some(
