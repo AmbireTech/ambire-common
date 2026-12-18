@@ -99,9 +99,17 @@ export const parseBundledPhishingList = (bytes: Uint8Array): BundledPhishingList
   }
 }
 
+/**
+ * Computes the SHA-256 of the UTF-8 bytes of a text. The default is the JS one of `@noble/hashes`;
+ * an app can pass a native one, which must give the same bytes.
+ */
+export type ComputeSha256 = (text: string) => Uint8Array
+
 /** The lookup key of a domain: the first 6 bytes of the SHA-256 of its UTF-8 bytes. */
-export const getPhishingDomainKey = (domain: string): Uint8Array =>
-  sha256(domain).subarray(0, PHISHING_DOMAIN_KEY_BYTES)
+export const getPhishingDomainKey = (
+  domain: string,
+  computeSha256: ComputeSha256 = sha256
+): Uint8Array => computeSha256(domain).subarray(0, PHISHING_DOMAIN_KEY_BYTES)
 
 /**
  * The 20 bytes of an address written as `0x` and 40 hex characters, in any case, or `null` when
@@ -133,16 +141,22 @@ export const getNoPhishingListChanges = (bundle: BundledPhishingList): PhishingL
 /**
  * Whether the domain is listed now: the last operation of the relayer on it, if there was one since
  * the bundle, else the bundled list. A domain is matched exactly as written, so normalize it first.
+ * The bundled list is looked up by the domain's key, computed with `computeSha256`.
  */
 export const isPhishingDomainListed = (
   bundle: BundledPhishingList,
   changes: PhishingListChanges,
-  domain: string
+  domain: string,
+  computeSha256?: ComputeSha256
 ): boolean => {
   if (changes.removedDomains.has(domain)) return false
   if (changes.addedDomains.has(domain)) return true
 
-  return includesKey(bundle.domainKeys, PHISHING_DOMAIN_KEY_BYTES, getPhishingDomainKey(domain))
+  return includesKey(
+    bundle.domainKeys,
+    PHISHING_DOMAIN_KEY_BYTES,
+    getPhishingDomainKey(domain, computeSha256)
+  )
 }
 
 /** Whether the address is listed now. Any casing; a string that is not an address never is. */

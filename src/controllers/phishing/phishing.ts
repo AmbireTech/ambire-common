@@ -21,6 +21,7 @@ import {
 import {
   applyPhishingListDelta,
   BundledPhishingList,
+  ComputeSha256,
   fromStoredPhishingListChanges,
   getNoPhishingListChanges,
   isPhishingAddressListed,
@@ -116,6 +117,8 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
   #getBundledPhishingList: () => Promise<Uint8Array>
 
+  #computeSha256?: ComputeSha256
+
   // The list the app ships with, and the changes downloaded since. Both stay null when the bundled
   // list could not be read; there is no list to check against then. See libs/phishingList.
   #bundle: BundledPhishingList | null = null
@@ -158,7 +161,8 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     accounts,
     ui,
     featureFlags,
-    getBundledPhishingList
+    getBundledPhishingList,
+    computeSha256
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
     fetch: Fetch
@@ -172,6 +176,12 @@ export class PhishingController extends EventEmitter implements IPhishingControl
      * in the extension package, a native asset in the mobile app.
      */
     getBundledPhishingList: () => Promise<Uint8Array>
+    /**
+     * Computes the SHA-256 of a domain, to look it up in the bundled list. Each check of a domain
+     * computes one or two. The mobile app passes the native one, as the JS default costs about 12
+     * times more on Hermes, which has no JIT compiler. It must give the same bytes.
+     */
+    computeSha256?: ComputeSha256
   }) {
     super(eventEmitterRegistry)
 
@@ -181,6 +191,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     this.#ui = ui
     this.#featureFlags = featureFlags
     this.#getBundledPhishingList = getBundledPhishingList
+    this.#computeSha256 = computeSha256
     this.#isScamAndPhishingCheckerEnabled =
       this.#featureFlags.isFeatureEnabled('scamAndPhishingChecker')
 
@@ -727,13 +738,14 @@ export class PhishingController extends EventEmitter implements IPhishingControl
   /** Whether the dApp's hostname or its registrable domain is on the phishing list. */
   #isDomainListed(dappId: string): boolean {
     if (!this.#bundle || !this.#changes) return false
-    if (isPhishingDomainListed(this.#bundle, this.#changes, dappId)) return true
+    if (isPhishingDomainListed(this.#bundle, this.#changes, dappId, this.#computeSha256))
+      return true
 
     const registrableDomain = getCachedDomain(dappId)
     return (
       !!registrableDomain &&
       registrableDomain !== dappId &&
-      isPhishingDomainListed(this.#bundle, this.#changes, registrableDomain)
+      isPhishingDomainListed(this.#bundle, this.#changes, registrableDomain, this.#computeSha256)
     )
   }
 

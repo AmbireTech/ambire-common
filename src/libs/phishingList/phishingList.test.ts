@@ -1,7 +1,8 @@
+import { createHash } from 'crypto'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 
-import { describe, expect, test } from '@jest/globals'
+import { describe, expect, jest, test } from '@jest/globals'
 
 import {
   applyPhishingListDelta,
@@ -86,6 +87,29 @@ describe('phishingList', () => {
         getDomainKey(domain).toString('hex')
       )
     )
+  })
+
+  test('looks up the bundled list with the SHA-256 it is given, and the changes with none', () => {
+    const bundle = buildBundle()
+    const { changes } = applyPhishingListDelta(bundle, getNoPhishingListChanges(bundle), {
+      toVersion: 101,
+      domains: [{ op: 'add', domain: 'new-scam.xyz' }],
+      addresses: []
+    })
+    const nodeSha256 = jest.fn((text: string) => createHash('sha256').update(text, 'utf8').digest())
+
+    BUNDLED_DOMAINS.forEach((domain) =>
+      expect(isPhishingDomainListed(bundle, changes, domain, nodeSha256)).toBe(true)
+    )
+    expect(isPhishingDomainListed(bundle, changes, 'uniswap.org', nodeSha256)).toBe(false)
+    expect(nodeSha256).toHaveBeenCalledTimes(BUNDLED_DOMAINS.length + 1)
+    // A domain the changes answer for is not hashed
+    nodeSha256.mockClear()
+    expect(isPhishingDomainListed(bundle, changes, 'new-scam.xyz', nodeSha256)).toBe(true)
+    expect(nodeSha256).not.toHaveBeenCalled()
+    // A SHA-256 that gives other bytes finds nothing, so the one given is the one used
+    const wrongSha256 = () => new Uint8Array(32)
+    expect(isPhishingDomainListed(bundle, changes, 'evil.com', wrongSha256)).toBe(false)
   })
 
   test('rejects bytes that are not a list in the expected format', () => {

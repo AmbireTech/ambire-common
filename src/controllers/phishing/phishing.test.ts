@@ -1,3 +1,4 @@
+import { createHash } from 'crypto'
 import fetch from 'node-fetch'
 
 import { expect, jest } from '@jest/globals'
@@ -229,6 +230,27 @@ describe('PhishingController', () => {
     const { controller } = await prepareTest(['foourmemez.com'])
     expect(controller.getDomainBlacklistedStatus('https://foourmemez.com')).toBe('BLACKLISTED')
     expect(controller.getDomainBlacklistedStatus('https://rewards.ambire.com')).toBe('VERIFIED')
+  })
+
+  test('looks domains up with the SHA-256 the app passes', async () => {
+    const computeSha256 = jest.fn((text: string) =>
+      createHash('sha256').update(text, 'utf8').digest()
+    )
+    const { mainCtrl } = await makeMainController(undefined, {
+      overrides: {
+        getBundledPhishingList: makeBundledPhishingListLoader({ domains: ['scam.example'] }),
+        computeSha256
+      }
+    })
+    const controller = mainCtrl.phishing
+    await controller.init()
+
+    expect(controller.getDomainBlacklistedStatus('https://app.scam.example')).toBe('BLACKLISTED')
+    expect(controller.getDomainBlacklistedStatus('https://uniswap.org')).toBe('VERIFIED')
+    // The hostname, then its registrable domain
+    expect(computeSha256).toHaveBeenCalledWith('app.scam.example')
+    expect(computeSha256).toHaveBeenCalledWith('scam.example')
+    controller.updatePhishingInterval.stop()
   })
 
   test('should blacklist subdomains of a listed domain', async () => {
