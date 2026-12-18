@@ -131,10 +131,49 @@ export const createKohakuKeystore = (deriveKey: (path: string) => Promise<Hex>):
   }
 }
 
+/** What a plugin reads from a response's `body` reader - the part of the Streams API it uses. */
+type BodyReadResult = { done: true; value: undefined } | { done: false; value: Uint8Array }
+
+/**
+ * Gives a response a `body` reader when the platform's fetch has none (React Native's), as the
+ * plugins read some responses through it, e.g. the Privacy Pools relayer client, and take a
+ * missing one for an empty answer. The reader hands over the whole body as one chunk, so a size
+ * limit the plugin checks per chunk is still checked, once the body is in. Reads the body only
+ * when asked to, so a response read with `json()` or `text()` instead is left as it was.
+ */
+export const withBodyReader = (response: Response): Response => {
+  if (response.body || typeof response.arrayBuffer !== 'function') return response
+
+  let isDone = false
+  const finish = async () => {
+    isDone = true
+  }
+  const reader = {
+    read: async (): Promise<BodyReadResult> => {
+      if (isDone) return { done: true, value: undefined }
+
+      isDone = true
+      return { done: false, value: new Uint8Array(await response.arrayBuffer()) }
+    },
+    cancel: finish,
+    releaseLock: () => {},
+    closed: Promise.resolve(undefined)
+  }
+
+  // An own property, as the response's class has no `body` to set
+  Object.defineProperty(response, 'body', {
+    value: { locked: false, getReader: () => reader, cancel: finish },
+    configurable: true
+  })
+
+  return response
+}
+
 /**
  * Gives plugins the app's own fetch, so platform wiring and interception stay in one place. A GET
  * to a URL, or a POST to one of `readPostUrls`, fails after `readTimeout` ms. Other requests have
  * no timeout, as they may broadcast and must not be given up on while they could still land.
+ * Responses always have a `body` reader - see `withBodyReader`.
  */
 export const createKohakuNetwork = (
   fetch: Fetch,
@@ -142,14 +181,16 @@ export const createKohakuNetwork = (
   /** URLs a POST to only asks for something, such as a relayer's quote, so it can be given up on. */
   readPostUrls: string[] = []
 ): Network => ({
-  fetch: (input, init) => {
+  fetch: async (input, init) => {
     const isUrl = typeof input === 'string' || input instanceof URL
     const method = init?.method?.toUpperCase() ?? 'GET'
     const isRead =
       isUrl && (method === 'GET' || (method === 'POST' && readPostUrls.includes(input.toString())))
-    if (!isRead) return fetch(input as any, init as any) as unknown as Promise<Response>
+    const response: Response = isRead
+      ? await fetchWithTimeout(fetch, input.toString(), init ?? {}, readTimeout)
+      : ((await fetch(input as any, init as any)) as unknown as Response)
 
-    return fetchWithTimeout(fetch, input.toString(), init ?? {}, readTimeout)
+    return withBodyReader(response)
   }
 })
 
