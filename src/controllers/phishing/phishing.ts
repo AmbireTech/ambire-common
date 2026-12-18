@@ -515,28 +515,6 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     const dappsData: { dappId: string; url: string }[] = []
     await forEachInSlices(urls, (url) => dappsData.push({ dappId: getDappIdFromUrl(url), url }))
 
-    if (process.env.IS_TESTING === 'true') {
-      dappsData.forEach(({ url, dappId }) => {
-        // Suspicious hosting check runs before the VERIFIED fallback so the status is set correctly.
-        if (isSuspiciousHostingDomain(url)) {
-          this.#domainsBlacklistedStatus.set(dappId, 'SUSPICIOUS_HOSTING')
-          return
-        }
-        this.#domainsBlacklistedStatus.set(
-          dappId,
-          this.#domainsBlacklistedStatus.get(dappId) || 'VERIFIED'
-        )
-      })
-
-      !!callback &&
-        callback(
-          Object.fromEntries(
-            dappsData.map(({ dappId }) => [dappId, this.#domainsBlacklistedStatus.get(dappId)])
-          ) as Record<string, BlacklistedStatus>
-        )
-      return
-    }
-
     // Priority: BLACKLISTED (phishing DB) > SUSPICIOUS_HOSTING > VERIFIED.
     await forEachInSlices(dappsData, ({ url, dappId }) => {
       if (this.#domains.length && this.#isDomainListed(dappId)) {
@@ -642,24 +620,6 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     // always return verified for the zero address
     if (addresses.includes(zeroAddress)) {
       this.#addressesBlacklistedStatus.set(zeroAddress, 'VERIFIED')
-    }
-
-    if (process.env.IS_TESTING === 'true') {
-      addresses.forEach((addr) => {
-        this.#addressesBlacklistedStatus.set(
-          addr,
-          this.#addressesBlacklistedStatus.get(addr) || 'VERIFIED'
-        )
-      })
-
-      !!callback &&
-        callback(
-          Object.fromEntries(
-            addresses.map((addr) => [addr, this.#addressesBlacklistedStatus.get(addr)])
-          ) as Record<string, BlacklistedStatus>
-        )
-      this.emitUpdate()
-      return
     }
 
     // The addresses are never sent to a server. Without the local list an address can only be

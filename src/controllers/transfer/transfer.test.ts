@@ -123,6 +123,20 @@ describe('Transfer Controller', () => {
     })
     expect(transferController.isRecipientHumanizerKnownTokenOrSmartContract).toBe(true)
   })
+  test('should flag a smart contract recipient written in lowercase', async () => {
+    const { transferController } = await prepareTest()
+
+    await transferController.update({
+      addressState: {
+        fieldValue: XWALLET_ADDRESS.toLowerCase(),
+        resolvedAddress: '',
+        resolvedAddressType: null,
+        isDomainResolving: false
+      }
+    })
+    expect(transferController.isRecipientHumanizerKnownTokenOrSmartContract).toBe(true)
+    expect(transferController.validationFormMsgs.recipientAddress.severity).toBe('error')
+  })
   test('should change selected token', async () => {
     const { transferController, tokens } = await prepareTest()
 

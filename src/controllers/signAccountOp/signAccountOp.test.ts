@@ -719,7 +719,7 @@ const init = async (
   const { op } = accountOp
   const network = networksCtrl.networks.find((x) => x.chainId === op.chainId)!
   await portfolio.updateSelectedAccount(account.addr, updateWholePortfolio ? undefined : [network])
-  const provider = getRpcProvider(network.rpcUrls, network.chainId)
+  const provider = getRpcProvider(network.rpcUrls, network.chainId, network.selectedRpcUrl)
 
   // Both are loaded live, from RPCs and the relayer. Stops here with the reason if either
   // failed to load, instead of failing later with an unrelated error
