@@ -618,7 +618,6 @@ export class MainController extends EventEmitter implements IMainController {
       eventEmitterRegistry,
       fetch: this.fetch,
       storage: this.storage,
-      addressBook: this.addressBook,
       accounts: this.accounts,
       ui: this.ui,
       featureFlags: this.featureFlags
@@ -659,7 +658,8 @@ export class MainController extends EventEmitter implements IMainController {
       this.dapps,
       this.erc7730,
       platform,
-      this.safe
+      this.safe,
+      this.phishing
     )
 
     this.activity = new ActivityController(
