@@ -143,6 +143,13 @@ const prepareTest = async (
   return { controller, mainCtrl }
 }
 
+// setDappToConnectIfNeeded starts the security check of the app to connect without waiting for it
+const waitForDappToConnectSecurityCheck = async (
+  controller: Awaited<ReturnType<typeof prepareTest>>['controller']
+) => {
+  while (controller.dappToConnect?.blacklisted === 'LOADING') await wait(0)
+}
+
 describe('DappsController', () => {
   test('should initialize', async () => {
     const { controller } = await prepareTest()
@@ -324,9 +331,9 @@ describe('DappsController', () => {
     })
   })
 
-  test('should refresh the dapp connection security check after enabling the scam checker', async () => {
-    const session = new Session({ tabId: 1, url: 'https://metamask.github.io/test-dapp/' })
-    session.setProp({ name: 'E2E Test Dapp' })
+  test('checks the app to connect when the scam list updates are turned off', async () => {
+    const session = new Session({ tabId: 1, url: 'https://scam-list-entry.example/connect' })
+    session.setProp({ name: 'Listed app' })
     const request: DappConnectRequest = {
       id: 1,
       kind: 'dappConnect',
@@ -342,34 +349,23 @@ describe('DappsController', () => {
       ]
     }
 
-    const { controller, mainCtrl } = await prepareTest(async (storageCtrl) => {
-      await storageCtrl.set('dappsV2', predefinedDapps)
-      await storageCtrl.set('lastDappsUpdateVersion', '1.0.0')
-    })
+    const { controller, mainCtrl } = await prepareTest(
+      async (storageCtrl) => {
+        await storageCtrl.set('dappsV2', predefinedDapps)
+        await storageCtrl.set('lastDappsUpdateVersion', '1.0.0')
+      },
+      undefined,
+      false,
+      true,
+      makeBundledPhishingListLoader({ domains: ['scam-list-entry.example'] })
+    )
     await controller.initialLoadPromise
     await mainCtrl.featureFlags.setFeatureFlag('scamAndPhishingChecker', false)
 
     await controller.setDappToConnectIfNeeded(request)
+    await waitForDappToConnectSecurityCheck(controller)
 
-    expect(controller.dappToConnect?.blacklisted).toBe('FAILED_TO_GET')
-
-    const updateDomainsSpy = jest
-      .spyOn(mainCtrl.phishing, 'updateDomainsBlacklistedStatus')
-      .mockImplementation(async (urls, callback) => {
-        expect(urls).toEqual([session.origin])
-        expect(controller.dappToConnect?.blacklisted).toBe('LOADING')
-        expect(mainCtrl.featureFlags.isFeatureEnabled('scamAndPhishingChecker')).toBe(true)
-        callback({ [session.id]: 'VERIFIED' })
-      })
-
-    try {
-      await controller.enableScamCheckerAndRefreshDappToConnect()
-
-      expect(updateDomainsSpy).toHaveBeenCalledTimes(1)
-      expect(controller.dappToConnect?.blacklisted).toBe('VERIFIED')
-    } finally {
-      updateDomainsSpy.mockRestore()
-    }
+    expect(controller.dappToConnect?.blacklisted).toBe('BLACKLISTED')
   })
 
   test('should sync dapps blacklisted status only when phishing.shouldSyncDapps is true', async () => {
@@ -436,7 +432,7 @@ describe('DappsController', () => {
           callback(statuses as { [key: string]: BlacklistedStatus })
         })
 
-    test('should not return scam checker banners when the checker is disabled', async () => {
+    test('returns scam checker banners when the scam list updates are turned off', async () => {
       const updateDomainsSpy = mockDappVerificationStatuses({ 'aave.com': 'BLACKLISTED' })
 
       try {
@@ -453,7 +449,9 @@ describe('DappsController', () => {
 
         await mainCtrl.featureFlags.setFeatureFlag('scamAndPhishingChecker', false)
 
-        expect(controller.getDappVerificationBanner([aave.url])).toBeNull()
+        expect(controller.getDappVerificationBanner([aave.url])?.id).toBe(
+          DAPP_VERIFICATION_BANNER_IDS.BLACKLISTED
+        )
       } finally {
         updateDomainsSpy.mockRestore()
       }
@@ -4595,6 +4593,7 @@ describe('DappsController', () => {
       await mainCtrl.featureFlags.setFeatureFlag('scamAndPhishingChecker', false)
 
       await controller.setDappToConnectIfNeeded(makeConnectRequest(session))
+      await waitForDappToConnectSecurityCheck(controller)
 
       expect(controller.dappToConnect?.icon).toBe('')
       expect(controller.dappToConnectImpersonation).toMatchObject({
@@ -4631,6 +4630,7 @@ describe('DappsController', () => {
       )
       await mainCtrl.featureFlags.setFeatureFlag('scamAndPhishingChecker', false)
       await controller.setDappToConnectIfNeeded(makeConnectRequest(session))
+      await waitForDappToConnectSecurityCheck(controller)
       expect(controller.dappToConnectImpersonation).not.toBe(null)
 
       await controller.setDappToConnectIfNeeded(null)

@@ -124,7 +124,7 @@ describe('PhishingController', () => {
     expect(controller.updatePhishingInterval.running).toBe(true)
   })
 
-  test('should resolve domain checks without fetching and skip address checks when the checker is disabled', async () => {
+  test('checks domains and addresses against the bundled list, and downloads nothing, when list updates are turned off', async () => {
     const scamAddress = '0x20a9ff01b49cd8967cdd8081c547236eed1d1a4e'
     const { mockFetch, requests } = makeScamcheckerFetch(() => ({
       ok: true,
@@ -159,10 +159,10 @@ describe('PhishingController', () => {
 
     expect(requests).toEqual([])
     expect(domainCallback).toHaveBeenLastCalledWith({
-      'foourmemez.com': 'FAILED_TO_GET',
-      'example.com': 'FAILED_TO_GET'
+      'foourmemez.com': 'BLACKLISTED',
+      'example.com': 'VERIFIED'
     })
-    expect(addressCallback).not.toHaveBeenCalled()
+    expect(addressCallback).toHaveBeenLastCalledWith({ [scamAddress]: 'BLACKLISTED' })
   })
 
   test('should check addresses when the checker is enabled', async () => {

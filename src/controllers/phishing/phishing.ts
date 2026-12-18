@@ -110,6 +110,8 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
   #featureFlags: IFeatureFlagsController
 
+  // Whether the list may be updated from the relayer. The checks run either way, against the
+  // bundled list and the changes downloaded so far.
   #isScamAndPhishingCheckerEnabled: boolean
 
   #getBundledPhishingList: () => Promise<Uint8Array>
@@ -382,6 +384,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
    * 2) switches to the failed-retry interval when the fetch/update flow throws
    */
   async continuouslyUpdatePhishing() {
+    // The opt-out stops the downloads only; the checks keep using the list the app has
     if (!this.#featureFlags.isFeatureEnabled('scamAndPhishingChecker')) return
 
     // The update asks for the changes since the version it has, so it must not run before the
@@ -661,21 +664,11 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     this.emitUpdate()
   }
 
+  /** Checks the domains also when list updates are turned off, against the list the app has. */
   async updateDomainsBlacklistedStatus(
     urls: string[],
     callback: (res: { [dappId: string]: BlacklistedStatus }) => void
   ) {
-    if (!this.#featureFlags.isFeatureEnabled('scamAndPhishingChecker')) {
-      if (!urls.length) return
-
-      const statuses: { [dappId: string]: BlacklistedStatus } = {}
-      urls.forEach((url) => {
-        statuses[getDappIdFromUrl(url)] = 'FAILED_TO_GET'
-      })
-      callback(statuses)
-      return
-    }
-
     try {
       await this.#fetchAndSetDomainsBlacklistedStatus(urls, callback)
     } catch (err: any) {
@@ -687,12 +680,11 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     }
   }
 
+  /** Checks the addresses also when list updates are turned off, against the list the app has. */
   async updateAddressesBlacklistedStatus(
     urls: string[],
     callback: (res: { [dappId: string]: BlacklistedStatus }) => void
   ) {
-    if (!this.#featureFlags.isFeatureEnabled('scamAndPhishingChecker')) return
-
     try {
       await this.#fetchAndSetAddressesBlacklistedStatus(urls, callback)
     } catch (err: any) {
