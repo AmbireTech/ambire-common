@@ -51,11 +51,16 @@ import {
   checkKohakuFingerprints,
   getUncheckedDepositors
 } from '../../libs/privacyPools/kohakuFingerprints'
+import { PrivacyPoolsPoolCoversByToken } from '../../libs/privacyPools/poolStats'
 import { getPrivacyPoolsDepositPrivacy } from '../../libs/privacyPools/leaks/leaks'
 import {
   findPrivacyPoolsDepositLabel,
   getPrivacyPoolsSendableDeposits
 } from '../../libs/privacyPools/notes'
+import {
+  createInProcessPrivacyPoolsPluginFactory,
+  CreatePrivacyPoolsPluginFactory
+} from '../../libs/privacyPools/plugin'
 import { fetchPrivacyPoolsPrices, getPrivacyPoolsPriceKey } from '../../libs/privacyPools/prices'
 import {
   createProverFactory,
@@ -80,7 +85,7 @@ import { PrivacyPoolsDepositParams, PrivacyPoolsDeposits } from './deposits'
 import { privacyPoolsErrors } from './errors'
 import { PrivacyPoolsExpectedChanges } from './expectedChanges'
 import { PrivacyPoolsHistory } from './history'
-import { PrivacyPoolsPoolCoversByToken, PrivacyPoolsPoolStatsReader } from './poolStats'
+import { PrivacyPoolsPoolStatsReader } from './poolStats'
 import { PrivacyPoolsProtocolRegistry } from './protocolRegistry'
 import { PrivacyPoolsRagequit } from './ragequit'
 import { PrivacyPoolsSendFormState } from './sendForm'
@@ -207,6 +212,7 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
     circuitsBaseUrl,
     proverFactory,
     merkleTreeBuilder,
+    createPluginFactory,
     onAccountsRemoved,
     getPendingAccountOps,
     eventEmitterRegistry,
@@ -233,6 +239,12 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
      * trees per builder.
      */
     merkleTreeBuilder?: MerkleTreeBuilder
+    /**
+     * Makes the factory of the plugins that run outside this context (the mobile app's hidden
+     * WebView), which then prove and build their trees there too, so `proverFactory` and
+     * `merkleTreeBuilder` are not used. Absent, the plugins run here.
+     */
+    createPluginFactory?: CreatePrivacyPoolsPluginFactory
     onAccountsRemoved: (seedIds: string[]) => Promise<void>
     /** The transactions broadcast but not confirmed, and the current request batch. */
     getPendingAccountOps: () => PendingAccountOp[]
@@ -285,11 +297,14 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
       (circuit) => (circuit === 'withdraw' ? this.#withdrawal.provingSignal : null)
     )
 
-    this.#registry = new PrivacyPoolsProtocolRegistry(
-      ctx,
-      cancellableProverFactory,
-      merkleTreeBuilder
-    )
+    const pluginFactory = createPluginFactory
+      ? createPluginFactory(ctx.chainStorage)
+      : createInProcessPrivacyPoolsPluginFactory({
+          chainStorage: ctx.chainStorage,
+          proverFactory: cancellableProverFactory,
+          merkleTreeBuilder
+        })
+    this.#registry = new PrivacyPoolsProtocolRegistry(ctx, pluginFactory)
     this.#sync = new PrivacyPoolsSync(
       ctx,
       this.#registry,
@@ -307,7 +322,8 @@ export class PrivacyPoolsController extends EventEmitter implements IPrivacyPool
       this.#builtCalls,
       this.#expectedChanges
     )
-    this.#poolStatsReader = new PrivacyPoolsPoolStatsReader(ctx)
+    // Where the plugins run, if the platform runs them elsewhere: they hold the chain's state
+    this.#poolStatsReader = new PrivacyPoolsPoolStatsReader(ctx, pluginFactory.readPoolStats)
     this.#withdrawal = new PrivacyPoolsWithdrawal(
       ctx,
       this.#registry,
