@@ -66,6 +66,7 @@ import {
   ReadyToAddKeys,
   SigningAuthResult,
   StoredKey,
+  StoredAmbireIcePairings,
   StoredKeystoreSeed,
   StoredLatticeSession,
   SyncedSeed
@@ -147,6 +148,9 @@ const getLatticeSessionPayload = (stored: StoredLatticeSession): AESGCMEncrypted
   return tryParseGcmPayload(stored.encrypted)
 }
 
+/** The `version` of a saved Ambire Ice pairing (see `StoredAmbireIcePairings`) this app writes and reads */
+const AMBIRE_ICE_PAIRING_VERSION = 1
+
 const KEYSTORE_UNEXPECTED_ERROR_MESSAGE =
   'Keystore unexpected error. If the problem persists, please contact support.'
 
@@ -226,6 +230,21 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
    * would otherwise bring back an older session
    */
   #latticeSessionChanges: Promise<void> = Promise.resolve()
+
+  /** The saved Ambire Ice pairings, still encrypted. Read through `getAmbireIcePairings` */
+  #ambireIcePairings: StoredAmbireIcePairings = {}
+
+  /**
+   * The Ambire Ice pairings made before the first password is set (on the first setup), by
+   * device id. Saved once it is set (see `#addQueuedKeysAndSeeds`).
+   */
+  #ambireIcePairingsToAddOnKeystoreReady: Record<string, string> = {}
+
+  /**
+   * The writes of `#ambireIcePairings` to the storage, chained so that a slower write finishing
+   * last can't bring back an older list
+   */
+  #ambireIcePairingWrites: Promise<void> = Promise.resolve()
 
   /**
    * Whether the stored recovery phrases have been read. False if reading failed, when `seeds` may
@@ -315,12 +334,14 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
   async #load() {
     try {
-      const [keystoreSeeds, keyStoreUid, keystoreKeys, latticeSession] = await Promise.all([
-        this.#storage.get('keystoreSeeds', []),
-        this.#storage.get('keyStoreUid', null),
-        this.#storage.get('keystoreKeys', []),
-        this.#storage.get('keystoreLatticeSession', null)
-      ])
+      const [keystoreSeeds, keyStoreUid, keystoreKeys, latticeSession, ambireIcePairings] =
+        await Promise.all([
+          this.#storage.get('keystoreSeeds', []),
+          this.#storage.get('keyStoreUid', null),
+          this.#storage.get('keystoreKeys', []),
+          this.#storage.get('keystoreLatticeSession', null),
+          this.#storage.get('keystoreAmbireIcePairings', {})
+        ])
       this.keyStoreUid = keyStoreUid
       this.#keystoreSeeds = keystoreSeeds.map((s) => {
         if (s.id) return s
@@ -332,6 +353,7 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
       this.areSeedsLoaded = true
       this.#keystoreKeys = keystoreKeys
       this.#latticeSession = latticeSession
+      this.#ambireIcePairings = ambireIcePairings
     } catch (e: any) {
       this.emitError({
         message:
@@ -362,6 +384,7 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
     this.#seedsToAddOnKeystoreReady = []
     this.#internalKeysToAddOnKeystoreReady = []
+    this.#ambireIcePairingsToAddOnKeystoreReady = {}
     this.emitUpdate()
   }
 
@@ -1189,7 +1212,8 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     const hasQueuedData =
       !!this.#seedsToAddOnKeystoreReady.length ||
       !!this.#internalKeysToAddOnKeystoreReady.length ||
-      !!this.#externalKeysToAddOnKeystoreReady.length
+      !!this.#externalKeysToAddOnKeystoreReady.length ||
+      !!Object.keys(this.#ambireIcePairingsToAddOnKeystoreReady).length
 
     if (!hasQueuedData) return
 
@@ -1205,6 +1229,7 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
       await this.#addSeeds(seedsToAdd, false)
       await this.#addKeys(internalKeysToAdd)
       await this.#addKeysExternallyStored(externalKeysToAdd)
+      await this.#addQueuedAmbireIcePairings()
     } catch (error: any) {
       this.emitError({
         level: 'major',
@@ -1573,11 +1598,13 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
   async removeKey(addr: Key['addr'], type: Key['type']) {
     await this.initialLoadPromise
-    this.#removeKeyFromMemory(addr, type)
+    const removedKey = this.#removeKeyFromMemory(addr, type)
     await this.#storage.set('keystoreKeys', this.#keystoreKeys)
+    await this.#removeUnusedAmbireIcePairing(removedKey)
   }
 
-  #removeKeyFromMemory(addr: Key['addr'], type: Key['type']) {
+  /** Removes the key from memory only, and returns it */
+  #removeKeyFromMemory(addr: Key['addr'], type: Key['type']): StoredKey {
     if (!this.isUnlocked)
       throw new EmittableError({
         message:
@@ -1586,7 +1613,8 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
         error: new Error('keystore: not unlocked')
       })
     const keys = this.#keystoreKeys
-    if (!keys.find((x) => x.addr === addr && x.type === type))
+    const keyToRemove = keys.find((x) => x.addr === addr && x.type === type)
+    if (!keyToRemove)
       throw new EmittableError({
         message: KEYSTORE_UNEXPECTED_ERROR_MESSAGE,
         level: 'major',
@@ -1600,6 +1628,8 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
       return !isMatching
     })
+
+    return keyToRemove
   }
 
   /**
@@ -1609,9 +1639,10 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
   async deleteKey(addr: Key['addr'], type: Key['type']) {
     await this.withStatus('deleteKey', async () => {
       await this.initialLoadPromise
-      this.#removeKeyFromMemory(addr, type)
+      const removedKey = this.#removeKeyFromMemory(addr, type)
       this.emitUpdate()
       await this.#storage.set('keystoreKeys', this.#keystoreKeys)
+      await this.#removeUnusedAmbireIcePairing(removedKey)
     })
   }
 
@@ -2087,6 +2118,168 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     await this.#storage.set('keystoreLatticeSession', session)
   }
 
+  /** Whether an Ambire Ice is paired, so its connect screen knows if it has to pair first */
+  get hasAmbireIcePairing() {
+    return (
+      !!Object.keys(this.#ambireIcePairings).length ||
+      !!Object.keys(this.#ambireIcePairingsToAddOnKeystoreReady).length
+    )
+  }
+
+  /**
+   * Saves the pairing of an Ambire Ice (the host key and the credential the device issued for
+   * it) encrypted, in place of the one saved for that device before. Before the first password
+   * is set, it's kept in memory and saved once the password is. Replies to `requestId` when the
+   * UI waits for it. A failure is reported, and the device then asks to be paired again.
+   */
+  async saveAmbireIcePairing(deviceId: string, pairing: string, requestId?: string) {
+    try {
+      await this.#saveAmbireIcePairing(deviceId, pairing)
+      if (requestId) this.#ui.message.sendUiMessage({ requestId, ok: true })
+    } catch (error: any) {
+      const message = "Couldn't save the connection to your Ambire Ice. Please try again."
+      this.emitError({
+        level: 'silent',
+        message,
+        error:
+          error instanceof Error
+            ? error
+            : new Error('keystore: saving the Ambire Ice pairing failed')
+      })
+      if (requestId) this.#ui.message.sendUiMessage({ requestId, ok: false, error: message })
+    }
+  }
+
+  async #saveAmbireIcePairing(deviceId: string, pairing: string) {
+    await this.initialLoadPromise
+    if (!deviceId) throw new Error('keystore: no Ambire Ice device id')
+    if (!pairing) throw new Error('keystore: no Ambire Ice pairing to save')
+
+    if (!this.isReadyToStoreKeys) {
+      this.#ambireIcePairingsToAddOnKeystoreReady[deviceId] = pairing
+      this.emitUpdate()
+      return
+    }
+    if (!this.#mainKey) throw new Error('keystore: not unlocked')
+
+    const encrypted = await encryptWithKey(this.#mainKey, toUtf8Bytes(pairing))
+    this.#ambireIcePairings = {
+      ...this.#ambireIcePairings,
+      [deviceId]: { version: AMBIRE_ICE_PAIRING_VERSION, encrypted }
+    }
+    this.emitUpdate()
+    await this.#writeAmbireIcePairings()
+  }
+
+  /**
+   * The saved Ambire Ice pairings, decrypted, and the ones waiting for the first password. A
+   * saved pairing this app can't read (damaged, or saved by another version) is removed and
+   * reported, so that device asks to be paired again. Throws when locked.
+   */
+  async getAmbireIcePairings(): Promise<string[]> {
+    await this.initialLoadPromise
+    const queuedPairings = Object.values(this.#ambireIcePairingsToAddOnKeystoreReady)
+    // Nothing can be saved before the first password, so only the queued ones exist
+    if (!this.isReadyToStoreKeys) return queuedPairings
+    if (!this.#mainKey) throw new Error('keystore: not unlocked')
+
+    const mainKey = this.#mainKey
+    const storedPairings = this.#ambireIcePairings
+    const pairings: string[] = []
+    const unreadableDeviceIds: string[] = []
+    for (const [deviceId, stored] of Object.entries(storedPairings)) {
+      try {
+        // `tryParseGcmPayload` throws when it looks encrypted but is malformed
+        const payload =
+          stored?.version === AMBIRE_ICE_PAIRING_VERSION
+            ? tryParseGcmPayload(stored.encrypted)
+            : null
+        if (!payload) throw new Error('keystore: unsupported Ambire Ice pairing format')
+        pairings.push(toUtf8String(await decryptWithKey(mainKey, payload)))
+      } catch {
+        // The original error isn't reported, as the decoding ones can include the decrypted bytes
+        unreadableDeviceIds.push(deviceId)
+      }
+    }
+
+    if (unreadableDeviceIds.length) {
+      this.emitError({
+        level: 'silent',
+        message: 'A saved Ambire Ice connection could not be read, so it was removed.',
+        error: new Error('keystore: could not read a saved Ambire Ice pairing')
+      })
+      // A pairing saved meanwhile is a new one, not the one that couldn't be read
+      const isUnchanged = (deviceId: string) =>
+        this.#ambireIcePairings[deviceId] === storedPairings[deviceId]
+      this.#ambireIcePairings = Object.fromEntries(
+        Object.entries(this.#ambireIcePairings).filter(
+          ([deviceId]) => !unreadableDeviceIds.includes(deviceId) || !isUnchanged(deviceId)
+        )
+      )
+      this.emitUpdate()
+      await this.#writeAmbireIcePairings()
+    }
+
+    return [...pairings, ...queuedPairings]
+  }
+
+  /** Saves the Ambire Ice pairings made before the first password was set */
+  async #addQueuedAmbireIcePairings() {
+    for (const [deviceId, pairing] of Object.entries(this.#ambireIcePairingsToAddOnKeystoreReady)) {
+      await this.#saveAmbireIcePairing(deviceId, pairing)
+      // Dropped from the queue only once saved, so it can be read all along. Unless the device
+      // was paired again meanwhile, which queued the newer pairing.
+      if (this.#ambireIcePairingsToAddOnKeystoreReady[deviceId] === pairing) {
+        delete this.#ambireIcePairingsToAddOnKeystoreReady[deviceId]
+      }
+    }
+  }
+
+  /**
+   * Removes the pairing of the Ambire Ice a removed key was on, once no key left is on that
+   * device. A failure is only reported, as the key is removed anyway.
+   */
+  async #removeUnusedAmbireIcePairing(removedKey: StoredKey) {
+    if (removedKey.type !== 'ambire') return
+
+    const { deviceId } = removedKey.meta
+    const isDeviceStillUsed = this.#keystoreKeys.some(
+      (key) => key.type === 'ambire' && key.meta.deviceId === deviceId
+    )
+    if (isDeviceStillUsed) return
+
+    delete this.#ambireIcePairingsToAddOnKeystoreReady[deviceId]
+    if (!this.#ambireIcePairings[deviceId]) return
+
+    this.#ambireIcePairings = Object.fromEntries(
+      Object.entries(this.#ambireIcePairings).filter(([id]) => id !== deviceId)
+    )
+    this.emitUpdate()
+    try {
+      await this.#writeAmbireIcePairings()
+    } catch (error: any) {
+      this.emitError({
+        level: 'silent',
+        message: 'Could not remove the saved connection to your Ambire Ice.',
+        error:
+          error instanceof Error
+            ? error
+            : new Error('keystore: removing the Ambire Ice pairing failed')
+      })
+    }
+  }
+
+  /** Stores `#ambireIcePairings`, as it is once the writes called before are done */
+  #writeAmbireIcePairings(): Promise<void> {
+    const result = this.#ambireIcePairingWrites.then(() =>
+      this.#storage.set('keystoreAmbireIcePairings', this.#ambireIcePairings)
+    )
+    // The caller gets a failed write's error through `result`, while the queue moves on
+    this.#ambireIcePairingWrites = result.catch(() => undefined)
+
+    return result
+  }
+
   async getSavedSeed(id: string): Promise<KeystoreSeed> {
     await this.initialLoadPromise
 
@@ -2474,7 +2667,8 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
       isPasswordUnlockRequired: this.isPasswordUnlockRequired,
       hasKeystoreTempSeed: this.hasKeystoreTempSeed,
       hasTempSeed: this.hasTempSeed,
-      isReadyToStoreKeys: this.isReadyToStoreKeys
+      isReadyToStoreKeys: this.isReadyToStoreKeys,
+      hasAmbireIcePairing: this.hasAmbireIcePairing
     }
   }
 }
