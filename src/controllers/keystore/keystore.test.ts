@@ -2453,3 +2453,183 @@ describe('KeystoreController keys this device cannot sign with', () => {
     })
   })
 })
+
+describe('KeystoreController Ambire Ice pairings', () => {
+  suppressConsoleBeforeEach()
+
+  // Shaped like what the extension saves: the host key and the credential the device issued
+  const PAIRING = JSON.stringify({ hostStaticKey: 'ab'.repeat(32), credential: 'c0ffee' })
+  const NEWER_PAIRING = JSON.stringify({ hostStaticKey: 'cd'.repeat(32), credential: 'beef' })
+  const OTHER_DEVICE_PAIRING = JSON.stringify({
+    hostStaticKey: 'ef'.repeat(32),
+    credential: 'f00d'
+  })
+
+  let storage: ReturnType<typeof produceMemoryStore>
+  let storageCtrl: StorageController
+  let keystoreCtrl: IKeystoreController
+
+  const createKeystore = () =>
+    new KeystoreController(
+      'default',
+      storageCtrl,
+      { ...keystoreSigners, ambire: LedgerSigner },
+      new UiController({ uiManager })
+    )
+
+  const getStoredEntries = () => storage.get('keystoreAmbireIcePairings', {})
+
+  const createIceKey = (
+    addr: string,
+    deviceId: string
+  ): HdExternalKey & { dedicatedToOneSA: boolean } => ({
+    addr,
+    type: 'ambire',
+    label: `Ambire Ice ${addr}`,
+    dedicatedToOneSA: false,
+    meta: {
+      deviceId,
+      deviceModel: 'Ice',
+      hdPathTemplate: BIP44_STANDARD_DERIVATION_TEMPLATE,
+      index: 0,
+      createdAt: null
+    }
+  })
+  const FIRST_KEY = createIceKey('0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045', 'ICE-1')
+  const SECOND_KEY = createIceKey('0xe95DB32209A2E132B262Ab12BAFf8F6007e30254', 'ICE-1')
+  const OTHER_DEVICE_KEY = createIceKey('0x77777777789A8BBEE6C64381e5E89E501fb0e4c8', 'ICE-2')
+
+  beforeEach(async () => {
+    storage = produceMemoryStore()
+    storageCtrl = new StorageController(storage)
+    keystoreCtrl = createKeystore()
+    await keystoreCtrl.addSecret('password', pass, '', false)
+    await keystoreCtrl.unlockWithSecret('password', pass)
+  })
+
+  test('saves one encrypted pairing per device, and reads them back after a restart', async () => {
+    expect(keystoreCtrl.hasAmbireIcePairing).toBe(false)
+    await expect(keystoreCtrl.getAmbireIcePairings()).resolves.toEqual([])
+
+    await keystoreCtrl.saveAmbireIcePairing('ICE-1', PAIRING)
+    await keystoreCtrl.saveAmbireIcePairing('ICE-2', OTHER_DEVICE_PAIRING)
+    // Pairing the same device again replaces its pairing, not the other device's
+    await keystoreCtrl.saveAmbireIcePairing('ICE-1', NEWER_PAIRING)
+
+    expect(keystoreCtrl.hasAmbireIcePairing).toBe(true)
+    const stored = await getStoredEntries()
+    expect(Object.keys(stored)).toEqual(['ICE-1', 'ICE-2'])
+    expect(stored['ICE-1']).toEqual({
+      version: 1,
+      encrypted: { cipherType: 'AES-GCM', ciphertext: expect.any(String), iv: expect.any(String) }
+    })
+    const storedText = JSON.stringify(stored)
+    ;['ab'.repeat(32), 'cd'.repeat(32), 'ef'.repeat(32), 'c0ffee', 'beef', 'f00d'].forEach(
+      (secret) => expect(storedText).not.toContain(secret)
+    )
+
+    const restartedKeystore = createKeystore()
+    await restartedKeystore.unlockWithSecret('password', pass)
+    expect(restartedKeystore.hasAmbireIcePairing).toBe(true)
+    await expect(restartedKeystore.getAmbireIcePairings()).resolves.toEqual([
+      NEWER_PAIRING,
+      OTHER_DEVICE_PAIRING
+    ])
+  })
+
+  test('replies to the UI that waits for the save', async () => {
+    const sendUiMessage = jest.spyOn(uiManager.message, 'sendUiMessage')
+
+    await keystoreCtrl.saveAmbireIcePairing('ICE-1', PAIRING, 'request-id')
+    // Read from the calls, as the mocked `sendUiMessage` is typed without parameters
+    expect(sendUiMessage.mock.calls).toContainEqual([{ requestId: 'request-id', ok: true }])
+
+    keystoreCtrl.lock()
+    await keystoreCtrl.saveAmbireIcePairing('ICE-1', NEWER_PAIRING, 'locked-request-id')
+    expect(sendUiMessage.mock.calls).toContainEqual([
+      {
+        requestId: 'locked-request-id',
+        ok: false,
+        error: "Couldn't save the connection to your Ambire Ice. Please try again."
+      }
+    ])
+    sendUiMessage.mockRestore()
+  })
+
+  test('when locked, refuses to save or read, and keeps what is saved', async () => {
+    await keystoreCtrl.saveAmbireIcePairing('ICE-1', PAIRING)
+    const storedBefore = await getStoredEntries()
+    keystoreCtrl.lock()
+
+    await keystoreCtrl.saveAmbireIcePairing('ICE-1', NEWER_PAIRING)
+    await expect(keystoreCtrl.getAmbireIcePairings()).rejects.toThrow('keystore: not unlocked')
+    await expect(getStoredEntries()).resolves.toEqual(storedBefore)
+
+    await keystoreCtrl.unlockWithSecret('password', pass)
+    await expect(keystoreCtrl.getAmbireIcePairings()).resolves.toEqual([PAIRING])
+  })
+
+  test('keeps a pairing made before the first password in memory, and saves it once the password is set', async () => {
+    storage = produceMemoryStore()
+    storageCtrl = new StorageController(storage)
+    const newKeystore = createKeystore()
+
+    await newKeystore.saveAmbireIcePairing('ICE-1', PAIRING)
+
+    expect(newKeystore.hasAmbireIcePairing).toBe(true)
+    await expect(newKeystore.getAmbireIcePairings()).resolves.toEqual([PAIRING])
+    await expect(getStoredEntries()).resolves.toEqual({})
+
+    await newKeystore.addSecret('password', pass, '', true)
+
+    const stored = await getStoredEntries()
+    expect(Object.keys(stored)).toEqual(['ICE-1'])
+    expect(JSON.stringify(stored)).not.toContain('ab'.repeat(32))
+    await expect(newKeystore.getAmbireIcePairings()).resolves.toEqual([PAIRING])
+  })
+
+  test("removes a device's pairing once its last key is removed", async () => {
+    await keystoreCtrl.addKeysExternallyStored([FIRST_KEY, SECOND_KEY, OTHER_DEVICE_KEY])
+    await keystoreCtrl.saveAmbireIcePairing('ICE-1', PAIRING)
+    await keystoreCtrl.saveAmbireIcePairing('ICE-2', OTHER_DEVICE_PAIRING)
+
+    await keystoreCtrl.removeKey(FIRST_KEY.addr, 'ambire')
+    // Still has a key on that device
+    expect(Object.keys(await getStoredEntries())).toEqual(['ICE-1', 'ICE-2'])
+
+    await keystoreCtrl.deleteKey(SECOND_KEY.addr, 'ambire')
+    expect(Object.keys(await getStoredEntries())).toEqual(['ICE-2'])
+    await expect(keystoreCtrl.getAmbireIcePairings()).resolves.toEqual([OTHER_DEVICE_PAIRING])
+
+    await keystoreCtrl.removeKey(OTHER_DEVICE_KEY.addr, 'ambire')
+    expect(keystoreCtrl.hasAmbireIcePairing).toBe(false)
+    await expect(getStoredEntries()).resolves.toEqual({})
+  })
+
+  describe('a saved pairing this app cannot read', () => {
+    test("is removed and reported without its contents, keeping the other devices' pairings", async () => {
+      await keystoreCtrl.saveAmbireIcePairing('ICE-1', PAIRING)
+      await keystoreCtrl.saveAmbireIcePairing('ICE-2', OTHER_DEVICE_PAIRING)
+      const stored = await getStoredEntries()
+      await storage.set('keystoreAmbireIcePairings', {
+        ...stored,
+        'ICE-1': { ...stored['ICE-1']!, version: 2 },
+        'ICE-3': { version: 1, encrypted: { cipherType: 'AES-GCM', ciphertext: 42 } }
+      })
+      const restartedKeystore = createKeystore()
+      await restartedKeystore.unlockWithSecret('password', pass)
+      const emittedErrors: ErrorRef[] = []
+      restartedKeystore.onError((error) => emittedErrors.push(error))
+
+      await expect(restartedKeystore.getAmbireIcePairings()).resolves.toEqual([
+        OTHER_DEVICE_PAIRING
+      ])
+
+      expect(Object.keys(await getStoredEntries())).toEqual(['ICE-2'])
+      expect(emittedErrors).toEqual([expect.objectContaining({ level: 'silent' })])
+      expect(emittedErrors[0]!.error.message).toBe(
+        'keystore: could not read a saved Ambire Ice pairing'
+      )
+    })
+  })
+})
