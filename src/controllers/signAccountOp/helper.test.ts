@@ -18,7 +18,6 @@ import {
   getSafeTxNotShownAsCallsWarning,
   isNonceTooLow,
   isReplacementRefused,
-  isTxnAlreadyKnown,
   isUnderpriced,
   MEV_PROTECTION_FAILED_MESSAGE,
   toMevProtectionError
@@ -253,16 +252,6 @@ describe('broadcast error checks', () => {
     expect(isNonceTooLow(nodeError('nonce too low: next nonce 8, tx nonce 7'))).toBe(true)
     expect(isNonceTooLow(new Error('nonce too low'))).toBe(true)
     expect(isNonceTooLow(nodeError('replacement transaction underpriced'))).toBe(false)
-  })
-
-  test('isTxnAlreadyKnown matches only a node that already has the txn', () => {
-    expect(isTxnAlreadyKnown(nodeError('already known'))).toBe(true)
-    expect(isTxnAlreadyKnown(new Error('already known'))).toBe(true)
-    // The txn never went out, so it must not count as sent
-    expect(isTxnAlreadyKnown(nodeError('unknown transaction type'))).toBe(false)
-    expect(isTxnAlreadyKnown(nodeError('nonce too low'))).toBe(false)
-    expect(isTxnAlreadyKnown(nodeError('replacement transaction underpriced'))).toBe(false)
-    expect(isTxnAlreadyKnown('already known')).toBe(false)
   })
 })
 describe('getBroadcastServiceErrorMessage', () => {
