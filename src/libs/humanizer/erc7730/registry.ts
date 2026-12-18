@@ -15,7 +15,12 @@ import { AccountOp } from '../../accountOp/accountOp'
 import { Call } from '../../accountOp/types'
 import { CALLDATA_SELECTOR_HEX_LENGTH } from '../../decodeCall'
 import { getExactSafeTxCalls } from '../../safe/helpers'
-import { ABI_WORD_HEX_LENGTH, getAbiWordAsAddressHex, getAbiWordAsBigInt } from '../utils'
+import {
+  ABI_WORD_HEX_LENGTH,
+  getAbiWordAsAddressHex,
+  getAbiWordAsBigInt,
+  getMessageWithDeclaredDomain
+} from '../utils'
 import { getEip712FormatPrimaryType, getIncludes, mergeDescriptors } from './descriptor'
 import { getEip712EncodeTypeHash, getEip712EncodeTypeHashFromString } from './eip712'
 import { humanizeCallWithErc7730 } from './humanize'
@@ -765,8 +770,13 @@ export const resolveErc7730Descriptors = (
 }
 
 /** Everything one typed message needs, in the same plan/resolve shape as a call. */
-export const resolveErc7730Message = (message: Message, known: Erc7730Known): Erc7730Resolution => {
+export const resolveErc7730Message = (
+  originalMessage: Message,
+  known: Erc7730Known
+): Erc7730Resolution => {
   const wants: Erc7730Want[] = []
+  // The descriptor is picked only by the domain fields that are signed
+  const message = getMessageWithDeclaredDomain(originalMessage)
   if (message.content.kind !== 'typedMessage') return { descriptor: null, wants }
 
   const verifyingContract = message.content.domain.verifyingContract

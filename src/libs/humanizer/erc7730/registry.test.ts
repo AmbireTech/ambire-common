@@ -9,10 +9,13 @@ import {
   getTestErc7730MessageDescriptor,
   SAFE_PROXY_V1_4_1_RUNTIME_CODE
 } from '../../../controllers/erc7730/testDescriptors'
+import { Message } from '../../../interfaces/userRequest'
 import { AccountOp } from '../../accountOp/accountOp'
+import { stringify } from '../../richJson/richJson'
+import { humanizeMessage } from '..'
 import { validateDescriptor } from './descriptor'
 import { getEip712EncodeTypeHashFromString } from './eip712'
-import { resolveErc7730Call, selectEip712DescriptorPath } from './registry'
+import { resolveErc7730Call, resolveErc7730Message, selectEip712DescriptorPath } from './registry'
 import { EMPTY_ERC7730_KNOWN, Erc7730Registry } from './types'
 
 describe('ERC-7730 registry', () => {
@@ -347,6 +350,11 @@ describe('ERC-7730 registry', () => {
           verifyingContract
         },
         types: {
+          EIP712Domain: [
+            { name: 'name', type: 'string' },
+            { name: 'chainId', type: 'uint256' },
+            { name: 'verifyingContract', type: 'address' }
+          ],
           Permit: [
             { name: 'owner', type: 'address' },
             { name: 'spender', type: 'address' },
@@ -478,5 +486,59 @@ describe('selectEip712DescriptorPath', () => {
   test('without a type hash, picks only the sole descriptor of the primary type', () => {
     expect(selectEip712DescriptorPath(candidates, 'Permit', null)).toBe('permit.json')
     expect(selectEip712DescriptorPath(candidates, 'Order', null)).toBe(null)
+  })
+})
+
+describe('ERC-7730 typed messages and the EIP712Domain type', () => {
+  const token = '0x1111111111111111111111111111111111111111'
+  const getPermit = (domainFields: { name: string; type: string }[]): Message => ({
+    fromRequestId: 1,
+    accountAddr: '0x3333333333333333333333333333333333333333',
+    chainId: 1n,
+    signature: null,
+    content: {
+      kind: 'typedMessage',
+      types: {
+        EIP712Domain: domainFields,
+        Permit: [
+          { name: 'owner', type: 'address' },
+          { name: 'spender', type: 'address' },
+          { name: 'value', type: 'uint256' },
+          { name: 'nonce', type: 'uint256' },
+          { name: 'deadline', type: 'uint256' }
+        ]
+      },
+      domain: { chainId: 1, verifyingContract: token },
+      message: {
+        owner: '0x3333333333333333333333333333333333333333',
+        spender: '0x2222222222222222222222222222222222222222',
+        value: '1',
+        nonce: 0,
+        deadline: 1900000000
+      },
+      primaryType: 'Permit'
+    }
+  })
+  const chainIdField = { name: 'chainId', type: 'uint256' }
+  const declared = getPermit([chainIdField, { name: 'verifyingContract', type: 'address' }])
+  const undeclared = getPermit([chainIdField])
+  const { descriptor } = resolveErc7730Message(declared, EMPTY_ERC7730_KNOWN)
+
+  test('looks up a descriptor only for a declared verifying contract', () => {
+    expect(descriptor?.path).toBe('built-in/erc2612-permit')
+    expect(resolveErc7730Message(undeclared, EMPTY_ERC7730_KNOWN)).toEqual({
+      descriptor: null,
+      wants: []
+    })
+  })
+
+  test('humanizes without the undeclared fields and returns the original content', () => {
+    const humanized = humanizeMessage(declared, { erc7730Descriptor: descriptor! })
+    const humanizedUndeclared = humanizeMessage(undeclared, { erc7730Descriptor: descriptor! })
+
+    expect(stringify(humanized.fullVisualization)).toContain(token)
+    expect(stringify(humanizedUndeclared.fullVisualization)).not.toContain(token)
+    expect(humanized.content).toEqual(declared.content)
+    expect(humanizedUndeclared.content).toEqual(undeclared.content)
   })
 })

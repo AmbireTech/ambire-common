@@ -3764,6 +3764,12 @@ describe('ERC-7730 descriptors', () => {
           verifyingContract: WETH_ADDRESS
         },
         types: {
+          EIP712Domain: [
+            { name: 'name', type: 'string' },
+            { name: 'version', type: 'string' },
+            { name: 'chainId', type: 'uint256' },
+            { name: 'verifyingContract', type: 'address' }
+          ],
           Permit: [
             { name: 'owner', type: 'address' },
             { name: 'spender', type: 'address' },
@@ -3968,6 +3974,12 @@ describe('ERC-7730 descriptors', () => {
           verifyingContract: WETH_ADDRESS
         },
         types: {
+          EIP712Domain: [
+            { name: 'name', type: 'string' },
+            { name: 'version', type: 'string' },
+            { name: 'chainId', type: 'uint256' },
+            { name: 'verifyingContract', type: 'address' }
+          ],
           Permit: [
             { name: 'owner', type: 'address' },
             { name: 'spender', type: 'address' },
@@ -4057,6 +4069,11 @@ describe('ERC-7730 descriptors', () => {
           verifyingContract: permit2Address
         },
         types: {
+          EIP712Domain: [
+            { name: 'name', type: 'string' },
+            { name: 'chainId', type: 'uint256' },
+            { name: 'verifyingContract', type: 'address' }
+          ],
           PermitBatch: [
             { name: 'details', type: 'PermitDetails[]' },
             { name: 'spender', type: 'address' },
