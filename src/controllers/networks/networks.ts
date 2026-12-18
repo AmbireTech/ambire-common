@@ -891,7 +891,8 @@ export class NetworksController extends EventEmitter implements INetworksControl
 
   /**
    * Bulk-adds networks coming from another device. A network whose chainId is already
-   * here gets overridden, the rest of the networks stay untouched.
+   * here gets overridden, the rest of the networks stay untouched. The Colibri
+   * setting is not synced, each device keeps its own.
    */
   async mergeNetworks(networks: Network[]) {
     await this.initialLoadPromise
@@ -899,7 +900,11 @@ export class NetworksController extends EventEmitter implements INetworksControl
     if (!networks.length) return
 
     networks.forEach((network) => {
-      this.#networks[network.chainId.toString()] = omitInvalidExplorerUrl(network)
+      const chainId = network.chainId.toString()
+      this.#networks[chainId] = omitInvalidExplorerUrl({
+        ...network,
+        isColibriEnabled: this.#networks[chainId]?.isColibriEnabled
+      })
     })
 
     await this.#storage.set('networks', this.#networks)

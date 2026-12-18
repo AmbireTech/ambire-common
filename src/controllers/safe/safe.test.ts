@@ -18,6 +18,7 @@ import {
   findDeployData,
   getApiKit,
   getMessage,
+  getNewSafeCreation,
   getSafeAccountByOwner,
   getSafeApprovedHashSignature,
   isSafeContract,
@@ -47,6 +48,7 @@ jest.mock('../../utils/wait', () => jest.fn(async () => {}))
 
 const OWNER = '0xD8293ad21678c6F09Da139b4B62D38e514a03B78'
 const OTHER_OWNER = '0x94b0080a00579c1307b0ef2c499ad98a8ce58e58'
+const CREATION_OWNER: Hex = '0x1111111111111111111111111111111111111111'
 const SAFE_A = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
 const SAFE_B = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
 const SAFE_C = '0x4200000000000000000000000000000000000006'
@@ -161,6 +163,21 @@ describe('SafeController findSafe', () => {
 
     expect(isSafeContract).not.toHaveBeenCalled()
     expect(controller.importError).toBeUndefined()
+    // The setup data can't be read here, so the owners it has now stand in
+    expect(controller.safeInfo?.owners).toEqual([OWNER])
+  })
+
+  it('saves the owners the Safe was created with, which can differ from the ones it has now', async () => {
+    const provider = { getCode: jest.fn(async () => '0x1234') }
+    jest.mocked(getApiKit).mockReturnValue({
+      getSafeInfo: jest.fn(async () => ({ address: SAFE_A, owners: [OWNER], version: '1.4.1' }))
+    } as any)
+    jest.mocked(findDeployData).mockResolvedValue(getNewSafeCreation([CREATION_OWNER], 1))
+    const controller = createController([1n], { '1': provider })
+
+    await controller.findSafe(SAFE_A)
+
+    expect(controller.safeInfo?.owners).toEqual([CREATION_OWNER])
   })
 
   describe('when a request never answers', () => {

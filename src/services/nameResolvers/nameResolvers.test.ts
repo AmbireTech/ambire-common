@@ -17,6 +17,7 @@ const WARN_WINDOW = ENS_EXPIRY_WARN_WINDOW_IN_MS
 const ensResolver = DEFAULT_RESOLVERS.find((r) => r.id === 'ens')!
 const namoshiResolver = DEFAULT_RESOLVERS.find((r) => r.id === 'namoshi')!
 const gnsResolver = DEFAULT_RESOLVERS.find((r) => r.id === 'gns')!
+const wnsResolver = DEFAULT_RESOLVERS.find((r) => r.id === 'wns')!
 
 describe('matchNameResolver / getNameService', () => {
   it('routes a specific TLD to its service and everything else to the ENS fallback', () => {
@@ -25,6 +26,14 @@ describe('matchNameResolver / getNameService', () => {
     expect(getNameService('nemo.citrea')?.id).toBe('namoshi')
     expect(getNameService('satoshi.btc')?.id).toBe('namoshi')
     expect(getNameService('donnoh.gwei')?.id).toBe('gns')
+    expect(getNameService('ross.wei')?.id).toBe('wns')
+  })
+
+  it('does not confuse .gwei (GNS) with .wei (WNS)', () => {
+    expect(getNameService('donnoh.gwei')?.id).toBe('gns')
+    expect(wnsResolver.matches('donnoh.gwei')).toBe(false)
+    expect(gnsResolver.matches('ross.wei')).toBe(false)
+    expect(getNameService('ROSS.WEI')?.id).toBe('wns')
   })
 
   it('falls back to ENS even when no resolver is passed as specific', () => {
@@ -97,7 +106,12 @@ describe('name service metadata (derived from resolvers)', () => {
   })
 
   it('maps each id to its resolver label', () => {
-    expect(NAME_SERVICE_LABELS).toEqual({ ens: 'ENS', namoshi: 'Namoshi', gns: 'GNS' })
+    expect(NAME_SERVICE_LABELS).toEqual({
+      ens: 'ENS',
+      namoshi: 'Namoshi',
+      gns: 'GNS',
+      wns: 'WNS'
+    })
     // Kept in sync with the id list, so a new service is covered without extra edits.
     expect(Object.keys(NAME_SERVICE_LABELS).sort()).toEqual([...NAME_SERVICE_IDS].sort())
   })
@@ -123,8 +137,9 @@ describe('getSearchableNames', () => {
 })
 
 describe('resolver capabilities', () => {
-  it('marks only ENS as expirable (ENS-compatible services share the ENS path but have no registrar)', () => {
+  it('marks ENS and WNS as expirable (ENS-compatible services share the ENS path but have no registrar)', () => {
     expect(ensResolver.capabilities.expiry).toBe(true)
+    expect(wnsResolver.capabilities.expiry).toBe(true)
     expect(namoshiResolver.capabilities.expiry).toBe(false)
     expect(gnsResolver.capabilities.expiry).toBe(false)
 
