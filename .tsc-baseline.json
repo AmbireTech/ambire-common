@@ -84,11 +84,6 @@
       "code": "TS2345",
       "count": 3
     },
-    "5136a7f30aac47c3959821a3ebc826139ce2c6ab": {
-      "file": "src/controllers/main/main.ts",
-      "code": "TS2307",
-      "count": 1
-    },
     "ae0469764210ce05f7cbf0c9ac08741f4cac42d8": {
       "file": "src/controllers/phishing/phishing.test.ts",
       "code": "TS2769",
@@ -99,25 +94,10 @@
       "code": "TS2339",
       "count": 1
     },
-    "129f1b6556fc6dc8e265bfd52a4ce03598aea772": {
-      "file": "src/controllers/privacyPools/context.ts",
-      "code": "TS2307",
-      "count": 1
-    },
-    "0dcdd3c4a63a09ae1ab2c01fdff50ae968f4ce39": {
-      "file": "src/controllers/privacyPools/errors.ts",
-      "code": "TS2307",
-      "count": 1
-    },
     "0f1420e4e5b2d99bc62095c52da1a9ab91e6e24b": {
       "file": "src/controllers/privacyPools/privacyPools.test.ts",
       "code": "TS2300",
       "count": 2
-    },
-    "4c9d219bd1b713cc104391ae0f22b143f07f18a0": {
-      "file": "src/controllers/privacyPools/privacyPools.test.ts",
-      "code": "TS2307",
-      "count": 3
     },
     "6c3ec4fed9c8531168f9707c241b9ad81c38d0c7": {
       "file": "src/controllers/privacyPools/privacyPools.test.ts",
@@ -143,41 +123,6 @@
       "file": "src/controllers/privacyPools/privacyPools.test.ts",
       "code": "TS7031",
       "count": 2
-    },
-    "28f7ae734548b13ae5469e77013d7194ab7f5db6": {
-      "file": "src/controllers/privacyPools/privacyPools.ts",
-      "code": "TS2307",
-      "count": 1
-    },
-    "49ee66193e07ff7b03dfcd089ae8fafa7365c2c3": {
-      "file": "src/controllers/privacyPools/protocolRegistry.ts",
-      "code": "TS2307",
-      "count": 2
-    },
-    "d4fcc3a213c0f6904702bda98fddce8a2eb5ae7d": {
-      "file": "src/controllers/privacyPools/sync.ts",
-      "code": "TS2307",
-      "count": 1
-    },
-    "5738440eb6f1512edb0f23ea77a11d1dfd4e869a": {
-      "file": "src/controllers/privacyPools/sync.ts",
-      "code": "TS7006",
-      "count": 1
-    },
-    "3b101b7007d7f874e3c7878e90d74da8dfac1cd7": {
-      "file": "src/controllers/privacyPools/withdrawal.ts",
-      "code": "TS18046",
-      "count": 3
-    },
-    "0784c1f168a2b57b94dc0b69a9a50b7fb24e87fe": {
-      "file": "src/controllers/privacyPools/withdrawal.ts",
-      "code": "TS2307",
-      "count": 1
-    },
-    "3c1f4171607ece9ee860a53d69382aa3ad9c2b00": {
-      "file": "src/controllers/privacyPools/withdrawal.ts",
-      "code": "TS2345",
-      "count": 4
     },
     "7a72c7ff57bcf1042d69adbe9010599312e5bb2c": {
       "file": "src/controllers/privacyPools/withdrawal.ts",
@@ -512,12 +457,12 @@
     "69b6c8482f4b988845f0bc9ee6790fd3da8afe18": {
       "file": "src/libs/kohaku/host.ts",
       "code": "TS2307",
-      "count": 2
+      "count": 1
     },
     "c4bf2b610a65e4d90f9fa315d8b9c47327bcbaba": {
       "file": "src/libs/kohaku/host.ts",
       "code": "TS7006",
-      "count": 5
+      "count": 3
     },
     "4de06ff954b6c44dbac41bdef700d25b8615ea36": {
       "file": "src/libs/kohaku/host.ts",
@@ -552,27 +497,17 @@
     "a6022cd5b921c60d3192a24e447998ff7a743c8d": {
       "file": "src/libs/privacyPools/dataService.test.ts",
       "code": "TS2307",
-      "count": 2
+      "count": 1
     },
     "7b15e81039963f607240feb305c72e4f55f41a70": {
       "file": "src/libs/privacyPools/dataService.test.ts",
       "code": "TS2322",
       "count": 1
     },
-    "13da1f80289a94067d717c57326fdbc6e3cc727f": {
-      "file": "src/libs/privacyPools/dataService.test.ts",
-      "code": "TS7031",
-      "count": 1
-    },
-    "7f3f933edd4b08602a7d3d7110efd3288f5a9494": {
-      "file": "src/libs/privacyPools/dataService.ts",
-      "code": "TS18046",
-      "count": 1
-    },
     "e4addc1da3248211cfc1bb278fdd18ef32424615": {
       "file": "src/libs/privacyPools/dataService.ts",
       "code": "TS2307",
-      "count": 2
+      "count": 1
     },
     "e2d7607e8f27b169e0f7e54849df3ebdb6901cf3": {
       "file": "src/libs/privacyPools/entrypointAssetConfig.test.ts",
@@ -583,16 +518,6 @@
       "file": "src/libs/privacyPools/entrypointAssetConfig.test.ts",
       "code": "TS7006",
       "count": 3
-    },
-    "b32c4c140fac548155deeae0a56e80d24df8d159": {
-      "file": "src/libs/privacyPools/history.test.ts",
-      "code": "TS2307",
-      "count": 1
-    },
-    "2e4cde4fc451145b14b990cd92fb7122023625b7": {
-      "file": "src/libs/privacyPools/history.ts",
-      "code": "TS2307",
-      "count": 1
     },
     "4fdb030df6a2cd1c0e0ea8e318cd16f0089b2bff": {
       "file": "src/libs/privacyPools/parallelLogSource.test.ts",
@@ -629,21 +554,6 @@
       "code": "TS2554",
       "count": 2
     },
-    "5eabff1c2586998df7fcac0effe29d7e428d81f8": {
-      "file": "src/libs/privacyPools/prover.ts",
-      "code": "TS2307",
-      "count": 1
-    },
-    "b247f17eaec2fbd12b882bd8887f636b0d0a7d2a": {
-      "file": "src/libs/privacyPools/prover.ts",
-      "code": "TS2322",
-      "count": 1
-    },
-    "e28c50b9a63b2e1cc64254eebf014f71aef2494e": {
-      "file": "src/libs/privacyPools/prover.ts",
-      "code": "TS7006",
-      "count": 1
-    },
     "edc57eafa852d86e082233402b8b1a10ed48c5c8": {
       "file": "src/libs/privacyPools/relayedWithdrawal.test.ts",
       "code": "TS2339",
@@ -653,11 +563,6 @@
       "file": "src/libs/privacyPools/relayedWithdrawal.test.ts",
       "code": "TS7006",
       "count": 4
-    },
-    "93cb8e86412f5b9537a667e2a0aacea53828fdd5": {
-      "file": "src/libs/privacyPools/storeKeys.ts",
-      "code": "TS2307",
-      "count": 1
     },
     "bfccebfe7f5a9845a660509e914e796c913c93f1": {
       "file": "src/libs/relayerCall/relayerCall.test.ts",

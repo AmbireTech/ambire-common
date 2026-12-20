@@ -20,6 +20,7 @@
   "dependencies": {
     "@ambire/signature-validator": "^1.5.0",
     "@corpus-core/colibri-stateless": "^1.1.30",
+    "@kohaku-eth/privacy-pools": "0.1.0-alpha.41",
     "@lifi/types": "^17.7.1",
     "@metamask/eth-sig-util": "^8.2.0",
     "@safe-global/api-kit": "^5.0.3",
