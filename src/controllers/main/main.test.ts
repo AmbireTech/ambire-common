@@ -147,6 +147,10 @@ describe('Main Controller ', () => {
     restore()
   })
 
+  const signers: { addr: string; type: 'internal' }[] = [
+    { addr: accounts[0]!.associatedKeys[0]!, type: 'internal' }
+  ]
+
   test('does not sign a message that replaced the approved one while its account state loads', async () => {
     const { mainCtrl } = await makeMainController(async (storageCtrl) => {
       await storageCtrl.set('accounts', accounts)
@@ -167,9 +171,43 @@ describe('Main Controller ', () => {
     })
     const signSpy = jest.spyOn(mainCtrl.signMessage, 'sign').mockResolvedValue(undefined)
 
-    await mainCtrl.handleSignMessage()
+    await mainCtrl.handleSignMessage(approvedMessage.fromRequestId, signers)
 
     expect(signSpy).not.toHaveBeenCalled()
+  })
+
+  test('signs only the message that was approved, with the key picked for it', async () => {
+    const { mainCtrl } = await makeMainController(async (storageCtrl) => {
+      await storageCtrl.set('accounts', accounts)
+    })
+    const accountAddr = accounts[0]!.addr
+    const currentMessage: Message = {
+      fromRequestId: 2,
+      content: { kind: 'message', message: '0x74657374' },
+      accountAddr,
+      chainId: 1n,
+      signature: null
+    }
+    mainCtrl.signMessage.messageToSign = currentMessage
+    mainCtrl.accounts.accountStates[accountAddr] = { '1': {} as AccountOnchainState }
+    const signSpy = jest.spyOn(mainCtrl.signMessage, 'sign').mockResolvedValue(undefined)
+    const errors: ErrorRef[] = []
+    mainCtrl.onError((error) => errors.push(error))
+    const { restore } = suppressConsole()
+
+    await mainCtrl.handleSignMessage(1, signers)
+    restore()
+
+    expect(signSpy).not.toHaveBeenCalled()
+    expect(mainCtrl.signMessage.signers).toBeUndefined()
+    expect(errors.map(({ message }) => message)).toEqual([
+      'The message changed after you reviewed it. Please review the new message and try again.'
+    ])
+
+    await mainCtrl.handleSignMessage(currentMessage.fromRequestId, signers)
+
+    expect(signSpy).toHaveBeenCalledTimes(1)
+    expect(mainCtrl.signMessage.signers).toEqual(signers)
   })
 
   describe('portfolio update after the auto discovery setting changes', () => {
@@ -241,7 +279,7 @@ describe('Main Controller ', () => {
       jest.spyOn(mainCtrl.activity, 'addSignedMessage').mockResolvedValue(undefined)
       jest.spyOn(mainCtrl.requests, 'resolveUserRequest').mockResolvedValue(undefined)
 
-      await mainCtrl.handleSignMessage()
+      await mainCtrl.handleSignMessage(messageToSign.fromRequestId, signers)
 
       return mainCtrl.portfolio.scheduledUpdateChainIds[accountAddr]
     }
