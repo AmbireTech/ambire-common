@@ -257,7 +257,7 @@ const buildCall = (commands: Command[], { value = 0n, to = ROUTER }: Options = {
 const summarize = (commands: Command[], options: Options = {}) => {
   const humanized = run(buildCall(commands, options), options)
   return {
-    visualization: humanized.fullVisualization || [],
+    visualization: humanized.fullVisualization?.intent || [],
     warnings: (humanized.warnings || []) as HumanizerWarning[]
   }
 }
@@ -825,12 +825,12 @@ describe('Uniswap routers: what the signer pays and who receives it', () => {
         { accountAddr: getAddress(USER), chainId: 1n } as unknown as AccountOp,
         buildCall([{ id: '0x21', input: '0x' }], { value: ethAmount })
       )
-      const ethItems = (humanized.fullVisualization || []).filter(
+      const ethItems = (humanized.fullVisualization?.intent || []).filter(
         (item) => item.type === 'token' && item.address === NATIVE
       )
 
       expect(ethItems).toHaveLength(1)
-      expect(labelsOf(humanized.fullVisualization || [])).toContain('Send')
+      expect(labelsOf(humanized.fullVisualization?.intent || [])).toContain('Send')
     })
 
     test('a command that does not decode is not understood', () => {
@@ -860,7 +860,8 @@ describe('Uniswap routers: what the signer pays and who receives it', () => {
         functionName: 'execute',
         args: [`0x${attackerSwap.id.slice(2)}00`, [attackerSwap.input as `0x${string}`], DEADLINE]
       })
-      const visualization = run({ ...buildCall([attackerSwap]), data }).fullVisualization || []
+      const visualization =
+        run({ ...buildCall([attackerSwap]), data }).fullVisualization?.intent || []
 
       expect(labelsOf(visualization)).toEqual(['Uniswap action', 'to'])
     })
@@ -907,7 +908,7 @@ describe('Uniswap routers: what the signer pays and who receives it', () => {
         functionName: 'unwrapWETH9',
         args: [0n, recipient as `0x${string}`]
       })
-    const shown = (call: IrCall) => run(call).fullVisualization || []
+    const shown = (call: IrCall) => run(call).fullVisualization?.intent || []
 
     test('a swap to the router and an unwrap for another address show the address', () => {
       expect(
@@ -969,14 +970,14 @@ describe('Uniswap routers: what the signer pays and who receives it', () => {
       test('is paid with the ETH of the call when it covers the most that the swap can take', () => {
         const humanized = exactOutputWithValue(200n)
 
-        expect(tokensOf(humanized.fullVisualization || [])).toEqual([NATIVE, DAI])
+        expect(tokensOf(humanized.fullVisualization?.intent || [])).toEqual([NATIVE, DAI])
         expect(hasLeftoverWarning(humanized.warnings || [])).toBe(false)
       })
 
       test('can be paid with the ETH or with WETH of the signer when the ETH does not cover it', () => {
         // the router pays with the WETH of the signer when its ETH is not enough, so both are shown
         const humanized = exactOutputWithValue(150n)
-        const visualization = humanized.fullVisualization || []
+        const visualization = humanized.fullVisualization?.intent || []
 
         expect(tokensOf(visualization)).toEqual([NATIVE, WETH, DAI])
         expect(countSwaps(visualization)).toBe(1)
@@ -987,7 +988,7 @@ describe('Uniswap routers: what the signer pays and who receives it', () => {
       test('is paid with WETH of the signer when no ETH is sent', () => {
         const humanized = exactOutputWithValue(0n)
 
-        expect(tokensOf(humanized.fullVisualization || [])).toEqual([WETH, DAI])
+        expect(tokensOf(humanized.fullVisualization?.intent || [])).toEqual([WETH, DAI])
       })
     })
 

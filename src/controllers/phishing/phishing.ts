@@ -7,7 +7,7 @@ import {
   PHISHING_INACTIVE_UPDATE_INTERVAL,
   PHISHING_LIST_WAIT_TIMEOUT
 } from '../../consts/intervals'
-import { IAddressBookController } from '../../interfaces/addressBook'
+import { IAccountsController } from '../../interfaces/account'
 import { IEventEmitterRegistryController } from '../../interfaces/eventEmitter'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
 import { Fetch } from '../../interfaces/fetch'
@@ -100,7 +100,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
   #storage: IStorageController
 
-  #addressBook: IAddressBookController
+  #accounts: IAccountsController
 
   #ui: IUiController
 
@@ -153,14 +153,14 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     eventEmitterRegistry,
     fetch,
     storage,
-    addressBook,
+    accounts,
     ui,
     featureFlags
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
     fetch: Fetch
     storage: IStorageController
-    addressBook: IAddressBookController
+    accounts: IAccountsController
     ui: IUiController
     featureFlags: IFeatureFlagsController
   }) {
@@ -168,7 +168,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
     this.#fetch = fetch
     this.#storage = storage
-    this.#addressBook = addressBook
+    this.#accounts = accounts
     this.#ui = ui
     this.#featureFlags = featureFlags
     this.#isScamAndPhishingCheckerEnabled =
@@ -250,6 +250,16 @@ export class PhishingController extends EventEmitter implements IPhishingControl
   }
 
   /**
+   * Whether the list may be downloaded: once the user has an account. Before that the user is in
+   * onboarding, whose privacy setup may turn the scam checker off (e.g. by picking max privacy), so
+   * the list isn't requested until the choice is made. The checks still run, with the stored list.
+   * The `MainController` asks for an update when the first account is added, which starts it.
+   */
+  get #isListDownloadAllowed() {
+    return !!this.#accounts.accounts.length
+  }
+
+  /**
    * Not called immediately on construction because the data in storage is huge and overwhelming
    * for the mobile app.
    */
@@ -264,6 +274,8 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
   async #load() {
     await this.#featureFlags.initialLoadPromise
+    // Decides whether the list may be downloaded, see `#isListDownloadAllowed`
+    await this.#accounts.initialLoadPromise
 
     const phishing = await this.#storage.get('phishing', {
       version: 0,
@@ -320,6 +332,14 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     })
   }
 
+  #getNormalUpdateInterval() {
+    const hasActiveViewOpen = this.#ui.views.some((view) =>
+      PHISHING_ACTIVE_VIEW_TYPES.has(view.type)
+    )
+
+    return hasActiveViewOpen ? PHISHING_ACTIVE_UPDATE_INTERVAL : PHISHING_INACTIVE_UPDATE_INTERVAL
+  }
+
   #notifyListSettled() {
     Array.from(this.#listSettledListeners).forEach((settle) => settle())
   }
@@ -335,6 +355,8 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     // The update decides between a full snapshot and a delta based on the version, so it must not
     // run before the version is read from storage. init() starts the interval once it is.
     if (!this.isReady) return
+    // Not during onboarding, see `#isListDownloadAllowed`
+    if (!this.#isListDownloadAllowed) return
 
     if (this.#continuouslyUpdatePhishingPromise) {
       await this.#continuouslyUpdatePhishingPromise
@@ -462,7 +484,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     })
 
     if (this.updatePhishingInterval.currentTimeout === PHISHING_FAILED_TO_GET_UPDATE_INTERVAL) {
-      this.updatePhishingInterval.updateTimeout({ timeout: PHISHING_INACTIVE_UPDATE_INTERVAL })
+      this.updatePhishingInterval.updateTimeout({ timeout: this.#getNormalUpdateInterval() })
     }
 
     // NOTE: used for debugging only
@@ -486,28 +508,6 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     // the UI on mobile
     const dappsData: { dappId: string; url: string }[] = []
     await forEachInSlices(urls, (url) => dappsData.push({ dappId: getDappIdFromUrl(url), url }))
-
-    if (process.env.IS_TESTING === 'true') {
-      dappsData.forEach(({ url, dappId }) => {
-        // Suspicious hosting check runs before the VERIFIED fallback so the status is set correctly.
-        if (isSuspiciousHostingDomain(url)) {
-          this.#domainsBlacklistedStatus.set(dappId, 'SUSPICIOUS_HOSTING')
-          return
-        }
-        this.#domainsBlacklistedStatus.set(
-          dappId,
-          this.#domainsBlacklistedStatus.get(dappId) || 'VERIFIED'
-        )
-      })
-
-      !!callback &&
-        callback(
-          Object.fromEntries(
-            dappsData.map(({ dappId }) => [dappId, this.#domainsBlacklistedStatus.get(dappId)])
-          ) as Record<string, BlacklistedStatus>
-        )
-      return
-    }
 
     // Priority: BLACKLISTED (phishing DB) > SUSPICIOUS_HOSTING > VERIFIED.
     await forEachInSlices(dappsData, ({ url, dappId }) => {
@@ -593,45 +593,14 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
     if (!addresses.length) return
 
-    const addressesInAccounts = addresses.filter((addr) => {
-      if (this.#addressBook.contacts.find((c) => c.isWalletAccount && c.address === addr)) {
-        return true
-      }
-
-      return false
-    })
-
     addresses.forEach((addr) => {
       const status = this.getAddressBlacklistedStatus(addr)
       if (status) this.#addressesBlacklistedStatus.set(addr, status)
     })
 
-    // always return verified for the added accounts
-    addressesInAccounts.forEach((addr) => {
-      this.#addressesBlacklistedStatus.set(addr, 'VERIFIED')
-    })
-
     // always return verified for the zero address
     if (addresses.includes(zeroAddress)) {
       this.#addressesBlacklistedStatus.set(zeroAddress, 'VERIFIED')
-    }
-
-    if (process.env.IS_TESTING === 'true') {
-      addresses.forEach((addr) => {
-        this.#addressesBlacklistedStatus.set(
-          addr,
-          this.#addressesBlacklistedStatus.get(addr) || 'VERIFIED'
-        )
-      })
-
-      !!callback &&
-        callback(
-          Object.fromEntries(
-            addresses.map((addr) => [addr, this.#addressesBlacklistedStatus.get(addr)])
-          ) as Record<string, BlacklistedStatus>
-        )
-      this.emitUpdate()
-      return
     }
 
     // The addresses are never sent to a server. Without the local list an address can only be

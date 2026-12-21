@@ -1,16 +1,16 @@
-import { formatUnits, isAddress, parseUnits } from 'ethers'
+import { formatUnits, getAddress, isAddress, parseUnits } from 'ethers'
 
 import { BindedRelayerCall } from '@/libs/relayerCall/relayerCall'
 
 import EmittableError from '../../classes/EmittableError'
 import { FEE_COLLECTOR } from '../../consts/addresses'
-import { getPrivacyPoolsDepositAsset } from '../../consts/privacyPools'
+import { getPrivacyPoolsDepositAsset, getPrivacyPoolsTokenId } from '../../consts/privacyPools'
 import { IAccountsController } from '../../interfaces/account'
 import { IActivityController } from '../../interfaces/activity'
 import { IAddressBookController } from '../../interfaces/addressBook'
 import { IContractInfoController } from '../../interfaces/contractInfo'
 import { IDappsController } from '../../interfaces/dapp'
-import { AddressState } from '../../interfaces/domains'
+import { AddressState, Domains } from '../../interfaces/domains'
 import { IErc7730Controller } from '../../interfaces/erc7730'
 import { IEventEmitterRegistryController } from '../../interfaces/eventEmitter'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
@@ -19,7 +19,11 @@ import { INetworksController } from '../../interfaces/network'
 import { IPhishingController } from '../../interfaces/phishing'
 import { Platform } from '../../interfaces/platform'
 import { IPortfolioController } from '../../interfaces/portfolio'
-import { IPrivacyPoolsController } from '../../interfaces/privacyPools'
+import {
+  IPrivacyPoolsController,
+  PrivacyPoolsDepositAssetConfig,
+  PrivacyPoolsDepositPrivacy
+} from '../../interfaces/privacyPools'
 import { IProvidersController } from '../../interfaces/provider'
 import { ISelectedAccountController } from '../../interfaces/selectedAccount'
 import { ISignAccountOpController } from '../../interfaces/signAccountOp'
@@ -27,6 +31,7 @@ import { IStorageController } from '../../interfaces/storage'
 import {
   AddressPoisoningMatch,
   AmountAdjustmentInfo,
+  DomainTypoMatch,
   ITransferController,
   TransferNft,
   TransferUpdate
@@ -39,6 +44,10 @@ import { AssetType } from '../../libs/defiPositions/types'
 import { getAmbirePaymasterService } from '../../libs/erc7677/erc7677'
 import { HumanizerMeta } from '../../libs/humanizer/interfaces'
 import { randomId } from '../../libs/humanizer/utils'
+import {
+  getDepositAmountWithVettingFee,
+  getMaxDepositPoolValue
+} from '../../libs/privacyPools/entrypointAssetConfig'
 import { TokenResult } from '../../libs/portfolio'
 import {
   getCollectibleCacheKey,
@@ -50,6 +59,8 @@ import {
   getAmountAfterFeeSync,
   getSanitizedAmount
 } from '../../libs/transfer/amount'
+import { pickPoisoningMatchWithOwnAccounts } from '../../libs/transfer/address-poisoning'
+import { getAddressBookDomains } from '../../libs/transfer/domain-typo'
 import { getAmountsFromFieldValue } from '../../libs/transfer/fieldAmounts'
 import { getNftParamsFromSearchParams } from '../../libs/transfer/nftSearchParams'
 import {
@@ -62,7 +73,7 @@ import {
   validateSendTransferAmount,
   Validation
 } from '../../services/validations'
-import { getIsViewOnly } from '../../utils/accounts'
+import { getIsViewOnly, getSigningKeyAddrs } from '../../utils/accounts'
 import { getAddressFromAddressState, getDomainFromAddressState } from '../../utils/domains'
 import {
   convertTokenPriceToBigInt,
@@ -70,7 +81,8 @@ import {
 } from '../../utils/numbers/formatters'
 import { generateUuid } from '../../utils/uuid'
 import EventEmitter from '../eventEmitter/eventEmitter'
-import { OnBroadcastSuccess, SignAccountOpController } from '../signAccountOp/signAccountOp'
+import { SignAccountOpController } from '../signAccountOp/signAccountOp'
+import { OnBroadcastSuccess } from '../signAccountOp/types'
 import { SignAccountOpPreferenceController } from '../signAccountOp/signAccountOpPreference'
 
 const DEFAULT_ADDRESS_STATE: AddressState = {
@@ -115,6 +127,9 @@ export class TransferController extends EventEmitter implements ITransferControl
   #featureFlags: IFeatureFlagsController
 
   #platform: Platform
+
+  /** Reads the cached names of addresses, used to spot typos of Address Book names. */
+  #getDomains: () => Domains
 
   #networks: INetworksController
 
@@ -180,7 +195,7 @@ export class TransferController extends EventEmitter implements ITransferControl
   /** Lets a newer deposit preparation discard the result of an older, slower one. */
   #privacyPoolsDepositPreparationId = 0
 
-  #privacyPools?: IPrivacyPoolsController
+  #privacyPools: IPrivacyPoolsController
 
   #shouldSkipTransactionQueuedModal: boolean = false
 
@@ -223,6 +238,12 @@ export class TransferController extends EventEmitter implements ITransferControl
    * to a DIFFERENT address than last time (possible expiry/snipe).
    */
   recipientDomainAddressChange: { previousAddress: string } | null = null
+
+  /**
+   * Set when the recipient is a domain the user has never sent to, but it is most likely a typo of
+   * a domain they have sent to before, which points to another address.
+   */
+  recipientDomainTypoMatch: DomainTypoMatch | null = null
 
   signAccountOpController: ISignAccountOpController | null = null
 
@@ -274,7 +295,8 @@ export class TransferController extends EventEmitter implements ITransferControl
     erc7730: IErc7730Controller,
     contractInfo: IContractInfoController,
     platform: Platform,
-    privacyPools?: IPrivacyPoolsController,
+    getDomains: () => Domains,
+    privacyPools: IPrivacyPoolsController,
     eventEmitterRegistry?: IEventEmitterRegistryController
   ) {
     super(eventEmitterRegistry)
@@ -303,6 +325,7 @@ export class TransferController extends EventEmitter implements ITransferControl
     this.#onBroadcastSuccess = onBroadcastSuccess
     this.#ui = ui
     this.#platform = platform
+    this.#getDomains = getDomains
 
     this.#initialLoadPromise = this.#load().finally(() => {
       this.#initialLoadPromise = undefined
@@ -351,7 +374,7 @@ export class TransferController extends EventEmitter implements ITransferControl
     }, 'transfer-recipient-phishing-check')
 
     // Re-validates the amount once the entrypoint's deposit limits are read
-    this.#privacyPools?.onUpdate((forceEmit) => {
+    this.#privacyPools.onUpdate((forceEmit) => {
       if (!this.#currentTransferSessionId || !this.privacyPoolsRecipient) return
 
       this.propagateUpdate(forceEmit)
@@ -540,7 +563,7 @@ export class TransferController extends EventEmitter implements ITransferControl
         return (
           hasAmount &&
           isVisible &&
-          tokenNetwork?.hasRelayer &&
+          tokenNetwork?.erc4337.hasPaymaster &&
           token.flags.canTopUpGasTank &&
           !token.flags.onGasTank
         )
@@ -573,7 +596,7 @@ export class TransferController extends EventEmitter implements ITransferControl
   /** Whether a Privacy Pools account can receive this token, and send it out again. */
   #isPrivacyPoolsDepositToken(token: TokenResult) {
     return (
-      !!this.#privacyPools?.supportedChainIds.includes(token.chainId.toString()) &&
+      this.#privacyPools.supportedChainIds.includes(token.chainId.toString()) &&
       !!getPrivacyPoolsDepositAsset(token.chainId, token.address)
     )
   }
@@ -788,7 +811,8 @@ export class TransferController extends EventEmitter implements ITransferControl
         this.addressPoisoningMatch,
         this.recipientDomainAddressChange,
         this.isRecipientAddressBlacklisted,
-        this.isRecipientAddressViewOnly
+        this.isRecipientAddressViewOnly,
+        this.recipientDomainTypoMatch
       )
     }
 
@@ -830,8 +854,61 @@ export class TransferController extends EventEmitter implements ITransferControl
   }
 
   /**
-   * Checks the amount against the configured maximum and the entrypoint's minimum (once read).
-   * Null when it passes or the transfer is not to a Privacy Pools account.
+   * The privacy of the deposit into a Privacy Pools account the form has, with the common amounts
+   * the balance can pay, also before an amount is typed. Rated `unchecked` until the pool's
+   * deposits are read. Null for other transfers.
+   */
+  get privacyPoolsDepositPrivacy(): PrivacyPoolsDepositPrivacy | null {
+    const token = this.selectedToken
+    if (!this.privacyPoolsRecipient || !token) return null
+
+    return this.#privacyPools.getDepositPrivacy({
+      chainId: token.chainId.toString(),
+      tokenAddress: token.address,
+      amount: this.#getTypedTokenAmount(token),
+      // `maxAmount` only caps the suggested amounts, so the full balance is used until the fee
+      // is read
+      maxAmount: this.privacyPoolsMaxAmount ?? getTokenAmount(token)
+    })
+  }
+
+  /**
+   * The most a deposit into a Privacy Pools account can put into the pool, as the pool's fee comes
+   * on top. Null for other transfers, and until the fee is read.
+   */
+  get privacyPoolsMaxAmount(): bigint | null {
+    const token = this.selectedToken
+    const config = this.#getPrivacyPoolsDepositAssetConfig()
+    if (!token || !config) return null
+
+    return getMaxDepositPoolValue(getTokenAmount(token), config.vettingFeeBPS)
+  }
+
+  /**
+   * The pool's fee a deposit into a Privacy Pools account pays on top of the typed amount. Null
+   * for other transfers, and until the fee is read.
+   */
+  get privacyPoolsFeeAmount(): bigint | null {
+    const token = this.selectedToken
+    const config = this.#getPrivacyPoolsDepositAssetConfig()
+    if (!token || !config) return null
+
+    const amount = this.#getTypedTokenAmount(token)
+
+    return getDepositAmountWithVettingFee(amount, config.vettingFeeBPS) - amount
+  }
+
+  #getTypedTokenAmount(token: TokenResult): bigint {
+    return parseUnits(
+      getSafeAmountFromFieldValue(this.amount, token.decimals) || '0',
+      token.decimals
+    )
+  }
+
+  /**
+   * Checks the amount and the pool's fee on top of it against the balance, the configured maximum
+   * and the entrypoint's minimum (the fee and minimum once read). Null when it passes or the
+   * transfer is not to a Privacy Pools account.
    */
   #getPrivacyPoolsAmountError(): string | null {
     const token = this.selectedToken
@@ -840,10 +917,15 @@ export class TransferController extends EventEmitter implements ITransferControl
     const asset = getPrivacyPoolsDepositAsset(token.chainId, token.address)
     if (!asset) return 'This token cannot be sent to a Privacy Pools account.'
 
-    const amount = parseUnits(
-      getSafeAmountFromFieldValue(this.amount, token.decimals) || '0',
-      token.decimals
-    )
+    // What leaves the account: the pool's fee comes on top of the amount, once it is read
+    const config = this.#getPrivacyPoolsDepositAssetConfig()
+    const typedAmount = this.#getTypedTokenAmount(token)
+    const amount = config
+      ? getDepositAmountWithVettingFee(typedAmount, config.vettingFeeBPS)
+      : typedAmount
+
+    if (amount > getTokenAmount(token))
+      return `You don't have enough ${asset.symbol} to also pay the Privacy Pools fee.`
 
     if (amount > asset.maxDeposit)
       return `A Privacy Pools account accepts at most ${formatUnits(
@@ -851,8 +933,6 @@ export class TransferController extends EventEmitter implements ITransferControl
         asset.decimals
       )} ${asset.symbol} at a time.`
 
-    const config =
-      this.#privacyPools?.depositAssetConfigs[`${token.chainId}:${token.address.toLowerCase()}`]
     if (config && amount < config.minimumDepositAmount)
       return `A Privacy Pools account accepts at least ${formatUnits(
         config.minimumDepositAmount,
@@ -912,6 +992,7 @@ export class TransferController extends EventEmitter implements ITransferControl
     humanizerInfo,
     selectedToken,
     amount,
+    isAmountUpdateFromField,
     shouldSetMaxAmount,
     addressState,
     isRecipientAddressUnknownAgreed,
@@ -945,7 +1026,7 @@ export class TransferController extends EventEmitter implements ITransferControl
       this.#isMaxAmountSelected = false
       this.#wasAmountAdjustedForFee = false
       this.#resetMaxFeeReservation()
-      this.#setAmount(amount)
+      this.#setAmount(amount, !isAmountUpdateFromField)
     }
 
     if (shouldSetMaxAmount && !this.selectedNft) {
@@ -1024,11 +1105,14 @@ export class TransferController extends EventEmitter implements ITransferControl
   /** Loads the entrypoint's deposit limits for the selected token. */
   #loadPrivacyPoolsDepositLimits() {
     const token = this.selectedToken
-    if (!this.#privacyPools || !token || !getPrivacyPoolsDepositAsset(token.chainId, token.address))
-      return
+    if (!token || !getPrivacyPoolsDepositAsset(token.chainId, token.address)) return
 
     this.#privacyPools
-      .loadDepositAssetConfig(token.chainId.toString(), token.address)
+      .loadDepositAssetConfig(
+        token.chainId.toString(),
+        token.address,
+        this.#currentTransferSessionId
+      )
       .catch((error) => {
         // Not fatal: preparing the deposit checks the same limits
         this.emitError({
@@ -1066,7 +1150,10 @@ export class TransferController extends EventEmitter implements ITransferControl
     )
 
     if (recipientAccount) {
-      const isViewOnly = getIsViewOnly(this.#keystore.keys, recipientAccount.associatedKeys)
+      const isViewOnly = getIsViewOnly(
+        this.#keystore.keys,
+        getSigningKeyAddrs(recipientAccount, this.#accounts.accountStates[recipientAccount.addr])
+      )
       this.isRecipientAddressViewOnly = isViewOnly
     } else {
       this.isRecipientAddressViewOnly = false
@@ -1082,6 +1169,7 @@ export class TransferController extends EventEmitter implements ITransferControl
       this.lastSentToRecipientAt = null
       this.addressPoisoningMatch = null
       this.recipientDomainAddressChange = null
+      this.recipientDomainTypoMatch = null
       this.isRecipientAddressViewOnly = false
 
       return
@@ -1089,8 +1177,10 @@ export class TransferController extends EventEmitter implements ITransferControl
 
     if (this.#humanizerInfo) {
       // @TODO: could fetch address code
+      // The known addresses are keyed by their checksummed form, and a pasted address can be in
+      // any letter case
       this.isRecipientHumanizerKnownTokenOrSmartContract =
-        !!this.#humanizerInfo.knownAddresses[this.recipientAddress]?.isSC
+        !!this.#humanizerInfo.knownAddresses[getAddress(this.recipientAddress)]?.isSC
     }
 
     this.checkIsRecipientAddressViewOnly()
@@ -1139,7 +1229,7 @@ export class TransferController extends EventEmitter implements ITransferControl
   #getMaxAmountAfterFeeReservation() {
     if (!this.selectedToken) return this.maxAmount
 
-    const totalTokenAmount = getTokenAmount(this.selectedToken)
+    const totalTokenAmount = this.#getSpendableTokenAmount(this.selectedToken)
     const gasFeePayment = this.signAccountOpController?.accountOp.gasFeePayment
 
     if (!this.#shouldReserveFeeFromTransferredToken() || !gasFeePayment) {
@@ -1149,6 +1239,28 @@ export class TransferController extends EventEmitter implements ITransferControl
     return formatUnits(
       getAmountAfterFeeReserve(totalTokenAmount, gasFeePayment.amount),
       this.selectedToken.decimals
+    )
+  }
+
+  /**
+   * The part of the selected token's balance the typed amount can use. A deposit into a Privacy
+   * Pools account pays the pool's fee on top, so it can use none until the fee is read.
+   */
+  #getSpendableTokenAmount(token: TokenResult): bigint {
+    if (!this.privacyPoolsRecipient) return getTokenAmount(token)
+
+    return this.privacyPoolsMaxAmount ?? 0n
+  }
+
+  /** The selected token's deposit requirements when sending to a Privacy Pools account, once read. */
+  #getPrivacyPoolsDepositAssetConfig(): PrivacyPoolsDepositAssetConfig | null {
+    const token = this.selectedToken
+    if (!this.privacyPoolsRecipient || !token) return null
+
+    return (
+      this.#privacyPools.depositAssetConfigs[
+        getPrivacyPoolsTokenId(token.chainId.toString(), token.address)
+      ] ?? null
     )
   }
 
@@ -1232,7 +1344,7 @@ export class TransferController extends EventEmitter implements ITransferControl
     if (!this.amount || !this.selectedToken || typeof this.selectedToken.decimals !== 'number')
       return false
 
-    const totalTokenAmount = getTokenAmount(this.selectedToken)
+    const totalTokenAmount = this.#getSpendableTokenAmount(this.selectedToken)
     const shouldReserveFee = this.#shouldReserveFeeFromTransferredToken()
     const gasFeePayment = this.signAccountOpController?.accountOp.gasFeePayment
     const fee = shouldReserveFee ? gasFeePayment?.amount || 0n : 0n
@@ -1285,7 +1397,7 @@ export class TransferController extends EventEmitter implements ITransferControl
       getSafeAmountFromFieldValue(this.amount, this.selectedToken.decimals),
       this.selectedToken.decimals
     )
-    const feeAmount = getTokenAmount(this.selectedToken) - currentAmount
+    const feeAmount = this.#getSpendableTokenAmount(this.selectedToken) - currentAmount
 
     if (feeAmount <= 0n) return null
 
@@ -1327,9 +1439,53 @@ export class TransferController extends EventEmitter implements ITransferControl
       this.recipientAddress.toLowerCase() !== FEE_COLLECTOR.toLowerCase()
     this.lastSentToRecipientAt = lastTransactionDate
 
-    this.addressPoisoningMatch = this.isRecipientAddressFirstTimeSend ? addressPoisoningMatch : null
+    // View-only accounts are left out: the user didn't create them, so one could be a lookalike
+    const ownAccounts = this.#accounts.accounts.filter(
+      (account) =>
+        !getIsViewOnly(
+          this.#keystore.keys,
+          getSigningKeyAddrs(account, this.#accounts.accountStates[account.addr])
+        )
+    )
+    // Sending to your own account is safe, even if it looks like an address you sent to before
+    const isRecipientOwnAccount = ownAccounts.some(
+      ({ addr }) => addr.toLowerCase() === this.recipientAddress.toLowerCase()
+    )
+
+    const isRecipientNewToUser = this.isRecipientAddressFirstTimeSend && !isRecipientOwnAccount
+
+    this.addressPoisoningMatch = isRecipientNewToUser
+      ? pickPoisoningMatchWithOwnAccounts(this.recipientAddress, ownAccounts, addressPoisoningMatch)
+      : null
+    this.recipientDomainTypoMatch = isRecipientNewToUser
+      ? this.#getRecipientDomainTypoMatch()
+      : null
 
     this.#updateRecipientDomainAddressChange()
+  }
+
+  /**
+   * When the recipient was typed as a domain the user has never sent to, finds a domain they have
+   * sent to before that it most likely misspells, like `rnove.eth` instead of `move.eth`. Pasted or
+   * picked addresses are not checked. Address Book names count too when the selected account has
+   * sent to their address, since picking a recipient from the Address Book saves no domain with the
+   * send.
+   */
+  #getRecipientDomainTypoMatch(): DomainTypoMatch | null {
+    const { resolvedAddressType, resolvedAddress, fieldValue } = this.addressState
+    if (!resolvedAddressType || !isAddress(resolvedAddress) || isAddress(fieldValue)) return null
+
+    const addressBookDomains = getAddressBookDomains(
+      this.#addressBook.contacts.map(({ address }) => address),
+      this.#getDomains()
+    )
+
+    return this.#activity.getSentToDomainTypoMatch(
+      fieldValue,
+      resolvedAddress,
+      this.#selectedAccount.account?.addr,
+      addressBookDomains
+    )
   }
 
   /**
@@ -1453,11 +1609,11 @@ export class TransferController extends EventEmitter implements ITransferControl
     /** Already sanitized to the token's decimals. */
     amount: string
   }): Promise<Call[]> {
-    if (!this.#privacyPools || !this.#selectedAccount.account)
+    if (!this.#selectedAccount.account)
       throw new EmittableError({
         message: 'Sending to a Privacy Pools account is not available here.',
         level: 'expected',
-        error: new Error('transfer: no Privacy Pools controller or selected account')
+        error: new Error('transfer: no selected account')
       })
 
     return this.#privacyPools.buildDepositCalls({
@@ -1605,6 +1761,8 @@ export class TransferController extends EventEmitter implements ITransferControl
       dapps: this.#dapps,
       erc7730: this.#erc7730,
       contractInfo: this.#contractInfo,
+      privacyPools: this.#privacyPools,
+      getMevProtectionClient: () => this.#providers.getMevProtectionClient(network.chainId),
       fromRequestId: randomId(), // the account op and the request are fabricated,
       accountOp,
       shouldSimulate: false,
@@ -1737,6 +1895,9 @@ export class TransferController extends EventEmitter implements ITransferControl
       isRecipientAddressViewOnly: this.isRecipientAddressViewOnly,
       isRecipientAddressBlacklisted: this.isRecipientAddressBlacklisted,
       amountAdjustmentInfo: this.amountAdjustmentInfo,
+      privacyPoolsDepositPrivacy: this.privacyPoolsDepositPrivacy,
+      privacyPoolsMaxAmount: this.privacyPoolsMaxAmount,
+      privacyPoolsFeeAmount: this.privacyPoolsFeeAmount,
       amountAdjustmentWarning: this.amountAdjustmentWarning
     }
   }

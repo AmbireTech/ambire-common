@@ -340,7 +340,7 @@ export class EstimationController extends EventEmitter {
     ) {
       // continue on error here as the flags are more like app helpers
       this.#accounts
-        .updateAccountState(op.accountAddr, 'pending', [op.chainId], true)
+        .updateAccountState(op.accountAddr, 'pending', [op.chainId], { force: true })
 
         .catch((e) => console.error(e))
     }
@@ -392,7 +392,7 @@ export class EstimationController extends EventEmitter {
       warnings.push({
         id: 'bundler-failure',
         title: 'Fee options are temporarily limited',
-        text: 'Use the "Retry" button to try again, or pay the fee with the native token"'
+        text: 'Use the "Retry" button to try again, or pay the fee with the native token'
       })
     }
 

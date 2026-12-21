@@ -1,0 +1,59 @@
+name: Lint and Type Check
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - v2
+      - main
+      - 'release/*'
+  pull_request:
+    branches:
+      - v2
+      - main
+      - 'release/*'
+    types: [opened, synchronize, reopened, ready_for_review]
+  # Called by `update-erc7730-registry.yml`, as a PR opened with the workflow's token doesn't start
+  # the workflows of the PR
+  workflow_call:
+    inputs:
+      ref:
+        description: 'The commit to check out (default: the commit of the event)'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Lint and type check
+    runs-on: ubuntu-latest
+
+    concurrency:
+      # Prefixed, as `github.workflow` is the caller's name when called by another workflow, so
+      # without the prefix this job would share a group with the tests of the same caller
+      group: checks-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout code 🛎️
+        uses: actions/checkout@v6
+        with:
+          # Empty, unless called by another workflow
+          ref: ${{ inputs.ref }}
+
+      - name: Install Node.js ⚙️
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: '.nvmrc'
+
+      - name: Install NPM packages ♾️🕳️
+        run: npm ci
+
+      # Errors listed in eslint-suppressions.json are allowed, so only new ones fail
+      - name: Lint 🧹
+        run: npm run lint
+
+      # Errors listed in .tsc-baseline.json are allowed, so only new ones fail
+      - name: Type check 🔎
+        run: npm run type:check-new

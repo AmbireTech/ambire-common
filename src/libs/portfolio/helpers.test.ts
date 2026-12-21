@@ -4,6 +4,7 @@ import { describe, expect, test } from '@jest/globals'
 
 import { suppressConsole } from '../../../test/helpers/console'
 import { networks } from '../../consts/networks'
+import { AssetType } from '../defiPositions/types'
 import {
   erc721CollectionToLearnedAssetKeys,
   formatExternalHintsAPIResponse,
@@ -11,8 +12,10 @@ import {
   getErc721Validity,
   getHintsError,
   getSpecialHints,
+  getTokenAmount,
   getTotal,
   getVisibleCollectibles,
+  isNegligibleSimulationReceive,
   learnedErc721sToHints,
   mergeCollectionHints,
   mergeERC721s,
@@ -799,7 +802,8 @@ describe('Portfolio helpers', () => {
 
       const total = getTotal(ethereumState?.result?.tokens!, ethereumState?.result?.defiPositions!)
 
-      expect(total.usd).toBe(140.05)
+      // The $30 borrowed against the aBasWETH in the wallet is subtracted
+      expect(total.usd).toBeCloseTo(140.05 - 30)
     })
     it('Calculates total excluding hidden tokens', () => {
       const ethereumState = structuredClone(PORTFOLIO_STATE['1'])
@@ -808,7 +812,7 @@ describe('Portfolio helpers', () => {
 
       const total = getTotal(ethereumState?.result?.tokens!, ethereumState?.result?.defiPositions!)
 
-      expect(total.usd).toBe(140.05)
+      expect(total.usd).toBeCloseTo(140.05 - 30)
     })
     it('Calculates total and includes hidden tokens if specified', () => {
       const ethereumState = structuredClone(PORTFOLIO_STATE['1'])
@@ -821,7 +825,7 @@ describe('Portfolio helpers', () => {
         { includeHiddenTokens: true }
       )
 
-      expect(total.usd).toBe(150.05)
+      expect(total.usd).toBeCloseTo(150.05 - 30)
     })
     it('Returns the defi total when there are no tokens', () => {
       const defiState = structuredClone(PORTFOLIO_STATE['1']?.result?.defiPositions!)
@@ -829,6 +833,19 @@ describe('Portfolio helpers', () => {
       const total = getTotal([], defiState)
 
       expect(total.usd).toBeGreaterThan(0)
+    })
+    it('Counts a lending position at its net value when its only supplied token is hidden', () => {
+      const ethereumState = structuredClone(PORTFOLIO_STATE['1'])!
+      const tokens = ethereumState.result!.tokens.map((token) =>
+        token.symbol === 'aBasWETH'
+          ? { ...token, flags: { ...token.flags, isHidden: true } }
+          : token
+      )
+
+      const total = getTotal(tokens, ethereumState.result!.defiPositions)
+
+      // The $100 aBasWETH is no longer counted, the $170 net Aave position is counted instead
+      expect(total.usd).toBeCloseTo(140.05 - 100 + 170)
     })
   })
   describe('getHintsError', () => {
@@ -938,5 +955,138 @@ describe('planAssetMetadata', () => {
     const plan = planAssetMetadata([USDT], known, now)
 
     expect(plan.known.has(ADX)).toBe(false)
+  })
+})
+
+describe('getTokenAmount', () => {
+  const token = {
+    symbol: 'USDC',
+    name: 'USD Coin',
+    decimals: 6,
+    address: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
+    chainId: 1n,
+    amount: 1000n,
+    priceIn: [],
+    marketDataIn: [],
+    flags: { onGasTank: false, rewardsType: null, canTopUpGasTank: false, isFeeToken: false }
+  }
+
+  test('returns the amount when there is nothing pending', () => {
+    expect(getTokenAmount(token)).toBe(1000n)
+  })
+
+  test('returns the amount after the simulation', () => {
+    expect(getTokenAmount({ ...token, amountPostSimulation: 400n })).toBe(400n)
+  })
+
+  test('adds what in-progress swaps and bridges will deliver', () => {
+    expect(getTokenAmount({ ...token, pendingDeliveryAmount: 500n })).toBe(1500n)
+  })
+
+  test('adds the delivery to the amount after the simulation', () => {
+    expect(
+      getTokenAmount({ ...token, amountPostSimulation: 400n, pendingDeliveryAmount: 500n })
+    ).toBe(900n)
+  })
+
+  test('subtracts what a CoW Swap order will still take', () => {
+    expect(getTokenAmount({ ...token, pendingDeliveryAmount: -300n })).toBe(700n)
+  })
+
+  test('never goes below zero', () => {
+    expect(getTokenAmount({ ...token, pendingDeliveryAmount: -3000n })).toBe(0n)
+  })
+
+  test('counts a token the account does not hold yet', () => {
+    expect(getTokenAmount({ ...token, amount: 0n, pendingDeliveryAmount: 500n })).toBe(500n)
+  })
+
+  test('ignores both the simulation and the delivery before the simulation', () => {
+    expect(
+      getTokenAmount({ ...token, amountPostSimulation: 400n, pendingDeliveryAmount: 500n }, true)
+    ).toBe(1000n)
+  })
+})
+
+describe('isNegligibleSimulationReceive', () => {
+  const ONE_TOKEN = 10n ** 18n
+  // stkWALLET grows a little when a WALLET staking pool is entered or left.
+  // The portfolio marks it as the collateral of the "stk-wallet" DeFi position
+  const stkWallet = {
+    symbol: 'stkWALLET',
+    name: 'Staked WALLET',
+    decimals: 18,
+    address: '0xE575cC6EC0B5d176127ac61aD2D3d9d19d1aa4a0',
+    chainId: 1n,
+    amount: 1000n * ONE_TOKEN,
+    priceIn: [{ baseCurrency: 'usd', price: 0.015 }],
+    marketDataIn: [],
+    flags: {
+      onGasTank: false,
+      rewardsType: null,
+      canTopUpGasTank: false,
+      isFeeToken: false,
+      defiTokenType: AssetType.Collateral,
+      defiPositionId: 'stk-wallet'
+    }
+  }
+  test('a token that is not part of a DeFi position is never negligible', () => {
+    expect(
+      isNegligibleSimulationReceive({
+        ...stkWallet,
+        flags: { ...stkWallet.flags, defiTokenType: undefined, defiPositionId: undefined },
+        simulationAmount: 3000000n
+      })
+    ).toBe(false)
+  })
+
+  test('a liquidity position token counts as a DeFi token', () => {
+    // `AssetType.Liquidity` is 0, so a falsy check would skip it
+    expect(
+      isNegligibleSimulationReceive({
+        ...stkWallet,
+        flags: { ...stkWallet.flags, defiTokenType: AssetType.Liquidity },
+        simulationAmount: 3000000n
+      })
+    ).toBe(true)
+  })
+
+  test('a tiny share of the held balance is negligible', () => {
+    expect(isNegligibleSimulationReceive({ ...stkWallet, simulationAmount: 3000000n })).toBe(true)
+  })
+
+  test('an amount above the share but worth less than a cent is negligible', () => {
+    // 0.5 stkWALLET = $0.0075, above 0.0001% of 1000 stkWALLET
+    expect(isNegligibleSimulationReceive({ ...stkWallet, simulationAmount: ONE_TOKEN / 2n })).toBe(
+      true
+    )
+  })
+
+  test('an amount worth a cent or more is not negligible', () => {
+    expect(isNegligibleSimulationReceive({ ...stkWallet, simulationAmount: ONE_TOKEN })).toBe(false)
+  })
+
+  test('without a price, only the share of the balance decides', () => {
+    expect(
+      isNegligibleSimulationReceive({ ...stkWallet, priceIn: [], simulationAmount: ONE_TOKEN / 2n })
+    ).toBe(false)
+    expect(
+      isNegligibleSimulationReceive({ ...stkWallet, priceIn: [], simulationAmount: 3000000n })
+    ).toBe(true)
+  })
+
+  test('a token the account does not hold yet is never negligible', () => {
+    expect(isNegligibleSimulationReceive({ ...stkWallet, amount: 0n, simulationAmount: 1n })).toBe(
+      false
+    )
+  })
+
+  test('a sent amount is never negligible', () => {
+    expect(isNegligibleSimulationReceive({ ...stkWallet, simulationAmount: -1n })).toBe(false)
+  })
+
+  test('a token without a simulation change is not negligible', () => {
+    expect(isNegligibleSimulationReceive(stkWallet)).toBe(false)
+    expect(isNegligibleSimulationReceive({ ...stkWallet, simulationAmount: 0n })).toBe(false)
   })
 })

@@ -1,10 +1,17 @@
-import { describe, expect, jest, test } from '@jest/globals'
+import { JsonRpcProvider, Network as EthersNetwork } from 'ethers'
+
+import { afterAll, describe, expect, jest, test } from '@jest/globals'
 
 import { Account, AccountOnchainState } from '../../interfaces/account'
 import { Network } from '../../interfaces/network'
 import { RPCProvider } from '../../interfaces/provider'
 import { AccountOp } from '../accountOp/accountOp'
-import { BROADCAST_OPTIONS, buildRawTransaction } from './broadcast'
+import {
+  BROADCAST_OPTIONS,
+  broadcastTransaction,
+  buildRawTransaction,
+  isTxnAlreadyKnown
+} from './broadcast'
 
 jest.mock('../../utils/wait', () => jest.fn(async () => undefined))
 
@@ -274,5 +281,62 @@ describe('broadcast', () => {
         })
       ])
     )
+  })
+})
+
+describe('broadcastTransaction', () => {
+  const rpcProvider = new JsonRpcProvider('http://127.0.0.1:1', EthersNetwork.from(1), {
+    staticNetwork: EthersNetwork.from(1)
+  })
+  afterAll(() => rpcProvider.destroy())
+
+  // Built the way ethers builds them from a node answer to eth_sendRawTransaction
+  const nodeError = (message: string) =>
+    rpcProvider.getRpcError(
+      { method: 'eth_sendRawTransaction', params: ['0x00'], id: 1, jsonrpc: '2.0' },
+      { id: 1, error: { code: -32000, message } }
+    )
+
+  const getFailingProvider = (...errors: Error[]) => {
+    const send = jest.fn<RPCProvider['broadcastTransaction']>()
+    errors.forEach((error) => send.mockRejectedValueOnce(error))
+
+    return { send, provider: { broadcastTransaction: send } as unknown as RPCProvider }
+  }
+
+  test('throws the last error of the node as it is after 3 attempts', async () => {
+    const lastError = nodeError('insufficient funds for gas * price + value')
+    const { send, provider } = getFailingProvider(
+      new Error('network down'),
+      new Error('network down'),
+      lastError
+    )
+
+    await expect(broadcastTransaction(provider, '0xsigned', 1n)).rejects.toBe(lastError)
+    expect(send).toHaveBeenCalledTimes(3)
+  })
+
+  test('stops retrying once the node already has the txn', async () => {
+    const alreadyKnown = nodeError('already known')
+    // The answer to the first attempt got lost, so the txn went out. A third attempt could get
+    // "nonce too low" and the sent txn would be reported as failed
+    const { send, provider } = getFailingProvider(
+      new Error('network down'),
+      alreadyKnown,
+      nodeError('nonce too low')
+    )
+
+    await expect(broadcastTransaction(provider, '0xsigned', 1n)).rejects.toBe(alreadyKnown)
+    expect(send).toHaveBeenCalledTimes(2)
+  })
+
+  test('isTxnAlreadyKnown matches only a node that already has the txn', () => {
+    expect(isTxnAlreadyKnown(nodeError('already known'))).toBe(true)
+    expect(isTxnAlreadyKnown(new Error('already known'))).toBe(true)
+    // The txn never went out, so it must not count as sent
+    expect(isTxnAlreadyKnown(nodeError('unknown transaction type'))).toBe(false)
+    expect(isTxnAlreadyKnown(nodeError('nonce too low'))).toBe(false)
+    expect(isTxnAlreadyKnown(nodeError('replacement transaction underpriced'))).toBe(false)
+    expect(isTxnAlreadyKnown('already known')).toBe(false)
   })
 })

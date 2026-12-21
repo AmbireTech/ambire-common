@@ -7,11 +7,11 @@ import { describe, expect, jest, test } from '@jest/globals'
 
 import { produceMemoryStore } from '../../../test/helpers'
 import { suppressConsole } from '../../../test/helpers/console'
+import { makeFeatureFlagsWithSavedFlags } from '../../../test/helpers/featureFlags'
 import {
   makeSelectorsApi as makeSelectorsApiWithSignatures,
   waitUntil
 } from '../../../test/helpers/contractInfo'
-import { FeatureFlagsController } from '../featureFlags/featureFlags'
 import { StorageController } from '../storage/storage'
 import {
   ContractInfoController,
@@ -78,11 +78,10 @@ const makeController = async ({
   const storage = new StorageController(produceMemoryStore())
   if (savedSelectors) await storage.set(FUNCTION_SELECTORS_STORAGE_KEY, savedSelectors as Selectors)
 
-  const featureFlags = new FeatureFlagsController(
+  const featureFlags = await makeFeatureFlagsWithSavedFlags(
     { apiForFunctionSelectors: isFetchingEnabled },
     storage
   )
-  await featureFlags.initialLoadPromise
 
   const ui = { message: { sendUiMessage } } as unknown as IUiController
   const contractInfo = new ContractInfoController({ fetch, storage, featureFlags, ui, cenaUrl })
@@ -476,5 +475,36 @@ describe('ContractInfoController', () => {
     expect((storedSelectors[MINT_SELECTOR] as any).data).toEqual(
       expect.arrayContaining([{ signature: 'mint(address,uint256)' }])
     )
+  })
+})
+
+describe('ContractInfoController with upper-case selectors', () => {
+  test('saves and finds a selector in one entry, whatever case the call data and the API use', async () => {
+    const upperCaseTransferData = `0x${transferData.slice(2).toUpperCase()}`
+    const upperCaseTransferSelector = `0x${TRANSFER_SELECTOR.slice(2).toUpperCase()}`
+    // An API that answers with an upper-case key, whatever it is asked for
+    const fetch = jest.fn(async (url: string) => {
+      expect(url).toContain(
+        `selectors=${TRANSFER_SELECTOR.slice(0, SELECTOR_PRIVACY_PREFIX_LENGTH)}`
+      )
+      return {
+        json: async () => ({
+          success: true,
+          data: { [upperCaseTransferSelector]: [TRANSFER_SIGNATURE] }
+        })
+      }
+    })
+    const { contractInfo } = await makeController({ fetch })
+
+    await contractInfo.fetchSelectorsForCallDatas([upperCaseTransferData])
+
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(contractInfo.decodeCallData(upperCaseTransferData)?.signature).toBe(TRANSFER_SIGNATURE)
+    expect(contractInfo.decodeCallData(transferData)?.signature).toBe(TRANSFER_SIGNATURE)
+
+    // The lower-case form is the same selector, so it is not fetched again
+    await contractInfo.fetchSelectorsForCallDatas([transferData])
+    await contractInfo.fetchSelectors([upperCaseTransferSelector, TRANSFER_SELECTOR])
+    expect(fetch).toHaveBeenCalledTimes(1)
   })
 })

@@ -1,6 +1,6 @@
 import { IrCall } from '../libs/humanizer/interfaces'
-import { ControllerInterface } from './controller'
 import { Pagination, PaginationResult } from '../utils/paginate'
+import { ControllerInterface } from './controller'
 import { Hex } from './hex'
 
 export type IPrivacyPoolsController = ControllerInterface<
@@ -44,6 +44,11 @@ export type PrivacyPoolsChainConfig = {
   /** The ERC-4337 paymaster for withdrawals. Without it, withdrawals are unavailable. */
   paymaster?: PrivacyPoolsPaymasterConfig
   /**
+   * 0xBow's relayers for withdrawals, by name, each URL with the `/relayer` path the service
+   * mounts its routes on. The SDK takes the cheapest quote, the first one on a tie.
+   */
+  relayers?: { [name: string]: string }
+  /**
    * Pool address (lowercase) to the wallet's address of the asset it holds. Only calls to these are
    * shown as Privacy Pools calls, and only their deposits can be taken back from the wallet.
    */
@@ -73,7 +78,27 @@ export type PrivacyPoolsPaymasterConfig = {
 export type PrivacyPoolsAccount = {
   seedId: string
   createdAt: number
+  /** The name the user gave it. Missing on accounts added before they had names. */
+  label?: string
 }
+
+/**
+ * A Privacy Pools account an adding flow prepared, named `label` until the user renames it. Its
+ * recovery phrase is a stored one, or a new one the keystore holds as its temp seed until added.
+ */
+export type PrivacyPoolsAccountToAdd =
+  | { isNewSeed: false; seedId: string; label: string }
+  | { isNewSeed: true; label: string }
+
+/**
+ * Prepares the Privacy Pools account of a flow, from a stored recovery phrase (`seedId`) or a new
+ * one. Resolves with `null` when `signal` aborts first - the user left the flow.
+ */
+export type PreparePrivacyPoolsAccount = (params: {
+  seedId: string | null
+  extraEntropy?: string
+  signal: AbortSignal
+}) => Promise<PrivacyPoolsAccountToAdd | null>
 
 export type PrivacyPoolsSyncStatus = 'idle' | 'syncing' | 'ready'
 
@@ -82,8 +107,14 @@ export type PrivacyPoolsSyncStatus = 'idle' | 'syncing' | 'ready'
  * - 'locked' - the keystore is locked, so the note secrets can't be derived
  * - 'no-account' - no Privacy Pools account is selected
  * - 'unsupported-network' - no Privacy Pools chain is in the user's network list
+ * - 'passphrase-needed' - the phrase's passphrase isn't saved and its account's key is missing or
+ *   can't be read, so the account has to be added again with the passphrase
  */
-export type PrivacyPoolsUnavailableReason = 'locked' | 'no-account' | 'unsupported-network'
+export type PrivacyPoolsUnavailableReason =
+  | 'locked'
+  | 'no-account'
+  | 'unsupported-network'
+  | 'passphrase-needed'
 
 /**
  * Set by the Association Set Provider, not the protocol. A deposit is 'pending' until 0xBow adds
@@ -102,6 +133,12 @@ export type PrivacyPoolsNote = {
   depositorAddr: Hex
   /** The account's deposits are numbered in the order they were made, so a higher one is newer. */
   depositIndex: number
+  /** What the deposit put into the pool, after the vetting fee. `amount` is what is left of it. */
+  depositValue: bigint
+  /** How many sends were already made from this note. */
+  withdrawCount: number
+  /** The block of the deposit. */
+  blockNumber: bigint
 }
 
 /**
@@ -140,7 +177,11 @@ export type PrivacyPoolsChainPoolStats = {
   error: string | null
 }
 
-/** Notes summed per token. Only `approvedAmount` can be withdrawn. */
+/**
+ * Notes summed per token. Only `approvedAmount` can be withdrawn. What deposits, withdrawals and
+ * ragequits still on their way will do is not in the notes yet, so the amounts above do not
+ * include it. The fields below are named like the regular portfolio's.
+ */
 export type PrivacyPoolsTokenBalance = {
   tokenAddress: string
   symbol: string
@@ -149,11 +190,38 @@ export type PrivacyPoolsTokenBalance = {
   approvedAmount: bigint
   pendingAmount: bigint
   totalAmount: bigint
+  /**
+   * How much `totalAmount` will change once what is on its way shows in the notes: positive for a
+   * deposit, after the pool's fee, negative for a withdrawal or a deposit taken back.
+   */
+  simulationAmount: bigint
+  /** `approvedAmount` less what withdrawals on their way take out of it. What can be sent now. */
+  approvedAmountPostSimulation: bigint
+}
+
+/**
+ * A deposit of a Privacy Pools account that a send can spend, as its Send form lists it: one each,
+ * as a send spends exactly one deposit.
+ */
+export type PrivacyPoolsSendableDeposit = {
+  tokenAddress: string
+  symbol: string
+  decimals: number
+  isNative: boolean
+  /**
+   * Its place among the account's deposits of the token on the chain, from 1, oldest first. Kept
+   * as later deposits arrive and earlier ones are sent in full. What the UI names a deposit by,
+   * as the deposit's label would point to it on chain.
+   */
+  number: number
+  /** What is left in it, all of which can be sent now. */
+  availableAmount: bigint
 }
 
 /**
  * One chain as the UI reads it: the account's sync of the chain, merged with what this device knows
- * of the chain's shared state. Notes reach the UI only as per-token `balances`.
+ * of the chain's shared state. Notes reach the UI only as per-token `balances`, and as the deposits
+ * a send can spend.
  */
 export type PrivacyPoolsChainState = {
   chainId: string
@@ -183,7 +251,13 @@ export type PrivacyPoolsAccountChainState = Pick<
   PrivacyPoolsChainState,
   'syncStatus' | 'syncStartedAt' | 'error' | 'lastSyncedAt' | 'lastSyncDuration'
 > & {
+  /** The notes with a balance. */
   notes: PrivacyPoolsNote[]
+  /**
+   * The notes sent in full or taken back, apart from `notes` as only the privacy checks need them,
+   * to tell the user's own deposits from others'.
+   */
+  spentNotes: PrivacyPoolsNote[]
   /** Newest first. Null until read: it is read only while the UI shows it. */
   history: PrivacyPoolsHistoryEntry[] | null
   /** Whether `history` was read by the sync that read `notes`. Kept, though stale, until reread. */
@@ -251,15 +325,25 @@ export type PrivacyPoolsHistorySession = {
  */
 export type PrivacyPoolsQuote = {
   /**
-   * The cap, in the token's units: the fee locked into the proof. The paymaster refunds what gas
-   * does not use to the recipient in the same transaction.
+   * The fee locked into the proof, in the token's units. Through Kohaku it is a cap: the paymaster
+   * refunds what gas does not use to the recipient in the same transaction. Through 0xBow it is
+   * exact.
    */
   feeAmount: bigint
   /** The least the recipient receives. */
   amountAfterFee: bigint
-  /** `feeAmount` minus the refund. Null when the simulation failed. */
+  /**
+   * `feeAmount` minus the refund, or `feeAmount` itself through 0xBow. Null when the simulation
+   * failed.
+   */
   expectedFeeAmount: bigint | null
 }
+
+/**
+ * Who sends a transfer out of a Privacy Pools account and pays its gas, for a fee taken out of it:
+ * 0xBow's relayers, which most transfers out of the pools use, or Kohaku's ERC-4337 paymaster.
+ */
+export type PrivacyPoolsBroadcaster = '0xbow' | 'kohaku'
 
 /**
  * A withdrawal's progress. The SDK reports none while it works, so these are the observable
@@ -287,6 +371,10 @@ export type PrivacyPoolsOperation = {
   isNative: boolean
   amount: bigint
   recipient: string
+  /** The deposit it is sent from, by its number - see `PrivacyPoolsSendableDeposit.number`. */
+  depositNumber: number
+  /** Who proves and sends it, as chosen when it was started. */
+  broadcaster: PrivacyPoolsBroadcaster
   status: PrivacyPoolsOperationStatus
   phase: PrivacyPoolsOperationPhase
   startedAt: number
@@ -297,6 +385,8 @@ export type PrivacyPoolsOperation = {
    * the simulation. Set with `quote`.
    */
   humanization: IrCall | null
+  /** The privacy of the proved withdrawal, from the deposits it spends. Set with `quote`. */
+  privacy: PrivacyPoolsWithdrawalPrivacy | null
   // Set when `status` is 'failed', in the same plain language the toast would have used
   error: string | null
 }
@@ -308,19 +398,131 @@ export type PrivacyPoolsOperation = {
 export type PrivacyPoolsSendForm = {
   /** The recipient field as typed. A domain name in it is resolved again when the screen opens. */
   recipientFieldValue: string
-  /** The picked token's id (`${chainId}:${tokenAddress}`), or '' for the screen's default. */
+  /**
+   * The picked token's id (`${chainId}:${tokenAddress}`), or the id of one of its deposits (see
+   * `getPrivacyPoolsDepositId`), or '' for the screen's default.
+   */
   tokenId: string
   amount: string
   amountInFiat: string
   amountFieldMode: 'token' | 'fiat'
 }
 
-/** The entrypoint's deposit requirements for one asset, read from the chain as 0xBow tunes them. */
+/**
+ * The entrypoint's deposit requirements for one asset that the Send form checks, read from the
+ * chain as 0xBow tunes them. The pool is kept privately, and read again once per Send session, as
+ * 0xBow can replace a pool while the wallet runs.
+ */
 export type PrivacyPoolsDepositAssetConfig = {
-  /** The pool the entrypoint sends the asset's deposits to. */
-  poolAddress: string
   minimumDepositAmount: bigint
+  /** The share of a deposit the entrypoint keeps, in basis points (1 = 0.01%). */
+  vettingFeeBPS: bigint
 }
 
 /** 'pending' means "not observed as complete yet". It resolves from the broadcast result. */
 export type PrivacyPoolsOperationStatus = 'pending' | 'success' | 'failed'
+
+/**
+ * A privacy leak a transfer can have. Deposits that stand out (`cover`) and deposits that are too
+ * recent are not leaks: the user is shown how many deposits hide theirs and decides.
+ */
+export type PrivacyPoolsLeakId =
+  /** The send spends a whole deposit whose amount no other deposit has. */
+  | 'unique-amount'
+  /** The send takes part of an untouched deposit back to the address it came from. */
+  | 'send-to-depositor'
+  /** The send takes any of a deposit that earlier sends took part of back to where it came from. */
+  | 'send-rest-to-depositor'
+  /** The send uses up a deposit that earlier sends already took part of. */
+  | 'empties-partly-sent-deposit'
+  /** No deposit has put this amount into the pool yet. */
+  | 'unusual-deposit-amount'
+  /** The send spends more than one deposit, which links them. */
+  | 'several-deposits'
+  /** The send spends a deposit made in the last day, so its timing can point to the user. */
+  | 'fresh-deposit'
+
+/** A change the user can make to fix a leak. */
+export type PrivacyPoolsLeakAction = {
+  actionName: 'set-amount'
+  meta: { amount: bigint }
+} & {
+  /** English, to translate as it is. The amount is shown next to it. */
+  label: string
+}
+
+export type PrivacyPoolsLeak = {
+  id: PrivacyPoolsLeakId
+  title: string
+  text?: string
+  /**
+   * 'error' breaks privacy (Traceable), 'warning' weakens it (Weak privacy). 'info' is only a
+   * note and does not lower the rating.
+   */
+  type: 'error' | 'warning' | 'info'
+  actions: PrivacyPoolsLeakAction[]
+}
+
+/**
+ * How well a transfer hides. `unchecked` means nothing could be checked, as when the pool's
+ * deposits are not read yet.
+ */
+export type PrivacyPoolsRating = 'standard' | 'weak' | 'traceable' | 'unchecked'
+
+/** How many recent deposits (see `PRIVACY_POOLS_COVER_WINDOW_DAYS`) hide a send. */
+export type PrivacyPoolsSendCover = {
+  /** Deposits large enough to pay the amount sent. */
+  bigEnough: number
+  /** Deposits of exactly the amount sent. */
+  sameAmount: number
+}
+
+/** The privacy of a send from a Privacy Pools account. */
+export type PrivacyPoolsWithdrawalPrivacy = {
+  rating: PrivacyPoolsRating
+  leaks: PrivacyPoolsLeak[]
+  cover: PrivacyPoolsSendCover
+}
+
+/** The privacy of a deposit into a pool. */
+export type PrivacyPoolsDepositPrivacy = {
+  rating: PrivacyPoolsRating
+  leaks: PrivacyPoolsLeak[]
+  /**
+   * How many recent deposits (see `PRIVACY_POOLS_COVER_WINDOW_DAYS`) are at least this amount. When
+   * the user later sends all of it at once, only those deposits could have paid that send.
+   */
+  bigEnough: number
+  /** Whether it is `unchecked` only because the pool's deposits are still being read. */
+  isLoading: boolean
+}
+
+/** A send from a Privacy Pools account to check, as the Send form has it. */
+export type PrivacyPoolsWithdrawalPrivacyParams = {
+  seedId: string
+  chainId: string
+  tokenAddress: string
+  /** The deposit the send spends, by its number - see `PrivacyPoolsSendableDeposit.number`. */
+  depositNumber: number
+  amount: bigint
+  /** Null before the user enters one, so only the amount is checked. */
+  recipient: string | null
+  /** Who sends it, which sets the deposits it hides among. */
+  broadcaster: PrivacyPoolsBroadcaster
+}
+
+/**
+ * The privacy of a send the Send form asked about, with what it was asked for, so the screen can
+ * tell whether it still matches the form. `privacy` is null when the deposit cannot pay `amount`,
+ * or before the chain's first sync.
+ */
+export type PrivacyPoolsWithdrawalPrivacyCheck = {
+  chainId: string
+  tokenAddress: string
+  depositNumber: number
+  amount: bigint
+  /** Null before the user enters one. */
+  recipient: string | null
+  broadcaster: PrivacyPoolsBroadcaster
+  privacy: PrivacyPoolsWithdrawalPrivacy | null
+}

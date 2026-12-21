@@ -24,6 +24,7 @@ import type {
   Key,
   KeystoreSignerType
 } from '../../src/interfaces/keystore'
+import type { MainControllerOptions } from '../../src/interfaces/main'
 import type { Platform } from '../../src/interfaces/platform'
 import type { Storage } from '../../src/interfaces/storage'
 export interface MakeMainControllerOpts {
@@ -54,11 +55,19 @@ export interface MakeMainControllerOpts {
    * lazily. Set to `true` only when the test asserts on the pre-init state. Default: `false`.
    */
   skipDappsAndPhishingInit?: boolean
+  /**
+   * Ask the dapps controller for the downloads of Explore (the app catalog and the trending tokens)
+   * before its `init()`, as the app does on the first render of the dashboard. Set to `false` to
+   * test the state before that. Default: `true`.
+   */
+  requestExploreDownloads?: boolean
   /** Override any `MainController` constructor params. */
   overrides?: {
     appVersion?: string
     platform?: Platform
+    /** Saved as the choices of the user before the controller is created */
     featureFlags?: Partial<FeatureFlags>
+    options?: Partial<MainControllerOptions>
     liFiApiKey?: string
     cowSwapApiKey?: string
     bungeeApiKey?: string
@@ -95,6 +104,7 @@ export const makeMainController = async (
     skipPortfolioFetchBlacklistOnLoad = true,
     skipSwapSupportedChainsFetch = true,
     skipDappsAndPhishingInit = false,
+    requestExploreDownloads = true,
     overrides = {}
   } = opts
   const eventEmitterRegistry = new EventEmitterRegistryController(() => null)
@@ -175,9 +185,11 @@ export const makeMainController = async (
       await wait(1)
     })
 
-  const featureFlags: Partial<FeatureFlags> = {
-    withContinuousUpdatesController: !skipContinuousUpdates,
-    ...overrides.featureFlags
+  // MainController takes no flags from its callers: like in the apps, the flags are the saved
+  // choices of the user. Flags that a test saved itself win
+  if (overrides.featureFlags) {
+    const savedFlags = await storageCtrl.get('flags', {})
+    await storageCtrl.set('flags', { ...overrides.featureFlags, ...savedFlags })
   }
 
   const { uiManager, eventEmitter, getWindowId } = mockUiManager()
@@ -192,12 +204,15 @@ export const makeMainController = async (
     cowSwapApiKey: overrides.cowSwapApiKey ?? '',
     bungeeApiKey: overrides.bungeeApiKey ?? '',
     uniswapApiKey: overrides.uniswapApiKey ?? '',
-    featureFlags,
     keystoreSigners: overrides.keystoreSigners ?? { internal: KeystoreSigner },
     externalSignerControllers: overrides.externalSignerControllers ?? {},
     uiManager,
     eventEmitterRegistry,
-    privacyPoolsCircuitsBaseUrl: ''
+    privacyPoolsCircuitsBaseUrl: '',
+    options: {
+      withContinuousUpdatesController: !skipContinuousUpdates,
+      ...overrides.options
+    }
   })
 
   // Disable simulation in requests' signAccountOps
@@ -220,6 +235,10 @@ export const makeMainController = async (
 
   await mainCtrl.accounts.accountStateInitialLoadPromise
   accountStateSpy?.mockRestore()
+
+  // Before the stored apps load, it only lets the load download the catalog, and lets the
+  // trending tokens timer start
+  if (requestExploreDownloads) mainCtrl.dapps.startExploreDownloads()
 
   if (!skipDappsAndPhishingInit) {
     await Promise.all([mainCtrl.dapps.init(), mainCtrl.phishing.init()])

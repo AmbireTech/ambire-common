@@ -1,15 +1,16 @@
 import { ethErrors } from 'eth-rpc-errors'
 
 import EmittableError from '@/classes/EmittableError'
+import { ACCOUNT_DATA_DISPLAY_MAX_AGE, ACCOUNT_DATA_REFRESH_AGE } from '@/consts/account'
 import { CONFIRMED_BLOCK_WAIT_TIMEOUT_MS } from '@/consts/activity'
 import { AMBIRE_ACCOUNT_FACTORY } from '@/consts/deploy'
 import {
   BIP44_LEDGER_DERIVATION_TEMPLATE,
   BIP44_STANDARD_DERIVATION_TEMPLATE
 } from '@/consts/derivation'
-import { FeatureFlags } from '@/consts/featureFlags'
+import { HARDWARE_WALLET_DEVICE_NAMES } from '@/consts/hardwareWallets'
 import humanizerInfo from '@/consts/humanizer/humanizerInfo.json'
-import { LOCKED_EXTENSION_PORTFOLIO_UPDATE_INTERVAL } from '@/consts/intervals'
+import { DEFAULT_MAIN_CONTROLLER_OPTIONS } from '@/consts/mainControllerOptions'
 import { PRIVACY_POOLS_RAGEQUIT_DEPOSITOR_STATE_TIMEOUT_MS } from '@/consts/privacyPools'
 import {
   AccountPickerController,
@@ -33,6 +34,7 @@ import { Erc7730Controller } from '@/controllers/erc7730/erc7730'
 import { EstimationStatus } from '@/controllers/estimation/types'
 import EventEmitter from '@/controllers/eventEmitter/eventEmitter'
 import { FeatureFlagsController } from '@/controllers/featureFlags/featureFlags'
+import { onFeatureFlagChange } from '@/controllers/featureFlags/onFeatureFlagChange'
 import { InviteController } from '@/controllers/invite/invite'
 import { KeystoreController } from '@/controllers/keystore/keystore'
 import { NetworksController } from '@/controllers/networks/networks'
@@ -45,12 +47,13 @@ import { RequestsController } from '@/controllers/requests/requests'
 import { SafeController } from '@/controllers/safe/safe'
 import { SelectedAccountController } from '@/controllers/selectedAccount/selectedAccount'
 import { SignAccountOpType } from '@/controllers/signAccountOp/helper'
-import { OnboardingSuccessProps } from '@/controllers/signAccountOp/signAccountOp'
 import { SignAccountOpPreferenceController } from '@/controllers/signAccountOp/signAccountOpPreference'
+import { OnBroadcastSuccessProps } from '@/controllers/signAccountOp/types'
 import { SignMessageController } from '@/controllers/signMessage/signMessage'
 import { StorageController } from '@/controllers/storage/storage'
 import { SurveyController } from '@/controllers/survey/survey'
 import { SwapAndBridgeController } from '@/controllers/swapAndBridge/swapAndBridge'
+import { TokenPricesController } from '@/controllers/tokenPrices/tokenPrices'
 import { TransactionManagerController } from '@/controllers/transaction/transactionManager'
 import { TransferController } from '@/controllers/transfer/transfer'
 import { TransfersScannerController } from '@/controllers/transfersScanner/transfersScanner'
@@ -82,12 +85,12 @@ import {
   Key,
   KeystoreSignerType
 } from '@/interfaces/keystore'
-import { IMainController, STATUS_WRAPPED_METHODS } from '@/interfaces/main'
+import { IMainController, MainControllerOptions, STATUS_WRAPPED_METHODS } from '@/interfaces/main'
 import { AddNetworkRequestParams, INetworksController, Network } from '@/interfaces/network'
 import { IPhishingController } from '@/interfaces/phishing'
 import { Platform } from '@/interfaces/platform'
 import { IPortfolioController } from '@/interfaces/portfolio'
-import { IPrivacyPoolsController } from '@/interfaces/privacyPools'
+import { IPrivacyPoolsController, PreparePrivacyPoolsAccount } from '@/interfaces/privacyPools'
 import { IProvidersController } from '@/interfaces/provider'
 import { IRequestsController } from '@/interfaces/requests'
 import { ISafeController } from '@/interfaces/safe'
@@ -101,7 +104,7 @@ import { ITransactionManagerController } from '@/interfaces/transactionManager'
 import { ITransferController } from '@/interfaces/transfer'
 import { ITransfersScannerController } from '@/interfaces/transferScanner'
 import { isExtensionOverlayView, IUiController, UiManager, View } from '@/interfaces/ui'
-import { BenzinUserRequest, CallsUserRequest } from '@/interfaces/userRequest'
+import { BenzinUserRequest, CallsUserRequest, Message } from '@/interfaces/userRequest'
 import { IVerificationController } from '@/interfaces/verification'
 import { IWalletTokenController } from '@/interfaces/walletToken'
 import { getDefaultSelectedAccount } from '@/libs/account/account'
@@ -115,7 +118,7 @@ import {
 import { AccountOpStatus } from '@/libs/accountOp/types'
 import { HumanizerMeta } from '@/libs/humanizer/interfaces'
 import { KeyIterator, MAX_BULK_PRIVATE_KEYS } from '@/libs/keyIterator/keyIterator'
-import { getAccountKeysCount } from '@/libs/keys/keys'
+import { getAccountKeysCount, getAccountRemovalKeys } from '@/libs/keys/keys'
 import { PrivacyPoolsProverFactory } from '@/libs/privacyPools/prover'
 import { BindedRelayerCall, relayerCall } from '@/libs/relayerCall/relayerCall'
 import { SafeResults, toCallsUserRequest, toSigMessageUserRequests } from '@/libs/safe/safe'
@@ -127,13 +130,15 @@ import { SocketV3API } from '@/services/socketv3/api'
 import { AmbireIdbDatabase } from '@/services/storage/idbDatabase'
 import { SwapProviderParallelExecutor } from '@/services/swapIntegrators/swapProviderParallelExecutor'
 import { UniswapAPI } from '@/services/uniswap/api'
-import { getIsViewOnly } from '@/utils/accounts'
+import { getIsViewOnly, getSigningKeyAddrs } from '@/utils/accounts'
 import { getHdPathFromTemplate } from '@/utils/hdPath'
 import { getReceiptBlockNumberByChainId } from '@/utils/nonce'
 import { generateUuid } from '@/utils/uuid'
 import wait from '@/utils/wait'
 import { waitForBlockNumber } from '@/utils/waitForBlockNumber'
 import { withTimeout } from '@/utils/with-timeout'
+
+import type { MerkleTreeBuilder } from '@kohaku-eth/privacy-pools'
 
 type AccountsUpdate = {
   accountsToAdd: Account[]
@@ -247,6 +252,12 @@ export class MainController extends EventEmitter implements IMainController {
 
   #fetchSafeTxnsPromise: Promise<void> | undefined
 
+  /** Stop the listeners to the feature flags changes, see `destroy` */
+  #featureFlagChangeUnsubscribes: (() => void)[] = []
+
+  /** See `onAccountOpsFinalized` */
+  #accountOpsFinalizedListeners = new Set<(accountOps: SubmittedAccountOp[]) => void>()
+
   safe: ISafeController
 
   get continuousUpdates() {
@@ -265,13 +276,14 @@ export class MainController extends EventEmitter implements IMainController {
     cowSwapApiKey,
     bungeeApiKey,
     uniswapApiKey,
-    featureFlags,
     keystoreSigners,
     externalSignerControllers,
     uiManager,
     privacyPoolsCircuitsBaseUrl,
     privacyPoolsProverFactory,
-    idb
+    privacyPoolsMerkleTreeBuilder,
+    idb,
+    options
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
     appVersion: string
@@ -284,7 +296,6 @@ export class MainController extends EventEmitter implements IMainController {
     cowSwapApiKey: string
     bungeeApiKey: string
     uniswapApiKey: string
-    featureFlags: Partial<FeatureFlags>
     keystoreSigners: Partial<{ [key in Key['type']]: KeystoreSignerType }>
     externalSignerControllers: ExternalSignerControllers
     uiManager: UiManager
@@ -292,9 +303,14 @@ export class MainController extends EventEmitter implements IMainController {
     privacyPoolsCircuitsBaseUrl: string
     /** Where to generate Privacy Pools proofs if not here - see `PrivacyPoolsController`. */
     privacyPoolsProverFactory?: PrivacyPoolsProverFactory
+    /** Where to build Privacy Pools' large Merkle trees if not here - see `PrivacyPoolsController`. */
+    privacyPoolsMerkleTreeBuilder?: MerkleTreeBuilder
     idb?: AmbireIdbDatabase
+    /** Overrides `DEFAULT_MAIN_CONTROLLER_OPTIONS` */
+    options?: Partial<MainControllerOptions>
   }) {
     super(eventEmitterRegistry)
+    const mainOptions: MainControllerOptions = { ...DEFAULT_MAIN_CONTROLLER_OPTIONS, ...options }
     this.#storageAPI = storageAPI
     this.#appVersion = appVersion
     this.fetch = fetch
@@ -305,7 +321,7 @@ export class MainController extends EventEmitter implements IMainController {
       eventEmitterRegistry,
       storage: this.storage
     })
-    this.featureFlags = new FeatureFlagsController(featureFlags, this.storage, eventEmitterRegistry)
+    this.featureFlags = new FeatureFlagsController(this.storage, eventEmitterRegistry)
     this.ui = new UiController({ eventEmitterRegistry, uiManager })
     this.invite = new InviteController({
       eventEmitterRegistry,
@@ -323,9 +339,7 @@ export class MainController extends EventEmitter implements IMainController {
     this.#externalSignerControllers = externalSignerControllers
     this.networks = new NetworksController({
       eventEmitterRegistry,
-      defaultNetworksMode: this.featureFlags.isFeatureEnabled('testnetMode')
-        ? 'testnet'
-        : 'mainnet',
+      defaultNetworksMode: mainOptions.testnetMode ? 'testnet' : 'mainnet',
       storage: this.storage,
       fetch,
       relayerUrl,
@@ -334,30 +348,103 @@ export class MainController extends EventEmitter implements IMainController {
       },
       onAddOrUpdateNetworks: async (networks: Network[]) => {
         networks.forEach((n) => n.disabled && this.removeNetworkData(n.chainId))
-        await Promise.all(
-          networks.filter((net) => !net.disabled).map((n) => this.providers.setProvider(n))
-        )
+        // Creates or updates the providers of the enabled networks and removes those of the
+        // disabled ones, so that nothing calls the RPC of a network the user turned off
+        await Promise.all(networks.map((n) => this.providers.syncProvider(n)))
         this.verification?.updateNetworks(networks)
         await this.reloadSelectedAccount({ chainIds: networks.map((n) => n.chainId) })
       },
       onReady: async () => {
         await this.providers.init({ networks: this.networks.allNetworks })
       },
+      // Not during onboarding, see `#startDownloadsHeldDuringOnboarding`. The accounts load waits
+      // for the networks one, so this is asked only once that is done.
+      isRelayerSyncAllowed: async () => {
+        await this.accounts.initialLoadPromise
+        return !!this.accounts.accounts.length
+      },
       featureFlags: this.featureFlags
     })
 
+    // The only source of token prices, shared so that every feature reads one cache
+    const tokenPrices = new TokenPricesController({
+      fetch: this.fetch,
+      isTokenPricesEnabled: () => this.featureFlags.isFeatureEnabled('tokenPrices'),
+      // Read lazily, as the providers controller is created right after (and depends on this one).
+      // A provider that isn't set up yet (e.g. right after startup) is waited for.
+      getProvider: async (chainId) => {
+        const chainKey = chainId.toString()
+        if (!this.providers.providers[chainKey]) {
+          const network = this.networks.allNetworks.find((n) => n.chainId === chainId)
+          if (network) await this.providers.syncProvider(network)
+        }
+
+        return this.providers.providers[chainKey]
+      }
+    })
+    // Switching the price source empties the price cache (see TokenPricesController), so the
+    // portfolio is updated right away to show what the setting changed, instead of keeping the
+    // other source's prices until the next scheduled update
+    const unsubscribeTokenPricesChange = onFeatureFlagChange(
+      this.featureFlags,
+      'tokenPrices',
+      () => {
+        this.updateSelectedAccountPortfolio().catch((error) =>
+          this.emitError({
+            level: 'silent',
+            message: 'Failed to update the portfolio after the token prices setting changed',
+            error
+          })
+        )
+      }
+    )
+    // Opting back in to the Safe API syncs the Safes right away, instead of on the next
+    // time a view is opened or focused. Opting out is handled by the SafeController
+    const unsubscribeSafeApiChange = onFeatureFlagChange(
+      this.featureFlags,
+      'safeApi',
+      (isEnabled) => {
+        if (!isEnabled) return
+        // eslint-disable-next-line @typescript-eslint/no-floating-promises
+        this.#fetchAllSafesPending()
+      }
+    )
+    // Turning auto discovery off must hide the DeFi positions found through the API, and turning
+    // it on must bring them back. Every account is marked as outdated, as its data would otherwise
+    // look fresh and its next update could be skipped (e.g. after switching to it), and the
+    // selected account is updated right away instead of on the next scheduled update.
+    // `defiMaxDataAgeMs: 0` is still needed for the selected account: an update that was already
+    // running when the setting changed finishes first and saves its data as fresh again, so the
+    // API call of this update could otherwise be skipped
+    const unsubscribeAutoDiscoveryChange = onFeatureFlagChange(
+      this.featureFlags,
+      'tokenAndDefiAutoDiscovery',
+      () => {
+        this.portfolio.markAllAccountsAsOutdated()
+        this.updateSelectedAccountPortfolio({ defiMaxDataAgeMs: 0 }).catch((error) =>
+          this.emitError({
+            level: 'silent',
+            message: 'Failed to update the portfolio after the auto discovery setting changed',
+            error
+          })
+        )
+      }
+    )
+    this.#featureFlagChangeUnsubscribes = [
+      unsubscribeTokenPricesChange,
+      unsubscribeSafeApiChange,
+      unsubscribeAutoDiscoveryChange
+    ]
     this.providers = new ProvidersController({
       eventEmitterRegistry,
       storage: this.storage,
       getNetworks: () => this.networks.allNetworks,
-      featureFlags: this.featureFlags,
-      sendUiMessage: this.ui.message.sendUiMessage
+      sendUiMessage: this.ui.message.sendUiMessage,
+      tokenPrices
     })
     this.verification = new VerificationController({
       eventEmitterRegistry,
-      networks: this.networks,
-      fetch: this.fetch,
-      featureFlags: this.featureFlags
+      networks: this.networks
     })
     this.accounts = new AccountsController(
       this.storage,
@@ -365,6 +452,11 @@ export class MainController extends EventEmitter implements IMainController {
       this.networks,
       this.keystore,
       async (accounts) => {
+        // Every account of the wallet is among the added ones, so it had none before (or the user
+        // added all of them again, which is harmless, as each download skips what is fresh)
+        const addedAddrs = new Set(accounts.map(({ addr }) => addr))
+        const isFirstAdd = this.accounts.accounts.every(({ addr }) => addedAddrs.has(addr))
+        if (isFirstAdd) this.#startDownloadsHeldDuringOnboarding()
         const defaultSelectedAccount = getDefaultSelectedAccount(accounts)
         if (defaultSelectedAccount) {
           await this.#selectAccount(defaultSelectedAccount.addr)
@@ -394,7 +486,8 @@ export class MainController extends EventEmitter implements IMainController {
       providers: this.providers,
       storage: this.storage,
       accounts: this.accounts,
-      keystore: this.keystore
+      keystore: this.keystore,
+      featureFlags: this.featureFlags
     })
 
     this.survey = new SurveyController({
@@ -424,7 +517,8 @@ export class MainController extends EventEmitter implements IMainController {
           getAccountKeysCount({
             accountAddr: currentSelectedAcc.addr,
             keys: this.keystore.keys,
-            accounts: this.accounts.accounts
+            accounts: this.accounts.accounts,
+            accountStates: this.accounts.accountStates
           }) > 0
         return {
           status: 'has-selected-account',
@@ -437,6 +531,7 @@ export class MainController extends EventEmitter implements IMainController {
       },
       this.survey,
       this.#appVersion,
+      this.featureFlags,
       eventEmitterRegistry
     )
     this.selectedAccount = new SelectedAccountController({
@@ -460,7 +555,10 @@ export class MainController extends EventEmitter implements IMainController {
       fetch: this.fetch,
       circuitsBaseUrl: privacyPoolsCircuitsBaseUrl,
       proverFactory: privacyPoolsProverFactory,
-      onAccountsRemoved: (seedIds) => this.#onPrivacyPoolsAccountsRemoved(seedIds)
+      merkleTreeBuilder: privacyPoolsMerkleTreeBuilder,
+      onAccountsRemoved: (seedIds) => this.#onPrivacyPoolsAccountsRemoved(seedIds),
+      getPendingAccountOps: () => this.getPendingAccountOps(),
+      tokenPrices
     })
 
     this.portfolio = new PortfolioController(
@@ -475,18 +573,20 @@ export class MainController extends EventEmitter implements IMainController {
       this.banner,
       this.featureFlags,
       this.ui,
+      tokenPrices,
       eventEmitterRegistry,
       this.verification,
       platform
     )
-    if (this.featureFlags.isFeatureEnabled('withEmailVaultController')) {
+    if (mainOptions.withEmailVaultController) {
       this.emailVault = new EmailVaultController(
         this.storage,
         this.fetch,
         relayerUrl,
         this.keystore,
         undefined,
-        eventEmitterRegistry
+        eventEmitterRegistry,
+        this.featureFlags
       )
     }
     this.accountPicker = new AccountPickerController({
@@ -505,7 +605,8 @@ export class MainController extends EventEmitter implements IMainController {
        * accounts via the AccountPickerController - for every flow, including the
        * ones without a key iterator (view-only, Safe, account JSON).
        */
-      onAddPreparedAccounts: this.#onAccountPickerSuccess.bind(this)
+      onAddPreparedAccounts: this.#onAccountPickerSuccess.bind(this),
+      onPreparePrivacyPoolsAccount: this.#preparePrivacyPoolsAccount.bind(this)
     })
     this.addressBook = new AddressBookController(
       this.storage,
@@ -517,7 +618,7 @@ export class MainController extends EventEmitter implements IMainController {
       eventEmitterRegistry,
       fetch: this.fetch,
       storage: this.storage,
-      addressBook: this.addressBook,
+      accounts: this.accounts,
       ui: this.ui,
       featureFlags: this.featureFlags
     })
@@ -535,9 +636,6 @@ export class MainController extends EventEmitter implements IMainController {
     })
     this.callRelayer = relayerCall.bind({ url: relayerUrl, fetch: this.fetch })
     this.erc7730 = new Erc7730Controller({
-      storage: this.storage,
-      callRelayer: this.callRelayer,
-      featureFlags: this.featureFlags,
       providers: this.providers,
       ui: this.ui,
       eventEmitterRegistry
@@ -559,7 +657,9 @@ export class MainController extends EventEmitter implements IMainController {
       eventEmitterRegistry,
       this.dapps,
       this.erc7730,
-      platform
+      platform,
+      this.safe,
+      this.phishing
     )
 
     this.activity = new ActivityController(
@@ -622,6 +722,7 @@ export class MainController extends EventEmitter implements IMainController {
       dapps: this.dapps,
       erc7730: this.erc7730,
       contractInfo: this.contractInfo,
+      privacyPools: this.privacyPools,
       swapProvider: new SwapProviderParallelExecutor(
         [LiFiProvider, SocketProvider, UniswapProvider, CowSwapProvider],
         () => this.networks.networks.map((network) => ({ chainId: Number(network.chainId) })),
@@ -659,14 +760,25 @@ export class MainController extends EventEmitter implements IMainController {
       onBroadcastFailed: this.#handleBroadcastFailed.bind(this),
       ui: this.ui
     })
+    this.domains = new DomainsController({
+      eventEmitterRegistry,
+      providers: this.providers.providers,
+      verification: this.verification,
+      defaultNetworksMode: this.networks.defaultNetworksMode,
+      storage: this.storage,
+      featureFlags: this.featureFlags,
+      getNetwork: (chainId: bigint) => this.networks.allNetworks.find((n) => n.chainId === chainId)
+    })
     this.appDataSync = new AppDataSyncController({
       eventEmitterRegistry,
       keystore: this.keystore,
       accounts: this.accounts,
+      accountPicker: this.accountPicker,
       networks: this.networks,
       addressBook: this.addressBook,
       featureFlags: this.featureFlags,
       swapAndBridge: this.swapAndBridge,
+      domains: this.domains,
       ui: this.ui
     })
     this.transfer = new TransferController(
@@ -692,18 +804,11 @@ export class MainController extends EventEmitter implements IMainController {
       this.erc7730,
       this.contractInfo,
       platform,
+      // DomainsController is created after this one, so it is read only when needed
+      () => this.domains.domains,
       this.privacyPools,
       eventEmitterRegistry
     )
-    this.domains = new DomainsController({
-      eventEmitterRegistry,
-      providers: this.providers.providers,
-      verification: this.verification,
-      defaultNetworksMode: this.networks.defaultNetworksMode,
-      storage: this.storage,
-      featureFlags: this.featureFlags,
-      getNetwork: (chainId: bigint) => this.networks.allNetworks.find((n) => n.chainId === chainId)
-    })
 
     this.contractNames = new ContractNamesController({
       eventEmitterRegistry,
@@ -711,7 +816,7 @@ export class MainController extends EventEmitter implements IMainController {
       featureFlags: this.featureFlags
     })
 
-    if (this.featureFlags.isFeatureEnabled('withTransactionManagerController')) {
+    if (mainOptions.withTransactionManagerController) {
       // TODO: [WIP] - The manager should be initialized with transfer and swap and bridge controller dependencies.
       this.transactionManager = new TransactionManagerController({
         eventEmitterRegistry,
@@ -780,14 +885,15 @@ export class MainController extends EventEmitter implements IMainController {
         await this.resolveAccountOpRequest(submittedAccountOp, fromRequestId)
         this.transactionManager?.formState.resetForm() // TODO: the form should be reset in a success state in FE
       },
-      onBroadcastFailed: this.#handleBroadcastFailed.bind(this)
+      onBroadcastFailed: this.#handleBroadcastFailed.bind(this),
+      privacyPools: this.privacyPools
     })
 
     this.initialLoadPromise = this.#load().finally(() => {
       this.initialLoadPromise = undefined
     })
 
-    if (this.featureFlags.isFeatureEnabled('withContinuousUpdatesController')) {
+    if (mainOptions.withContinuousUpdatesController) {
       this.#continuousUpdates = new ContinuousUpdatesController({
         eventEmitterRegistry,
         // Pass a read-only proxy of the main instance to ContinuousUpdatesController.
@@ -830,7 +936,10 @@ export class MainController extends EventEmitter implements IMainController {
               fetch: this.fetch,
               featureFlags: this.featureFlags,
               sendUiMessage: this.ui.message.sendUiMessage,
-              onAddPreparedAccounts: async () => {}
+              onAddPreparedAccounts: async () => {},
+              onPreparePrivacyPoolsAccount: async () => {
+                throw new Error('main: the legacy seed migration adds no Privacy Pools account')
+              }
             }),
           this.keystore,
           async () => {
@@ -850,7 +959,11 @@ export class MainController extends EventEmitter implements IMainController {
         // eslint-disable-next-line @typescript-eslint/no-floating-promises
         this.#fetchAllSafesPending()
       }
-      if (isExtensionOverlayView(view)) await this.onPopupOpen(view.id)
+      if (isExtensionOverlayView(view)) {
+        await this.onPopupOpen(view.id)
+        return
+      }
+      this.#refreshSelectedAccountOnOpen()
     })
 
     this.ui.uiEvent.on('viewFocus', (view: View) => {
@@ -877,19 +990,19 @@ export class MainController extends EventEmitter implements IMainController {
   }
 
   /**
-   * Refreshes what the user sees first when the wallet opens: the selected account's account
-   * state, portfolio and defi positions, and the account names. Cheap to repeat, see onPopupOpen.
+   * Refreshes what the user sees first when the wallet opens or an account is selected: the
+   * selected account's account state, portfolio and defi positions, and the account names. Only
+   * data older than ACCOUNT_DATA_REFRESH_AGE is fetched, so it's cheap to repeat. Runs also while
+   * the wallet is locked, as the user opened it.
    */
   #refreshSelectedAccountOnOpen() {
     const selectedAccountAddr = this.selectedAccount.account?.addr
 
     if (selectedAccountAddr) {
-      const FIVE_MINUTES = 1000 * 60 * 5
-      const ONE_HOUR = 1000 * 60 * 60
       // Passively bulk-resolving ENS for all accounts links them together, so we
-      // only do it when the user opts out of privacy. Otherwise accounts are
+      // only do it when the user turns on `domainsLookupAllAccounts`. Otherwise accounts are
       // refreshed on interaction (see DomainsController).
-      if (this.featureFlags.isFeatureEnabled('keepEnsProfilesUpToDate')) {
+      if (this.featureFlags.isFeatureEnabled('domainsLookupAllAccounts')) {
         this.domains.batchReverseLookup(
           this.accounts.accounts.map((a) => a.addr),
           this.selectedAccount.account ? [this.selectedAccount.account.addr] : []
@@ -902,16 +1015,50 @@ export class MainController extends EventEmitter implements IMainController {
       }
       const THIRTY_MINUTES = 1000 * 60 * 30
 
-      if (!(this.activity.broadcastedButNotConfirmed[selectedAccountAddr] || []).length) {
-        this.updateSelectedAccountPortfolio({
-          maxDataAgeMs: FIVE_MINUTES,
-          maxDataAgeMsUnused: ONE_HOUR,
-          defiMaxDataAgeMs: THIRTY_MINUTES
-        })
-      }
+      this.updateSelectedAccountPortfolio({
+        maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE,
+        maxDataAgeMsUnused: ACCOUNT_DATA_DISPLAY_MAX_AGE,
+        defiMaxDataAgeMs: THIRTY_MINUTES
+      })
 
-      this.accounts.updateAccountState(selectedAccountAddr)
+      this.accounts.updateAccountState(selectedAccountAddr, 'latest', [], {
+        maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE
+      })
     }
+  }
+
+  /**
+   * Nothing is downloaded during onboarding, as its privacy setup may turn the downloads off (e.g.
+   * by picking max privacy). Each controller holds its downloads back until the user has an
+   * account, and this starts them once the first one is added. Each skips what is still fresh.
+   */
+  #startDownloadsHeldDuringOnboarding() {
+    // Does nothing before the scam list is loaded from storage (on mobile, until the dashboard),
+    // as its load downloads it
+    this.phishing
+      .continuouslyUpdatePhishing()
+      .catch((error) =>
+        this.emitError({ level: 'silent', message: 'Failed to update the scam list.', error })
+      )
+    this.portfolio
+      .downloadListsIfNeeded()
+      .catch((error) =>
+        this.emitError({ level: 'silent', message: 'Failed to update the token lists.', error })
+      )
+    this.networks.synchronizeNetworks().catch((error) =>
+      this.emitError({
+        level: 'silent',
+        message: 'Failed to refresh the networks configuration from the Relayer.',
+        error
+      })
+    )
+    this.swapAndBridge.fetchSupportedChainsIfNeeded(true).catch((error) =>
+      this.emitError({
+        level: 'silent',
+        message: 'Failed to fetch the chains Swap & Bridge supports.',
+        error
+      })
+    )
   }
 
   async #load(): Promise<void> {
@@ -933,16 +1080,17 @@ export class MainController extends EventEmitter implements IMainController {
       portfolio: this.portfolio,
       networks: this.networks,
       providers: this.providers,
-      domains: this.domains
+      domains: this.domains,
+      swapAndBridge: this.swapAndBridge
     })
 
     await this.selectedAccount.initialLoadPromise
     await this.domains.init(this.addressBook.contacts)
 
     this.updateSelectedAccountPortfolio()
-    // Only passively bulk-resolve ENS for all accounts when the user opts out of
-    // privacy (see onPopupOpen and DomainsController for the default behaviour).
-    if (this.featureFlags.isFeatureEnabled('keepEnsProfilesUpToDate')) {
+    // Only passively bulk-resolve ENS for all accounts when the user turns on
+    // `domainsLookupAllAccounts` (see onPopupOpen and DomainsController for the default behaviour).
+    if (this.featureFlags.isFeatureEnabled('domainsLookupAllAccounts')) {
       this.domains.batchReverseLookup(
         this.accounts.accounts.map((a) => a.addr),
         this.selectedAccount.account ? [this.selectedAccount.account.addr] : []
@@ -969,12 +1117,18 @@ export class MainController extends EventEmitter implements IMainController {
 
   lock() {
     this.keystore.lock()
+    // A prepared flow holds its keys (and a sync's recovery phrases) unencrypted until added,
+    // so it ends with the lock. After unlocking, the personalize step has nothing to add.
+    this.accountPicker.reset().catch((error) => {
+      this.emitError({
+        level: 'silent',
+        message: 'Failed to reset the account picker on lock',
+        error
+      })
+    })
     void this.ui.syncViewRoutes()
     this.emailVault?.cleanMagicAndSessionKeys()
     this.selectedAccount.setDashboardNetworkFilter(null)
-    this.continuousUpdates?.updatePortfolioInterval.restart({
-      timeout: LOCKED_EXTENSION_PORTFOLIO_UPDATE_INTERVAL
-    })
   }
 
   async selectAccount(toAccountAddr: string) {
@@ -995,27 +1149,16 @@ export class MainController extends EventEmitter implements IMainController {
     // approved - so it stays open and the user can pick the account to connect with.
     await this.#leaveSelectedAccount({ keepsDappConnectRequest: true })
     await this.selectedAccount.select({ account: accountToSelect })
-    // Update reverse lookup data and ENS expiry
-    // eslint-disable-next-line @typescript-eslint/no-floating-promises
-    this.domains.reverseLookup(toAccountAddr, true, {
-      privacyUpdateMode: 'whenStale',
-      updateExpiry: true
-    })
-    this.#continuousUpdates?.updatePortfolioInterval.restart()
-    this.#continuousUpdates?.accountStateLatestInterval.restart()
-    this.#continuousUpdates?.restartAccountsOpsStatusesInterval({ runImmediately: true })
+    this.#continuousUpdates?.onAccountSwitch()
     this.swapAndBridge.updateActiveRoutesInterval.restart({ runImmediately: true })
     this.swapAndBridge.reset()
     this.transfer.reset({ destroyAccountOp: true })
 
-    // Don't await this as it's not critical for the account selection
+    // Don't await these as they're not critical for the account selection
     // and if the user decides to quickly change to another account withStatus
     // will block the UI until these are resolved.
-    // eslint-disable-next-line @typescript-eslint/no-floating-promises
-    this.reloadSelectedAccount({
-      maxDataAgeMs: 5 * 60 * 1000,
-      maxDataAgeMsUnused: 60 * 60 * 1000
-    })
+    this.#refreshSelectedAccountOnOpen()
+    this.fetchSafeTxns([], true).catch((e) => e) // we catch the error inside
 
     await this.#forceEmitSelectedAccountUpdates(toAccountAddr)
   }
@@ -1064,37 +1207,92 @@ export class MainController extends EventEmitter implements IMainController {
     return this.privacyPools.accounts.some((account) => account.seedId === seedId)
   }
 
-  /** Adds the Privacy Pools account of a stored recovery phrase and selects it. */
-  async addPrivacyPoolsAccount(seedId: string) {
-    await this.initialLoadPromise
+  /**
+   * Prepares the Privacy Pools account a flow set up on the picker, for the personalize step:
+   * checks its stored recovery phrase can have one, or generates a new phrase as the temp seed -
+   * flagged as not backed up, so the UI asks for a backup: the only way to recover the funds.
+   * Nothing is written until the user proceeds (`addPreparedPrivacyPoolsAccount`).
+   */
+  async #preparePrivacyPoolsAccount({
+    seedId,
+    extraEntropy,
+    signal
+  }: Parameters<PreparePrivacyPoolsAccount>[0]): ReturnType<PreparePrivacyPoolsAccount> {
+    await this.privacyPools.initialLoadPromise
+    const label = this.privacyPools.defaultAccountLabel
 
+    if (seedId) {
+      await this.privacyPools.assertCanAddAccount(seedId)
+      return { isNewSeed: false, seedId, label }
+    }
+
+    // Left meanwhile - a phrase generated now could replace the temp seed of a flow started since
+    if (signal.aborted) return null
+    await this.keystore.generateTempSeed({ extraEntropy })
+    return { isNewSeed: true, label }
+  }
+
+  /**
+   * Adds the Privacy Pools account the personalize step shows, named `label`, and selects it -
+   * storing its new recovery phrase first, if it has one, or the account's key, if its phrase
+   * doesn't save its passphrase. Replies to `requestId` once done.
+   */
+  async addPreparedPrivacyPoolsAccount(label: string, requestId?: string) {
+    let isAdded = false
     // Wrapped as a whole, so a refused account is shown to the user
     await this.withStatus(
       'selectAccount',
       async () => {
-        await this.privacyPools.addAccount(seedId)
+        await this.initialLoadPromise
+
+        const toAdd = this.accountPicker.privacyPoolsAccountToAdd
+        if (!toAdd)
+          throw new EmittableError({
+            message: 'There is no account to add. Please go back and try again.',
+            level: 'major',
+            error: new Error('main: no prepared Privacy Pools account to add')
+          })
+
+        // The temp seed is gone once the keystore locks
+        const seedId = toAdd.isNewSeed ? await this.keystore.persistTempSeed() : toAdd.seedId
+        if (!seedId)
+          throw new EmittableError({
+            message:
+              'The new recovery phrase is no longer available. Please go back and try again.',
+            level: 'major',
+            error: new Error('main: the temp seed of the Privacy Pools account to add is gone')
+          })
+        if (toAdd.isNewSeed) this.accountPicker.onPrivacyPoolsAccountSeedStored(seedId)
+
+        // Checked by the picker already, so a mismatch means the phrase changed meanwhile
+        const seedPassphrase = this.accountPicker.getPrivacyPoolsSeedPassphrase()
+        if (
+          seedPassphrase &&
+          !(await this.keystore.storePrivacyKey(seedId, 'privacyPools', seedPassphrase))
+        )
+          throw new EmittableError({
+            message:
+              'The passphrase no longer matches the recovery phrase. Please go back and try again.',
+            level: 'major',
+            error: new Error('main: the passphrase of the Privacy Pools account to add is wrong')
+          })
+
+        try {
+          await this.privacyPools.addAccount(seedId, label.trim() || toAdd.label)
+        } catch (error) {
+          // Drops the key stored above, unless an account already uses it (a double submit)
+          if (!this.#hasPrivacyPoolsAccount(seedId))
+            await this.keystore.removePrivacyKey(seedId, 'privacyPools')
+          throw error
+        }
+        await this.accountPicker.reset()
         await this.#selectPrivacyPoolsAccount(seedId)
+        isAdded = true
       },
       true
     )
-  }
 
-  /**
-   * Creates a recovery phrase with only a Privacy Pools account on it, and selects it. The phrase
-   * is stored as not backed up, so the UI asks for a backup: the only way to recover the funds.
-   */
-  async addPrivacyPoolsAccountFromNewSeed({ extraEntropy }: { extraEntropy?: string }) {
-    await this.initialLoadPromise
-
-    await this.withStatus(
-      'selectAccount',
-      async () => {
-        const seedId = await this.keystore.addGeneratedSeed({ extraEntropy })
-        await this.privacyPools.addAccount(seedId)
-        await this.#selectPrivacyPoolsAccount(seedId)
-      },
-      true
-    )
+    this.#replyToRequest(requestId, isAdded ? undefined : 'Adding the account failed')
   }
 
   async selectPrivacyPoolsAccount(seedId: string) {
@@ -1168,7 +1366,11 @@ export class MainController extends EventEmitter implements IMainController {
           ({ addr }) => addr.toLowerCase() === accountAddr.toLowerCase()
         )
         if (!depositor) throw privacyPoolsErrors.ragequitDepositorNotInWallet()
-        if (getIsViewOnly(this.keystore.keys, depositor.associatedKeys))
+        const depositorKeyAddrs = getSigningKeyAddrs(
+          depositor,
+          this.accounts.accountStates[depositor.addr]
+        )
+        if (getIsViewOnly(this.keystore.keys, depositorKeyAddrs))
           throw privacyPoolsErrors.ragequitDepositorViewOnly()
 
         // What the request is built from, loaded before the account is switched, so a failure
@@ -1235,13 +1437,17 @@ export class MainController extends EventEmitter implements IMainController {
   async #onAccountPickerSuccess({
     accounts,
     keys,
+    seeds,
     accountsToRemove,
     hdPathTemplate
   }: PreparedAccounts) {
     if (this.keystore.isKeyIteratorInitializedWithTempSeed(this.accountPicker.keyIterator))
       await this.keystore.persistTempSeed()
 
-    let internalKeys = keys.internal
+    // A sync's keys point to the recovery phrases it brought, so those are stored first
+    let internalKeys = seeds.length
+      ? await this.keystore.addSyncedSeeds(seeds, keys.internal)
+      : keys.internal
     const storedSeed = await this.keystore.getKeystoreSeed(this.accountPicker.keyIterator)
     if (storedSeed) {
       await this.keystore.updateSeed({ id: storedSeed.id, hdPathTemplate })
@@ -1267,7 +1473,7 @@ export class MainController extends EventEmitter implements IMainController {
   async commonHandlerForBroadcastSuccess({
     submittedAccountOp,
     accountOp
-  }: OnboardingSuccessProps) {
+  }: OnBroadcastSuccessProps) {
     // add the txnIds from each transaction to each Call from the accountOp
     // if identifiedBy is MultipleTxns
     const isBasicAccountBroadcastingMultiple =
@@ -1335,6 +1541,8 @@ export class MainController extends EventEmitter implements IMainController {
     // Only the dapp calls request path shares a mutable SignAccountOpController
     // that a second dapp request can append to before signing starts.
     let isDappCallsRequest = false
+    // The Safe request whose smart account owner approval is being sent, see initSafeOwnerApproval
+    let safeOwnerApprovalParent: ISignAccountOpController | null = null
 
     if (
       type === 'one-click-swap-and-bridge' &&
@@ -1348,6 +1556,14 @@ export class MainController extends EventEmitter implements IMainController {
       this.transfer.signAccountOpController.fromRequestId === fromRequestId
     ) {
       signAccountOp = this.transfer.signAccountOpController
+    } else if (
+      type === 'safe-owner-approval' &&
+      this.requests.currentUserRequest?.kind === 'calls' &&
+      this.requests.currentUserRequest.signAccountOp.safeOwnerApprovals.approval?.fromRequestId ===
+        fromRequestId
+    ) {
+      safeOwnerApprovalParent = this.requests.currentUserRequest.signAccountOp
+      signAccountOp = safeOwnerApprovalParent.safeOwnerApprovals.approval
     } else if (
       this.requests.currentUserRequest?.kind === 'calls' &&
       this.requests.currentUserRequest.signAccountOp.fromRequestId === fromRequestId
@@ -1429,7 +1645,11 @@ export class MainController extends EventEmitter implements IMainController {
       })
     }
 
-    await signAccountOp.signAndBroadcast().catch(() => {
+    // the Safe request checks its approval is still for the Safe transaction before sending it
+    const signAndBroadcast = safeOwnerApprovalParent
+      ? safeOwnerApprovalParent.signAndBroadcastSafeOwnerApproval()
+      : signAccountOp.signAndBroadcast()
+    await signAndBroadcast.catch(() => {
       // intentionally ignored - handled inside signAccountOp
     })
   }
@@ -1522,8 +1742,30 @@ export class MainController extends EventEmitter implements IMainController {
     )
   }
 
-  async handleSignMessage() {
+  /**
+   * Signs the message the user approved on screen. Signs nothing and shows an error if
+   * `fromRequestId` is not the current message.
+   */
+  async handleSignMessage(
+    fromRequestId: Message['fromRequestId'],
+    signers: { addr: Key['addr']; type: Key['type'] }[]
+  ) {
     const approvedMessage = this.signMessage.messageToSign
+
+    // Security: the approval is only for the message that was on screen
+    if (approvedMessage?.fromRequestId !== fromRequestId) {
+      return this.emitError({
+        level: 'expected',
+        message:
+          'The message changed after you reviewed it. Please review the new message and try again.',
+        error: new Error(
+          'handleSignMessage: the approved request does not match the current message'
+        )
+      })
+    }
+
+    this.signMessage.setSigners(signers)
+
     const accountAddr = approvedMessage?.accountAddr
     const chainId = approvedMessage?.chainId
 
@@ -1621,28 +1863,35 @@ export class MainController extends EventEmitter implements IMainController {
     )
   }
 
+  /**
+   * Sets up the picker for the devices that run Trezor's firmware: a Trezor, and the
+   * Ambire Ice, whose keys are of their own type (`ambire`), served by their own controller.
+   */
   async #handleAccountPickerInitTrezor(
-    TrezorKeyIterator: any /* TODO: KeyIterator type mismatch */
+    TrezorKeyIterator: any /* TODO: KeyIterator type mismatch */,
+    keyType: 'trezor' | 'ambire' = 'trezor'
   ) {
+    const deviceName = HARDWARE_WALLET_DEVICE_NAMES[keyType]
+
     try {
-      const trezorCtrl = this.#externalSignerControllers.trezor
+      const trezorCtrl = this.#externalSignerControllers[keyType]
 
       if (!trezorCtrl) {
-        const message =
-          'Could not initialize connection with your Trezor device. Please try again later or contact Ambire support.'
+        const message = `Could not initialize connection with your ${deviceName} device. Please try again later or contact Ambire support.`
         throw new EmittableError({ message, level: 'major', error: new Error(message) })
       }
 
       const hdPathTemplate = BIP44_STANDARD_DERIVATION_TEMPLATE
       const { walletSDK } = trezorCtrl
       await this.accountPicker.setInitParams({
-        keyIterator: new TrezorKeyIterator({ walletSDK }),
+        keyIterator: new TrezorKeyIterator({ walletSDK, keyType }),
         hdPathTemplate,
         pageSize: 5,
         shouldSelectNextAccountAutomatically: false
       })
     } catch (error: any) {
-      const message = error?.message || 'Could not unlock the Trezor device. Please try again.'
+      const message =
+        error?.message || `Could not unlock the ${deviceName} device. Please try again.`
       throw new EmittableError({ message, level: 'major', error })
     }
   }
@@ -1654,6 +1903,17 @@ export class MainController extends EventEmitter implements IMainController {
     await this.#setUpPickerForHardwareWallet(
       'handleAccountPickerInitTrezor',
       () => this.#handleAccountPickerInitTrezor(TrezorKeyIterator),
+      requestId
+    )
+  }
+
+  async handleAccountPickerInitAmbireIce(
+    TrezorKeyIterator: any /* TODO: KeyIterator type mismatch */,
+    requestId?: string
+  ) {
+    await this.#setUpPickerForHardwareWallet(
+      'handleAccountPickerInitAmbireIce',
+      () => this.#handleAccountPickerInitTrezor(TrezorKeyIterator, 'ambire'),
       requestId
     )
   }
@@ -1871,6 +2131,49 @@ export class MainController extends EventEmitter implements IMainController {
     )
   }
 
+  /**
+   * The transactions the wallet has not finished with: broadcast but not confirmed, and the
+   * request batch. For `PrivacyPoolsController`, which holds back a deposit while one is pending.
+   */
+  protected getPendingAccountOps() {
+    // An unsigned deposit already holds the next precommitment, which stays the same until a sync
+    // shows the deposit. A second deposit built meanwhile would reuse it and fail onchain.
+    const requestedAccountOps = this.requests.userRequests.flatMap((request) =>
+      request.kind === 'calls' ? [request.signAccountOp.accountOp] : []
+    )
+
+    return [
+      ...Object.values(this.activity.broadcastedButNotConfirmed).flat(),
+      ...requestedAccountOps
+    ]
+  }
+
+  /**
+   * Calls `listener` with the account ops that are no longer pending, each with its final status
+   * (confirmed, failed, replaced, stuck...), e.g. to tell the user how they went. Returns the
+   * function that unsubscribes it.
+   */
+  onAccountOpsFinalized(listener: (accountOps: SubmittedAccountOp[]) => void): () => void {
+    this.#accountOpsFinalizedListeners.add(listener)
+    return () => {
+      this.#accountOpsFinalizedListeners.delete(listener)
+    }
+  }
+
+  #emitAccountOpsFinalized(accountOps: SubmittedAccountOp[]) {
+    this.#accountOpsFinalizedListeners.forEach((listener) => {
+      try {
+        listener(accountOps)
+      } catch (error: any) {
+        this.emitError({
+          level: 'silent',
+          message: 'Failed to handle the finished transactions.',
+          error
+        })
+      }
+    })
+  }
+
   async updateAccountsOpsStatuses() {
     await this.initialLoadPromise
 
@@ -1934,6 +2237,7 @@ export class MainController extends EventEmitter implements IMainController {
               op.status !== AccountOpStatus.Pending &&
               op.status !== AccountOpStatus.BroadcastedButNotConfirmed
           )
+          if (finalizedAccountOps.length) this.#emitAccountOpsFinalized(finalizedAccountOps)
           const blockNumberByChainId = getReceiptBlockNumberByChainId(finalizedAccountOps)
 
           const networks = this.networks.networks.filter((n) => chainsToUpdate.includes(n.chainId))
@@ -1958,7 +2262,7 @@ export class MainController extends EventEmitter implements IMainController {
                 accountAddr,
                 'latest',
                 networks.map((net) => net.chainId),
-                true
+                { force: true }
               )
 
               // Schedule an update that will refetch new defi positions (if any)
@@ -1982,15 +2286,16 @@ export class MainController extends EventEmitter implements IMainController {
               finalizedAccountOps.length
                 ? this.portfolio.discardSimulation(finalizedAccountOps)
                 : undefined,
+              // Updates the Privacy Pools balances. Failed ops too, to remove their amounts
+              finalizedAccountOps.length
+                ? this.privacyPools.onAccountOpsFinalized(finalizedAccountOps)
+                : undefined,
               ...otherAccountsToUpdate.map(async ([portfolioAccountAddr, chainIds]) => {
                 // A fee payer has a new nonce and a recipient a new balance, and the
                 // account state goes first for the same reason as above
-                await this.accounts.updateAccountState(
-                  portfolioAccountAddr,
-                  'latest',
-                  chainIds,
-                  true
-                )
+                await this.accounts.updateAccountState(portfolioAccountAddr, 'latest', chainIds, {
+                  force: true
+                })
                 await this.portfolio.updateSelectedAccount(
                   portfolioAccountAddr,
                   this.networks.networks.filter((n) => chainIds.includes(n.chainId))
@@ -2035,19 +2340,24 @@ export class MainController extends EventEmitter implements IMainController {
     await this.networks.updateNetwork({ areContractsDeployed: true }, network.chainId)
   }
 
-  // remove all keys that have this addr
-  #removeAccountKeyData(address: Account['addr']) {
-    this.keystore.keys
-      .filter((key) => key.addr === address)
-      .forEach((key) => {
-        this.keystore.removeKey(key.addr, key.type).catch((e) => {
-          throw new EmittableError({
-            level: 'major',
-            message: 'Failed to remove account key',
-            error: e
-          })
-        })
-      })
+  // remove the keys no other account signs with, including the ones this device can't sign with
+  async #removeAccountKeyData(address: Account['addr'], accountsToAdd: Account[]) {
+    const account = this.accounts.accounts.find((acc) => acc.addr === address)
+    if (!account) return
+
+    const { keysToRemove } = getAccountRemovalKeys({
+      account,
+      // The accounts about to be added need their keys too
+      accounts: [...this.accounts.accounts, ...accountsToAdd],
+      accountStates: this.accounts.accountStates,
+      keys: [...this.keystore.keys, ...this.keystore.unsupportedKeys]
+    })
+    if (!keysToRemove.length) return
+
+    // One at a time, as each removal writes all keys to the storage
+    for (const key of keysToRemove) {
+      await this.keystore.removeKey(key.addr, key.type)
+    }
     // the keystore doesn't update after key removals so we
     // force update it here. Main controller updates don't propagate
     // to the keystore
@@ -2055,9 +2365,9 @@ export class MainController extends EventEmitter implements IMainController {
     this.keystore.forceEmitUpdate()
   }
 
-  async #removeAccount(address: Account['addr']) {
+  async #removeAccount(address: Account['addr'], accountsToAdd: Account[] = []) {
     try {
-      this.#removeAccountKeyData(address)
+      await this.#removeAccountKeyData(address, accountsToAdd)
       // Remove account data from sub-controllers
       this.accounts.removeAccountData(address)
       this.portfolio.removeAccountData(address)
@@ -2084,6 +2394,41 @@ export class MainController extends EventEmitter implements IMainController {
     await this.withStatus('removeAccount', async () => this.#removeAccount(address))
   }
 
+  /**
+   * Removes a key on the user's request, from every account it signs for, and reloads those
+   * accounts' state so signing and view-only checks stop counting it right away.
+   * Resolves with, and replies to the UI request with, whether the key was removed (a failure is
+   * emitted by the keystore).
+   */
+  async deleteKey(addr: Key['addr'], type: Key['type'], requestId?: string): Promise<boolean> {
+    const accountsWithKey = this.accounts.accounts.filter((account) =>
+      Object.values(this.accounts.accountStates[account.addr] || {}).some((state) =>
+        state.importedAccountKeys.some((key) => key.addr === addr && key.type === type)
+      )
+    )
+
+    const isStored = () =>
+      [...this.keystore.keys, ...this.keystore.unsupportedKeys].some(
+        (key) => key.addr === addr && key.type === type
+      )
+    const wasStored = isStored()
+
+    await this.keystore.deleteKey(addr, type)
+
+    const isRemoved = wasStored && !isStored()
+    if (requestId) this.ui.message.sendUiMessage({ requestId, ok: true, res: isRemoved })
+    if (!isRemoved) return false
+
+    await Promise.all(
+      // Forced, as a fetch that started before the removal would still count the key
+      accountsWithKey.map((account) =>
+        this.accounts.updateAccountState(account.addr, 'latest', [], { force: true })
+      )
+    )
+
+    return true
+  }
+
   async #updateAccounts({ accountsToAdd, accountAddressesToRemove }: AccountsUpdate) {
     const addressesToAdd = new Set(accountsToAdd.map((account) => account.addr.toLowerCase()))
     const importedAddresses = new Set(
@@ -2097,7 +2442,7 @@ export class MainController extends EventEmitter implements IMainController {
       const normalizedAddress = address.toLowerCase()
       if (!importedAddresses.has(normalizedAddress) || addressesToAdd.has(normalizedAddress))
         continue
-      await this.#removeAccount(address)
+      await this.#removeAccount(address, accountsToAdd)
     }
 
     // Add accounts as a final step, because some of the next steps check if accounts have keys.
@@ -2156,6 +2501,9 @@ export class MainController extends EventEmitter implements IMainController {
    * if the selected account is a safe
    */
   async fetchSafeTxns(chainIds: bigint[] = [], forceRefetch = false) {
+    // A forced fetch waits for the running one instead of taking its result, as that one may
+    // have skipped the Safe API because the last fetch was recent
+    if (this.#fetchSafeTxnsPromise && forceRefetch) await this.#fetchSafeTxnsPromise
     if (this.#fetchSafeTxnsPromise) return this.#fetchSafeTxnsPromise
 
     this.#fetchSafeTxnsPromise = this.#fetchSafeTxns(chainIds, forceRefetch).finally(() => {
@@ -2179,7 +2527,16 @@ export class MainController extends EventEmitter implements IMainController {
     // the wallet may have been locked while the selected Safe was fetched
     if (!this.keystore.isUnlocked) return
 
-    await this.safe.updateOtherSafesPendingCounts(this.selectedAccount.account?.addr)
+    // Caught here, as every caller fires this without awaiting it
+    await this.safe
+      .updateOtherSafesPendingCounts(this.selectedAccount.account?.addr)
+      .catch((error) =>
+        this.emitError({
+          level: 'silent',
+          message: 'Failed to update the pending transactions of the other Safe accounts',
+          error
+        })
+      )
   }
 
   async refreshSafeTxns() {
@@ -2189,9 +2546,14 @@ export class MainController extends EventEmitter implements IMainController {
   }
 
   async #fetchSafeTxns(chainIds: bigint[] = [], forceRefetch = false) {
+    // The flags are read once loaded, as until then they are the defaults. Awaited before the
+    // checks below, as the selected account may change meanwhile
+    await this.featureFlags.initialLoadPromise
     if (!this.selectedAccount?.account?.safeCreation) return
     // do not make Safe requests if the wallet is locked
     if (!this.keystore.isUnlocked) return
+    // Opted out of the Safe API: nothing would be fetched, so don't show a fetch in progress
+    if (!this.featureFlags.isFeatureEnabled('safeApi')) return
     // cache the addr here to prevent race conditions
     const safeAddr = this.selectedAccount?.account?.addr as Hex
 
@@ -2540,6 +2902,60 @@ export class MainController extends EventEmitter implements IMainController {
     this.#replyToRequest(requestId)
   }
 
+  /**
+   * Sets the account picker up with a recovery phrase the user already saved, for the
+   * personalize step to select and prepare its next account. One whose passphrase isn't saved
+   * needs it from the user, and has it saved if they chose to. Replies to `requestId` once set up,
+   * with `isWrongPassphrase` when the passphrase isn't the phrase's one.
+   */
+  async accountPickerSetInitParamsFromSavedSeed(
+    {
+      id,
+      seedPassphrase,
+      shouldSavePassphrase
+    }: {
+      id: string
+      seedPassphrase?: string | null
+      shouldSavePassphrase?: boolean
+    },
+    requestId?: string
+  ) {
+    let isSetUp = false
+    let isWrongPassphrase = false
+    await this.withStatus(
+      'accountPickerSetInitParamsFromSavedSeed',
+      async () => {
+        const savedSeed = await this.keystore.getSavedSeed(id)
+        const passphrase = savedSeed.seedPassphrase || seedPassphrase || null
+
+        // Another passphrase would open other accounts, which this phrase's entry doesn't hold.
+        // Saving it checks it too, so it isn't checked twice
+        const isPassphraseCorrect =
+          shouldSavePassphrase && passphrase && !savedSeed.seedPassphrase
+            ? await this.keystore.saveSeedPassphrase(id, passphrase)
+            : await this.keystore.isSeedPassphraseCorrect(id, passphrase)
+        // Shown by the passphrase sheet, so not reported as an error
+        if (!isPassphraseCorrect) {
+          isWrongPassphrase = true
+          return
+        }
+
+        await this.accountPicker.setInitParams({
+          keyIterator: new KeyIterator(savedSeed.seed, passphrase),
+          hdPathTemplate: savedSeed.hdPathTemplate
+        })
+        isSetUp = true
+      },
+      true
+    )
+
+    this.#replyToRequest(
+      requestId,
+      isSetUp || isWrongPassphrase ? undefined : 'Adding accounts from the recovery phrase failed',
+      { isWrongPassphrase }
+    )
+  }
+
   async #accountPickerSetInitParamsFromPrivateKeys(privateKeys: string[]) {
     if (!privateKeys.length) {
       const message = 'Please enter at least one private key.'
@@ -2592,23 +3008,6 @@ export class MainController extends EventEmitter implements IMainController {
   }
 
   /**
-   * Sets the account picker up with a recovery phrase the user already saved, for the
-   * personalize step to select and prepare its next account. Replies to `requestId` once
-   * set up.
-   */
-  async accountPickerSetInitParamsFromSavedSeed(seedId: string, requestId?: string) {
-    const savedSeed = await this.keystore.getSavedSeed(seedId)
-    if (!savedSeed) return this.#replyToRequest(requestId, 'The recovery phrase was not found')
-
-    const keyIterator = new KeyIterator(savedSeed.seed, savedSeed.seedPassphrase)
-    await this.accountPicker.setInitParams({
-      keyIterator,
-      hdPathTemplate: savedSeed.hdPathTemplate
-    })
-    this.#replyToRequest(requestId)
-  }
-
-  /**
    * Creates a brand new recovery phrase and sets the account picker up with it, for the
    * personalize step to prepare its first account - nothing is written until the user
    * proceeds from there. The phrase is never sent to the UI - the user gets prompted to
@@ -2641,10 +3040,47 @@ export class MainController extends EventEmitter implements IMainController {
    * Replies to the UI request behind a call (if there is one), so the UI can await it
    * instead of watching a transient status.
    */
-  #replyToRequest(requestId?: string, error?: string) {
+  #replyToRequest(requestId?: string, error?: string, res?: unknown) {
     if (!requestId) return
 
-    this.ui.message.sendUiMessage(error ? { requestId, ok: false, error } : { requestId, ok: true })
+    this.ui.message.sendUiMessage(
+      error ? { requestId, ok: false, error } : { requestId, ok: true, res }
+    )
+  }
+
+  /**
+   * Turns max privacy on or off as a whole: the feature flags, the networks and the swap
+   * providers. On leaves only Ethereum on and turns off every swap provider. Off turns on every
+   * swap provider, but no network: a network that is off stays off until the user turns it on,
+   * like any other. The RPCs the user picked stay as they are.
+   */
+  async setMaxPrivacy(isEnabled: boolean) {
+    // Concurrent, as it changes nothing the other actions work with, so another action in
+    // progress must not keep the user from changing their privacy
+    await this.withStatus('setMaxPrivacy', () => this.#setMaxPrivacy(isEnabled), true)
+  }
+
+  async #setMaxPrivacy(isEnabled: boolean) {
+    await this.swapAndBridge.initialLoadPromise
+
+    const disabledSwapProviderIds = isEnabled
+      ? this.swapAndBridge.swapProviders.map(({ id }) => id)
+      : []
+    // Without waiting for Swap & Bridge to refetch its chains, tokens and quote for the providers,
+    // which is slow and is not part of changing the privacy
+    await this.swapAndBridge.setDisabledSwapProviderIds(disabledSwapProviderIds, {
+      shouldWaitForRefresh: false
+    })
+    if (isEnabled) await this.networks.disableAllNetworksExceptEthereum()
+    // Last, so the UI sees max privacy on only once everything else is off
+    await this.featureFlags.setMaxPrivacy(isEnabled)
+  }
+
+  destroy() {
+    super.destroy()
+    // Emptied as they're called, so a second call can't remove other listeners of the flags
+    this.#featureFlagChangeUnsubscribes.splice(0).forEach((unsubscribe) => unsubscribe())
+    this.#accountOpsFinalizedListeners.clear()
   }
 
   // includes the getters in the stringified instance

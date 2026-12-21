@@ -9,7 +9,10 @@ const WARNINGS: Record<
   | 'unknownToken'
   | 'feeTokenPriceUnavailable'
   | 'v1Acc'
-  | 'safeDelegateCall',
+  | 'safeDelegateCall'
+  | 'safeTxNotShownAsCalls'
+  | 'incomingTokenCannotBeSold'
+  | 'incomingTokenHighSellFee',
   Warning
 > = {
   significantBalanceDecrease: {
@@ -34,8 +37,25 @@ const WARNINGS: Record<
   },
   safeDelegateCall: {
     id: 'safeDelegateCall',
-    title: 'Delegate call to an unverified contract',
-    text: 'This Safe transaction delegates permissions to a contract not whitelisted by Safe. Proceed with caution.'
+    title: 'Another contract gets full control of your Safe',
+    text: "This transaction lets a contract that isn't part of Safe act with full control of your Safe. Only continue if you trust it."
+  },
+  safeTxNotShownAsCalls: {
+    id: 'safeTxNotShownAsCalls',
+    title: "We can't show what this transaction does",
+    text: "It can give another contract full control of your Safe, and we can't check what that contract will do. Some apps do this on purpose, but scammers do it too. Only sign it if you started it yourself in an app you trust.",
+    promptBefore: ['sign']
+  },
+  // Shown on the simulation's "Assets in" card. See `IncomingTokenSaleRisk`
+  incomingTokenCannotBeSold: {
+    id: 'incomingTokenCannotBeSold',
+    title: "You may not be able to sell a token you're getting",
+    text: 'We tried selling it in a test run after this transaction, and the sale failed. Scam tokens often let anyone buy them, then block selling.'
+  },
+  incomingTokenHighSellFee: {
+    id: 'incomingTokenHighSellFee',
+    title: "A token you're getting takes a large fee when sold",
+    text: 'In a test sale after this transaction, the token kept a large part of the value. You would get much less back when you sell it.'
   }
 }
 

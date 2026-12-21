@@ -13,6 +13,7 @@ import {
   getBreak,
   getLabel,
   getOnBehalfOf,
+  getStructuredVisualization,
   getToken,
   getUnlimitedApprovalWarning,
   HexIrCall,
@@ -267,7 +268,11 @@ const MetaMorphoModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall): 
   const fullVisualization = joinWithBreaks(decoded)
   const warnings = decoded.flatMap((c) => c.warnings)
 
-  return { ...call, fullVisualization, warnings: mergeWarnings(call.warnings, warnings) }
+  return {
+    ...call,
+    fullVisualization: getStructuredVisualization(fullVisualization),
+    warnings: mergeWarnings(call.warnings, warnings)
+  }
 }
 
 export default MetaMorphoModule

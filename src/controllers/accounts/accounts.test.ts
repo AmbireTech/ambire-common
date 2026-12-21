@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globa
 
 import { mockInternalKeys, produceMemoryStore } from '../../../test/helpers'
 import { suppressConsole } from '../../../test/helpers/console'
+import { makeStorageWithSlowFlags } from '../../../test/helpers/featureFlags'
 import { makeMainController } from '../../../test/helpers/mainController'
-import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
+import { ACCOUNT_DATA_REFRESH_AGE, DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
 import { networks } from '../../consts/networks'
 import {
   Account,
@@ -12,12 +13,14 @@ import {
   SafeAccountCreation
 } from '../../interfaces/account'
 import { ErrorRef } from '../../interfaces/eventEmitter'
+import { Fetch } from '../../interfaces/fetch'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
 import { IKeystoreController } from '../../interfaces/keystore'
 import { INetworksController } from '../../interfaces/network'
 import { IProvidersController } from '../../interfaces/provider'
 import { UiManager } from '../../interfaces/ui'
 import * as accountStateLib from '../../libs/accountState/accountState'
+import { FeatureFlagsController } from '../featureFlags/featureFlags'
 import { StorageController } from '../storage/storage'
 import { AccountsController } from './accounts'
 
@@ -97,6 +100,7 @@ describe('AccountsController', () => {
 })
 
 type AccountStateFetch = {
+  chainId: bigint
   addrs: string[]
   accounts: Account[]
   blockTag: string | number | undefined
@@ -147,14 +151,29 @@ const track = (promise: Promise<unknown>) => {
  * `fetches` lists every `getAccountState` call, which the test settles by hand.
  */
 const makeAccountsController = async ({
-  sendUiMessage
-}: { sendUiMessage?: UiManager['message']['sendUiMessage'] } = {}) => {
+  sendUiMessage,
+  featureFlags = {
+    initialLoadPromise: Promise.resolve(),
+    // Disabled smart accounts stop the identity intervals, so no Relayer calls run
+    isFeatureEnabled: () => false
+  } as unknown as IFeatureFlagsController,
+  awaitInitialLoad = true,
+  fetch = jest.fn<any>()
+}: {
+  sendUiMessage?: UiManager['message']['sendUiMessage']
+  featureFlags?: IFeatureFlagsController
+  /** Answers the Relayer calls */
+  fetch?: Fetch
+  /** Set to `false` to check the controller while it is still loading */
+  awaitInitialLoad?: boolean
+} = {}) => {
   const fetches: AccountStateFetch[] = []
   jest
     .spyOn(accountStateLib, 'getAccountState')
-    .mockImplementation((_provider, _network, accountsToFetch, _keys, blockTag) => {
+    .mockImplementation((_provider, network, accountsToFetch, _keys, blockTag) => {
       return new Promise((resolve, reject) => {
         fetches.push({
+          chainId: network.chainId,
           addrs: accountsToFetch.map(({ addr }) => addr),
           accounts: accountsToFetch,
           blockTag,
@@ -181,18 +200,16 @@ const makeAccountsController = async ({
     () => {},
     updateProviderIsWorking,
     () => {},
-    '',
-    jest.fn<any>(),
+    'https://relayer.test',
+    fetch,
     undefined,
-    // Disabled smart accounts stop the identity intervals, so no Relayer calls run
-    {
-      initialLoadPromise: Promise.resolve(),
-      isFeatureEnabled: () => false
-    } as unknown as IFeatureFlagsController,
+    featureFlags,
     sendUiMessage
   )
-  await accountsCtrl.initialLoadPromise
-  await accountsCtrl.accountStateInitialLoadPromise
+  if (awaitInitialLoad) {
+    await accountsCtrl.initialLoadPromise
+    await accountsCtrl.accountStateInitialLoadPromise
+  }
   const errors: string[] = []
   accountsCtrl.onError((error) => errors.push(error.message))
 
@@ -274,7 +291,7 @@ describe('AccountsController account state fetching', () => {
     const running = accountsCtrl.updateAccountState(ADDR_A, 'latest', [BASE.chainId])
     await flushPromises()
     const forcedCalls = Array.from({ length: 5 }, () =>
-      track(accountsCtrl.updateAccountState(ADDR_A, 'latest', [BASE.chainId], true))
+      track(accountsCtrl.updateAccountState(ADDR_A, 'latest', [BASE.chainId], { force: true }))
     )
     await flushPromises()
     fetches[0]!.resolve([makeAccountState(ADDR_A, 10n)])
@@ -295,7 +312,9 @@ describe('AccountsController account state fetching', () => {
     const { accountsCtrl, fetches, errors } = ctrl
     const running = accountsCtrl.updateAccountState(ADDR_A, 'latest', [BASE.chainId])
     await flushPromises()
-    const forced = accountsCtrl.updateAccountState(ADDR_A, 'latest', [BASE.chainId], true)
+    const forced = accountsCtrl.updateAccountState(ADDR_A, 'latest', [BASE.chainId], {
+      force: true
+    })
     await flushPromises()
     fetches[0]!.reject(new Error('RPC is down'))
     await running
@@ -315,7 +334,7 @@ describe('AccountsController account state fetching', () => {
     const running = accountsCtrl.updateAccountState(ADDR_A, 'latest', [BASE.chainId])
     await flushPromises()
     const forcedCalls = Array.from({ length: 3 }, () =>
-      accountsCtrl.updateAccountState(ADDR_A, 'latest', [BASE.chainId], true)
+      accountsCtrl.updateAccountState(ADDR_A, 'latest', [BASE.chainId], { force: true })
     )
     await flushPromises()
     fetches[0]!.resolve([makeAccountState(ADDR_A, 10n)])
@@ -381,7 +400,9 @@ describe('AccountsController account state fetching', () => {
     }
     const running = accountsCtrl.updateAccountState(ADDR_A, 'latest', [BASE.chainId])
     await flushPromises()
-    const forced = accountsCtrl.updateAccountState(ADDR_A, 'latest', [BASE.chainId], true)
+    const forced = accountsCtrl.updateAccountState(ADDR_A, 'latest', [BASE.chainId], {
+      force: true
+    })
     await flushPromises()
     await accountsCtrl.updateSafeCreation(ADDR_A, safeCreation)
     fetches[0]!.resolve([makeAccountState(ADDR_A, 10n)])
@@ -391,6 +412,72 @@ describe('AccountsController account state fetching', () => {
     expect(fetches[1]?.accounts[0]?.safeCreation).toEqual(safeCreation)
     fetches[1]!.resolve([makeAccountState(ADDR_A, 11n)])
     await forced
+  })
+
+  test('fetches the states of an account again once it gets new keys', async () => {
+    const { accountsCtrl, fetches } = ctrl
+    const accountA = accountsCtrl.accounts.find(({ addr }) => addr === ADDR_A)!
+    const newKey = '0x7777777777777777777777777777777777777777'
+    const fetchesBefore = fetches.length
+
+    await accountsCtrl.addAccounts([
+      { ...accountA, associatedKeys: [...accountA.associatedKeys, newKey] }
+    ])
+    await flushPromises()
+
+    const newFetches = fetches.slice(fetchesBefore)
+    expect(newFetches.map(({ chainId }) => chainId).sort()).toEqual(
+      [ETHEREUM.chainId, BASE.chainId].sort()
+    )
+    newFetches.forEach(({ accounts: fetchedAccounts }) =>
+      expect(fetchedAccounts[0]?.associatedKeys).toContain(newKey)
+    )
+  })
+
+  test('fetches the states of an account again once the Relayer gives it other keys', async () => {
+    jest.restoreAllMocks()
+    let areSmartAccountsEnabled = false
+    const relayerKey = '0x7777777777777777777777777777777777777777'
+    const relayerFetch = jest.fn<any>(async (url: string) => ({
+      status: url.endsWith(ADDR_A) ? 200 : 404,
+      text: async () =>
+        JSON.stringify(url.endsWith(ADDR_A) ? { associatedKeys: { [relayerKey]: '0x01' } } : {})
+    }))
+    const { accountsCtrl, fetches } = await makeAccountsController({
+      fetch: relayerFetch,
+      // Enabled only once loaded, so the identity is fetched only when the test asks for it
+      featureFlags: {
+        initialLoadPromise: Promise.resolve(),
+        isFeatureEnabled: () => areSmartAccountsEnabled
+      } as unknown as IFeatureFlagsController
+    })
+    const fetchesBefore = fetches.length
+
+    areSmartAccountsEnabled = true
+    await accountsCtrl.setViewOnlyAccountIdentitiesIfNeeded()
+    await flushPromises()
+
+    expect(accountsCtrl.accounts.find(({ addr }) => addr === ADDR_A)?.associatedKeys).toEqual([
+      relayerKey
+    ])
+    const newFetches = fetches.slice(fetchesBefore)
+    expect(newFetches.map(({ chainId }) => chainId).sort()).toEqual(
+      [ETHEREUM.chainId, BASE.chainId].sort()
+    )
+    newFetches.forEach(({ accounts: fetchedAccounts }) =>
+      expect(fetchedAccounts.map(({ addr }) => addr)).toEqual([ADDR_A])
+    )
+  })
+
+  test('does not fetch the states of an account added again with the same keys', async () => {
+    const { accountsCtrl, fetches } = ctrl
+    const accountA = accountsCtrl.accounts.find(({ addr }) => addr === ADDR_A)!
+    const fetchesBefore = fetches.length
+
+    await accountsCtrl.addAccounts([accountA])
+    await flushPromises()
+
+    expect(fetches.length).toBe(fetchesBefore)
   })
 
   test('the last update after the jobs end reports that nothing is loading', async () => {
@@ -404,6 +491,93 @@ describe('AccountsController account state fetching', () => {
     fetches[0]!.resolve([makeAccountState(ADDR_A, 10n)])
     await update
     expect(loadingStates.at(-1)).toBe(false)
+  })
+
+  describe('updateAccountState with maxDataAgeMs', () => {
+    const setStateAge = (chainId: bigint, age: number) => {
+      const { accountsCtrl } = ctrl
+      accountsCtrl.accountStates[ADDR_A] = {
+        ...accountsCtrl.accountStates[ADDR_A],
+        [chainId.toString()]: { ...makeAccountState(ADDR_A, 10n), updatedAt: Date.now() - age }
+      }
+    }
+
+    test('fetches only the networks whose state is missing or outdated', async () => {
+      const { accountsCtrl, fetches } = ctrl
+      accountsCtrl.accountStates[ADDR_A] = {}
+      setStateAge(ETHEREUM.chainId, ACCOUNT_DATA_REFRESH_AGE - 1000)
+
+      const update = accountsCtrl.updateAccountState(ADDR_A, 'latest', [], {
+        maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE
+      })
+      await flushPromises()
+      expect(fetches.map(({ chainId }) => chainId)).toEqual([BASE.chainId])
+      fetches[0]!.resolve([makeAccountState(ADDR_A, 11n)])
+      await update
+
+      setStateAge(ETHEREUM.chainId, ACCOUNT_DATA_REFRESH_AGE + 1000)
+      const secondUpdate = accountsCtrl.updateAccountState(ADDR_A, 'latest', [], {
+        maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE
+      })
+      await flushPromises()
+      expect(fetches.slice(1).map(({ chainId }) => chainId)).toEqual([ETHEREUM.chainId])
+      fetches[1]!.resolve([makeAccountState(ADDR_A, 11n)])
+      await secondUpdate
+    })
+
+    test('fetches nothing when every requested state is fresh', async () => {
+      const { accountsCtrl, fetches } = ctrl
+      setStateAge(ETHEREUM.chainId, 0)
+      setStateAge(BASE.chainId, ACCOUNT_DATA_REFRESH_AGE + 1000)
+
+      // An empty list of networks would fetch every network, so the outdated Base must stay out
+      await accountsCtrl.updateAccountState(ADDR_A, 'latest', [ETHEREUM.chainId], {
+        maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE
+      })
+      expect(fetches).toHaveLength(0)
+    })
+  })
+
+  describe('getOrFetchAccountOnChainState with maxDataAgeMs', () => {
+    const setSavedState = (age: number) => {
+      ctrl.accountsCtrl.accountStates[ADDR_A] = {
+        [BASE.chainId.toString()]: { ...makeAccountState(ADDR_A, 10n), updatedAt: Date.now() - age }
+      }
+    }
+
+    test('refetches and returns a saved state that is older than maxDataAgeMs', async () => {
+      const { accountsCtrl, fetches } = ctrl
+      setSavedState(ACCOUNT_DATA_REFRESH_AGE + 1000)
+
+      const read = accountsCtrl.getOrFetchAccountOnChainState(ADDR_A, BASE.chainId, {
+        maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE
+      })
+      await flushPromises()
+      expect(fetches.map(({ chainId }) => chainId)).toEqual([BASE.chainId])
+      fetches[0]!.resolve([makeAccountState(ADDR_A, 11n)])
+
+      expect((await read)?.currentBlock).toBe(11n)
+    })
+
+    test('returns the saved state when the fetch is slower than fallbackAfterMs', async () => {
+      const { accountsCtrl, fetches } = ctrl
+      setSavedState(ACCOUNT_DATA_REFRESH_AGE + 1000)
+
+      const read = accountsCtrl.getOrFetchAccountOnChainState(ADDR_A, BASE.chainId, {
+        maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE,
+        fallbackAfterMs: 10
+      })
+      expect((await read)?.currentBlock).toBe(10n)
+      expect(fetches).toHaveLength(1)
+
+      // The slow fetch keeps going, and a later read joins it instead of starting another
+      const nextRead = accountsCtrl.getOrFetchAccountOnChainState(ADDR_A, BASE.chainId, {
+        maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE
+      })
+      fetches[0]!.resolve([makeAccountState(ADDR_A, 11n)])
+      expect((await nextRead)?.currentBlock).toBe(11n)
+      expect(fetches).toHaveLength(1)
+    })
   })
 
   describe('getLatestAccountNonce', () => {
@@ -567,5 +741,30 @@ describe('AccountsController updateAccountPreferences replies', () => {
       accountsCtrl.updateAccountPreferences([{ addr: ADDR, preferences }], 'request-3')
     ).resolves.toBeUndefined()
     expect(accountsCtrl.accounts.find((a) => a.addr === ADDR)?.preferences.label).toBe('Savings')
+  })
+})
+
+describe('AccountsController feature flags', () => {
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  // The routes of the app wait for the accounts to load. This wait is what keeps the app from
+  // starting with the default flags, so it must not be removed.
+  test('does not finish loading until the saved feature flags load', async () => {
+    const { storage, releaseRead } = makeStorageWithSlowFlags({ ambireSmartAccounts: false })
+    const featureFlags = new FeatureFlagsController(storage)
+    const { accountsCtrl } = await makeAccountsController({ featureFlags, awaitInitialLoad: false })
+    const load = track(accountsCtrl.initialLoadPromise!)
+    await flushPromises()
+
+    expect(load.isSettled).toBe(false)
+    expect(accountsCtrl.accounts).toEqual([])
+
+    releaseRead()
+    await load.promise
+
+    expect(accountsCtrl.accounts.map(({ addr }) => addr)).toEqual([ADDR_A, ADDR_B])
+    expect(featureFlags.isFeatureEnabled('ambireSmartAccounts')).toBe(false)
   })
 })

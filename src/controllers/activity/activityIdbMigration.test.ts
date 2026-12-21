@@ -85,12 +85,17 @@ const providersStub = {
   }
 } as any
 
-function makeController(storage: IStorageController, idb?: AmbireIdbDatabase, providers: any = {}) {
+function makeController(
+  storage: IStorageController,
+  idb?: AmbireIdbDatabase,
+  providers: any = {},
+  accounts: object[] = [{ addr: ACC }]
+) {
   return new ActivityController(
     storage,
     (() => {}) as any,
     (() => {}) as any,
-    { ...alreadyLoaded, accounts: [{ addr: ACC }] } as any, // accounts
+    { ...alreadyLoaded, accounts } as any, // accounts
     alreadyLoaded, // selectedAccount
     providers,
     networksStub, // networks
@@ -418,6 +423,8 @@ describe('ActivityController — fee payers backfilled from the whole history', 
     await new ActivityIdbStorage(db).migrateFromStorage(legacyBlob(history()) as any)
     await storage.set('activityStorageBackend', 'idb')
     await storage.set('feePayersHistoryBackfilled', true)
+    // The other one-time pass over the whole history, so forEachOp is called by the backfill only
+    await storage.set('safeOpsWithBundlerNonceDeleted', true)
     const forEachOpSpy = jest.spyOn(ActivityIdbStorage.prototype, 'forEachOp')
 
     const controller = makeController(storage, db)
@@ -430,6 +437,8 @@ describe('ActivityController — fee payers backfilled from the whole history', 
   test('IDB: a failed read leaves the flag unset, so the pass is retried on the next start', async () => {
     await new ActivityIdbStorage(db).migrateFromStorage(legacyBlob(history()) as any)
     await storage.set('activityStorageBackend', 'idb')
+    // The other one-time pass over the whole history, so the failed read hits the backfill
+    await storage.set('safeOpsWithBundlerNonceDeleted', true)
     jest
       .spyOn(ActivityIdbStorage.prototype, 'forEachOp')
       .mockRejectedValueOnce(new Error('read failed'))
@@ -515,6 +524,167 @@ describe('ActivityController — fee payers backfilled from the whole history', 
       [ACC]: { '1': { [RECENT_PAYER]: 2029, [OLD_PAYER]: 1000 } }
     })
     expect(await storage.get('feePayersHistoryBackfilled', false)).toBe(true)
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Safe ops stored with the bundler's nonce
+//
+// Safe ops sent through a bundler used to be stored with the bundler's nonce instead of the
+// Safe nonce. That nonce is far above any real Safe nonce, so every new Safe nonce read as used
+// and the account's pending Safe transactions were hidden. They are deleted once, from the
+// whole history.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('ActivityController — Safe ops stored with the bundler nonce deleted', () => {
+  const SAFE_ACCOUNT = { addr: ACC, safeCreation: { factoryAddr: '0x', bytecode: '0x' } }
+  // What a Safe bundler operation uses: a random 24-byte key and a zero 8-byte sequence
+  const BUNDLER_NONCE_HEX = `0x${'ab'.repeat(24)}${'00'.repeat(8)}`
+  // What a bundler broadcast stored before the fix: the nonce passed through Number()
+  const STORED_BUNDLER_NONCE = BigInt(Number(BUNDLER_NONCE_HEX))
+
+  const makeBundlerOp = (
+    id: string,
+    timestamp: number,
+    nonce: bigint,
+    status = AccountOpStatus.Success,
+    meta?: object
+  ) => ({
+    ...makeOp(id, timestamp, status),
+    nonce,
+    identifiedBy: { type: 'UserOperation', identifier: `0x${id}` },
+    asUserOperation: { nonce: BUNDLER_NONCE_HEX },
+    ...(meta && { meta })
+  })
+
+  // 'old' is well outside the startup window, 'recent-29' inside it. 'safe-nonce' was stored
+  // with its Safe nonce, 'pending' is still waiting and 'deploy' has no Safe nonce, so none of
+  // them is deleted.
+  const history = () => [
+    makeBundlerOp('old', 1000, STORED_BUNDLER_NONCE),
+    makeBundlerOp('safe-nonce', 1500, 7n),
+    makeBundlerOp(
+      'pending',
+      1600,
+      STORED_BUNDLER_NONCE,
+      AccountOpStatus.BroadcastedButNotConfirmed
+    ),
+    makeBundlerOp('deploy', 1700, STORED_BUNDLER_NONCE, AccountOpStatus.Success, {
+      accountAddr: ACC,
+      chainId: CHAIN_1,
+      isSafeDeploy: true
+    }),
+    ...Array.from({ length: 28 }, (_, i) => makeOp(`recent-${i}`, 2000 + i)),
+    makeBundlerOp('recent-29', 2029, STORED_BUNDLER_NONCE)
+  ]
+  const KEPT_COUNT = history().length - 2
+
+  const idsOf = (ops: { id: string }[] | undefined) => (ops ?? []).map((op) => op.id)
+
+  const expectOnlyBundlerNonceOpsDeleted = (ids: string[]) => {
+    expect(ids).not.toContain('old')
+    expect(ids).not.toContain('recent-29')
+    expect(ids).toContain('safe-nonce')
+    expect(ids).toContain('pending')
+    expect(ids).toContain('deploy')
+    expect(ids).toHaveLength(KEPT_COUNT)
+  }
+
+  const seedIdb = async () => {
+    await new ActivityIdbStorage(db).migrateFromStorage(legacyBlob(history() as any) as any)
+    await storage.set('activityStorageBackend', 'idb')
+  }
+
+  test('IDB: deletes them from the store, memory and the legacy copy, and sets the flag', async () => {
+    await seedIdb()
+    // The retained legacy copy, which a later fallback would merge back into IDB
+    await storage.set('accountsOps', legacyBlob(history() as any) as any)
+
+    const controller = makeController(storage, db, {}, [SAFE_ACCOUNT])
+    await awaitLoadOnly(controller)
+
+    expectOnlyBundlerNonceOpsDeleted(idsOf(await storedGroup(ACC, CHAIN_1)))
+    expectOnlyBundlerNonceOpsDeleted(idsOf((await storage.get('accountsOps', {}))[ACC]?.['1']))
+
+    const inMemory = idsOf(controller.getAccountOpsForAccount({ accountAddr: ACC }))
+    expect(inMemory).not.toContain('recent-29')
+    expect(inMemory).toContain('pending')
+    expect(controller.getTotalOpsCountForAccount(ACC)).toBe(KEPT_COUNT)
+
+    expect(await storage.get('safeOpsWithBundlerNonceDeleted', false)).toBe(true)
+  })
+
+  test('key-value: deletes them from the stored blob and memory', async () => {
+    await storage.set('accountsOps', legacyBlob(history() as any) as any)
+
+    const controller = makeController(storage, undefined, {}, [SAFE_ACCOUNT])
+    await awaitLoadOnly(controller)
+
+    expectOnlyBundlerNonceOpsDeleted(idsOf((await storage.get('accountsOps', {}))[ACC]?.['1']))
+    expectOnlyBundlerNonceOpsDeleted(
+      idsOf(controller.getAccountOpsForAccount({ accountAddr: ACC }))
+    )
+    expect(await storage.get('safeOpsWithBundlerNonceDeleted', false)).toBe(true)
+  })
+
+  // Other smart accounts store the bundler nonce on purpose
+  test('keeps the ops of accounts that are not a Safe', async () => {
+    await seedIdb()
+
+    const controller = makeController(storage, db)
+    await awaitLoadOnly(controller)
+
+    expect(await storedGroup(ACC, CHAIN_1)).toHaveLength(history().length)
+    expect(await storage.get('safeOpsWithBundlerNonceDeleted', false)).toBe(true)
+  })
+
+  test('does not run again once the flag is set', async () => {
+    await seedIdb()
+    await storage.set('safeOpsWithBundlerNonceDeleted', true)
+    const deleteOpsSpy = jest.spyOn(ActivityIdbStorage.prototype, 'deleteOps')
+
+    const controller = makeController(storage, db, {}, [SAFE_ACCOUNT])
+    await awaitLoadOnly(controller)
+
+    expect(deleteOpsSpy).not.toHaveBeenCalled()
+    expect(await storedGroup(ACC, CHAIN_1)).toHaveLength(history().length)
+  })
+
+  test('a failed delete leaves the flag unset, so the pass is retried on the next start', async () => {
+    await seedIdb()
+    jest
+      .spyOn(ActivityIdbStorage.prototype, 'deleteOps')
+      .mockRejectedValueOnce(new Error('delete failed'))
+
+    const controller = makeController(storage, db, {}, [SAFE_ACCOUNT])
+    await awaitLoadOnly(controller)
+
+    expect(await storage.get('safeOpsWithBundlerNonceDeleted', false)).toBe(false)
+    expect(controller.emittedErrors.length).toBeGreaterThan(0)
+    expect(await storedGroup(ACC, CHAIN_1)).toHaveLength(history().length)
+
+    const retried = makeController(storage, db, {}, [SAFE_ACCOUNT])
+    await awaitLoadOnly(retried)
+
+    expectOnlyBundlerNonceOpsDeleted(idsOf(await storedGroup(ACC, CHAIN_1)))
+    expect(await storage.get('safeOpsWithBundlerNonceDeleted', false)).toBe(true)
+  })
+
+  // The key-value copy is frozen at the move to IDB, so deleting from it and setting the flag
+  // would keep the ops that only exist in IDB for good
+  test('the frozen key-value copy is not treated as the whole history', async () => {
+    await seedIdb()
+
+    const withoutIdb = makeController(storage, undefined, {}, [SAFE_ACCOUNT])
+    await awaitLoadOnly(withoutIdb)
+
+    expect(await storage.get('safeOpsWithBundlerNonceDeleted', false)).toBe(false)
+
+    const withIdb = makeController(storage, db, {}, [SAFE_ACCOUNT])
+    await awaitLoadOnly(withIdb)
+
+    expectOnlyBundlerNonceOpsDeleted(idsOf(await storedGroup(ACC, CHAIN_1)))
+    expect(await storage.get('safeOpsWithBundlerNonceDeleted', false)).toBe(true)
   })
 })
 

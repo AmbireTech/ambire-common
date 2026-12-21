@@ -21,6 +21,7 @@ import {
 import {
   CONVERSION_PRECISION,
   CONVERSION_PRECISION_POW,
+  COW_SWAP_DEPRIORITIZE_BELOW_USD,
   HARD_CODED_CURRENCY,
   MARKET_DATA_THRESHOLD_BY_STATUS,
   NETWORK_MISMATCH_MESSAGE,
@@ -43,6 +44,7 @@ import { INetworksController, Network } from '../../interfaces/network'
 import { IPhishingController } from '../../interfaces/phishing'
 import { Platform } from '../../interfaces/platform'
 import { IPortfolioController } from '../../interfaces/portfolio'
+import { IPrivacyPoolsController } from '../../interfaces/privacyPools'
 import { IProvidersController } from '../../interfaces/provider'
 import { ISelectedAccountController } from '../../interfaces/selectedAccount'
 import { ISignAccountOpController, SignAccountOpError } from '../../interfaces/signAccountOp'
@@ -68,6 +70,7 @@ import { isSidePanelView, IUiController, View } from '../../interfaces/ui'
 import { CallsUserRequest, UserRequest } from '../../interfaces/userRequest'
 import { getBaseAccount } from '../../libs/account/getBaseAccount'
 import { AccountOp } from '../../libs/accountOp/accountOp'
+import { isCancelAccountOp } from '../../libs/accountOp/cancel'
 import { SubmittedAccountOp } from '../../libs/accountOp/submittedAccountOp'
 import { AccountOpStatus, Call } from '../../libs/accountOp/types'
 import { getIntentBanners } from '../../libs/banners/banners'
@@ -77,17 +80,17 @@ import { TokenResult } from '../../libs/portfolio'
 import { getTokenMetaViaRPC } from '../../libs/portfolio/getTokenMetaViaRPC'
 import { convertApiTokenDataToTokenDataCache, getTokenAmount } from '../../libs/portfolio/helpers'
 import { TokenDataCacheValue } from '../../libs/portfolio/interfaces'
-import { PORTFOLIO_LIB_ERROR_NAMES } from '../../libs/portfolio/portfolio'
 import {
   addCustomTokensIfNeeded,
-  convertNullAddressToZeroAddressIfNeeded,
   convertPortfolioTokenToSwapAndBridgeToToken,
   enrichRouteWithOutputTokenPrice,
   getActiveRoutesForAccount,
   getActiveRoutesLowestServiceTime,
   getBannedToTokenList,
   getFeeTokenForSponsorship,
+  getIsActiveRouteAccountOp,
   getIsIntentRoute,
+  getIsRestorableActiveRoute,
   getIsTokenEligibleForSwapAndBridge,
   getRouteOutputValuesForSorting,
   getSentPartOfSwap,
@@ -108,6 +111,8 @@ import { getSanitizedAmount } from '../../libs/transfer/amount'
 import { NULL_ADDRESS } from '../../services/socket/constants'
 import { validateSendTransferAmount, Validation } from '../../services/validations/validate'
 import batcher from '../../utils/batcher'
+import convertNullAddressToZeroAddressIfNeeded from '../../utils/convertNullAddressToZeroAddressIfNeeded'
+import isSameAddr from '../../utils/isSameAddr'
 import {
   convertTokenPriceToBigInt,
   getSafeAmountFromFieldValue,
@@ -118,11 +123,8 @@ import wait from '../../utils/wait'
 import { withTimeout } from '../../utils/with-timeout'
 import { EstimationStatus } from '../estimation/types'
 import EventEmitter from '../eventEmitter/eventEmitter'
-import {
-  OnBroadcastFailed,
-  OnBroadcastSuccess,
-  SignAccountOpController
-} from '../signAccountOp/signAccountOp'
+import { SignAccountOpController } from '../signAccountOp/signAccountOp'
+import { OnBroadcastFailed, OnBroadcastSuccess } from '../signAccountOp/types'
 import { SignAccountOpPreferenceController } from '../signAccountOp/signAccountOpPreference'
 
 import type { FeeExemptionReason } from '@/libs/swapAndBridge/fee'
@@ -135,6 +137,17 @@ type SwapAndBridgeErrorType = {
 
 const isSwapAndBridge = (route: string | undefined) => route === 'swap-and-bridge'
 const COW_SWAP_PROVIDER_ID = 'cowswap'
+
+/** The statuses of an active route that has finished, whether it went through or not */
+export const FINISHED_ROUTE_STATUSES: SwapAndBridgeActiveRoute['routeStatus'][] = [
+  'completed',
+  'refunded',
+  'failed'
+]
+
+/** Whether the transaction of the account op was mined, whether it succeeded or reverted */
+const getIsAccountOpMined = (accountOp: Pick<SubmittedAccountOp, 'status'>) =>
+  accountOp.status === AccountOpStatus.Success || accountOp.status === AccountOpStatus.Failure
 
 const STATUS_WRAPPED_METHODS = {
   addToTokenByAddress: 'INITIAL'
@@ -187,10 +200,39 @@ type ToTokenMarketDataRecord = {
   data?: TokenDataCacheValue
 }
 
+/**
+ * Whether CoW Swap confirmed the quote of a CoW Swap route with a simulation. An unconfirmed
+ * quote can promise more than any solver delivers, so the order may never be filled.
+ * A route without the quote details counts as unconfirmed.
+ */
+const isCowSwapQuoteVerified = (route: SwapAndBridgeRoute) =>
+  !!route.rawRoute &&
+  'quoteResponse' in route.rawRoute &&
+  route.rawRoute.quoteResponse?.verified === true
+
+/**
+ * Whether a route is a CoW Swap one that goes last: on small swaps, or when CoW Swap
+ * couldn't confirm its quote, as the order may not be filled
+ */
+const isDeprioritizedCowSwapRoute = (route: SwapAndBridgeRoute, isSmallSwap: boolean) => {
+  if (route.providerId !== COW_SWAP_PROVIDER_ID) return false
+  if (isSmallSwap) return true
+
+  return !isCowSwapQuoteVerified(route)
+}
+
+/**
+ * Sorts swap & bridge routes from best to worst.
+ * CoW Swap routes go last when CoW Swap couldn't confirm their quote.
+ * @param swapInputValueInUsd - the USD value of the swapped amount, the same for every
+ * route. Below COW_SWAP_DEPRIORITIZE_BELOW_USD, CoW Swap routes go last. Unknown (0 or
+ * missing) doesn't count as a small swap.
+ */
 export const sortSwapAndBridgeRoutes = (
   r1: SwapAndBridgeRoute,
   r2: SwapAndBridgeRoute,
-  outputTokenPriceUSD?: number | null
+  outputTokenPriceUSD?: number | null,
+  swapInputValueInUsd?: number
 ) => {
   const isBridge = r1.fromChainId !== r1.toChainId
 
@@ -306,6 +348,13 @@ export const sortSwapAndBridgeRoutes = (
     return 1
   }
 
+  // move CoW Swap to the bottom on small swaps and when its quote isn't confirmed
+  const isSmallSwap = !!swapInputValueInUsd && swapInputValueInUsd < COW_SWAP_DEPRIORITIZE_BELOW_USD
+  const isR1Deprioritized = isDeprioritizedCowSwapRoute(r1, isSmallSwap)
+  const isR2Deprioritized = isDeprioritizedCowSwapRoute(r2, isSmallSwap)
+  if (isR1Deprioritized && !isR2Deprioritized) return 1
+  if (isR2Deprioritized && !isR1Deprioritized) return -1
+
   // move the routes with service fee to the bottom
   const r1ServiceFee = r1.serviceFee && Number(r1.serviceFee.amountUSD) > 0
   const r2ServiceFee = r2.serviceFee && Number(r2.serviceFee.amountUSD) > 0
@@ -319,6 +368,14 @@ type SignAccountOpControllerMethods = {
   [K in keyof SignAccountOpController as SignAccountOpController[K] extends (...args: any) => any
     ? K
     : never]: SignAccountOpController[K]
+}
+
+type SwapProviderSettingsOptions = {
+  /**
+   * Whether to wait for the chains, tokens and quote to be refetched for the providers that are
+   * on now. Without it, the change is saved and the refetch runs in the background.
+   */
+  shouldWaitForRefresh?: boolean
 }
 
 /**
@@ -457,6 +514,8 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
 
   #contractInfo: IContractInfoController
 
+  #privacyPools: IPrivacyPoolsController
+
   /**
    * A possibly outdated instance of the SignAccountOpController. Please always
    * read the public getter `signAccountOpController` to get the up-to-date
@@ -495,6 +554,19 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
 
   #updateActiveRoutesInterval: RecurringTimeout
 
+  /**
+   * When the statuses of the in-progress swaps and bridges were last checked, to tell whether
+   * the portfolio has fresher balances since. See `#checkActiveRoutesAfterPortfolioRefresh`.
+   */
+  #lastActiveRoutesStatusCheckAt = 0
+
+  /**
+   * How many times the statuses of the in-progress swaps and bridges were checked since the poll
+   * last waited for their service time. The poll backs off by this count, as its timeout can
+   * equal the service time and can't tell the first check from the later ones.
+   */
+  #activeRoutesStatusChecksCount = 0
+
   get updateActiveRoutesInterval() {
     return this.#updateActiveRoutesInterval
   }
@@ -531,6 +603,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     dapps,
     erc7730,
     contractInfo,
+    privacyPools,
     portfolioUpdate,
     relayerUrl,
     isCurrentSignAccountOpThrowingAnEstimationError,
@@ -559,6 +632,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     dapps: IDappsController
     erc7730: IErc7730Controller
     contractInfo: IContractInfoController
+    privacyPools: IPrivacyPoolsController
     relayerUrl: string
     portfolioUpdate?: (chainsToUpdate: Network['chainId'][]) => void
     isCurrentSignAccountOpThrowingAnEstimationError?: Function
@@ -591,6 +665,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     this.#dapps = dapps
     this.#erc7730 = erc7730
     this.#contractInfo = contractInfo
+    this.#privacyPools = privacyPools
     this.#relayerUrl = relayerUrl
     this.#getUserRequests = getUserRequests
     this.#onBroadcastSuccess = onBroadcastSuccess
@@ -789,21 +864,28 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       })
     }
 
-    // FIXME: Temporarily omit getting prev activeRoutes from storage, because of
-    // old records with different (unexpected) structure causing crashes.
-    // this.activeRoutes = await this.#storage.get('swapAndBridgeActiveRoutes', [])
-
-    // FIXME: Figure out a mechanism to clean up these routes in storage,
-    // otherwise this is a potential storage leak (although we have unlimited storage permission).
-    // also, just in case protection: filter out ready routes as we don't have
-    // retry mechanism or follow up transaction handling anymore. Which means
-    // ready routes in the storage are just leftover routes.
-    // Same is true for completed, failed and refunded routes - they are just
-    // leftover routes in storage
-    // const filterOutStatuses = ['ready', 'completed', 'failed', 'refunded']
-    // this.activeRoutes = this.activeRoutes.filter((r) => !filterOutStatuses.includes(r.routeStatus))
+    // Brings back the routes still in progress, so a restart doesn't lose a running swap or bridge.
+    // Old records with a different (unexpected) structure crashed the controller, so only the
+    // routes in the shape it reads come back. Ready, completed, failed and refunded routes are
+    // leftovers, as there is no retry or follow-up transaction handling anymore. Setting the
+    // result also saves it, which cleans the leftovers out of storage.
+    try {
+      const storedActiveRoutes: unknown[] = await this.#storage.get('swapAndBridgeActiveRoutes', [])
+      const restoredActiveRoutes = storedActiveRoutes.filter(getIsRestorableActiveRoute)
+      this.activeRoutes = restoredActiveRoutes
+      // Not awaited, as the activity may take a while to load and the form doesn't need it
+      // eslint-disable-next-line @typescript-eslint/no-floating-promises
+      this.#removeUntrackableRoutes(restoredActiveRoutes)
+    } catch (error) {
+      this.emitError({
+        error: error instanceof Error ? error : new Error('Unable to restore swaps and bridges'),
+        level: 'silent',
+        message: 'Unable to restore the swaps and bridges in progress.'
+      })
+    }
 
     this.#selectedAccount.onUpdate(() => {
+      this.#checkActiveRoutesAfterPortfolioRefresh()
       this.#debounceFunctionCallsOnSameTick('updateFormOnSelectedAccountUpdate', async () => {
         if (this.#selectedAccount.portfolio.isReadyToVisualize && this.sessionIds.length) {
           this.isTokenListLoading = false
@@ -827,8 +909,8 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     // Fetch the supported networks in the beginning so we can disable the
     // swap and bridge button of unsupported tokens on the dashboard, even if
     // the user hasn't yet opened the swap and bridge screen
-    // (forceEmit true is crucial here)
-    this.#fetchSupportedChainsIfNeeded(true)
+    // (forceEmit true is crucial here). On a fresh install, the first account added fetches them
+    this.fetchSupportedChainsIfNeeded(true)
   }
 
   // The token in portfolio is the source of truth for the amount, it updates
@@ -952,6 +1034,53 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     return this.activeRoutes.filter((r) => r.routeStatus === 'in-progress' && r.userTxHash)
   }
 
+  /**
+   * Checks the status of the in-progress swaps and bridges right away, instead of waiting for
+   * the next poll, when the portfolio has fetched the balances of a network one of them delivers
+   * to since the last check. The delivery may be in those balances already, and the sooner the
+   * status is updated, the shorter the dashboard counts the tokens both in the balance and as on
+   * their way. It's fine to check when nothing has arrived yet: that's one more status request
+   * per refresh of the network, while a swap or bridge is in progress.
+   */
+  #checkActiveRoutesAfterPortfolioRefresh() {
+    const accountAddr = this.#selectedAccount.account?.addr
+    const { activeRoutesInProgress } = this
+    if (!accountAddr || !activeRoutesInProgress.length) return
+    // A check that is already running would make the restarted one wait for it instead of checking
+    // again, although it may have started before the refresh. Once it's done, the next update of
+    // the selected account triggers a check, as the refresh is still newer than its start
+    if (this.#continuouslyUpdateActiveRoutesPromise) return
+
+    const portfolioState = this.#portfolio.getAccountPortfolioState(accountAddr)
+    const hasFreshBalances = activeRoutesInProgress.some((activeRoute) => {
+      const { route } = activeRoute
+      if (!route || !getIsIntentRoute(route) || !isSameAddr(activeRoute.sender, accountAddr))
+        return false
+
+      // A CoW Swap order is on a single network, so this also covers the tokens it sells
+      const lastUpdate = portfolioState[route.toChainId.toString()]?.lastSuccessfulUpdate
+      return !!lastUpdate && lastUpdate > this.#lastActiveRoutesStatusCheckAt
+    })
+    if (!hasFreshBalances) return
+
+    // Set right away, as the selected account updates in bursts (e.g. network by network) and
+    // the check starts only on the next tick, so the updates in the meantime don't restart it again
+    this.#lastActiveRoutesStatusCheckAt = Date.now()
+
+    // A CoW Swap order's status can lag behind the balances that already have its tokens, so its
+    // back-off starts over and the next check comes soon. Other routes keep the current timeout,
+    // as starting over on every refresh would poll a long bridge every few seconds
+    const hasCowSwapRouteInProgress = activeRoutesInProgress.some(
+      (activeRoute) => activeRoute.route?.providerId === COW_SWAP_PROVIDER_ID
+    )
+    if (hasCowSwapRouteInProgress) this.#activeRoutesStatusChecksCount = 0
+
+    this.#updateActiveRoutesInterval.restart({
+      timeout: this.#updateActiveRoutesInterval.currentTimeout,
+      runImmediately: true
+    })
+  }
+
   get activeRoutes() {
     return this.#activeRoutes
   }
@@ -969,6 +1098,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     const minServiceTime = getActiveRoutesLowestServiceTime(this.activeRoutesInProgress)
 
     if (!this.#updateActiveRoutesInterval.running) {
+      this.#activeRoutesStatusChecksCount = 0
       this.#updateActiveRoutesInterval.start({ timeout: minServiceTime })
       return
     }
@@ -976,6 +1106,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     // If the interval is running, check if minServiceTime * 2 is still less than currentTimeout.
     // If it is, restart it with the new minServiceTime, as the difference makes it worth it.
     if (minServiceTime * 2 < this.#updateActiveRoutesInterval.currentTimeout) {
+      this.#activeRoutesStatusChecksCount = 0
       this.#updateActiveRoutesInterval.restart({ timeout: minServiceTime })
     }
   }
@@ -1074,7 +1205,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     this.isTokenListLoading = false
     // Do not await on purpose as it's not critical for the controller state to be ready
     // eslint-disable-next-line @typescript-eslint/no-floating-promises
-    this.#fetchSupportedChainsIfNeeded()
+    this.fetchSupportedChainsIfNeeded()
 
     if (activeRouteIdToDelete) {
       await this.removeFailedRouteAndHideBanner(activeRouteIdToDelete)
@@ -1104,6 +1235,11 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
 
   get isHealthy() {
     return this.#serviceProviderAPI.isHealthy
+  }
+
+  /** Resolves once the swap providers the user switched off are loaded */
+  get initialLoadPromise() {
+    return this.#initialLoadPromise
   }
 
   /** Returns serializable metadata for all available swap providers. */
@@ -1154,15 +1290,22 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
    * Replaces the providers the user has switched off (used by app data sync). Ids of
    * providers this product does not offer are dropped.
    */
-  async setDisabledSwapProviderIds(disabledSwapProviderIds: string[]) {
+  async setDisabledSwapProviderIds(
+    disabledSwapProviderIds: string[],
+    options: SwapProviderSettingsOptions = {}
+  ) {
     const availableProviderIds = new Set(this.swapProviders.map(({ id }) => id))
 
     await this.#setDisabledSwapProviderIds(
-      [...new Set(disabledSwapProviderIds)].filter((id) => availableProviderIds.has(id))
+      [...new Set(disabledSwapProviderIds)].filter((id) => availableProviderIds.has(id)),
+      options
     )
   }
 
-  async #setDisabledSwapProviderIds(disabledSwapProviderIds: string[]) {
+  async #setDisabledSwapProviderIds(
+    disabledSwapProviderIds: string[],
+    { shouldWaitForRefresh = true }: SwapProviderSettingsOptions = {}
+  ) {
     const hasSameDisabledProviders =
       disabledSwapProviderIds.length === this.disabledSwapProviderIds.length &&
       disabledSwapProviderIds.every((id) => this.disabledSwapProviderIds.includes(id))
@@ -1194,9 +1337,15 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
 
     if (providerSettingsUpdateId !== this.#swapProviderSettingsUpdateId) return
 
+    const refresh = this.#refreshAfterProviderSettingsUpdate(providerSettingsUpdateId)
+    if (shouldWaitForRefresh) await refresh
+  }
+
+  /** Refetches the chains, tokens and quote for the providers that are on now */
+  async #refreshAfterProviderSettingsUpdate(providerSettingsUpdateId: number) {
     try {
       await Promise.all([
-        this.#fetchSupportedChainsIfNeeded(),
+        this.fetchSupportedChainsIfNeeded(),
         this.updateToTokenList(false),
         this.updateQuote({ skipQuoteUpdateOnSameValues: false })
       ])
@@ -1213,7 +1362,14 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     }
   }
 
-  #fetchSupportedChainsIfNeeded = async (forceUpdate?: boolean) => {
+  /**
+   * Fetches the chains the swap providers support, unless they were fetched recently. Not before
+   * the user has an account: during onboarding the user may still turn off what sends requests,
+   * so the `MainController` calls it again when the first account is added.
+   */
+  async fetchSupportedChainsIfNeeded(forceUpdate?: boolean) {
+    if (!this.#accounts.accounts.length) return
+
     const shouldNotReFetchSupportedChains =
       this.#cachedSupportedChains.data.length &&
       Date.now() - this.#cachedSupportedChains.lastFetched < SUPPORTED_CHAINS_CACHE_THRESHOLD
@@ -1408,8 +1564,14 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       if (shouldResetFromTokenAmount) {
         // This branch is invoked when the from token is changed, but also when the form is initialized.
         // We want to persist the fromAmountFieldMode across sessions, but reset it when the user changes
-        // the token and has entered a value.
-        if (this.fromAmount !== '') this.fromAmountFieldMode = 'token'
+        // the token and has entered a value. A token without a price can't be entered in USD at all,
+        // and the form hides the USD switch for it, so a fiat mode would leave it stuck there.
+        const hasFromTokenPrice = !!fromSelectedToken?.priceIn.find(
+          (p) => p.baseCurrency === HARD_CODED_CURRENCY
+        )?.price
+        if (this.fromAmount !== '' || (fromSelectedToken && !hasFromTokenPrice)) {
+          this.fromAmountFieldMode = 'token'
+        }
         this.#setFromAmountAndNotifyUI('')
         this.#setFromAmountInFiatAndNotifyUI('')
       }
@@ -1544,21 +1706,6 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       this.#requestedToToken = null
     }
 
-    // When price fetching is disabled or the endpoint is down, tokens come back without
-    // a USD price. We must not exclude them as "priceless" in that case, otherwise
-    // switching to an account with such tokens would wrongly hide them. Skip the price
-    // requirement entirely when disabled and for chains with a current price fetch error.
-    const chainIdsWithPriceError = new Set<string>()
-    const priceError = this.#selectedAccount.balanceAffectingErrors.find(
-      (error) => error.id === PORTFOLIO_LIB_ERROR_NAMES.PriceFetchError
-    )
-    priceError?.networkNames.forEach((networkName) => {
-      const network = this.#networks.networks.find((n) => n.name === networkName)
-      if (network) chainIdsWithPriceError.add(network.chainId.toString())
-    })
-
-    const areTokenPricesEnabled = this.#featureFlags.isFeatureEnabled('tokenPrices')
-
     const tokens = nextPortfolioTokenList
       .filter(
         (token) =>
@@ -1567,11 +1714,10 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
           // added to the "Receive" token list as additional tokens from portfolio,
           // BUT 3) They will appear in the "Receive" if they are present in service
           // provider's to token list. This is the desired behavior.
-          getIsTokenEligibleForSwapAndBridge(
-            token,
-            true,
-            areTokenPricesEnabled && !chainIdsWithPriceError.has(token.chainId.toString())
-          ) && !token.flags.isHidden
+          // Tokens without a USD price stay in the list: a legit token may just not be priced
+          // (e.g. when prices come from the network alone), and the swap providers decide whether
+          // it can be swapped or bridged.
+          getIsTokenEligibleForSwapAndBridge(token, true) && !token.flags.isHidden
       )
       .map((token) => ({
         ...token,
@@ -2650,12 +2796,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
         const selectedAccountAddress = this.#selectedAccount.account.addr
         this.#updateFeePercent()
         const toTokenPricePromise = withTimeout(
-          () =>
-            this.#portfolio.getTokenPrice(
-              selectedAccountAddress,
-              BigInt(this.toChainId!),
-              toSelectedToken.address
-            ),
+          () => this.#portfolio.getTokenPrice(BigInt(this.toChainId!), toSelectedToken.address),
           {
             timeoutMs: TO_TOKEN_PRICE_TIMEOUT_MS,
             message: `Fetching the receive token price for ${toSelectedToken.address} on chainId ${this.toChainId} timed out.`
@@ -2688,6 +2829,12 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
             feePercent: this.feePercent
           })
         ])
+        // All routes swap the same amount, so take a single value for the whole list.
+        // The providers price the input on their own and may differ slightly
+        const swapInputValueInUsd = Math.max(
+          0,
+          ...quoteResult.routes.map((route) => route.inputValueInUsd || 0)
+        )
         // sort the routes by value and them by disabled, making disabled last
         quoteResult.routes = quoteResult.routes
           .map((route) => enrichRouteWithOutputTokenPrice(route, toTokenPriceUSD))
@@ -2710,7 +2857,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
 
             return !hasNoRouteId
           })
-          .sort((a, b) => sortSwapAndBridgeRoutes(a, b, toTokenPriceUSD))
+          .sort((a, b) => sortSwapAndBridgeRoutes(a, b, toTokenPriceUSD, swapInputValueInUsd))
           .sort((a, b) => Number(a.disabled === true) - Number(b.disabled === true))
         // select the first enabled route
         quoteResult.selectedRoute = quoteResult.routes.length ? quoteResult.routes[0] : undefined
@@ -2886,6 +3033,13 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       return
     }
 
+    // A disabled network has no provider, as its RPC must not be called, so its receipt
+    // can't be read. Expected, so it isn't reported as an error
+    const isNetworkDisabled = this.#networks.disabledNetworks.some(
+      (n) => n.chainId === BigInt(chainId)
+    )
+    if (isNetworkDisabled) return
+
     const provider = this.#providers.providers[chainId.toString()]
     if (!provider) {
       const message = 'recordIntentActivity: no provider found'
@@ -2919,23 +3073,37 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
 
   async checkForActiveRoutesStatusUpdate() {
     await this.#initialLoadPromise
+    this.#lastActiveRoutesStatusCheckAt = Date.now()
     const fetchAndUpdateRoute = async (activeRoute: SwapAndBridgeActiveRoute) => {
       let status: SwapAndBridgeRouteStatus = null
       let routeStatusResult: SwapAndBridgeRouteStatusResult = { status: null }
 
       if (!activeRoute.userTxHash || activeRoute.routeStatus === 'completed') return
 
-      const latestSubmittedAccountOps = this.#activity.getAccountOpsForAccount({
-        accountAddr: activeRoute.sender,
-        from: 0,
-        numberOfItems: 10
-      })
-
-      const activeRouteSubmittedAccountOp = latestSubmittedAccountOps.find(
-        (op) => op.txnId === activeRoute.userTxHash
-      )
+      const activeRouteSubmittedAccountOp = this.#findActiveRouteAccountOp(activeRoute)
 
       if (!activeRouteSubmittedAccountOp) return
+      if (isCancelAccountOp(activeRouteSubmittedAccountOp)) {
+        // Once the cancel is mined, even if it reverted, it has taken the nonce of the route's
+        // transaction. The calls of the route never ran, so there is nothing to wait for
+        if (getIsAccountOpMined(activeRouteSubmittedAccountOp)) {
+          this.updateActiveRoute(activeRoute.activeRouteId, {
+            routeStatus: 'failed',
+            error: 'The transaction was canceled'
+          })
+        }
+        return
+      }
+
+      // The account op knows the latest hash, in case it changed after broadcasting
+      const userTxHash = activeRouteSubmittedAccountOp.txnId || activeRoute.userTxHash
+      if (!getIsActiveRouteAccountOp(activeRoute, activeRouteSubmittedAccountOp)) {
+        // A speed up went through instead of the route's transaction, so the route follows it
+        this.updateActiveRoute(activeRoute.activeRouteId, {
+          userTxHash,
+          identifiedBy: activeRouteSubmittedAccountOp.identifiedBy
+        })
+      }
       if (
         activeRoute.route?.providerId === 'cowswap' &&
         activeRouteSubmittedAccountOp.status !== AccountOpStatus.Success
@@ -2950,7 +3118,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
           fromChainId: activeRoute.route.fromChainId,
           toChainId: activeRoute.route.toChainId,
           bridge: activeRoute.route.usedBridgeNames?.[0],
-          txHash: activeRoute.userTxHash!,
+          txHash: userTxHash,
           providerId: activeRoute.route.providerId,
           requestId: (activeRoute.route.rawRoute as any)?.requestId,
           routeId: activeRoute.route.routeId,
@@ -3337,6 +3505,8 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
         userTxHash: submittedAccountOp.txnId,
         identifiedBy: submittedAccountOp.identifiedBy
       })
+    } else {
+      this.#updateActiveRouteUserTxHashIfChanged(activeRoute, submittedAccountOp)
     }
 
     if (
@@ -3421,7 +3591,83 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
         userTxHash: submittedAccountOp?.txnId,
         identifiedBy: submittedAccountOp.identifiedBy
       })
+      return
     }
+
+    this.#updateActiveRouteUserTxHashIfChanged(activeRoute, submittedAccountOp)
+  }
+
+  /**
+   * The account op that sent the transaction of an active route. When a speed up or a cancel
+   * replaced that transaction and was mined, it's the account op that replaced it, as only one
+   * of them can go through.
+   */
+  /**
+   * Removes the restored routes whose transaction is not in the activity (e.g. its account was
+   * removed), as their status is never checked and they would stay in progress for good.
+   * Only for restored routes, as a new route is in progress before its transaction is added.
+   */
+  async #removeUntrackableRoutes(restoredActiveRoutes: SwapAndBridgeActiveRoute[]) {
+    try {
+      await this.#activity.initialLoadPromise
+      const untrackableRouteIds = new Set(
+        restoredActiveRoutes
+          .filter((activeRoute) => !this.#findActiveRouteAccountOp(activeRoute))
+          .map(({ activeRouteId }) => activeRouteId)
+      )
+      if (!untrackableRouteIds.size) return
+
+      this.activeRoutes = this.activeRoutes.filter(
+        ({ activeRouteId }) => !untrackableRouteIds.has(activeRouteId)
+      )
+      this.emitUpdate()
+    } catch (error) {
+      this.emitError({
+        error: error instanceof Error ? error : new Error('Unable to clean up the restored routes'),
+        level: 'silent',
+        message: 'Unable to clean up the swaps and bridges restored after a restart.'
+      })
+    }
+  }
+
+  #findActiveRouteAccountOp(activeRoute: SwapAndBridgeActiveRoute) {
+    // All of the account's ops are searched, not only the latest ones, because the user
+    // may send other transactions while the route is in progress
+    const accountOp = this.#activity
+      .getAccountOpsForAccount({ accountAddr: activeRoute.sender, sortAccOps: false })
+      .find((op) => getIsActiveRouteAccountOp(activeRoute, op))
+    if (!accountOp || getIsAccountOpMined(accountOp)) return accountOp
+
+    // Looked up for any status, not only for a replaced one, because a transaction that left
+    // the mempool when it was sped up may be declared stuck and never checked again
+    const replacement = this.#activity.findReplacement(
+      accountOp.identifiedBy,
+      accountOp.accountAddr,
+      accountOp.chainId
+    )
+    // Until a replacement is mined, the route's own transaction may still go through
+    if (!replacement || !getIsAccountOpMined(replacement)) return accountOp
+
+    return replacement
+  }
+
+  /**
+   * Updates the transaction hash of an active route when the hash of its account op changed
+   * after broadcasting, e.g. when the bundler or the relayer replaced the transaction.
+   * Otherwise the route keeps the hash of a transaction that was never mined.
+   */
+  #updateActiveRouteUserTxHashIfChanged(
+    activeRoute: SwapAndBridgeActiveRoute,
+    submittedAccountOp: SubmittedAccountOp
+  ) {
+    // A finished route keeps its hash, as updating it would also move its progress back
+    if (FINISHED_ROUTE_STATUSES.includes(activeRoute.routeStatus)) return
+
+    const { txnId } = submittedAccountOp
+    if (!activeRoute.userTxHash || !txnId || txnId === activeRoute.userTxHash) return
+    if (!getIsActiveRouteAccountOp(activeRoute, submittedAccountOp)) return
+
+    this.updateActiveRoute(activeRoute.activeRouteId, { userTxHash: txnId })
   }
 
   #handleActiveRoutesCompleted(callId: Call['id'], opStatus: SubmittedAccountOp['status']) {
@@ -3433,6 +3679,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       activeRoute.routeStatus === 'in-progress' &&
       opStatus === AccountOpStatus.Success
     ) {
+      this.#activeRoutesStatusChecksCount = 0
       this.#updateActiveRoutesInterval.restart({
         timeout: getActiveRoutesLowestServiceTime(this.activeRoutesInProgress),
         runImmediately: true
@@ -3703,6 +3950,8 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       dapps: this.#dapps,
       erc7730: this.#erc7730,
       contractInfo: this.#contractInfo,
+      privacyPools: this.#privacyPools,
+      getMevProtectionClient: () => this.#providers.getMevProtectionClient(network.chainId),
       fromRequestId: randomId(), // the account op and the request are fabricated,
       accountOp,
       shouldSimulate: false,
@@ -3900,6 +4149,8 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
   }
 
   async #continuouslyUpdateActiveRoutes() {
+    // The routes in progress are restored from storage, e.g. for a check right after a restart
+    await this.#initialLoadPromise
     this.#continuouslyUpdateActiveRoutesSessionId = this.#getActiveRoutesInProgressSessionId()
 
     if (!this.activeRoutesInProgress.length) {
@@ -3917,17 +4168,12 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     // coming here means the bridge should complete any second now
     // so start with BRIDGE_STATUS_INTERVAL
     // upon status pending, increase by BRIDGE_STATUS_INTERVAL until the ceiling is hit
-    const minServiceTime = getActiveRoutesLowestServiceTime(this.activeRoutesInProgress)
-    const startTimeout =
-      minServiceTime === this.#updateActiveRoutesInterval.currentTimeout
-        ? BRIDGE_STATUS_INTERVAL
-        : this.#updateActiveRoutesInterval.currentTimeout + BRIDGE_STATUS_INTERVAL
-
+    this.#activeRoutesStatusChecksCount += 1
     this.#updateActiveRoutesInterval.updateTimeout({
-      timeout:
-        startTimeout < BRIDGE_STATUS_INTERVAL_CEILING
-          ? startTimeout
-          : BRIDGE_STATUS_INTERVAL_CEILING
+      timeout: Math.min(
+        BRIDGE_STATUS_INTERVAL * this.#activeRoutesStatusChecksCount,
+        BRIDGE_STATUS_INTERVAL_CEILING
+      )
     })
   }
 

@@ -1,9 +1,19 @@
-import { Address, isAddress, labelhash, namehash } from 'viem'
+import {
+  Address,
+  BaseError,
+  ContractFunctionRevertedError,
+  isAddress,
+  labelhash,
+  namehash,
+  offchainLookupSignature
+} from 'viem'
 import { getEnsAddress, getEnsAvatar as viemGetEnsAvatar, getEnsName, normalize } from 'viem/ens'
 
+import EmittableError from '@/classes/EmittableError'
 import { RPCProvider } from '@/interfaces/provider'
 import { fromDescriptor } from '@/libs/deployless/deployless'
 import { getViemClientForProvider } from '@/services/provider'
+import { paginate } from '@/utils/paginate'
 
 import EnsGetter from '../../../contracts/compiled/EnsGetter.json'
 
@@ -13,7 +23,8 @@ export const ENS_EXPIRY_WARN_WINDOW_IN_MS = 60 * 24 * 60 * 60 * 1000
 const LOCAL_BATCH_GATEWAY_URL = 'x-batch-gateway:true'
 
 const ETHEREUM_COIN_TYPE = 60n
-const REVERSE_LOOKUP_CHUNK_SIZE = 50
+/** Most addresses sent in one batched reverse lookup call. */
+export const REVERSE_LOOKUP_CHUNK_SIZE = 50
 
 // .eth BaseRegistrar (mainnet and sepolia share the same address).
 export const ENS_BASE_REGISTRAR = '0x57f1887a8BF19b14fC0dF6Fd9B2acc9Af147eA85'
@@ -40,22 +51,57 @@ export type ReverseLookupResult = {
   }
 }
 
-function chunkArray<T>(items: T[], size: number): T[][] {
-  const chunks: T[][] = []
-  for (let i = 0; i < items.length; i += size) {
-    chunks.push(items.slice(i, i + size))
-  }
-  return chunks
-}
-
 export function isCorrectAddress(address: string) {
   return !(ADDRESS_ZERO === address) && isAddress(address)
+}
+
+const hasOffchainLookupData = (error: unknown) => {
+  const revertData =
+    error instanceof ContractFunctionRevertedError ? error.raw : (error as { data?: unknown }).data
+
+  return typeof revertData === 'string' && revertData.startsWith(offchainLookupSignature)
+}
+
+/**
+ * Whether a viem error is the `OffchainLookup` revert (EIP-3668) that a client without CCIP read
+ * throws for a name stored offchain, instead of contacting the server the name points to.
+ */
+export const isOffchainLookupError = (error: unknown) =>
+  error instanceof BaseError && !!error.walk(hasOffchainLookupData)
+
+/** A name stored offchain was not resolved, as the user does not allow requests to its server. */
+export class OffchainNameError extends EmittableError {
+  constructor(error?: Error) {
+    super({
+      level: 'silent',
+      sendCrashReport: false,
+      message:
+        'This name needs a request to a third-party server, which can see your IP address and the name.',
+      error
+    })
+    this.name = 'OffchainNameError'
+  }
+}
+
+const throwOffchainNameError = (error: unknown): never => {
+  if (!isOffchainLookupError(error)) throw error
+
+  throw new OffchainNameError(error instanceof Error ? error : undefined)
+}
+
+const returnNullForOffchainName = (error: unknown): null => {
+  if (!isOffchainLookupError(error)) throw error
+
+  return null
 }
 
 /**
  * Resolves an ENS(-compatible) domain to an address, avatar and, for services that have an ENS
  * registrar/NameWrapper, its registration expiry. The universal resolver to query defaults to the
  * ENS one; ENS-compatible services (Namoshi, GNS) pass their own.
+ *
+ * With `ccipRead: false`, a name stored offchain throws an `OffchainNameError`, and its avatar is
+ * null.
  */
 async function resolveENSDomain({
   provider,
@@ -67,6 +113,8 @@ async function resolveENSDomain({
   options?: {
     /** Whether to resolve the avatar record. Defaults to true. */
     resolveAvatar?: boolean
+    /** Whether names stored offchain may contact their servers (EIP-3668). Defaults to true. */
+    ccipRead?: boolean
     /** Universal resolver to query. Defaults to the ENS one. */
     universalResolverAddress?: Address
     /**
@@ -83,16 +131,23 @@ async function resolveENSDomain({
   const normalizedDomainName = normalize(domain)
   if (!normalizedDomainName) return { address: '', avatar: null, expiry: null }
 
-  const client = getViemClientForProvider(provider)
+  const client = getViemClientForProvider(provider, { ccipRead: options?.ccipRead })
   const universalResolverAddress = options?.universalResolverAddress ?? ENS_UNIVERSAL_RESOLVER
   const skipAvatar = options?.resolveAvatar === false
   const skipExpiry = options?.expiry === null
 
   const [address, avatar, expiry] = await Promise.all([
-    getEnsAddress(client, { name: normalizedDomainName, universalResolverAddress }),
+    getEnsAddress(client, { name: normalizedDomainName, universalResolverAddress }).catch(
+      (error) => {
+        if (options?.ccipRead !== false) throw error
+        return throwOffchainNameError(error)
+      }
+    ),
     skipAvatar
       ? Promise.resolve(null)
-      : viemGetEnsAvatar(client, { name: normalizedDomainName, universalResolverAddress }),
+      : viemGetEnsAvatar(client, { name: normalizedDomainName, universalResolverAddress }).catch(
+          returnNullForOffchainName
+        ),
     skipExpiry
       ? Promise.resolve(null)
       : getEnsExpiry(provider, {
@@ -116,13 +171,15 @@ async function resolveENSDomain({
  *
  * CCIP-read (EIP-3668) reverse records cannot be resolved inside a single `eth_call` (there is
  * no client-side gateway handling), so the contract flags them as `needsOffchainLookup` and we
- * fallback to viem's `getEnsName` for just those addresses.
+ * fallback to viem's `getEnsName` for just those addresses. With `ccipRead: false` there is no
+ * fallback, and those addresses get no name (not a failure, so they aren't retried).
  */
 async function reverseLookupEns(
   addresses: string[],
   provider: RPCProvider,
   options?: {
     universalResolverAddress?: Address
+    ccipRead?: boolean
   }
 ): Promise<ReverseLookupResult> {
   if (!addresses.length) return {}
@@ -134,7 +191,7 @@ async function reverseLookupEns(
 
   const deploylessEnsGetter = fromDescriptor(provider, EnsGetter, true)
 
-  const addressChunks = chunkArray(addresses, REVERSE_LOOKUP_CHUNK_SIZE)
+  const addressChunks = paginate(addresses, REVERSE_LOOKUP_CHUNK_SIZE)
   const chunkResults = await Promise.allSettled(
     addressChunks.map((addressChunk) =>
       deploylessEnsGetter.call('getNames', [
@@ -178,7 +235,11 @@ async function reverseLookupEns(
     })
   })
 
-  if (offchainLookupAddresses.length) {
+  if (offchainLookupAddresses.length && options?.ccipRead === false) {
+    offchainLookupAddresses.forEach((address) => {
+      result[address] = { name: null, failed: false }
+    })
+  } else if (offchainLookupAddresses.length) {
     const client = getViemClientForProvider(provider)
 
     await Promise.all(
@@ -206,23 +267,25 @@ async function getEnsAvatar(
   provider: RPCProvider,
   options?: {
     universalResolverAddress?: Address
+    ccipRead?: boolean
   }
 ) {
   const normalizedName = normalize(name)
   if (!normalizedName) return null
 
-  const client = getViemClientForProvider(provider)
+  const client = getViemClientForProvider(provider, { ccipRead: options?.ccipRead })
 
   return viemGetEnsAvatar(client, {
     name: normalizedName,
     universalResolverAddress: options?.universalResolverAddress ?? ENS_UNIVERSAL_RESOLVER
-  })
+  }).catch(returnNullForOffchainName)
 }
 
 // Clamp to the max MS a JS Date
 const MAX_SAFE_MS = 8_640_000_000_000_000
 
-const toMs = (seconds: bigint): number => {
+/** Converts an onchain timestamp in seconds to ms, clamped to the largest value a JS Date accepts. */
+export const toMs = (seconds: bigint): number => {
   const ms = seconds * 1000n
   return ms > BigInt(MAX_SAFE_MS) ? MAX_SAFE_MS : Number(ms)
 }

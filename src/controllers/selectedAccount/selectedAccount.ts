@@ -24,7 +24,7 @@ import {
   defiPositionsOnDisabledNetworksBannerId,
   ensExpiryBannerId,
   getDefiPositionsOnDisabledNetworksForTheSelectedAccount,
-  getEnsExpiryBanner
+  getNameExpiryBanner
 } from '../../libs/banners/banners'
 import {
   getDefiAppsErrors,
@@ -36,8 +36,14 @@ import {
   calculateSelectedAccountPortfolio,
   DEFAULT_SELECTED_ACCOUNT_PORTFOLIO
 } from '../../libs/selectedAccount/selectedAccount'
+import {
+  getPendingDeliveries,
+  getPendingDeliveriesSignature
+} from '../../libs/swapAndBridge/pendingDeliveries'
+import { getPrimaryName, NAME_SERVICE_LABELS } from '../../services/nameResolvers'
 import EventEmitter from '../eventEmitter/eventEmitter'
 
+import type { ISwapAndBridgeController } from '../../interfaces/swapAndBridge'
 // Portfolio recalculations fire back-to-back as per-network results stream in.
 // Throttle their UI emit so the state isn't serialized on every partial tick.
 const PORTFOLIO_UPDATE_THROTTLE_MS = 100
@@ -62,6 +68,12 @@ export class SelectedAccountController extends EventEmitter implements ISelected
   #banner: IBannerController | null = null
 
   #domains: IDomainsController | null = null
+
+  /** Its active routes tell what the account's in-progress swaps and bridges will still move */
+  #swapAndBridge: ISwapAndBridgeController | null = null
+
+  /** The pending deliveries the portfolio tokens were last built with (see `getPendingDeliveriesSignature`) */
+  #pendingDeliveriesSignature = ''
 
   #ui: IUiController | null = null
 
@@ -89,6 +101,12 @@ export class SelectedAccountController extends EventEmitter implements ISelected
   portfolio: SelectedAccountPortfolio = DEFAULT_SELECTED_ACCOUNT_PORTFOLIO
 
   balanceByAccounts: SelectedAccountBalanceByAccount = {}
+
+  /**
+   * Whether the total balance subtracts the money borrowed in DeFi apps. When off, it counts
+   * the full value the user supplied to them.
+   */
+  shouldSubtractBorrowedFunds: boolean = false
 
   #portfolioLoadingTimeout: NodeJS.Timeout | null = null
 
@@ -140,13 +158,19 @@ export class SelectedAccountController extends EventEmitter implements ISelected
   async #load() {
     await this.#accounts.initialLoadPromise
 
-    const [selectedAccountAddress, selectedAccountDismissedBannerIds, privacyPoolsAccountId] =
-      await Promise.all([
-        this.#storage.get('selectedAccount', null),
-        this.#storage.get('selectedAccountDismissedBannerIds', {}),
-        this.#storage.get('selectedPrivacyPoolsAccount', null)
-      ])
+    const [
+      selectedAccountAddress,
+      selectedAccountDismissedBannerIds,
+      privacyPoolsAccountId,
+      shouldSubtractBorrowedFunds
+    ] = await Promise.all([
+      this.#storage.get('selectedAccount', null),
+      this.#storage.get('selectedAccountDismissedBannerIds', {}),
+      this.#storage.get('selectedPrivacyPoolsAccount', null),
+      this.#storage.get('shouldSubtractBorrowedFunds', false)
+    ])
     this.dismissedBannerIds = selectedAccountDismissedBannerIds
+    this.shouldSubtractBorrowedFunds = shouldSubtractBorrowedFunds
     this.account = this.#accounts.accounts.find((a) => a.addr === selectedAccountAddress) || null
     // Only when no regular account is selected, in case storage ever holds both
     this.privacyPoolsAccountId = this.account ? null : privacyPoolsAccountId
@@ -159,17 +183,21 @@ export class SelectedAccountController extends EventEmitter implements ISelected
     portfolio,
     networks,
     providers,
-    domains
+    domains,
+    swapAndBridge
   }: {
     portfolio: IPortfolioController
     networks: INetworksController
     providers: IProvidersController
     domains: IDomainsController
+    /** Optional, as environments without swaps and bridges (e.g. the websites) have none */
+    swapAndBridge?: ISwapAndBridgeController
   }) {
     this.#portfolio = portfolio
     this.#networks = networks
     this.#providers = providers
     this.#domains = domains
+    this.#swapAndBridge = swapAndBridge || null
 
     this.updateSelectedAccountPortfolio(true)
     this.#updatePortfolioErrors(true)
@@ -179,6 +207,20 @@ export class SelectedAccountController extends EventEmitter implements ISelected
         this.updateSelectedAccountPortfolio()
       })
     }, 'selectedAccount')
+
+    // The swap and bridge controller updates often (e.g. on every quote), so the portfolio
+    // is rebuilt only when what is on its way actually changed
+    this.#swapAndBridge?.onUpdate(() => {
+      if (
+        getPendingDeliveriesSignature(this.#getPendingDeliveries()) ===
+        this.#pendingDeliveriesSignature
+      )
+        return
+
+      this.#debounceFunctionCallsOnSameTick('updateSelectedAccountPortfolio', () => {
+        this.updateSelectedAccountPortfolio()
+      })
+    })
 
     this.#domains.onUpdate(() => {
       this.#debounceFunctionCallsOnSameTick('updateDomainData', () => {
@@ -294,15 +336,27 @@ export class SelectedAccountController extends EventEmitter implements ISelected
     }
   }
 
+  /** What the selected account's in-progress swaps and bridges will still move */
+  #getPendingDeliveries() {
+    if (!this.#swapAndBridge || !this.account) return {}
+
+    return getPendingDeliveries(this.#swapAndBridge.activeRoutes, this.account.addr)
+  }
+
   updateSelectedAccountPortfolio(skipUpdate?: boolean) {
     if (!this.#portfolio || !this.account) return
 
     const portfolioAccountState = this.#portfolio.getAccountPortfolioState(this.account.addr)
 
+    const pendingDeliveries = this.#getPendingDeliveries()
+    this.#pendingDeliveriesSignature = getPendingDeliveriesSignature(pendingDeliveries)
+
     const newSelectedAccountPortfolio = calculateSelectedAccountPortfolio(
       portfolioAccountState,
       this.portfolio.shouldShowPartialResult,
-      this.#isManualUpdate
+      this.#isManualUpdate,
+      this.shouldSubtractBorrowedFunds,
+      pendingDeliveries
     )
 
     newSelectedAccountPortfolio.mobileInviteKey = this.#portfolio.getMobileInviteKey(
@@ -459,6 +513,52 @@ export class SelectedAccountController extends EventEmitter implements ISelected
     this.emitUpdate()
   }
 
+  /**
+   * Recalculates the balances of all listed accounts from their loaded portfolios, after a change
+   * of a setting that the balance depends on. An account whose portfolio is not loaded loses its
+   * balance until it loads, since its old balance used the previous setting.
+   */
+  #recalculateBalanceByAccounts() {
+    const portfolio = this.#portfolio
+    if (!portfolio) return
+
+    Object.keys(this.balanceByAccounts).forEach((accountAddr) => {
+      const accountPortfolio = calculateSelectedAccountPortfolio(
+        portfolio.getAccountPortfolioState(accountAddr),
+        false,
+        false,
+        this.shouldSubtractBorrowedFunds
+      )
+
+      if (accountPortfolio.isAllReady) {
+        this.balanceByAccounts[accountAddr] = accountPortfolio.totalBalance
+      } else {
+        delete this.balanceByAccounts[accountAddr]
+      }
+    })
+  }
+
+  /**
+   * Saves whether the total balance subtracts borrowed funds and recalculates the selected
+   * account's portfolio and the balances of all accounts.
+   */
+  async setShouldSubtractBorrowedFunds(shouldSubtractBorrowedFunds: boolean) {
+    this.shouldSubtractBorrowedFunds = shouldSubtractBorrowedFunds
+    this.#recalculateBalanceByAccounts()
+    this.updateSelectedAccountPortfolio(true)
+    this.emitUpdate()
+
+    try {
+      await this.#storage.set('shouldSubtractBorrowedFunds', shouldSubtractBorrowedFunds)
+    } catch (error) {
+      this.emitError({
+        level: 'silent',
+        message: 'Failed to save the borrowed funds setting.',
+        error: error instanceof Error ? error : new Error(String(error))
+      })
+    }
+  }
+
   removeNetworkData(chainId: bigint) {
     const stringChainId = chainId.toString()
 
@@ -525,23 +625,25 @@ export class SelectedAccountController extends EventEmitter implements ISelected
 
     const banners: Banner[] = []
 
-    // ENS expiry banner
+    // Expiry banner of the account's own primary name (any service that has an expiry)
     const ownDomainEntry = this.#domains?.domains[this.account.addr]
-    const ensExpiry = ownDomainEntry?.expiry
-    const ensName = ownDomainEntry?.names?.ens
-    if (ensExpiry && ensName) {
-      const dismissKey = `${this.account.addr}-${ensExpiry.expiresAt}`
+    const nameExpiry = ownDomainEntry?.expiry
+    const primaryName = getPrimaryName(ownDomainEntry?.names)
+    if (nameExpiry && primaryName) {
+      const dismissKey = `${this.account.addr}-${nameExpiry.expiresAt}`
       const isDismissed = !!this.dismissedBannerIds[ensExpiryBannerId]?.includes(dismissKey)
 
-      const ensExpiryBanner = isDismissed
+      const nameExpiryBanner = isDismissed
         ? null
-        : getEnsExpiryBanner({
+        : getNameExpiryBanner({
             accountAddr: this.account.addr,
-            ens: ensName,
-            expiresAt: ensExpiry.expiresAt,
-            gracePeriodEndsAt: ensExpiry.gracePeriodEndsAt
+            name: primaryName.name,
+            serviceId: primaryName.id,
+            serviceLabel: NAME_SERVICE_LABELS[primaryName.id],
+            expiresAt: nameExpiry.expiresAt,
+            gracePeriodEndsAt: nameExpiry.gracePeriodEndsAt
           })
-      if (ensExpiryBanner) banners.push(ensExpiryBanner)
+      if (nameExpiryBanner) banners.push(nameExpiryBanner)
     }
 
     // DeFi positions banner

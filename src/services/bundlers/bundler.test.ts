@@ -45,7 +45,6 @@ const gnosis: Network = {
   },
   isSAEnabled: true,
   areContractsDeployed: true,
-  hasRelayer: true,
   platformId: 'xdai',
   nativeAssetId: 'xdai',
   hasSingleton: true,
@@ -72,7 +71,6 @@ const baseSepolia: Network = {
   },
   isSAEnabled: true,
   areContractsDeployed: true,
-  hasRelayer: false,
   platformId: '',
   nativeAssetId: '',
   hasSingleton: true,
@@ -141,7 +139,6 @@ const mantle: Network = {
   },
   isSAEnabled: true,
   areContractsDeployed: true,
-  hasRelayer: false,
   has7702: false,
   platformId: 'mantle',
   nativeAssetId: 'mantle',
@@ -167,7 +164,6 @@ const base: Network = {
   },
   isSAEnabled: true,
   areContractsDeployed: true,
-  hasRelayer: false,
   platformId: 'base',
   has7702: false,
   nativeAssetId: 'base',
@@ -622,7 +618,7 @@ describe('Bundler tests', () => {
       }
       const usedNetworks = [base]
       const providers = {
-        [base.chainId.toString()]: getRpcProvider(base.rpcUrls, base.chainId)
+        [base.chainId.toString()]: getRpcProvider(base.rpcUrls, base.chainId, base.selectedRpcUrl)
       }
       const accountStates = await getAccountsInfo(usedNetworks, providers, [smartAcc])
       const accountState = accountStates[opBase.accountAddr]![opBase.chainId.toString()]!
@@ -673,7 +669,7 @@ describe('Bundler tests', () => {
       }
       const usedNetworks = [base]
       const providers = {
-        [base.chainId.toString()]: getRpcProvider(base.rpcUrls, base.chainId)
+        [base.chainId.toString()]: getRpcProvider(base.rpcUrls, base.chainId, base.selectedRpcUrl)
       }
       const accountStates = await getAccountsInfo(usedNetworks, providers, [smartAccDeployed])
       const accountState = accountStates[opBase.accountAddr]![opBase.chainId.toString()]!

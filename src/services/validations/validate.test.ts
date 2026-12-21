@@ -4,7 +4,7 @@ import { AMBIRE_ACCOUNT_FACTORY } from '../../consts/deploy'
 import { Account, AccountStates } from '../../interfaces/account'
 import { networks as defaultNetworks } from '../../consts/networks'
 import { Network } from '../../interfaces/network'
-import { AddressPoisoningMatch } from '../../interfaces/transfer'
+import { AddressPoisoningMatch, DomainTypoMatch } from '../../interfaces/transfer'
 import { validateSendTransferAddress } from './validate'
 
 const RECIPIENT = '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045'
@@ -24,6 +24,7 @@ const accountStates: AccountStates = {}
 // Thin wrapper so each test only sets the args it cares about.
 const validate = (overrides: {
   recipientDomainAddressChange?: { previousAddress: string } | null
+  recipientDomainTypoMatch?: DomainTypoMatch | null
   isRecipientAddressFirstTimeSend?: boolean
   isRecipientAddressUnknown?: boolean
   isRecipientAddressBlacklisted?: boolean
@@ -53,7 +54,8 @@ const validate = (overrides: {
     overrides.addressPoisoningMatch ?? null,
     overrides.recipientDomainAddressChange ?? null,
     overrides.isRecipientAddressBlacklisted ?? false,
-    overrides.isRecipientAddressViewOnly ?? false
+    overrides.isRecipientAddressViewOnly ?? false,
+    overrides.recipientDomainTypoMatch ?? null
   )
 
 describe('validateSendTransferAddress - recipient domain address change', () => {
@@ -78,6 +80,38 @@ describe('validateSendTransferAddress - recipient domain address change', () => 
     const result = validate({ recipientDomainAddressChange: null })
 
     expect(result.message).not.toBe(CHANGED_MESSAGE)
+  })
+})
+
+describe('validateSendTransferAddress - recipient domain typo', () => {
+  const TYPO_MESSAGE = 'Looks like a typo of move.eth, which you have sent to before.'
+
+  it('shows the typo instead of the address poisoning and first-time-send warnings', () => {
+    const result = validate({
+      recipientDomainTypoMatch: { matchedDomain: 'move.eth' },
+      addressPoisoningMatch: {
+        matchedAddress: POISONING_LOOKALIKE,
+        matchedPrefixCharsCount: 4,
+        matchedSuffixCharsCount: 4,
+        differingCharsCount: 32
+      },
+      isRecipientAddressFirstTimeSend: true,
+      isRecipientAddressUnknown: true
+    })
+
+    expect(result).toEqual({ severity: 'warning', message: TYPO_MESSAGE, shouldHold: true })
+  })
+
+  it('keeps the hold after the user agrees to send to a new address', () => {
+    const result = validate({
+      recipientDomainTypoMatch: { matchedDomain: 'move.eth' },
+      isRecipientAddressFirstTimeSend: true,
+      isRecipientAddressUnknown: true,
+      isRecipientAddressUnknownAgreed: true
+    })
+
+    expect(result.message).toBe(TYPO_MESSAGE)
+    expect(result.shouldHold).toBe(true)
   })
 })
 
@@ -213,6 +247,33 @@ describe('validateSendTransferAddress - address poisoning', () => {
     expect(result.severity).toBe('warning')
     expect(result.message).toBe(
       'Looks like a typo: only 1 character differs from an address you have sent to before.'
+    )
+    expect(result.shouldHold).toBe(true)
+  })
+
+  it('names the own account that the address looks similar to', () => {
+    const result = validate({
+      addressPoisoningMatch: { ...addressPoisoningMatch, matchedOwnAccountLabel: 'Savings' },
+      isRecipientAddressFirstTimeSend: true
+    })
+
+    expect(result.message.startsWith(POISONING_MESSAGE_START)).toBe(true)
+    expect(result.message).toContain('looks similar to your account "Savings"')
+    expect(result.shouldHold).toBe(true)
+  })
+
+  it('suggests a typo of an own account when only a few characters differ', () => {
+    const result = validate({
+      addressPoisoningMatch: {
+        ...addressPoisoningMatch,
+        differingCharsCount: 2,
+        matchedOwnAccountLabel: 'Savings'
+      },
+      isRecipientAddressFirstTimeSend: true
+    })
+
+    expect(result.message).toBe(
+      'Looks like a typo: only 2 characters differ from your account "Savings".'
     )
     expect(result.shouldHold).toBe(true)
   })
@@ -402,7 +463,7 @@ describe('validateSendTransferAddress - recipient account not supported on the n
   it('does not warn when the account is supported on the network', () => {
     const result = validate({
       ...unsupported,
-      networks: [{ ...ethereum, areContractsDeployed: true, hasRelayer: true }]
+      networks: [{ ...ethereum, areContractsDeployed: true }]
     })
 
     expect(result.message).not.toBe(NOT_SUPPORTED_MESSAGE)

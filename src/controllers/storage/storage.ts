@@ -1,5 +1,6 @@
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
 import { BIP44_STANDARD_DERIVATION_TEMPLATE } from '../../consts/derivation'
+import { FEATURE_FLAG_NAMES } from '../../consts/featureFlags'
 import { IAccountPickerController } from '../../interfaces/accountPicker'
 import { Dapp } from '../../interfaces/dapp'
 import { Domains } from '../../interfaces/domains'
@@ -16,8 +17,8 @@ import {
   normalizeHostname
 } from '../../libs/dapps/helpers'
 import { KeyIterator } from '../../libs/keyIterator/keyIterator'
-import { isSortedUnique, toSortedUnique } from '../../libs/sortedList/sortedList'
 import { LegacyTokenPreference } from '../../libs/portfolio/customToken'
+import { isSortedUnique, toSortedUnique } from '../../libs/sortedList/sortedList'
 import {
   getShouldMigrateKeystoreSeedsWithoutHdPath,
   migrateCustomTokens,
@@ -103,6 +104,12 @@ export class StorageController extends EventEmitter implements IStorageControlle
       await this.#removeFetchingDisabledSelectors() // As of v6.23.0
       await this.#indexSentToHistoryFromAccountsOps() // As of the accountsOps → IDB release
       await this.#sortPhishingLists() // As of the sorted phishing lists release
+      await this.#removeTokenRecordsWithoutChainId() // As of the Manage Tokens crash fix
+      await this.#removeErc7730RegistryCache() // As of the bundled ERC-7730 registry release
+      await this.#removeClearSigningFeatureFlag() // As of the bundled ERC-7730 registry release
+      // Runs before #removeUnknownFeatureFlags, which would drop the old names as unknown flags
+      await this.#renameFeatureFlags() // As of the domains privacy opt-outs release
+      await this.#removeUnknownFeatureFlags() // As of the MainController options release
     } catch (error) {
       // Reported, because a failed migration skips all the ones after it on every start — and
       // the failure is invisible in the meantime, which for #indexSentToHistoryFromAccountsOps
@@ -197,6 +204,116 @@ export class StorageController extends EventEmitter implements IStorageControlle
         domains: toSortedUnique(phishing.domains),
         addresses: toSortedUnique(phishing.addresses.map((address) => address.toLowerCase()))
       })
+    }
+
+    await this.#markMigrationPassed(MIGRATION_KEY)
+  }
+
+  /**
+   * Removes the token preferences and custom tokens that have no `chainId`. #migrateNetworkIdToChainId
+   * converts only the records whose `networkId` matches a stored network, so a record whose network
+   * was gone by the time it ran keeps its `networkId` and never gets a `chainId`. The portfolio
+   * skips such records and the Manage Tokens screen leaves them out, so the user can neither see
+   * nor remove them - they would stay in storage forever.
+   *
+   * Safe to re-run: records with a `chainId` are left untouched, and nothing is stored when there
+   * is nothing to remove.
+   */
+  async #removeTokenRecordsWithoutChainId() {
+    const MIGRATION_KEY = 'removeTokenRecordsWithoutChainId'
+    if (this.#passedMigrations.has(MIGRATION_KEY)) return
+
+    const [customTokens, tokenPreferences] = await Promise.all([
+      this.#storage.get('customTokens', []),
+      this.#storage.get('tokenPreferences', [])
+    ])
+    const hasChainId = ({ chainId }: { chainId?: bigint | null }) =>
+      chainId !== undefined && chainId !== null
+    const customTokensWithChainId = customTokens.filter(hasChainId)
+    const tokenPreferencesWithChainId = tokenPreferences.filter(hasChainId)
+
+    if (customTokensWithChainId.length !== customTokens.length) {
+      await this.#storage.set('customTokens', customTokensWithChainId)
+    }
+    if (tokenPreferencesWithChainId.length !== tokenPreferences.length) {
+      await this.#storage.set('tokenPreferences', tokenPreferencesWithChainId)
+    }
+
+    await this.#markMigrationPassed(MIGRATION_KEY)
+  }
+
+  /**
+   * Removes the ERC-7730 descriptors cached from the relayer. The descriptors are bundled with
+   * the app now, so nothing reads or writes that cache anymore - and it could hold up to a few MB.
+   *
+   * Safe to re-run: removing a key that is not stored does nothing.
+   */
+  async #removeErc7730RegistryCache() {
+    const MIGRATION_KEY = 'removeErc7730RegistryCache'
+    if (this.#passedMigrations.has(MIGRATION_KEY)) return
+
+    await this.#storage.remove('erc7730RegistryCache')
+    await this.#markMigrationPassed(MIGRATION_KEY)
+  }
+
+  /**
+   * Removes the "Clear signing" opt-out from the stored feature flags. The descriptors are bundled
+   * with the app now instead of fetched, so there is nothing left to opt out of and the flag is
+   * gone - but a stored `clearSigning: false` would otherwise stay in the flags forever.
+   *
+   * Safe to re-run: the flags are stored again only when they still hold the flag, and nothing is
+   * stored when there are no flags.
+   */
+  async #removeClearSigningFeatureFlag() {
+    const MIGRATION_KEY = 'removeClearSigningFeatureFlag'
+    if (this.#passedMigrations.has(MIGRATION_KEY)) return
+
+    const flags: Record<string, unknown> | null = await this.#storage.get('flags', null)
+    if (flags && Object.prototype.hasOwnProperty.call(flags, 'clearSigning')) {
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      const { clearSigning, ...currentFlags } = flags
+      await this.#storage.set('flags', currentFlags)
+    }
+
+    await this.#markMigrationPassed(MIGRATION_KEY)
+  }
+
+  /**
+   * Moves the stored value of `keepEnsProfilesUpToDate` to its new name, `domainsLookupAllAccounts`.
+   */
+  async #renameFeatureFlags() {
+    const MIGRATION_KEY = 'renameFeatureFlags'
+    if (this.#passedMigrations.has(MIGRATION_KEY)) return
+
+    const flags: Record<string, unknown> | null = await this.#storage.get('flags', null)
+    if (flags && Object.prototype.hasOwnProperty.call(flags, 'keepEnsProfilesUpToDate')) {
+      const { keepEnsProfilesUpToDate, ...currentFlags } = flags
+      await this.#storage.set('flags', {
+        domainsLookupAllAccounts: keepEnsProfilesUpToDate,
+        ...currentFlags
+      })
+    }
+
+    await this.#markMigrationPassed(MIGRATION_KEY)
+  }
+
+  /**
+   * The saved flags kept every flag, so they still hold the options that each product sets for
+   * itself (now `MainControllerOptions`) and the flags that were removed or renamed. Only the
+   * current feature flags stay.
+   */
+  async #removeUnknownFeatureFlags() {
+    const MIGRATION_KEY = 'removeUnknownFeatureFlags'
+    if (this.#passedMigrations.has(MIGRATION_KEY)) return
+
+    const flags: Record<string, unknown> | null = await this.#storage.get('flags', null)
+    const knownFlagNames: string[] = FEATURE_FLAG_NAMES
+    const hasUnknownFlags = !!flags && Object.keys(flags).some((f) => !knownFlagNames.includes(f))
+    if (flags && hasUnknownFlags) {
+      const knownFlags = Object.fromEntries(
+        Object.entries(flags).filter(([flag]) => knownFlagNames.includes(flag))
+      )
+      await this.#storage.set('flags', knownFlags)
     }
 
     await this.#markMigrationPassed(MIGRATION_KEY)

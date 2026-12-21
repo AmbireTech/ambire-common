@@ -11,6 +11,7 @@ import { INetworksController, Network } from '../../interfaces/network'
 import { IPhishingController } from '../../interfaces/phishing'
 import { Platform } from '../../interfaces/platform'
 import { IPortfolioController } from '../../interfaces/portfolio'
+import { IPrivacyPoolsController } from '../../interfaces/privacyPools'
 import { RPCProvider } from '../../interfaces/provider'
 import { UserRequest } from '../../interfaces/userRequest'
 import { AccountOp } from '../../libs/accountOp/accountOp'
@@ -18,12 +19,8 @@ import { BindedRelayerCall } from '../../libs/relayerCall/relayerCall'
 import { EstimationController } from '../estimation/estimation'
 import { GasPriceController } from '../gasPrice/gasPrice'
 import { SignAccountOpType } from './helper'
-import {
-  OnBroadcastFailed,
-  OnBroadcastSuccess,
-  OnPartialBroadcast,
-  SignAccountOpController
-} from './signAccountOp'
+import { SignAccountOpController } from './signAccountOp'
+import { OnBroadcastFailed, OnBroadcastSuccess, OnPartialBroadcast } from './types'
 import { SignAccountOpPreferenceController } from './signAccountOpPreference'
 
 export class SignAccountOpTesterController extends SignAccountOpController {
@@ -62,6 +59,7 @@ export class SignAccountOpTesterController extends SignAccountOpController {
     estimateController: EstimationController
     gasPriceController: GasPriceController
     phishing: IPhishingController
+    privacyPools: IPrivacyPoolsController
   }) {
     super(props)
 

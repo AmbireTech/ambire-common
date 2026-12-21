@@ -10,6 +10,7 @@ import {
   AppDataSyncNewerVersionError,
   AppDataSyncPayload,
   getAppDataSyncKeyAddrs,
+  getAppDataSyncPayloadVersion,
   parseAppDataSyncPayload,
   serializeAppDataSyncPayload
 } from './appDataSync'
@@ -146,9 +147,9 @@ describe('appDataSync payload', () => {
   })
 
   it('tells a payload from a newer app apart, so the user is asked to update', () => {
-    expect(() => serializeAndParse({ ...buildPayload(), v: 3 })).toThrow(
-      AppDataSyncNewerVersionError
-    )
+    expect(() =>
+      serializeAndParse({ ...buildPayload(), v: APP_DATA_SYNC_PAYLOAD_VERSION + 1 } as any)
+    ).toThrow(AppDataSyncNewerVersionError)
   })
 
   it('still reads the accounts-only payload that the released apps export', () => {
@@ -300,6 +301,46 @@ describe('appDataSync payload', () => {
     )
   })
 
+  describe('a seed added with a passphrase that is not saved', () => {
+    const withUnsavedPassphrase = () => {
+      const payload: any = buildPayload()
+      payload.v = getAppDataSyncPayloadVersion([{ passphraseFingerprint: '0x1234abcd' }])
+      Object.assign(payload.seeds[0], { passphraseFingerprint: '0x1234abcd' })
+
+      return payload
+    }
+
+    it('is synced with a version older apps refuse, as they would drop the passphrase', () => {
+      expect(withUnsavedPassphrase().v).toBe(APP_DATA_SYNC_PAYLOAD_VERSION)
+      expect(serializeAndParse(withUnsavedPassphrase())).toEqual(withUnsavedPassphrase())
+    })
+
+    it('leaves the version older apps read when every passphrase is saved', () => {
+      const savedPassphrase = {
+        seedPassphrase: gcmPayload(16),
+        passphraseFingerprint: '0x1234abcd'
+      }
+
+      expect(getAppDataSyncPayloadVersion([savedPassphrase, { seedPassphrase: null }])).toBe(2)
+      expect(getAppDataSyncPayloadVersion([])).toBe(2)
+      expect(serializeAndParse({ ...buildPayload(), v: 2 as const })).toEqual({
+        ...buildPayload(),
+        v: 2
+      })
+    })
+
+    it('rejects a fingerprint that is not 4 bytes of hex', () => {
+      ;['0x1234', '1234abcd', '0x1234abcdef', 'not hex', 42].forEach((passphraseFingerprint) => {
+        const payload = withUnsavedPassphrase()
+        payload.seeds[0].passphraseFingerprint = passphraseFingerprint
+
+        expect(() => serializeAndParse(payload)).toThrow(
+          'invalid passphrase fingerprint of seed seed-1'
+        )
+      })
+    })
+  })
+
   it('accepts a payload with no keys and no seeds (view-only accounts)', () => {
     const viewOnlyPayload = { ...buildPayload(), keys: [], seeds: [] }
 
@@ -364,6 +405,7 @@ describe('appDataSync payload', () => {
       settings: {
         featureFlags: { tokenPrices: false, ledgerSigningReports: true },
         disabledSwapProviderIds: ['lifi'],
+        disabledNameServiceIds: ['wns'],
         app: { themeType: 'dark', crashAnalyticsEnabled: false }
       },
       networks: predefinedNetworks.slice(0, 2),
@@ -430,6 +472,33 @@ describe('appDataSync payload', () => {
       expect(() => serializeAndParse(payload)).toThrow('invalid feature flags')
     })
 
+    it('accepts settings from an older app without disabled name services', () => {
+      const payload: any = buildFullPayload()
+      delete payload.settings.disabledNameServiceIds
+
+      expect(serializeAndParse(payload).settings).toEqual(payload.settings)
+    })
+
+    it('rejects disabled name services that are not a list of strings', () => {
+      const payload: any = buildFullPayload()
+      payload.settings.disabledNameServiceIds = [1]
+
+      expect(() => serializeAndParse(payload)).toThrow('invalid disabled name services')
+    })
+
+    it('rejects a max privacy that is not a boolean', () => {
+      const payload: any = buildFullPayload()
+      payload.settings.maxPrivacy = 'yes'
+
+      expect(() => serializeAndParse(payload)).toThrow('invalid max privacy')
+    })
+
+    it('accepts the settings of an older version, without max privacy', () => {
+      const payload = buildFullPayload()
+
+      expect(serializeAndParse(payload).settings?.maxPrivacy).toBeUndefined()
+    })
+
     it('rejects disabled swap providers that are not ids', () => {
       const payload: any = buildFullPayload()
       payload.settings.disabledSwapProviderIds = [{ id: 'lifi' }]
@@ -456,6 +525,19 @@ describe('appDataSync payload', () => {
       payload.networks[0] = { ...payload.networks[0], rpcUrls: [42] }
 
       expect(() => serializeAndParse(payload)).toThrow('invalid networks')
+    })
+
+    it('sends a network without a block explorer with an empty explorer URL', () => {
+      const payload = buildFullPayload()
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      const { explorerUrl, ...networkWithoutExplorer } = payload.networks![0]!
+      payload.networks![0] = networkWithoutExplorer
+
+      const parsed = serializeAndParse(payload)
+
+      // Older app versions reject the whole payload without an explorer URL string
+      expect(parsed.networks![0]!.explorerUrl).toBe('')
+      expect(parsed.networks![1]!.explorerUrl).toBe(payload.networks![1]!.explorerUrl)
     })
 
     it('rejects a contact with an invalid address', () => {

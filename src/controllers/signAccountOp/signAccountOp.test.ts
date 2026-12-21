@@ -12,7 +12,8 @@ import {
   parseEther,
   toBeHex,
   verifyMessage,
-  Wallet
+  Wallet,
+  ZeroAddress
 } from 'ethers'
 import fetch from 'node-fetch'
 
@@ -34,9 +35,12 @@ import {
   suspiciousHostingDapp,
   verifiedDapp
 } from '../../../test/helpers/dapps'
+import { makeFeatureFlagsWithSavedFlags } from '../../../test/helpers/featureFlags'
+import { assertAccountStateLoaded, assertPortfolioLoaded } from '../../../test/helpers/setupChecks'
 import { mockUiManager } from '../../../test/helpers/ui'
 import { mockBundlerRequestsBeforeEach } from '../../../test/mocks/bundler'
-import { noErc7730DescriptorsRelayer } from '../../../test/mocks/erc7730Relayer'
+import { declareSupportedSchema, EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
+import ExternalSignerError from '../../classes/ExternalSignerError'
 import { RecurringTimeout } from '../../classes/recurringTimeout/recurringTimeout'
 import { Session } from '../../classes/session'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
@@ -52,12 +56,18 @@ import {
 import { Account } from '../../interfaces/account'
 import { Dapp, DAPP_VERIFICATION_BANNER_IDS, IDappsController } from '../../interfaces/dapp'
 import { DecodedCall } from '../../interfaces/decodeCall'
+import { ErrorRef } from '../../interfaces/eventEmitter'
 import { Fetch } from '../../interfaces/fetch'
 import { Hex } from '../../interfaces/hex'
-import { ExternalSignerController, ExternalSignerControllers } from '../../interfaces/keystore'
+import {
+  ExternalSignerController,
+  ExternalSignerControllers,
+  KeystoreSignerInterface
+} from '../../interfaces/keystore'
+import { ADDRESS_CHECK_BANNER_IDS } from '../../interfaces/phishing'
 import { Platform } from '../../interfaces/platform'
 import { IProvidersController } from '../../interfaces/provider'
-import { TraceCallDiscoveryStatus } from '../../interfaces/signAccountOp'
+import { FeeSpeed, SigningStatus, TraceCallDiscoveryStatus } from '../../interfaces/signAccountOp'
 import { Storage } from '../../interfaces/storage'
 import { getBaseAccount } from '../../libs/account/getBaseAccount'
 import { AccountOp, accountOpSignableHash } from '../../libs/accountOp/accountOp'
@@ -70,12 +80,10 @@ import { InnerCallFailureError } from '../../libs/errorDecoder/customErrors'
 import * as estimationLib from '../../libs/estimate/estimate'
 import { FullEstimationSummary } from '../../libs/estimate/interfaces'
 import { getMinReplacementFees } from '../../libs/gasPrice/speedUp'
-import {
-  ERC7730_CALLDATA_INDEX_RELAYER_PATH,
-  ERC7730_DESCRIPTOR_WAIT_MS
-} from '../../libs/humanizer/erc7730/consts'
+import { ERC7730_DESCRIPTOR_WAIT_MS } from '../../libs/humanizer/erc7730/consts'
+import { Erc7730Registry } from '../../libs/humanizer/erc7730/types'
 import { HumanizerWarning } from '../../libs/humanizer/interfaces'
-import { hasErc7730Humanization, UNLIMITED_APPROVAL_WARNING_CODE } from '../../libs/humanizer/utils'
+import { UNLIMITED_APPROVAL_WARNING_CODE } from '../../libs/humanizer/utils'
 import { KeystoreSigner } from '../../libs/keystoreSigner/keystoreSigner'
 import { AbstractPaymaster } from '../../libs/paymaster/abstractPaymaster'
 import { TokenResult } from '../../libs/portfolio'
@@ -95,12 +103,12 @@ import { BundlerSwitcher } from '../../services/bundlers/bundlerSwitcher'
 import { GasSpeeds } from '../../services/bundlers/types'
 import { paymasterFactory } from '../../services/paymaster'
 import { getRpcProvider } from '../../services/provider'
+import * as fetchUtils from '../../utils/fetch'
 import { getSubmittedAccountOpNonces } from '../../utils/nonce'
 import { generateUuid } from '../../utils/uuid'
 import wait from '../../utils/wait'
 import { AccountsController } from '../accounts/accounts'
 import { ActivityController } from '../activity/activity'
-import { AddressBookController } from '../addressBook/addressBook'
 import { AutoLoginController } from '../autoLogin/autoLogin'
 import { BannerController } from '../banner/banner'
 import {
@@ -119,15 +127,18 @@ import { KeystoreController } from '../keystore/keystore'
 import { NetworksController } from '../networks/networks'
 import { PhishingController } from '../phishing/phishing'
 import { PortfolioController } from '../portfolio/portfolio'
+import { PrivacyPoolsController } from '../privacyPools/privacyPools'
 import { ProvidersController } from '../providers/providers'
 import { SafeController } from '../safe/safe'
 import { SelectedAccountController } from '../selectedAccount/selectedAccount'
 import { StorageController } from '../storage/storage'
 import { SurveyController } from '../survey/survey'
+import { TokenPricesController } from '../tokenPrices/tokenPrices'
 import { UiController } from '../ui/ui'
+import { MAX_REESTIMATES } from './consts'
 import { clearDiscoverTxnTokensCache } from './discoverTxnTokens'
 import { getFeeSpeedIdentifier, SignAccountOpType } from './helper'
-import { FeeSpeed, MAX_REESTIMATES, SignAccountOpController, SigningStatus } from './signAccountOp'
+import { SignAccountOpController } from './signAccountOp'
 import { SignAccountOpPreferenceController } from './signAccountOpPreference'
 import { SignAccountOpTesterController } from './signAccountOpTester'
 import { TxnReplacement } from './txnReplacement'
@@ -141,6 +152,21 @@ const createDeferred = <T>() => {
   })
 
   return { promise, resolve }
+}
+
+/**
+ * Providers for the `Erc7730Controller` that hold its descriptor lookups until `releaseLookups` is
+ * called, as it waits for the providers to load before looking anything up. They have no network,
+ * so nothing is read from the chain.
+ */
+const makeHeldErc7730Providers = () => {
+  const initialLoad = createDeferred<void>()
+  const providers = { initialLoadPromise: initialLoad.promise, providers: {} }
+
+  return {
+    providers: providers as unknown as IProvidersController,
+    releaseLookups: () => initialLoad.resolve()
+  }
 }
 
 const createEOAAccountOp = (account: Account) => {
@@ -398,6 +424,27 @@ const safeAccount: Account = {
   }
 }
 
+const e2esmartAccount: Account = {
+  addr: '0x4C71d299f23eFC660b3295D1f631724693aE22Ac',
+  associatedKeys: ['0xa18fe725A4a0E25A02411Ab28073E4F35D32d8e2'],
+  creation: {
+    factoryAddr: '0x26cE6745A633030A6faC5e64e41D21fb6246dc2d',
+    bytecode:
+      '0x7f00000000000000000000000000000000000000000000000000000000000000027fca32523c64c36083b1291dd9ad1e268d3731e36174438cb702336b275ccb8295553d602d80604d3d3981f3363d3d373d3d3d363d730f2aa7bcda3d9d210df69a394b6965cb2566c8285af43d82803e903d91602b57fd5bf3',
+    salt: '0x0000000000000000000000000000000000000000000000000000000000000000'
+  },
+  initialPrivileges: [
+    [
+      '0xa18fe725A4a0E25A02411Ab28073E4F35D32d8e2',
+      '0x0000000000000000000000000000000000000000000000000000000000000001'
+    ]
+  ],
+  preferences: {
+    label: DEFAULT_ACCOUNT_LABEL,
+    pfp: '0x4C71d299f23eFC660b3295D1f631724693aE22Ac'
+  }
+}
+
 const nativeFeeToken: TokenResult = {
   address: '0x0000000000000000000000000000000000000000',
   symbol: 'ETH',
@@ -503,6 +550,10 @@ const init = async (
     onBroadcastSuccess?: (params: any) => Promise<void>
     onPartialBroadcast?: (sentAccountOp: any) => Promise<void>
     featureFlags?: Partial<FeatureFlags>
+    /** The registry ERC-7730 descriptors are looked up in. An empty one by default */
+    erc7730Registry?: Erc7730Registry
+    /** For holding the ERC-7730 lookups, see `makeHeldErc7730Providers` */
+    erc7730Providers?: IProvidersController
     contractInfoFetch?: Fetch
     // Lets several controllers share one, like the requests of a real wallet do
     contractInfo?: ContractInfoController
@@ -595,7 +646,8 @@ const init = async (
     storageCtrl,
     () => ({ status: 'no-selected-account' }),
     surveyCtrl,
-    'test'
+    'test',
+    new FeatureFlagsController(storageCtrl)
   )
   const selectedAccountCtrl = new SelectedAccountController({
     storage: storageCtrl,
@@ -604,17 +656,20 @@ const init = async (
     banner: bannerCtrl,
     ui: ui
   })
-  const addressBookCtrl = new AddressBookController(storageCtrl, accountsCtrl, selectedAccountCtrl)
   await accountsCtrl.initialLoadPromise
   await waitForAccountsCtrlFirstLoad(accountsCtrl)
   await networksCtrl.initialLoadPromise
   await providersCtrl.initialLoadPromise
 
   // Only the tests that pass a selectors API fetch selectors, so the rest never wait on the real one
-  const featureFlagsCtrl = new FeatureFlagsController(
+  const featureFlagsCtrl = await makeFeatureFlagsWithSavedFlags(
     { apiForFunctionSelectors: !!options?.contractInfoFetch, ...options?.featureFlags },
     storageCtrl
   )
+  const tokenPrices = new TokenPricesController({
+    fetch,
+    isTokenPricesEnabled: () => featureFlagsCtrl.isFeatureEnabled('tokenPrices')
+  })
   const portfolio = new PortfolioController(
     storageCtrl,
     fetch,
@@ -626,8 +681,23 @@ const init = async (
     velcroUrl,
     bannerCtrl,
     featureFlagsCtrl,
-    ui
+    ui,
+    tokenPrices
   )
+  const privacyPools = new PrivacyPoolsController({
+    keystore,
+    featureFlags: featureFlagsCtrl,
+    networks: networksCtrl,
+    providers: providersCtrl,
+    selectedAccount: selectedAccountCtrl,
+    storage: storageCtrl,
+    ui,
+    fetch,
+    circuitsBaseUrl: '',
+    onAccountsRemoved: () => Promise.resolve(),
+    getPendingAccountOps: () => [],
+    tokenPrices
+  })
   const continuouslyUpdatePhishingSpy = options?.dapps
     ? jest
         .spyOn(PhishingController.prototype, 'continuouslyUpdatePhishing')
@@ -638,7 +708,7 @@ const init = async (
   const phishing = new PhishingController({
     fetch,
     storage: storageCtrl,
-    addressBook: addressBookCtrl,
+    accounts: accountsCtrl,
     ui,
     featureFlags: featureFlagsCtrl
   })
@@ -651,70 +721,68 @@ const init = async (
   const { op } = accountOp
   const network = networksCtrl.networks.find((x) => x.chainId === op.chainId)!
   await portfolio.updateSelectedAccount(account.addr, updateWholePortfolio ? undefined : [network])
-  const provider = getRpcProvider(network.rpcUrls, network.chainId)
+  const provider = getRpcProvider(network.rpcUrls, network.chainId, network.selectedRpcUrl)
 
-  if (portfolio.getAccountPortfolioState(account.addr)[op.chainId.toString()]!.result) {
-    portfolio!.getAccountPortfolioState(account.addr)[op.chainId.toString()]!.result!.tokens = [
-      {
-        amount: 1n,
-        chainId: op.chainId,
-        decimals: Number(18),
-        symbol: 'ETH',
-        name: 'Ether',
-        address: '0x0000000000000000000000000000000000000000',
-        flags: {
-          onGasTank: false,
-          rewardsType: null,
-          canTopUpGasTank: true,
-          isFeeToken: true
-        },
-        marketDataIn: [],
-        priceIn: [{ baseCurrency: 'usd', price: 1000.0 }] //  For the sake of simplicity we mocked 1 ETH = 1000 USD
+  // Both are loaded live, from RPCs and the relayer. Stops here with the reason if either
+  // failed to load, instead of failing later with an unrelated error
+  const accountState = assertAccountStateLoaded(accountsCtrl, account.addr, network.chainId)
+  const portfolioResult = assertPortfolioLoaded(portfolio, account.addr, op.chainId)
+
+  portfolioResult.tokens = [
+    {
+      amount: 1n,
+      chainId: op.chainId,
+      decimals: Number(18),
+      symbol: 'ETH',
+      name: 'Ether',
+      address: '0x0000000000000000000000000000000000000000',
+      flags: {
+        onGasTank: false,
+        rewardsType: null,
+        canTopUpGasTank: true,
+        isFeeToken: true
       },
-      {
-        amount: 54409383n,
-        chainId: op.chainId,
-        decimals: Number(6),
-        symbol: 'USDC',
-        name: 'USD Coin',
-        address: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
-        flags: {
-          onGasTank: false,
-          rewardsType: null,
-          canTopUpGasTank: true,
-          isFeeToken: true
-        },
-        marketDataIn: [],
-        priceIn: [{ baseCurrency: 'usd', price: 1.0 }]
-      }
-    ]
-  }
+      marketDataIn: [],
+      priceIn: [{ baseCurrency: 'usd', price: 1000.0 }] //  For the sake of simplicity we mocked 1 ETH = 1000 USD
+    },
+    {
+      amount: 54409383n,
+      chainId: op.chainId,
+      decimals: Number(6),
+      symbol: 'USDC',
+      name: 'USD Coin',
+      address: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
+      flags: {
+        onGasTank: false,
+        rewardsType: null,
+        canTopUpGasTank: true,
+        isFeeToken: true
+      },
+      marketDataIn: [],
+      priceIn: [{ baseCurrency: 'usd', price: 1.0 }]
+    }
+  ]
 
   const bundlerSwitcher = new BundlerSwitcher(network, () => {
     return false
   })
   const baseAccount = getBaseAccount(
     account,
-    accountsCtrl.accountStates[account.addr]![network.chainId.toString()]!,
+    accountState,
     network,
     featureFlagsCtrl.isFeatureEnabled('erc4337'),
     featureFlagsCtrl.isFeatureEnabled('eip7702')
   )
 
-  const unreachableRelayer = relayerCall.bind({ url: '', fetch })
-  // An empty ERC-7730 registry gives the same default view as a failed lookup, without the
-  // failure. Every other relayer call stays unreachable.
-  const emptyErc7730Relayer: BindedRelayerCall = async (path, ...args) =>
-    path === ERC7730_CALLDATA_INDEX_RELAYER_PATH
-      ? { success: true, data: {}, errorState: [] }
-      : unreachableRelayer(path, ...args)
-  const callRelayer = options?.callRelayer || emptyErc7730Relayer
+  // The relayer stays unreachable unless the test passes its own
+  const callRelayer = options?.callRelayer || relayerCall.bind({ url: '', fetch })
   const safe = new SafeController({
     networks: networksCtrl,
     providers: providersCtrl,
     storage: storageCtrl,
     accounts: accountsCtrl,
-    keystore
+    keystore,
+    featureFlags: featureFlagsCtrl
   })
   const activity = new ActivityController(
     storageCtrl,
@@ -779,6 +847,8 @@ const init = async (
       selectedAccount: selectedAccountCtrl,
       featureFlags: featureFlagsCtrl
     })
+    // As the app does on the dashboard, so the load runs the (mocked) catalog update
+    realDappsController.startExploreDownloads()
     await realDappsController.init()
 
     // Register any dApp sessions so the real #getFrameContextStatus can read the top frame
@@ -790,13 +860,12 @@ const init = async (
     fetchAndUpdateSpy.mockRestore()
     dapps = realDappsController
   }
-  // A real controller over the test's storage, not a stub - the ERC-7730 tests assert on
-  // descriptor caching, which is exactly what this controller owns.
+  // A real controller, not a stub - the ERC-7730 tests assert on the descriptors it looks up in
+  // the registry they pass
   const erc7730 = new Erc7730Controller({
-    storage: storageCtrl,
-    // The default relayer isn't bound, so every descriptor lookup would fail and log an error
-    callRelayer: options?.callRelayer || noErc7730DescriptorsRelayer,
-    featureFlags: featureFlagsCtrl,
+    // Not the bundled registry, whose descriptors change with every refresh
+    registry: declareSupportedSchema(options?.erc7730Registry || EMPTY_ERC7730_REGISTRY),
+    providers: options?.erc7730Providers,
     ui: ui
   })
   const contractInfo =
@@ -827,6 +896,7 @@ const init = async (
     dapps,
     provider,
     phishing,
+    privacyPools,
     fromRequestId: 1,
     accountOp: op,
     shouldSimulate: false,
@@ -847,7 +917,15 @@ const init = async (
   // have already started their immediate run.
   if (options?.pauseOnInit) controller.pause()
 
-  return { controller, storageCtrl, signAccountOpPreference, accountsCtrl, portfolio, contractInfo }
+  return {
+    controller,
+    storageCtrl,
+    signAccountOpPreference,
+    accountsCtrl,
+    portfolio,
+    contractInfo,
+    keystore
+  }
 }
 
 const initDappVerificationBannerTest = async (
@@ -855,7 +933,8 @@ const initDappVerificationBannerTest = async (
   {
     isPermit2 = false,
     calls,
-    callRelayer,
+    erc7730Registry,
+    erc7730Providers,
     dappSessionId,
     sessions,
     contractInfoFetch,
@@ -865,7 +944,8 @@ const initDappVerificationBannerTest = async (
   }: {
     isPermit2?: boolean
     calls?: AccountOp['calls']
-    callRelayer?: BindedRelayerCall
+    erc7730Registry?: Erc7730Registry
+    erc7730Providers?: IProvidersController
     dappSessionId?: string
     sessions?: Session[]
     contractInfoFetch?: Fetch
@@ -952,7 +1032,8 @@ const initDappVerificationBannerTest = async (
     false,
     {
       dapps: getDappVerificationTestDapps(),
-      callRelayer,
+      erc7730Registry,
+      erc7730Providers,
       sessions,
       contractInfoFetch,
       contractInfo,
@@ -1118,7 +1199,7 @@ describe('SignAccountOp Controller ', () => {
         controller.accountOp.accountAddr,
         'pending',
         [controller.accountOp.chainId],
-        true
+        { force: true }
       )
       expect(controller.isRefetchingAccountState).toBe(false)
     })
@@ -1533,6 +1614,415 @@ describe('SignAccountOp Controller ', () => {
     controller.setSafeNonce(42n)
     controller.update({ hasNewEstimation: true })
     expect(controller.accountOp.nonce).toBe(42n)
+  })
+
+  describe('Safe smart account owner approvals', () => {
+    const SAFE_APPROVE_HASH_ABI = ['function approveHash(bytes32 hashToApprove)']
+    const anotherSmartAccountOwner: Account = {
+      ...e2esmartAccount,
+      addr: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326'
+    }
+
+    afterEach(() => {
+      jest.restoreAllMocks()
+    })
+
+    /** A Safe owned by an EOA key and by smart accounts imported in the wallet */
+    const initSafeWithSmartAccountOwners = async ({ isApprovedOnchain = false } = {}) => {
+      const isSafeHashApprovedSpy = jest
+        .spyOn(safeLib, 'isSafeHashApproved')
+        .mockResolvedValue(isApprovedOnchain)
+      const proposeSpy = jest.spyOn(safeLib, 'propose').mockResolvedValue(undefined)
+      const confirmSpy = jest.spyOn(safeLib, 'confirm').mockResolvedValue(undefined as never)
+
+      const result = await initSafeNonce()
+      const { controller, accountsCtrl } = result
+      const chainId = controller.accountOp.chainId.toString()
+      const safeState = accountsCtrl.accountStates[safeAccount.addr]![chainId]!
+      ;[e2esmartAccount, anotherSmartAccountOwner].forEach((owner, i) => {
+        accountsCtrl.accounts.push(owner)
+        safeState.associatedKeys.push(owner.addr)
+        accountsCtrl.accountStates[owner.addr] = {
+          [chainId]: {
+            ...safeState,
+            accountAddr: owner.addr,
+            associatedKeys: [eoaSigner.keyPublicAddress],
+            isDeployed: true,
+            isV2: true,
+            nonce: 7n + BigInt(i),
+            threshold: 0,
+            safeVersion: null
+          }
+        }
+      })
+
+      return { ...result, isSafeHashApprovedSpy, proposeSpy, confirmSpy }
+    }
+
+    test('preparing an approval keeps the Safe nonce set by the request', async () => {
+      const { controller } = await initSafeWithSmartAccountOwners()
+      const getNonceSpy = jest.spyOn(safeLib, 'getNonce').mockResolvedValue(9n)
+      const nonce = controller.accountOp.nonce
+
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+
+      expect(getNonceSpy).not.toHaveBeenCalled()
+      expect(controller.accountOp.nonce).toBe(nonce)
+    })
+
+    test('lists the owners that are imported smart accounts', async () => {
+      const { controller } = await initSafeWithSmartAccountOwners()
+
+      expect(controller.safeSmartAccountOwners).toEqual([
+        e2esmartAccount.addr,
+        anotherSmartAccountOwner.addr
+      ])
+      // the EOA key owner signs with its key
+      expect(controller.safeSmartAccountOwners).not.toContain(eoaSigner.keyPublicAddress)
+      controller.destroy()
+    })
+
+    test('prepares a transaction of the owner that approves the Safe transaction hash', async () => {
+      const { controller } = await initSafeWithSmartAccountOwners()
+
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+
+      const approval = controller.safeOwnerApprovals.approval!
+      expect(approval).toBeTruthy()
+      expect(approval.type).toBe('safe-owner-approval')
+      expect(approval.account.addr).toBe(e2esmartAccount.addr)
+      expect(approval.accountOp.nonce).toBe(7n)
+      // not a request of its own, so broadcasting it can't resolve the Safe request
+      expect(approval.fromRequestId).not.toBe(controller.fromRequestId)
+      expect(approval.accountOp.calls).toHaveLength(1)
+      const [call] = approval.accountOp.calls
+      expect(call!.to).toBe(getAddress(safeAccount.addr))
+      expect(call!.value).toBe(0n)
+      const [approvedHash] = new Interface(SAFE_APPROVE_HASH_ABI).decodeFunctionData(
+        'approveHash',
+        call!.data
+      )
+      expect(approvedHash).toMatch(/^0x[0-9a-f]{64}$/)
+      // an approval doesn't take approvals itself
+      expect(approval.safeSmartAccountOwners).toEqual([])
+      controller.destroy()
+    })
+
+    test('reports which request the approval is the result of', async () => {
+      const { controller } = await initSafeWithSmartAccountOwners()
+
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr, 'first-request')
+      expect(controller.safeOwnerApprovals.requestId).toBe('first-request')
+
+      // also when it fails, so the UI stops waiting for it
+      await controller.initSafeOwnerApproval(eoaSigner.keyPublicAddress, 'failing-request')
+      expect(controller.safeOwnerApprovals.requestId).toBe('failing-request')
+      controller.destroy()
+    })
+
+    test('keeps the approval of the same owner and replaces it when another owner is picked', async () => {
+      const { controller } = await initSafeWithSmartAccountOwners()
+
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+      const firstApproval = controller.safeOwnerApprovals.approval!
+      const destroySpy = jest.spyOn(firstApproval, 'destroy')
+
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+      expect(controller.safeOwnerApprovals.approval).toBe(firstApproval)
+      expect(destroySpy).not.toHaveBeenCalled()
+
+      await controller.initSafeOwnerApproval(anotherSmartAccountOwner.addr)
+      expect(destroySpy).toHaveBeenCalled()
+      expect(controller.safeOwnerApprovals.approval!.account.addr).toBe(
+        anotherSmartAccountOwner.addr
+      )
+      controller.destroy()
+    })
+
+    test('prepares the approval again when the one sent before was never confirmed', async () => {
+      const { controller } = await initSafeWithSmartAccountOwners()
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+      const sentApproval = controller.safeOwnerApprovals.approval!
+      // e.g. stuck with a fee too low, until the wallet stopped waiting for it
+      sentApproval.updateStatus(SigningStatus.Done)
+      const destroySpy = jest.spyOn(sentApproval, 'destroy')
+
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr, 'approve-again')
+
+      expect(destroySpy).toHaveBeenCalled()
+      const newApproval = controller.safeOwnerApprovals.approval!
+      expect(newApproval).not.toBe(sentApproval)
+      expect(newApproval.account.addr).toBe(e2esmartAccount.addr)
+      expect(newApproval.status?.type).not.toBe(SigningStatus.Done)
+      expect(controller.safeOwnerApprovals.requestId).toBe('approve-again')
+      controller.destroy()
+    })
+
+    test('keeps a signed approval of the same owner while it is still being sent', async () => {
+      const { controller, isSafeHashApprovedSpy } = await initSafeWithSmartAccountOwners()
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+      const approval = controller.safeOwnerApprovals.approval!
+      approval.updateStatus(SigningStatus.Done)
+      const isInProgressSpy = jest
+        .spyOn(approval, 'isSignAndBroadcastInProgress', 'get')
+        .mockReturnValue(false)
+      // starts being sent while it's checked whether the owner approved onchain already
+      isSafeHashApprovedSpy.mockImplementation(async () => {
+        isInProgressSpy.mockReturnValue(true)
+        return false
+      })
+      const destroySpy = jest.spyOn(approval, 'destroy')
+      const onError = jest.fn()
+      controller.onError(onError)
+
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+
+      expect(controller.safeOwnerApprovals.approval).toBe(approval)
+      expect(destroySpy).not.toHaveBeenCalled()
+      expect(onError).not.toHaveBeenCalled()
+      controller.destroy()
+    })
+
+    test('counts an approval confirmed after the wallet stopped waiting for it', async () => {
+      const { controller, isSafeHashApprovedSpy } = await initSafeWithSmartAccountOwners()
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+      controller.safeOwnerApprovals.approval!.updateStatus(SigningStatus.Done)
+      // e.g. confirmed later on a slow network
+      isSafeHashApprovedSpy.mockResolvedValue(true)
+
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+
+      expect(controller.accountOp.signed).toEqual([e2esmartAccount.addr])
+      expect(controller.accountOp.signature).toBe(
+        safeLib.getSafeApprovedHashSignature(e2esmartAccount.addr)
+      )
+      controller.destroy()
+    })
+
+    test('counts an approval made onchain meanwhile instead of showing the one not sent yet', async () => {
+      const { controller, isSafeHashApprovedSpy } = await initSafeWithSmartAccountOwners()
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+      // e.g. from the Safe app, while the approval here was left unsent
+      isSafeHashApprovedSpy.mockResolvedValue(true)
+
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+
+      expect(controller.accountOp.signed).toEqual([e2esmartAccount.addr])
+      controller.destroy()
+    })
+
+    test('does not replace an approval while it is being signed or sent', async () => {
+      const { restore } = suppressConsole()
+      const { controller } = await initSafeWithSmartAccountOwners()
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+      const approval = controller.safeOwnerApprovals.approval!
+      jest.spyOn(approval, 'isSignAndBroadcastInProgress', 'get').mockReturnValue(true)
+      const destroySpy = jest.spyOn(approval, 'destroy')
+      const onError = jest.fn()
+      controller.onError(onError)
+
+      // the same owner gets the approval being sent back, with no error
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr, 'same-owner')
+      expect(onError).not.toHaveBeenCalled()
+
+      await controller.initSafeOwnerApproval(anotherSmartAccountOwner.addr, 'another-owner')
+
+      expect(destroySpy).not.toHaveBeenCalled()
+      expect(controller.safeOwnerApprovals.approval).toBe(approval)
+      // done, so the UI stops waiting for an approval of the other owner
+      expect(controller.safeOwnerApprovals.requestId).toBe('another-owner')
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: 'Wait until the approval in progress is sent, then try again.'
+        })
+      )
+      controller.destroy()
+      restore()
+    })
+
+    test('does not prepare an approval for an owner that is not a smart account', async () => {
+      const { restore } = suppressConsole()
+      const { controller } = await initSafeWithSmartAccountOwners()
+      const onError = jest.fn()
+      controller.onError(onError)
+
+      await controller.initSafeOwnerApproval(eoaSigner.keyPublicAddress)
+      await controller.initSafeOwnerApproval('0x000000000000000000000000000000000000dEaD')
+
+      expect(controller.safeOwnerApprovals.approval).toBeNull()
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({ message: "This account can't approve this transaction." })
+      )
+      controller.destroy()
+      restore()
+    })
+
+    test('counts an approval already made onchain as the owner signature', async () => {
+      const { controller, proposeSpy } = await initSafeWithSmartAccountOwners({
+        isApprovedOnchain: true
+      })
+
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+
+      expect(controller.safeOwnerApprovals.approval).toBeNull()
+      expect(controller.accountOp.signed).toEqual([e2esmartAccount.addr])
+      expect(controller.accountOp.signature).toBe(
+        safeLib.getSafeApprovedHashSignature(e2esmartAccount.addr)
+      )
+      // the first signature proposes the Safe transaction, so the other owners see it
+      expect(proposeSpy).toHaveBeenCalledWith(
+        expect.anything(),
+        controller.accountOp.chainId,
+        safeAccount.addr as Hex,
+        e2esmartAccount.addr as Hex,
+        safeLib.getSafeApprovedHashSignature(e2esmartAccount.addr),
+        controller.accountOp.txnId!
+      )
+      controller.destroy()
+    })
+
+    test('confirms instead of proposing a Safe transaction that came from Safe Global', async () => {
+      const { controller, proposeSpy, confirmSpy } = await initSafeWithSmartAccountOwners({
+        isApprovedOnchain: true
+      })
+      // e.g. proposed by a delegate, so it has no signatures yet
+      controller.update({
+        accountOpData: {
+          safeTx: {
+            to: ZeroAddress,
+            value: '0',
+            data: '0x',
+            operation: 0,
+            safeTxGas: '0',
+            baseGas: '0',
+            gasPrice: '0',
+            gasToken: ZeroAddress,
+            refundReceiver: ZeroAddress,
+            nonce: '3',
+            confirmations: []
+          } as unknown as AccountOp['safeTx']
+        }
+      })
+
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+
+      expect(controller.accountOp.signed).toEqual([e2esmartAccount.addr])
+      expect(proposeSpy).not.toHaveBeenCalled()
+      expect(confirmSpy).toHaveBeenCalledWith(
+        controller.accountOp.chainId,
+        safeLib.getSafeApprovedHashSignature(e2esmartAccount.addr),
+        controller.accountOp.txnId!
+      )
+      controller.destroy()
+    })
+
+    test('reports an error instead of throwing when calling the approval fails', async () => {
+      const { restore } = suppressConsole()
+      const { controller } = await initSafeWithSmartAccountOwners()
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+      const retryError = new Error('retry failed')
+      jest.spyOn(controller.safeOwnerApprovals.approval!, 'retry').mockRejectedValue(retryError)
+      const onError = jest.fn()
+      controller.onError(onError)
+
+      await expect(
+        controller.callSafeOwnerApprovalMethod('retry', ['simulate'])
+      ).resolves.toBeUndefined()
+
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({ level: 'major', error: retryError })
+      )
+      controller.destroy()
+      restore()
+    })
+
+    test('reports an error when the Safe state cannot be read before sending the approval', async () => {
+      const { restore } = suppressConsole()
+      const { controller, accountsCtrl } = await initSafeWithSmartAccountOwners()
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+      const approval = controller.safeOwnerApprovals.approval!
+      const signAndBroadcastSpy = jest
+        .spyOn(approval, 'signAndBroadcast')
+        .mockResolvedValue(undefined)
+      const fetchError = new Error('RPC timeout')
+      jest.spyOn(accountsCtrl, 'getOrFetchAccountOnChainState').mockRejectedValueOnce(fetchError)
+      const onError = jest.fn()
+      controller.onError(onError)
+
+      await expect(controller.signAndBroadcastSafeOwnerApproval()).resolves.toBeUndefined()
+
+      expect(signAndBroadcastSpy).not.toHaveBeenCalled()
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: 'Unable to send the approval. Please try again.',
+          error: fetchError
+        })
+      )
+      controller.destroy()
+      restore()
+    })
+
+    test('sends the approval only while it is for the current Safe transaction', async () => {
+      const { restore } = suppressConsole()
+      const { controller } = await initSafeWithSmartAccountOwners()
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+      const approval = controller.safeOwnerApprovals.approval!
+      const signAndBroadcastSpy = jest
+        .spyOn(approval, 'signAndBroadcast')
+        .mockResolvedValue(undefined)
+
+      await controller.signAndBroadcastSafeOwnerApproval()
+      expect(signAndBroadcastSpy).toHaveBeenCalledTimes(1)
+
+      // a different nonce makes it a different Safe transaction
+      controller.setSafeNonce(4n)
+      const onError = jest.fn()
+      controller.onError(onError)
+      await controller.signAndBroadcastSafeOwnerApproval()
+
+      expect(signAndBroadcastSpy).toHaveBeenCalledTimes(1)
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: 'The transaction changed. Review the approval again before sending it.'
+        })
+      )
+      // prepared again, for the transaction with the new nonce
+      expect(controller.safeOwnerApprovals.approval).not.toBe(approval)
+      expect(controller.safeOwnerApprovals.approval!.account.addr).toBe(e2esmartAccount.addr)
+      controller.destroy()
+      restore()
+    })
+
+    test('resumes the approval with the Safe request only while it is not signed', async () => {
+      const { controller } = await initSafeWithSmartAccountOwners()
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+      const approval = controller.safeOwnerApprovals.approval!
+      const resumeSpy = jest.spyOn(approval, 'resume')
+
+      controller.resume()
+      expect(resumeSpy).toHaveBeenCalledTimes(1)
+
+      // e.g. sent, so nothing is left to estimate
+      approval.updateStatus(SigningStatus.Done)
+      controller.resume()
+      expect(resumeSpy).toHaveBeenCalledTimes(1)
+      controller.destroy()
+    })
+
+    test('pauses and destroys the approval together with the Safe request', async () => {
+      const { controller } = await initSafeWithSmartAccountOwners()
+      await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+      const approval = controller.safeOwnerApprovals.approval!
+      const pauseSpy = jest.spyOn(approval, 'pause')
+      const destroySpy = jest.spyOn(approval, 'destroy')
+
+      controller.pause()
+      expect(pauseSpy).toHaveBeenCalled()
+
+      controller.destroy()
+      expect(destroySpy).toHaveBeenCalled()
+      expect(controller.safeOwnerApprovals.approval).toBeNull()
+    })
   })
 
   test('does not change a Safe nonce while signing is in progress', async () => {
@@ -1958,6 +2448,108 @@ describe('SignAccountOp Controller ', () => {
 
     expect(controller.accountOp.signature).toEqual('0x') // broadcasting and signRawTransaction is handled in main controller
     expect(controller.status).toEqual({ type: 'done' })
+  })
+
+  describe('a key removed while the transaction waits', () => {
+    const initEoaPayingNative = async () => {
+      const feePaymentOptions = [
+        {
+          paidBy: eoaAccount.addr,
+          availableAmount: parseEther('1'),
+          gasUsed: 0n,
+          addedNative: 5000n,
+          token: nativeFeeToken
+        }
+      ]
+      const result = await init(
+        eoaAccount,
+        createEOAAccountOp(eoaAccount),
+        eoaSigner,
+        {
+          providerEstimation: { gasUsed: 10000n, feePaymentOptions },
+          ambireEstimation: {
+            deploymentGas: 0n,
+            gasUsed: 10000n,
+            feePaymentOptions,
+            ambireAccountNonce: Number(EOA_SIMULATION_NONCE),
+            flags: {}
+          },
+          flags: {},
+          updatedAt: Date.now()
+        },
+        {
+          slow: { maxFeePerGas: toBeHex(200n) as Hex, maxPriorityFeePerGas: toBeHex(100n) as Hex },
+          medium: {
+            maxFeePerGas: toBeHex(400n) as Hex,
+            maxPriorityFeePerGas: toBeHex(200n) as Hex
+          },
+          fast: { maxFeePerGas: toBeHex(600n) as Hex, maxPriorityFeePerGas: toBeHex(300n) as Hex },
+          ape: { maxFeePerGas: toBeHex(800n) as Hex, maxPriorityFeePerGas: toBeHex(400n) as Hex }
+        }
+      )
+      result.controller.update({
+        signingKeyAddr: eoaSigner.keyPublicAddress,
+        signingKeyType: 'internal',
+        feeToken: nativeFeeToken,
+        paidBy: eoaAccount.addr,
+        speed: FeeSpeed.Fast
+      })
+      return result
+    }
+
+    test('forgets the removed signing and fee payer key, so none is left to sign with', async () => {
+      const { controller, keystore } = await initEoaPayingNative()
+      expect(controller.accountOp.signingKeyAddr).toBe(eoaSigner.keyPublicAddress)
+      expect(controller.accountOp.gasFeePayment?.paidByKeyType).toBe('internal')
+
+      await keystore.deleteKey(eoaSigner.keyPublicAddress, 'internal')
+
+      expect(controller.accountOp.signingKeyAddr).toBeNull()
+      expect(controller.accountOp.signingKeyType).toBeNull()
+      expect(controller.accountOp.gasFeePayment?.paidByKeyType).toBeNull()
+      expect(controller.errors.some(({ code }) => code === 'NO_KEYS_AVAILABLE')).toBe(true)
+    })
+
+    test('keeps a key that was not removed', async () => {
+      const { controller, keystore } = await initEoaPayingNative()
+      const otherKey = Wallet.createRandom()
+      await keystore.addKeys([
+        {
+          addr: otherKey.address,
+          type: 'internal',
+          label: 'Key 2',
+          privateKey: otherKey.privateKey,
+          dedicatedToOneSA: false,
+          meta: { createdAt: Date.now() }
+        }
+      ])
+
+      await keystore.deleteKey(otherKey.address, 'internal')
+
+      expect(controller.accountOp.signingKeyAddr).toBe(eoaSigner.keyPublicAddress)
+      expect(controller.accountOp.gasFeePayment?.paidByKeyType).toBe('internal')
+    })
+
+    test('changes nothing while signing, and refuses to sign with the removed key after', async () => {
+      const { restore } = suppressConsole()
+      const { controller, keystore } = await initEoaPayingNative()
+      const errors: ErrorRef[] = []
+      const unsubscribe = controller.onError((error) => errors.push(error))
+
+      controller.updateStatus(SigningStatus.InProgress)
+      await keystore.deleteKey(eoaSigner.keyPublicAddress, 'internal')
+      expect(controller.accountOp.signingKeyAddr).toBe(eoaSigner.keyPublicAddress)
+
+      controller.updateStatus(SigningStatus.ReadyToSign)
+      await controller.sign()
+
+      unsubscribe()
+      restore()
+      expect(controller.accountOp.signature).toBeFalsy()
+      expect(errors.map(({ message }) => message)).toContain(
+        'The key that has to sign this transaction was removed from the wallet. Import it again to sign.'
+      )
+    })
   })
 
   test('Signing [EOA]: should emit an error if the availableAmount is 0', async () => {
@@ -2475,6 +3067,114 @@ describe('Negative cases', () => {
 describe('throwBroadcastAccountOp', () => {
   suppressConsoleBeforeEach()
 
+  describe('after the user cancels the signing', () => {
+    const initEoaController = () =>
+      init(
+        eoaAccount,
+        createEOAAccountOp(eoaAccount),
+        eoaSigner,
+        {
+          providerEstimation: { gasUsed: 10000n, feePaymentOptions: [] },
+          ambireEstimation: {
+            deploymentGas: 0n,
+            gasUsed: 10000n,
+            feePaymentOptions: [],
+            ambireAccountNonce: Number(EOA_SIMULATION_NONCE),
+            flags: {}
+          },
+          flags: {},
+          updatedAt: Date.now()
+        },
+        {
+          slow: { maxFeePerGas: toBeHex(200n) as Hex, maxPriorityFeePerGas: toBeHex(100n) as Hex },
+          medium: {
+            maxFeePerGas: toBeHex(400n) as Hex,
+            maxPriorityFeePerGas: toBeHex(200n) as Hex
+          },
+          fast: { maxFeePerGas: toBeHex(600n) as Hex, maxPriorityFeePerGas: toBeHex(300n) as Hex },
+          ape: { maxFeePerGas: toBeHex(800n) as Hex, maxPriorityFeePerGas: toBeHex(400n) as Hex }
+        }
+      )
+
+    it("logs the device's rejection silently, without failing quietly", async () => {
+      const { controller } = await initEoaController()
+      const onError = jest.fn()
+      controller.onError(onError)
+
+      controller.cancelSignReq()
+
+      expect(() =>
+        controller.throwBroadcastAccountOp({ error: new Error('Operation cancelled by user') })
+      ).toThrow()
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ level: 'silent' }))
+      expect(controller.status?.type).toBe(SigningStatus.ReadyToSign)
+    })
+
+    it('shows the errors of the next signing again', async () => {
+      const { controller } = await initEoaController()
+      controller.cancelSignReq()
+      const onError = jest.fn()
+      controller.onError(onError)
+
+      // A new signing clears the cancellation. Without a fee option it fails right away
+      // eslint-disable-next-line @typescript-eslint/no-floating-promises
+      controller.sign()
+      expect(() =>
+        controller.throwBroadcastAccountOp({ error: new Error('Device disconnected') })
+      ).toThrow()
+
+      expect(onError).toHaveBeenLastCalledWith(expect.objectContaining({ level: 'major' }))
+    })
+
+    it('shows a device error when the signing was not cancelled', async () => {
+      const { controller } = await initEoaController()
+      const onError = jest.fn()
+      controller.onError(onError)
+
+      expect(() =>
+        controller.throwBroadcastAccountOp({ error: new Error('Device disconnected') })
+      ).toThrow()
+
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ level: 'major' }))
+    })
+
+    it("shows a rejection on the device as the user's choice, not as a failure", async () => {
+      const { controller } = await initEoaController()
+      const onError = jest.fn()
+      controller.onError(onError)
+
+      expect(() =>
+        controller.throwBroadcastAccountOp({
+          error: new ExternalSignerError('Rejected by your Ledger device.', {
+            isRejectedOnDevice: true
+          })
+        })
+      ).toThrow()
+
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({ level: 'expected', message: 'Rejected by your Ledger device.' })
+      )
+    })
+
+    it('keeps a rejection on the device silent after the user cancelled in the app', async () => {
+      const { controller } = await initEoaController()
+      const onError = jest.fn()
+      controller.onError(onError)
+
+      controller.cancelSignReq()
+
+      expect(() =>
+        controller.throwBroadcastAccountOp({
+          error: new ExternalSignerError('Rejected by your Ledger device.', {
+            isRejectedOnDevice: true
+          })
+        })
+      ).toThrow()
+
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ level: 'silent' }))
+    })
+  })
+
   it('Should prefer message to error', async () => {
     const { controller } = await init(
       eoaAccount,
@@ -2852,7 +3552,7 @@ describe('throwBroadcastAccountOp', () => {
     expect(controller.gasFeeChangedConfirmationRequired).toBe(false)
     expect(controller.previousFee).toBe(null)
   })
-  it('fee changed with custom gas prices keeps the original error and no soft confirmation', async () => {
+  it('fee changed with custom gas prices asks for a higher fee and shows no soft confirmation', async () => {
     const { controller } = await init(
       eoaAccount,
       createEOAAccountOp(eoaAccount),
@@ -2889,15 +3589,13 @@ describe('throwBroadcastAccountOp', () => {
     }
     expect(controller.hasCustomGasPrices).toBe(true)
 
-    const originalMessage =
+    const error = new Error(
       'Transaction fee underpriced. Min expected: 0.03700292154970737. Please select a higher fee and try again'
-    const error = new Error(originalMessage)
+    )
 
-    try {
-      await controller.throwBroadcastAccountOp({ error })
-    } catch (e: any) {
-      expect(e.message).toBe(originalMessage)
-    }
+    expect(() => controller.throwBroadcastAccountOp({ error })).toThrow(
+      'The network fee you set is too low. Please increase it and try again.'
+    )
 
     expect(controller.gasFeeChangedConfirmationRequired).toBe(false)
 
@@ -3101,7 +3799,7 @@ test('Signing [V1 with EOA payment]: working case', async () => {
 })
 
 describe('ERC-7730 humanization', () => {
-  test('shows loading, uses ERC-7730 data, caches it and fetches a shared batch descriptor once', async () => {
+  test('shows loading, uses the ERC-7730 descriptor for every call of a batch and keeps it shown while humanizing again', async () => {
     const tokenAddress = '0x1111111111111111111111111111111111111111'
     const spender = '0x2222222222222222222222222222222222222222'
     const registryPath = 'registry/test/approve.json'
@@ -3111,102 +3809,86 @@ describe('ERC-7730 humanization', () => {
       value: 0n,
       data: approveInterface.encodeFunctionData('approve', [spender, BigInt(index + 1)])
     }))
-    const descriptorResponse = createDeferred<any>()
-    const callRelayer = jest.fn(async (path: string, method?: string, body?: any) => {
-      if (path === '/v2/erc7730/account-op') {
-        expect(method).toBe('GET')
-
-        return {
-          success: true,
-          data: {
-            [`eip155:1:${tokenAddress}`]: registryPath
-          },
-          errorState: []
+    const erc7730Registry: Erc7730Registry = {
+      calldataIndex: { [`eip155:1:${tokenAddress}`]: registryPath },
+      eip712Index: {},
+      descriptors: {
+        [registryPath]: {
+          display: {
+            formats: {
+              'approve(address _spender, uint256 _value)': {
+                intent: 'Approve with ERC-7730',
+                fields: [
+                  {
+                    path: '#._spender',
+                    label: 'Spender',
+                    format: 'addressName',
+                    visible: 'always'
+                  },
+                  {
+                    path: '#._value',
+                    label: 'Amount',
+                    format: 'tokenAmount',
+                    params: { tokenPath: '@.to' },
+                    visible: 'always'
+                  }
+                ]
+              }
+            }
+          }
         }
       }
-
-      if (path === '/v2/erc7730/fetch-descriptor') {
-        expect(method).toBe('POST')
-        expect(body).toEqual({ descriptorPath: `/${registryPath}` })
-
-        return descriptorResponse.promise
-      }
-
-      throw new Error(`Unexpected ERC-7730 relayer call: ${path}`)
-    })
+    }
+    const heldProviders = makeHeldErc7730Providers()
     const { controller } = await initDappVerificationBannerTest(customDapp, {
       calls,
-      callRelayer
+      erc7730Registry,
+      erc7730Providers: heldProviders.providers
     })
 
     try {
       expect(controller.isHumanizing).toBe(true)
       expect(controller.humanization).toEqual([])
 
-      descriptorResponse.resolve({
-        success: true,
-        display: {
-          formats: {
-            'approve(address _spender, uint256 _value)': {
-              intent: 'Approve with ERC-7730',
-              fields: [
-                {
-                  path: '#._spender',
-                  label: 'Spender',
-                  format: 'addressName',
-                  visible: 'always'
-                },
-                {
-                  path: '#._value',
-                  label: 'Amount',
-                  format: 'tokenAmount',
-                  params: { tokenPath: '@.to' },
-                  visible: 'always'
-                }
-              ]
-            }
-          }
-        }
-      })
+      heldProviders.releaseLookups()
       await wait(0)
 
       expect(controller.isHumanizing).toBe(false)
-      expect(
-        callRelayer.mock.calls.filter(([path]) => path === '/v2/erc7730/account-op')
-      ).toHaveLength(1)
-      expect(
-        callRelayer.mock.calls.filter(([path]) => path === '/v2/erc7730/fetch-descriptor')
-      ).toHaveLength(1)
       expect(controller.humanization).toHaveLength(10)
       controller.humanization.forEach((humanizedCall, index) => {
-        expect(humanizedCall.fullVisualization?.[0]).toMatchObject({
-          type: 'erc7730',
+        expect(humanizedCall.fullVisualization).toMatchObject({
           intent: [expect.objectContaining({ content: 'Approve with ERC-7730' })],
           fields: [
             {
-              type: 'single-value',
-              label: 'Spender',
-              value: { type: 'address', address: spender }
+              content: {
+                type: 'single',
+                label: 'Spender',
+                value: { type: 'address', address: spender }
+              }
             },
             {
-              type: 'single-value',
-              label: 'Amount',
-              value: { type: 'token', address: tokenAddress, value: BigInt(index + 1), chainId: 1n }
+              content: {
+                type: 'single',
+                label: 'Amount',
+                value: {
+                  type: 'token',
+                  address: tokenAddress,
+                  value: BigInt(index + 1),
+                  chainId: 1n
+                }
+              }
             }
           ]
         })
       })
 
-      callRelayer.mockClear()
       const previousHumanization = controller.humanization
       controller.humanize()
       expect(controller.isHumanizing).toBe(true)
       expect(controller.humanization).toBe(previousHumanization)
       await wait(0)
 
-      expect(callRelayer).not.toHaveBeenCalled()
-      expect(controller.humanization[0]?.fullVisualization?.[0]).toMatchObject({
-        type: 'erc7730',
+      expect(controller.humanization[0]?.fullVisualization).toMatchObject({
         intent: [expect.objectContaining({ content: 'Approve with ERC-7730' })]
       })
     } finally {
@@ -3215,22 +3897,9 @@ describe('ERC-7730 humanization', () => {
   })
 
   test('falls back to the old humanizer when no ERC-7730 descriptor is available', async () => {
-    const callRelayer = jest.fn(async (path: string, method?: string) => {
-      if (path === '/v2/erc7730/account-op') {
-        expect(method).toBe('GET')
-
-        return {
-          success: true,
-          data: {},
-          errorState: []
-        }
-      }
-
-      throw new Error(`Unexpected ERC-7730 relayer call: ${path}`)
-    })
     const { controller } = await initDappVerificationBannerTest(customDapp, {
       calls: [{ value: 1n, data: '0x' }],
-      callRelayer
+      erc7730Registry: EMPTY_ERC7730_REGISTRY
     })
 
     try {
@@ -3242,10 +3911,9 @@ describe('ERC-7730 humanization', () => {
         value: 1n,
         data: '0x'
       })
-      expect(callRelayer).not.toHaveBeenCalled()
-      expect(controller.humanization[0]?.fullVisualization).not.toEqual(
-        expect.arrayContaining([expect.objectContaining({ type: 'erc7730' })])
-      )
+      // The humanizer modules give a line of parts with no rows
+      expect(controller.humanization[0]?.fullVisualization?.fields).toEqual([])
+      expect(controller.humanization[0]?.fullVisualization?.intent.length).toBeGreaterThan(0)
     } finally {
       controller.destroy()
     }
@@ -3370,6 +4038,39 @@ describe('significant balance decrease banners', () => {
       secondaryText:
         'May be inaccurate when moving funds to another network or providing liquidity.'
     })
+  })
+})
+
+describe('scam check banners', () => {
+  test('checks every address except the account that signs', async () => {
+    const otherAccount: Account = {
+      ...eoaAccount,
+      addr: '0x20A9Ff01B49cD8967Cdd8081C547236EED1D1a4e',
+      associatedKeys: ['0x20A9Ff01B49cD8967Cdd8081C547236EED1D1a4e']
+    }
+    const { controller } = await initDappVerificationBannerTest(verifiedDapp, {
+      calls: [otherAccount.addr, eoaAccount.addr].map((to) => ({ to, value: 1n, data: '0x' })),
+      initialSetStorage: async (storageCtrl) => {
+        await storageCtrl.set('accounts', [eoaAccount, otherAccount])
+        await storageCtrl.set('phishing', {
+          version: 1,
+          updatedAt: Date.now(),
+          domains: [],
+          addresses: [otherAccount.addr, eoaAccount.addr].map((a) => a.toLowerCase()).sort()
+        })
+      }
+    })
+    while (controller.isHumanizing || controller.safetyChecksLoading) await wait(0)
+
+    // Says "address", not "2 of the addresses", as only the other account is flagged
+    expect(controller.banners).toEqual([
+      {
+        id: ADDRESS_CHECK_BANNER_IDS.BLACKLISTED,
+        type: 'error',
+        title: 'Potentially harmful transaction',
+        text: 'The destination address in this transaction was flagged as dangerous. Proceed at your own risk.'
+      }
+    ])
   })
 })
 
@@ -3904,6 +4605,236 @@ describe('external signer PIN sessions', () => {
   })
 })
 
+describe('stopping the signing on the device', () => {
+  suppressConsoleBeforeEach(true)
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  const gasPrices = {
+    slow: { maxFeePerGas: toBeHex(200n) as Hex, maxPriorityFeePerGas: toBeHex(100n) as Hex },
+    medium: { maxFeePerGas: toBeHex(400n) as Hex, maxPriorityFeePerGas: toBeHex(200n) as Hex },
+    fast: { maxFeePerGas: toBeHex(600n) as Hex, maxPriorityFeePerGas: toBeHex(300n) as Hex },
+    ape: { maxFeePerGas: toBeHex(800n) as Hex, maxPriorityFeePerGas: toBeHex(400n) as Hex }
+  }
+
+  /**
+   * An op of an EOA paying in native, with a device controller that records the cleanups that
+   * reach it, as when the device signs another op or a message meanwhile
+   */
+  const initWithDevice = async () => {
+    const device = {
+      type: 'lattice',
+      deviceModel: '',
+      deviceId: '',
+      signingCleanup: jest.fn(async () => {})
+    } as unknown as ExternalSignerController & { signingCleanup: jest.Mock }
+    const feePaymentOptions = [
+      {
+        paidBy: eoaAccount.addr,
+        availableAmount: 1000000000000000000n,
+        gasUsed: 0n,
+        addedNative: 5000n,
+        token: nativeFeeToken
+      }
+    ]
+    const { controller } = await init(
+      eoaAccount,
+      createEOAAccountOp(eoaAccount),
+      eoaSigner,
+      {
+        providerEstimation: { gasUsed: 10000n, feePaymentOptions },
+        flags: {},
+        updatedAt: Date.now()
+      } as any,
+      gasPrices,
+      false,
+      {
+        externalSignerControllers: { lattice: device } as any,
+        // Sends the txn by itself, not through an EIP-7702 delegation
+        featureFlags: { eip7702: false }
+      }
+    )
+
+    return { controller, device }
+  }
+
+  /**
+   * Gives every signer the keystore hands out a cleanup of its own, which rejects its request
+   * waiting on the device, as a hardware wallet does. The request waits until then.
+   */
+  const mockSignersOnDevice = () => {
+    const signingStarted = createDeferred<void>()
+    const signerCleanups: jest.Mock[] = []
+    let rejectRequest: (error: Error) => void = () => {}
+    jest
+      .spyOn(broadcastLib, 'buildRawTransaction')
+      .mockImplementation(async () => ({ to: '0x', value: 0n }) as any)
+    jest.spyOn(KeystoreSigner.prototype, 'signRawTransaction').mockImplementation(
+      () =>
+        new Promise<Hex>((_resolve, reject) => {
+          rejectRequest = reject
+          signingStarted.resolve()
+        })
+    )
+    const getSigner = KeystoreController.prototype.getSigner
+    jest.spyOn(KeystoreController.prototype, 'getSigner').mockImplementation(async function (
+      this: KeystoreController,
+      ...args
+    ) {
+      const signer = await getSigner.apply(this, args)
+      const signingCleanup = jest.fn(async () => {
+        rejectRequest(new Error('Operation cancelled by user'))
+      })
+      signer.signingCleanup = signingCleanup
+      signerCleanups.push(signingCleanup)
+      return signer
+    })
+
+    return { signingStarted: signingStarted.promise, signerCleanups }
+  }
+
+  test('BUG: destroying an op that never signed leaves alone a device signing something else', async () => {
+    const { controller, device } = await initWithDevice()
+    // E.g. a swap quote refresh replaces the op of a quote the user didn't sign
+    ;(controller.accountOp as any).signingKeyType = 'lattice'
+
+    controller.destroy()
+
+    expect(device.signingCleanup).not.toHaveBeenCalled()
+  })
+
+  test('a cancel stops the request of the signer the op signs with', async () => {
+    const { controller, device } = await initWithDevice()
+    const { signingStarted, signerCleanups } = mockSignersOnDevice()
+    const signAndBroadcastPromise = controller.signAndBroadcast().catch(() => {})
+    await signingStarted
+
+    controller.cancelSignReq()
+    await signAndBroadcastPromise
+
+    expect(signerCleanups.length).toBeGreaterThan(0)
+    signerCleanups.forEach((signingCleanup) => expect(signingCleanup).toHaveBeenCalledTimes(1))
+    // Not through the device's controller, which may be signing something else too
+    expect(device.signingCleanup).not.toHaveBeenCalled()
+    expect(controller.status?.type).toBe(SigningStatus.ReadyToSign)
+  })
+
+  test('destroying an op while it signs stops the request of its signer', async () => {
+    const { controller, device } = await initWithDevice()
+    const { signingStarted, signerCleanups } = mockSignersOnDevice()
+    const signAndBroadcastPromise = controller.signAndBroadcast().catch(() => {})
+    await signingStarted
+
+    controller.destroy()
+    await signAndBroadcastPromise
+
+    expect(signerCleanups.length).toBeGreaterThan(0)
+    signerCleanups.forEach((signingCleanup) => expect(signingCleanup).toHaveBeenCalledTimes(1))
+    expect(device.signingCleanup).not.toHaveBeenCalled()
+  })
+
+  test('stops the signers of a cancelled signing only once', async () => {
+    const { controller } = await initWithDevice()
+    const { signingStarted, signerCleanups } = mockSignersOnDevice()
+    const signAndBroadcastPromise = controller.signAndBroadcast().catch(() => {})
+    await signingStarted
+    controller.cancelSignReq()
+    await signAndBroadcastPromise
+
+    // Nothing of this op is on the device anymore
+    controller.destroy()
+
+    signerCleanups.forEach((signingCleanup) => expect(signingCleanup).toHaveBeenCalledTimes(1))
+  })
+
+  test('a failing cleanup is logged, not thrown', async () => {
+    const { controller } = await initWithDevice()
+    const { signingStarted, signerCleanups } = mockSignersOnDevice()
+    const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {})
+    const signAndBroadcastPromise = controller.signAndBroadcast().catch(() => {})
+    await signingStarted
+    signerCleanups.forEach((signingCleanup) =>
+      signingCleanup.mockRejectedValueOnce(new Error('The device is disconnected'))
+    )
+
+    expect(() => controller.destroy()).not.toThrow()
+    await wait(0)
+
+    expect(consoleError).toHaveBeenCalledWith(
+      'signAccountOp: failed to stop the signing on the device',
+      new Error('The device is disconnected')
+    )
+    // The cleanup didn't reject the request, so the signing waits; it's not awaited here
+    void signAndBroadcastPromise
+  })
+
+  test('a cleanup that throws right away is logged, and the rest of destroy still runs', async () => {
+    const { controller } = await initWithDevice()
+    const { signingStarted, signerCleanups } = mockSignersOnDevice()
+    const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {})
+    const signAndBroadcastPromise = controller.signAndBroadcast().catch(() => {})
+    await signingStarted
+    signerCleanups.forEach((signingCleanup) =>
+      signingCleanup.mockImplementationOnce(() => {
+        throw new Error('The device controller is missing')
+      })
+    )
+
+    expect(() => controller.destroy()).not.toThrow()
+
+    expect(consoleError).toHaveBeenCalledWith(
+      'signAccountOp: failed to stop the signing on the device',
+      new Error('The device controller is missing')
+    )
+    // Reset after the cleanup in destroy()
+    expect(controller.gasPrices).toBeUndefined()
+    // The cleanup didn't reject the request, so the signing waits; it's not awaited here
+    void signAndBroadcastPromise
+  })
+
+  test('does not keep a signer without a cleanup, e.g. of an internal key', async () => {
+    const { controller } = await initWithDevice()
+    const { signingStarted } = mockSignersOnDevice()
+    const signers: KeystoreSignerInterface[] = []
+    const getSigner = jest.mocked(KeystoreController.prototype.getSigner).getMockImplementation()!
+    jest.spyOn(KeystoreController.prototype, 'getSigner').mockImplementation(async function (
+      this: KeystoreController,
+      ...args
+    ) {
+      const signer = await getSigner.apply(this, args)
+      // Like an internal key's signer, which holds the decrypted private key
+      delete signer.signingCleanup
+      signers.push(signer)
+      return signer
+    })
+    const signAndBroadcastPromise = controller.signAndBroadcast().catch(() => {})
+    await signingStarted
+
+    // Only a signer the op kept would have this cleanup called
+    const laterCleanups = signers.map((signer) => {
+      const signingCleanup = jest.fn(async () => {})
+      signer.signingCleanup = signingCleanup
+      return signingCleanup
+    })
+    controller.destroy()
+
+    expect(signers.length).toBeGreaterThan(0)
+    laterCleanups.forEach((signingCleanup) => expect(signingCleanup).not.toHaveBeenCalled())
+    void signAndBroadcastPromise
+  })
+
+  test('starting to sign stops what is pending on the devices of its keys', async () => {
+    const { controller, device } = await initWithDevice()
+    ;(controller.accountOp as any).signingKeyType = 'lattice'
+
+    // The op has no Lattice1 key to sign with, so the signing fails after the cleanup
+    await controller.sign().catch(() => {})
+
+    expect(device.signingCleanup).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('unlimited approval warnings', () => {
   const usdt = '0xdac17f958d2ee523a2206206994597c13d831ec7'
   const spender = '0x46705dfff24256421a05d056c29e81bdc09723b8'
@@ -3920,8 +4851,8 @@ describe('unlimited approval warnings', () => {
     const { controller } = await initDappVerificationBannerTest(dapp, {
       calls: [approveCall(amount, includeDappOnCall ? dapp : undefined)] as AccountOp['calls'],
       // the ERC-7730 registry has no descriptor here, so every approval falls back to the
-      // built-in descriptor - the path a real approval takes as well
-      callRelayer: noErc7730DescriptorsRelayer
+      // built-in descriptor - the path a real approval of a token without one takes as well
+      erc7730Registry: EMPTY_ERC7730_REGISTRY
     })
     await wait(0)
 
@@ -4006,7 +4937,9 @@ describe('unlimited approval warnings', () => {
 
 describe('broadcasting a batch one transaction at a time', () => {
   suppressConsoleBeforeEach(true)
-  afterEach(() => jest.restoreAllMocks())
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
 
   const batchGasPrices = {
     slow: { maxFeePerGas: toBeHex(200n) as Hex, maxPriorityFeePerGas: toBeHex(100n) as Hex },
@@ -4385,7 +5318,33 @@ describe('broadcasting a batch one transaction at a time', () => {
       expect(() =>
         controller.throwBroadcastAccountOp({ error: nodeError('nonce too low') })
       ).toThrow('Pending transaction detected. Please try again in a few seconds')
-      expect(updateAccountState).toHaveBeenCalledWith(eoaAccount.addr, 'pending', [1n], true)
+      expect(updateAccountState).toHaveBeenCalledWith(eoaAccount.addr, 'pending', [1n], {
+        force: true
+      })
+    })
+
+    test('a partly sent batch says in plain words why the rest was refused, without the signed txn', async () => {
+      const { controller } = await initBatch()
+      const { broadcastTransaction } = mockBroadcastChain(null)
+      broadcastTransaction
+        .mockImplementationOnce(async () => ({ hash: '0xhash1' }) as any)
+        .mockRejectedValueOnce(nodeError('insufficient funds for gas * price + value'))
+
+      await controller.signAndBroadcast().catch(() => {})
+
+      expect(getPartialBroadcastError(controller)?.message).toBe(
+        'Only 1 of 3 transactions in this batch was sent. The remaining 2 could not be sent: The transaction cannot be broadcast because of insufficient funds for the transaction fee. Please add more fee tokens to your account and try again. You can send them again.'
+      )
+    })
+
+    test('a custom fee that is too low gets a plain message, without the signed txn', async () => {
+      const controller = await initRawTxn()
+      controller.customGasPrices = batchGasPrices
+
+      expect(() =>
+        controller.throwBroadcastAccountOp({ error: nodeError('transaction underpriced') })
+      ).toThrow('The network fee you set is too low. Please increase it and try again.')
+      expect(controller.gasFeeChangedConfirmationRequired).toBe(false)
     })
   })
 
@@ -4867,29 +5826,18 @@ describe('Call data decoding', () => {
 
   const ERC7730_REGISTRY_PATH = 'registry/test/vault.json'
 
-  // Holds the ERC-7730 lookup until the test lets it through, so the test decides when the
-  // humanization lands. Without `erc7730Descriptor` no descriptors are found, so every call falls
-  // back to the default view.
-  const makeErc7730Relayer = (erc7730Descriptor?: { contract: string; display: unknown }) => {
-    const descriptorLookup = createDeferred<void>()
-    const callRelayer = jest.fn(async (path: string) => {
-      if (path === '/v2/erc7730/account-op') {
-        await descriptorLookup.promise
-        const data = erc7730Descriptor
-          ? { [`eip155:1:${erc7730Descriptor.contract}`]: ERC7730_REGISTRY_PATH }
-          : {}
-        return { success: true, data, errorState: [] }
-      }
-      if (erc7730Descriptor && path === '/v2/erc7730/fetch-descriptor') {
-        return { success: true, display: erc7730Descriptor.display }
-      }
-
-      throw new Error(`Unexpected relayer call: ${path}`)
-    })
+  // Without `erc7730Descriptor` no descriptors are found, so every call falls back to the
+  // default view.
+  const makeErc7730Registry = (erc7730Descriptor?: {
+    contract: string
+    display: unknown
+  }): Erc7730Registry => {
+    if (!erc7730Descriptor) return EMPTY_ERC7730_REGISTRY
 
     return {
-      callRelayer: callRelayer as unknown as BindedRelayerCall,
-      releaseHumanization: () => descriptorLookup.resolve()
+      calldataIndex: { [`eip155:1:${erc7730Descriptor.contract}`]: ERC7730_REGISTRY_PATH },
+      eip712Index: {},
+      descriptors: { [ERC7730_REGISTRY_PATH]: { display: erc7730Descriptor.display } }
     }
   }
 
@@ -4899,13 +5847,16 @@ describe('Call data decoding', () => {
       contractInfoFetch?: Fetch
       contractInfo?: ContractInfoController
       savedSignatures?: Record<string, string>
-      erc7730Descriptor?: Parameters<typeof makeErc7730Relayer>[0]
+      erc7730Descriptor?: Parameters<typeof makeErc7730Registry>[0]
     } = {}
   ) => {
-    const relayer = makeErc7730Relayer(options.erc7730Descriptor)
+    // Holds the ERC-7730 lookup until the test lets it through, so the test decides when the
+    // humanization lands
+    const heldProviders = makeHeldErc7730Providers()
     const { controller, contractInfo } = await initDappVerificationBannerTest(customDapp, {
       calls,
-      callRelayer: relayer.callRelayer,
+      erc7730Registry: makeErc7730Registry(options.erc7730Descriptor),
+      erc7730Providers: heldProviders.providers,
       contractInfoFetch: options.contractInfoFetch,
       contractInfo: options.contractInfo,
       initialSetStorage: options.savedSignatures
@@ -4923,7 +5874,7 @@ describe('Call data decoding', () => {
         : undefined
     })
 
-    return { controller, contractInfo, releaseHumanization: relayer.releaseHumanization }
+    return { controller, contractInfo, releaseHumanization: heldProviders.releaseLookups }
   }
 
   const waitForHumanization = (controller: SignAccountOpController) =>
@@ -4938,9 +5889,16 @@ describe('Call data decoding', () => {
   const FAKE_CLOCK_STEP_MS = 10
   const FAKE_CLOCK_LIMIT_MS = 30 * 1000
   const LATE_RESULT_SETTLE_MS = 1000
+  // Longer than any test runs, so a held selector answer is never given up on
+  const HELD_SELECTORS_TIMEOUT_MS = 60 * 1000
+
+  // Set by a test that holds selector answers for longer than the selector fetch waits
+  let fetchWithTimeoutSpy: { mockRestore: () => void } | undefined
 
   afterEach(() => {
     jest.useRealTimers()
+    fetchWithTimeoutSpy?.mockRestore()
+    fetchWithTimeoutSpy = undefined
   })
 
   /**
@@ -5216,12 +6174,22 @@ describe('Call data decoding', () => {
 
   test('a request switched away from keeps decoding in the background, and shows it once switched back to', async () => {
     const { restore } = suppressConsole()
+    // The answers are held on purpose while the second request is set up, which loads live
+    // data and can take seconds. The selector fetch asks again for an answer it has waited on
+    // for SELECTOR_FIRST_FETCH_TIMEOUT_MS, which would add requests this test does not expect,
+    // so here it waits as long as the test needs
+    const { fetchWithTimeout } = fetchUtils
+    fetchWithTimeoutSpy = jest
+      .spyOn(fetchUtils, 'fetchWithTimeout')
+      .mockImplementation((fetch, url, options) =>
+        fetchWithTimeout(fetch, url, options, HELD_SELECTORS_TIMEOUT_MS)
+      )
     const api = makeSelectorsApi(API_SIGNATURES, { holdResponses: true })
     const sharedStorage = new StorageController(produceMemoryStore())
     const sharedContractInfo = new ContractInfoController({
       fetch: api.fetch,
       storage: sharedStorage,
-      featureFlags: new FeatureFlagsController({}, sharedStorage),
+      featureFlags: new FeatureFlagsController(sharedStorage),
       ui: uiCtrl
     })
 
@@ -5305,7 +6273,8 @@ describe('Call data decoding', () => {
     await waitForHumanization(controller)
     const erc7730Humanization = controller.humanization
     expect(api.heldResponses).toHaveLength(1)
-    expect(hasErc7730Humanization(erc7730Humanization)).toBe(true)
+    // The descriptor's intent, not the one the humanizer modules give the call
+    expect(erc7730Humanization[0]!.fullVisualization?.intent[0]?.content).toBe('Stake in the pool')
     expect(erc7730Humanization[0]!.decodedCall).toBeUndefined()
 
     api.heldResponses[0]!.resolve()
@@ -5630,7 +6599,7 @@ describe('RPC gas prices with a bundler fallback', () => {
     expect(controller.feeSpeeds[identifier]).toEqual(customSpeeds)
     expect(controller.networkFeeSpeeds[identifier]).not.toEqual(networkSpeedsBefore)
     expect(controller.accountOp.gasFeePayment?.gasPrice).toBe(
-      BigInt(customGasPrices[controller.selectedFeeSpeed].maxFeePerGas)
+      BigInt(customGasPrices[controller.selectedFeeSpeed!].maxFeePerGas)
     )
     expect(getSpeed(controller, eoaAccount.addr, FeeSpeed.Slow).gasPrice).toBe(
       BigInt(customGasPrices.slow.maxFeePerGas)
@@ -5686,6 +6655,32 @@ describe('RPC gas prices with a bundler fallback', () => {
     ).toBe(BigInt(bundlerGasPrices.slow.maxFeePerGas))
     controller.update({ feeToken: nativeFeeTokenPolygon, paidBy: eoaAccount.addr })
     expect(controller.selectedOptionGasPrices).toEqual(bundlerGasPrices)
+  })
+
+  test('an EOA paying for the fee is charged the gas price it signs, so the balance check matches what the network requires', async () => {
+    const { controller } = await initSmartAccount(137n, nativeFeeTokenPolygon, smartAccount)
+
+    const speedTypes = [FeeSpeed.Slow, FeeSpeed.Medium, FeeSpeed.Fast, FeeSpeed.Ape]
+    speedTypes.forEach((speedType) => {
+      const speed = getSpeed(controller, eoaAccount.addr, speedType, nativeFeeTokenPolygon)
+      // the network requires the sender to hold gasLimit * maxFeePerGas upfront
+      expect(speed.amount).toBe(speed.simulatedGasLimit * speed.gasPrice)
+    })
+
+    // the bundler prices are increased for the faster speeds and the increased ones are signed,
+    // so the fee amount must not use the lower, original bundler price
+    const fast = getSpeed(controller, eoaAccount.addr, FeeSpeed.Fast, nativeFeeTokenPolygon)
+    expect(fast.gasPrice).toBeGreaterThan(BigInt(bundlerGasPrices.fast.maxFeePerGas))
+    expect(fast.amount).toBeGreaterThan(
+      fast.simulatedGasLimit * BigInt(bundlerGasPrices.fast.maxFeePerGas)
+    )
+  })
+
+  test('the account paying through the bundler still signs the original bundler gas price', async () => {
+    const { controller } = await initSmartAccount(137n, nativeFeeTokenPolygon, smartAccount)
+
+    const fast = getSpeed(controller, smartAccount.addr, FeeSpeed.Fast, nativeFeeTokenPolygon)
+    expect(fast.gasPrice).toBe(BigInt(bundlerGasPrices.fast.maxFeePerGas))
   })
 })
 
@@ -7197,23 +8192,31 @@ describe('an earlier pending transaction', () => {
 
     /**
      * A Safe op at `nonce` that `threshold` owners must sign, `signed` of them already did. Its
-     * fee is paid by `paidBy`, the Safe itself by default
+     * fee is paid by `paidBy`, the Safe itself by default. Unless `hasOwnerKey` is false, the
+     * key of the first owner is in this wallet. `signature` holds the signatures collected so far
      */
     const initSafe = async ({
       threshold,
       signed,
       nonce = 3n,
-      paidBy = safeAccount.addr
+      paidBy = safeAccount.addr,
+      hasOwnerKey = true,
+      signature,
+      featureFlags
     }: {
       threshold: number
       signed: string[]
       nonce?: bigint
       paidBy?: string
+      hasOwnerKey?: boolean
+      signature?: string
+      featureFlags?: Partial<FeatureFlags>
     }) => {
       const feePaymentOptions = [nativeFeeOption(paidBy)]
       const accountOp = createAccountOp(safeAccount, chainId)
       accountOp.op.nonce = nonce
       accountOp.op.signed = signed
+      if (signature) accountOp.op.signature = signature
       jest.spyOn(EstimationController.prototype, 'estimate').mockResolvedValue(undefined)
 
       const ctrl = await init(
@@ -7237,7 +8240,9 @@ describe('an earlier pending transaction', () => {
         false,
         {
           // The paying EOA is an account of the wallet too
-          initialSetStorage: (storageCtrl) => storageCtrl.set('accounts', [safeAccount, eoaAccount])
+          initialSetStorage: (storageCtrl) =>
+            storageCtrl.set('accounts', [safeAccount, eoaAccount]),
+          featureFlags
         }
       )
       // On Ethereum the state is read at the pending block, so it can count the pending op
@@ -7248,9 +8253,9 @@ describe('an earlier pending transaction', () => {
       accountState.isDeployed = true
       accountState.associatedKeys = owners
       // Only the first owner's key is in this wallet
-      accountState.importedAccountKeys = [
-        { addr: eoaSigner.keyPublicAddress, type: 'internal', label: 'Key 1' } as any
-      ]
+      accountState.importedAccountKeys = hasOwnerKey
+        ? [{ addr: eoaSigner.keyPublicAddress, type: 'internal', label: 'Key 1' } as any]
+        : []
       ctrl.controller.update({ hasNewEstimation: true })
       return ctrl
     }
@@ -7266,6 +8271,193 @@ describe('an earlier pending transaction', () => {
       expect(hasEarlierPendingError(controller)).toBe(true)
       // Sent through a bundler, which holds the transaction, so it can't be replaced
       expect(controller.earlierPendingAccountOp?.canReplace).toBe(false)
+    })
+
+    test('executes once fully signed, even with no key of the Safe in this wallet', async () => {
+      // e.g. approved onchain by its only owner, a smart account, and paid by an EOA
+      const { controller } = await initSafe({
+        threshold: 1,
+        signed: [owners[1]!],
+        paidBy: eoaSigner.keyPublicAddress,
+        hasOwnerKey: false,
+        signature: safeLib.getSafeApprovedHashSignature(owners[1]!)
+      })
+      expect(controller.accountOp.signingKeyAddr).toBeFalsy()
+      expect(controller.readyToSign).toBe(true)
+      jest
+        .spyOn(broadcastLib, 'buildRawTransaction')
+        .mockResolvedValue({ to: '0x', value: 0n } as any)
+      jest.spyOn(KeystoreSigner.prototype, 'signRawTransaction').mockResolvedValue('0xsigned')
+      const broadcastTransactionSpy = jest
+        .spyOn(broadcastLib, 'broadcastTransaction')
+        .mockResolvedValue({ hash: '0xhash' } as any)
+      const onError = jest.fn()
+      controller.onError(onError)
+
+      await controller.signAndBroadcast()
+
+      expect(onError).not.toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: expect.stringContaining('Missing mandatory transaction details')
+        })
+      )
+      expect(broadcastTransactionSpy).toHaveBeenCalledTimes(1)
+    })
+
+    test('does not execute with no key of the Safe in this wallet before it is fully signed', async () => {
+      const { controller } = await initSafe({
+        threshold: 2,
+        signed: [owners[1]!],
+        paidBy: eoaSigner.keyPublicAddress,
+        hasOwnerKey: false
+      })
+      const broadcastTransactionSpy = jest
+        .spyOn(broadcastLib, 'broadcastTransaction')
+        .mockResolvedValue({ hash: '0xhash' } as any)
+
+      await controller.signAndBroadcast()
+
+      expect(broadcastTransactionSpy).not.toHaveBeenCalled()
+    })
+
+    test('cannot be signed or executed while the Safe details are not loaded', async () => {
+      // the threshold reads 0 when the account state couldn't be loaded. It must never count as
+      // a Safe that needs no signatures, even with no key of the Safe in this wallet
+      const { controller } = await initSafe({
+        threshold: 0,
+        signed: [],
+        paidBy: eoaSigner.keyPublicAddress,
+        hasOwnerKey: false
+      })
+      const broadcastTransactionSpy = jest
+        .spyOn(broadcastLib, 'broadcastTransaction')
+        .mockResolvedValue({ hash: '0xhash' } as any)
+
+      expect(controller.errors).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            title: expect.stringContaining("We couldn't load the details of your Safe account")
+          })
+        ])
+      )
+      expect(controller.readyToSign).toBe(false)
+
+      await controller.signAndBroadcast()
+
+      expect(broadcastTransactionSpy).not.toHaveBeenCalled()
+    })
+
+    test('a loaded Safe that needs signatures shows no error about its details', async () => {
+      const { controller } = await initSafe({ threshold: 2, signed: [] })
+
+      expect(
+        controller.errors.some((error) =>
+          error.title.includes("We couldn't load the details of your Safe account")
+        )
+      ).toBe(false)
+    })
+
+    describe('a smart account owner approval added while a key owner signs', () => {
+      /** A 2/2 Safe of the EOA key here and an Ambire smart account that approves onchain */
+      const initWithSmartAccountOwner = async () => {
+        const ctrl = await initSafe({ threshold: 2, signed: [] })
+        const { controller, accountsCtrl } = ctrl
+        const safeState = accountsCtrl.accountStates[safeAccount.addr]![chainId.toString()]!
+        accountsCtrl.accounts.push(e2esmartAccount)
+        safeState.associatedKeys = [eoaSigner.keyPublicAddress, e2esmartAccount.addr]
+        controller.update({
+          signingKeyAddr: eoaSigner.keyPublicAddress,
+          signingKeyType: 'internal'
+        })
+        jest.spyOn(safeLib, 'isSafeHashApproved').mockResolvedValue(true)
+        jest.spyOn(safeLib, 'confirm').mockResolvedValue(undefined as never)
+        return ctrl
+      }
+
+      const expectBothSignatures = (controller: SignAccountOpController) => {
+        expect([...(controller.accountOp.signed || [])].sort()).toEqual(
+          [eoaSigner.keyPublicAddress, e2esmartAccount.addr].sort()
+        )
+        const sigs = safeLib.getSigs(controller.accountOp.signature)
+        expect(sigs).toHaveLength(2)
+        expect(sigs).toContain(safeLib.getSafeApprovedHashSignature(e2esmartAccount.addr))
+      }
+
+      test('keeps the approval confirmed while the key was signing', async () => {
+        const { controller } = await initWithSmartAccountOwner()
+        const proposeSpy = jest.spyOn(safeLib, 'propose').mockResolvedValue(undefined)
+        const originalSignTypedData = KeystoreSigner.prototype.signTypedData
+        jest
+          .spyOn(KeystoreSigner.prototype, 'signTypedData')
+          .mockImplementation(async function signWhileApproved(
+            this: KeystoreSigner,
+            ...args: Parameters<KeystoreSigner['signTypedData']>
+          ) {
+            // e.g. a hardware wallet waits for the user, and the approval confirms meanwhile
+            await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+            return originalSignTypedData.apply(this, args)
+          })
+
+        await controller.sign()
+
+        expectBothSignatures(controller)
+        // the approval proposed it, so the key signature only confirms it
+        expect(proposeSpy).toHaveBeenCalledTimes(1)
+      })
+
+      test('keeps the key signature added while the approval was shared', async () => {
+        const { controller } = await initWithSmartAccountOwner()
+        let hasKeySigned = false
+        jest.spyOn(safeLib, 'propose').mockImplementation(async () => {
+          if (hasKeySigned) return
+          hasKeySigned = true
+          // the key owner signs while the approval is being sent to the Safe app
+          await controller.sign()
+        })
+
+        await controller.initSafeOwnerApproval(e2esmartAccount.addr)
+
+        expectBothSignatures(controller)
+      })
+    })
+
+    test('signing while opted out of the Safe API keeps the signature here without a failure', async () => {
+      const { controller } = await initSafe({
+        threshold: 2,
+        signed: [],
+        featureFlags: { safeApi: false }
+      })
+      controller.update({
+        signingKeyAddr: eoaSigner.keyPublicAddress,
+        signingKeyType: 'internal'
+      })
+      const proposeSpy = jest.spyOn(safeLib, 'propose').mockResolvedValue(undefined)
+      const confirmSpy = jest.spyOn(safeLib, 'confirm').mockResolvedValue(undefined as never)
+
+      await controller.sign()
+
+      expect(controller.accountOp.signed).toEqual([eoaSigner.keyPublicAddress])
+      expect(proposeSpy).not.toHaveBeenCalled()
+      expect(confirmSpy).not.toHaveBeenCalled()
+      // the user's choice, not a failure, so signing ends as if it was shared
+      expect(controller.hasSafeApiFailed).toBe(false)
+      expect(controller.status?.type).toBe(SigningStatus.Queued)
+    })
+
+    test('signing keeps the Safe nonce set by the request, even if the Safe moved on', async () => {
+      const { controller } = await initSafe({ threshold: 2, signed: [], nonce: 4n })
+      controller.update({
+        signingKeyAddr: eoaSigner.keyPublicAddress,
+        signingKeyType: 'internal'
+      })
+      const getNonceSpy = jest.spyOn(safeLib, 'getNonce').mockResolvedValue(9n)
+      jest.spyOn(safeLib, 'propose').mockResolvedValue(undefined)
+
+      await controller.sign()
+
+      expect(getNonceSpy).not.toHaveBeenCalled()
+      expect(controller.accountOp.nonce).toBe(4n)
+      expect(controller.accountOp.signed).toEqual([eoaSigner.keyPublicAddress])
     })
 
     test('the owners can still sign behind a pending transaction', async () => {

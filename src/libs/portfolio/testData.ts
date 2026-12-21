@@ -52,7 +52,6 @@ const PORTFOLIO_STATE: AccountState = {
         hasHints: true,
         lastUpdate: 1753192918712
       },
-      tokenDataCache: new Map(),
       collectionErrors: [],
       toBeLearned: {
         erc20s: [],
@@ -419,12 +418,14 @@ const PORTFOLIO_STATE: AccountState = {
             ],
             iconUrl: '',
             siteUrl: 'https://app.aave.com/',
-            positionInUSD: 18985.66497510702
+            positionInUSD: 170,
+            collateralInUSD: 200
           }
         ],
         nonceId: 'nonce-1'
       },
-      total: { usd: 260 }
+      // Net of the $30 borrowed against the aBasWETH
+      total: { usd: 230 }
     }
   },
   '8453': {
@@ -466,7 +467,6 @@ const PORTFOLIO_STATE: AccountState = {
           priceIn: [{ baseCurrency: 'usd', price: 10 }]
         }
       ],
-      tokenDataCache: new Map(),
       feeTokens: [],
       blockNumber: 22975182,
       tokenErrors: [],

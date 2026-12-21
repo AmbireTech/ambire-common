@@ -13,6 +13,7 @@ import mockChains from '../../consts/dapps/mockChains'
 import mockDapps from '../../consts/dapps/mockDapps'
 import { DAPP_SILENCE_DURATION } from '../../consts/safeguards/dappRequestSpam'
 import { Dapp, DAPP_VERIFICATION_BANNER_IDS } from '../../interfaces/dapp'
+import { Messenger } from '../../interfaces/messenger'
 import { IStorageController } from '../../interfaces/storage'
 import { DappConnectRequest } from '../../interfaces/userRequest'
 import * as ensContenthashModule from '../../services/ensDomains/ensContenthash'
@@ -22,6 +23,13 @@ import { WEBSITE_CONTENT_UPDATE_TIMEOUT_MS } from './dapps'
 
 const TRENDING_TOKENS_URL = 'https://cena.ambire.com/api/v3/trending/'
 const NOW = 1_700_000_000_000
+// A list with no entries counts as not loaded, so a stored one needs at least one domain
+const PLACEHOLDER_PHISHING_LIST = {
+  version: 1,
+  updatedAt: NOW,
+  domains: ['scam-list-placeholder.example'],
+  addresses: []
+}
 
 // Two valid entries plus one invalid (no price) to exercise normalization + filtering.
 // Mirrors the trimmed endpoint shape: a { tokens: [...] } wrapper of minimal coin objects
@@ -79,7 +87,9 @@ const prepareTest = async (
   storageInit?: (storageController: IStorageController) => Promise<void>,
   getMockFetchImplementation?: (url: string, ...args: any) => Promise<any>,
   // Return the controller before init() so a test can observe the pre-load state.
-  skipInit = false
+  skipInit = false,
+  // Whether the app asked for the catalog download before init(), as it does on the dashboard
+  areExploreDownloadsRequested = true
 ) => {
   const mockFetch = jest.fn()
 
@@ -120,11 +130,18 @@ const prepareTest = async (
       if (storageInit) {
         await storageInit(storageCtrl)
       }
+      // Tests never download the scam list, so store a small one here. Without any list, no site
+      // is ever marked safe. Skipped when the test stores its own list or passes its own fetch.
+      const hasOwnPhishingList = !!(await storageCtrl.get('phishing', null))
+      if (!getMockFetchImplementation && !hasOwnPhishingList) {
+        await storageCtrl.set('phishing', PLACEHOLDER_PHISHING_LIST)
+      }
     },
     {
       awaitInitialLoad: false,
       skipAppsFetchOnLoad: false,
       skipDappsAndPhishingInit: skipInit,
+      requestExploreDownloads: areExploreDownloadsRequested,
       overrides: {
         fetch: mockFetch
       }
@@ -2683,6 +2700,225 @@ describe('DappsController', () => {
       expect(stored.connectedSources).toEqual(['injected'])
       expect(stored.isConnected).toBe(true)
     })
+
+    test('revokes only wc-in-app when the in-app browser session ends, keeping an external wc session', async () => {
+      const controller = await prepareConnectedWcDapp()
+      await controller.addDapp(wcDapp(), 'wc-in-app')
+      await controller.getOrCreateDappSession({
+        tabId: 1000001,
+        url: 'https://aave.com',
+        wcTopic: 'topic-external'
+      })
+      await controller.getOrCreateDappSession({
+        tabId: 1000002,
+        url: 'https://aave.com',
+        wcTopic: 'topic-in-app',
+        isWcFromInAppBrowser: true
+      })
+
+      controller.disconnectWcSessionByTopic('topic-in-app')
+
+      expect(controller.getDappSessionByWcTopic('topic-external')).toBeDefined()
+      expect(controller.getDapp('aave.com')!.connectedSources).toEqual(['wc'])
+      expect(controller.hasPermission('aave.com', 'wc-in-app')).toBe(false)
+      expect(controller.hasPermission('aave.com', 'wc')).toBe(true)
+    })
+
+    test('revokes only wc when the external session ends, keeping an in-app browser session', async () => {
+      const controller = await prepareConnectedWcDapp()
+      await controller.addDapp(wcDapp(), 'wc-in-app')
+      await controller.getOrCreateDappSession({
+        tabId: 1000001,
+        url: 'https://aave.com',
+        wcTopic: 'topic-external'
+      })
+      await controller.getOrCreateDappSession({
+        tabId: 1000002,
+        url: 'https://aave.com',
+        wcTopic: 'topic-in-app',
+        isWcFromInAppBrowser: true
+      })
+
+      controller.disconnectWcSessionByTopic('topic-external')
+
+      expect(controller.getDappSessionByWcTopic('topic-in-app')).toBeDefined()
+      expect(controller.getDapp('aave.com')!.connectedSources).toEqual(['wc-in-app'])
+      expect(controller.hasPermission('aave.com', 'wc')).toBe(false)
+      expect(controller.hasPermission('aave.com', 'wc-in-app')).toBe(true)
+    })
+  })
+
+  describe('dropWcSourcesWithoutSessions', () => {
+    const makeConnectedDapp = (id: string, isCustom = false): Dapp =>
+      makeDapp({
+        id,
+        name: id,
+        url: `https://${id}`,
+        isCustom,
+        isConnected: true,
+        chainId: 1,
+        blacklisted: 'VERIFIED'
+      })
+
+    const prepare = async () => {
+      const { controller } = await prepareTest(async (storageCtrl) => {
+        await storageCtrl.set('dappsV2', predefinedDapps)
+        await storageCtrl.set('lastDappsUpdateVersion', '1.0.0')
+      })
+      return controller
+    }
+
+    test('drops WalletConnect sources without a live session and keeps the injected one', async () => {
+      const controller = await prepare()
+      await controller.addDapp(makeConnectedDapp('aave.com'), 'injected')
+      await controller.addDapp(makeConnectedDapp('aave.com'), 'wc')
+      await controller.addDapp(makeConnectedDapp('aave.com'), 'wc-in-app')
+
+      const disconnectedDapps = await controller.dropWcSourcesWithoutSessions()
+
+      // Still connected through the injected provider, so its auto-login must survive
+      expect(disconnectedDapps).toEqual([])
+      expect(controller.getDapp('aave.com')!.connectedSources).toEqual(['injected'])
+      expect(controller.hasPermission('aave.com', 'wc')).toBe(false)
+      expect(controller.hasPermission('aave.com', 'wc-in-app')).toBe(false)
+    })
+
+    test('keeps each WalletConnect source that a live session of the same kind backs', async () => {
+      const controller = await prepare()
+      await controller.addDapp(makeConnectedDapp('aave.com'), 'wc')
+      await controller.addDapp(makeConnectedDapp('aave.com'), 'wc-in-app')
+      await controller.getOrCreateDappSession({
+        tabId: 1000001,
+        url: 'https://aave.com',
+        wcTopic: 'topic-in-app',
+        isWcFromInAppBrowser: true
+      })
+
+      const disconnectedDapps = await controller.dropWcSourcesWithoutSessions()
+
+      // Only the in-app session is live, so the external connection is the stale one
+      expect(controller.getDapp('aave.com')!.connectedSources).toEqual(['wc-in-app'])
+      expect(disconnectedDapps).toEqual([])
+    })
+
+    test('returns a dapp whose only source was a stale WalletConnect one', async () => {
+      const controller = await prepare()
+      await controller.addDapp(makeConnectedDapp('aave.com'), 'wc')
+
+      const disconnectedDapps = await controller.dropWcSourcesWithoutSessions()
+
+      expect(disconnectedDapps).toEqual([{ id: 'aave.com', url: 'https://aave.com' }])
+      expect(controller.getDapp('aave.com')!.isConnected).toBe(false)
+      expect(controller.hasPermission('aave.com')).toBe(false)
+    })
+
+    test('removes a custom dapp whose only source was a stale WalletConnect one', async () => {
+      const controller = await prepare()
+      await controller.addDapp(makeConnectedDapp('custom-wc-dapp.com', true), 'wc')
+
+      const disconnectedDapps = await controller.dropWcSourcesWithoutSessions()
+
+      expect(controller.getDapp('custom-wc-dapp.com')).toBeUndefined()
+      // Removed, but its auto-login policies still have to be revoked
+      expect(disconnectedDapps).toEqual([
+        { id: 'custom-wc-dapp.com', url: 'https://custom-wc-dapp.com' }
+      ])
+    })
+
+    test('leaves the dapps untouched when every source is backed', async () => {
+      const controller = await prepare()
+      await controller.addDapp(makeConnectedDapp('aave.com'), 'wc')
+      await controller.getOrCreateDappSession({
+        tabId: 1000001,
+        url: 'https://aave.com',
+        wcTopic: 'topic-external'
+      })
+      const emitUpdateSpy = jest.spyOn(controller, 'emitUpdate')
+
+      const disconnectedDapps = await controller.dropWcSourcesWithoutSessions()
+
+      expect(disconnectedDapps).toEqual([])
+      expect(controller.getDapp('aave.com')!.connectedSources).toEqual(['wc'])
+      expect(emitUpdateSpy).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('wc-in-app source', () => {
+    const inAppDapp = (): Dapp =>
+      makeDapp({
+        id: 'aave.com',
+        name: 'Aave',
+        url: 'https://aave.com',
+        isCustom: false,
+        isConnected: true,
+        chainId: 1,
+        blacklisted: 'VERIFIED'
+      })
+
+    const makeMessengerMock = () => ({ send: jest.fn() }) as unknown as Messenger
+
+    test('disconnectDappSource broadcasts disconnect only to the sessions of that source', async () => {
+      const { controller } = await prepareTest(async (storageCtrl) => {
+        await storageCtrl.set('dappsV2', predefinedDapps)
+        await storageCtrl.set('lastDappsUpdateVersion', '1.0.0')
+      })
+      await controller.addDapp(inAppDapp(), 'injected')
+      await controller.addDapp(inAppDapp(), 'wc')
+      await controller.addDapp(inAppDapp(), 'wc-in-app')
+
+      const injectedSession = await controller.getOrCreateDappSession({
+        tabId: 1,
+        url: 'https://aave.com'
+      })
+      const externalSession = await controller.getOrCreateDappSession({
+        tabId: 1000001,
+        url: 'https://aave.com',
+        wcTopic: 'topic-external'
+      })
+      const inAppSession = await controller.getOrCreateDappSession({
+        tabId: 1000002,
+        url: 'https://aave.com',
+        wcTopic: 'topic-in-app',
+        isWcFromInAppBrowser: true
+      })
+      const injectedMessenger = makeMessengerMock()
+      const externalMessenger = makeMessengerMock()
+      const inAppMessenger = makeMessengerMock()
+      controller.setSessionMessenger(injectedSession.sessionId, injectedMessenger, false)
+      controller.setSessionMessenger(externalSession.sessionId, externalMessenger, false)
+      controller.setSessionMessenger(inAppSession.sessionId, inAppMessenger, false)
+
+      await controller.disconnectDappSource('aave.com', 'wc-in-app')
+
+      expect(inAppMessenger.send).toHaveBeenCalledWith(
+        'broadcast',
+        expect.objectContaining({ event: 'disconnect' }),
+        expect.anything()
+      )
+      expect(injectedMessenger.send).not.toHaveBeenCalled()
+      expect(externalMessenger.send).not.toHaveBeenCalled()
+      expect(controller.getDapp('aave.com')!.connectedSources).toEqual(['injected', 'wc'])
+      expect(controller.getDappSessionByWcTopic('topic-in-app')).toBeUndefined()
+      expect(controller.getDappSessionByWcTopic('topic-external')).toBeDefined()
+    })
+
+    test('a wc connection does not grant the wc-in-app permission (and vice versa)', async () => {
+      const { controller } = await prepareTest(async (storageCtrl) => {
+        await storageCtrl.set('dappsV2', predefinedDapps)
+        await storageCtrl.set('lastDappsUpdateVersion', '1.0.0')
+      })
+      await controller.addDapp(inAppDapp(), 'wc')
+
+      expect(controller.hasPermission('aave.com', 'wc')).toBe(true)
+      expect(controller.hasPermission('aave.com', 'wc-in-app')).toBe(false)
+      expect(controller.hasPermission('aave.com', 'injected')).toBe(false)
+
+      await controller.disconnectDappSource('aave.com', 'wc')
+      await controller.addDapp(inAppDapp(), 'wc-in-app')
+
+      expect(controller.hasPermission('aave.com', 'wc-in-app')).toBe(true)
+      expect(controller.hasPermission('aave.com', 'wc')).toBe(false)
+    })
   })
 
   describe('disconnectAllDapps', () => {
@@ -2978,6 +3214,74 @@ describe('DappsController', () => {
       expect(controller.trendingTokens).toEqual([seeded])
     })
 
+    describe('while swap and bridge token info is off', () => {
+      const storedToken = {
+        id: 'solana',
+        name: 'Solana',
+        symbol: 'SOL',
+        icon: 'https://example.com/sol.png',
+        priceUSD: 150,
+        priceChange24hUSD: 5,
+        marketCapRank: 5,
+        description: null,
+        address: null,
+        platformId: null,
+        decimals: null,
+        marketCapUSD: null,
+        totalVolumeUSD: null,
+        fullyDilutedValuationUSD: null,
+        totalSupply: null,
+        website: null,
+        exchangeIds: []
+      }
+      const seedStoredTrending =
+        (flags?: Record<string, boolean>) => async (storageCtrl: IStorageController) => {
+          await seedStorage(storageCtrl)
+          await storageCtrl.set('trending', { updatedAt: Date.now(), tokens: [storedToken] })
+          if (flags) await storageCtrl.set('flags', flags)
+        }
+
+      test('hides the stored trending tokens, and keeps them stored', async () => {
+        const { controller, mainCtrl } = await prepareTest(
+          seedStoredTrending({ swapAndBridgeTokenInfo: false })
+        )
+        await controller.init()
+
+        expect(controller.trendingTokens).toEqual([])
+        expect(controller.toJSON().trendingTokens).toEqual([])
+        const stored = await mainCtrl.storage.get('trending', { updatedAt: 0, tokens: [] })
+        expect(stored.tokens).toEqual([storedToken])
+      })
+
+      test('hides and shows them again as the option is turned off and on', async () => {
+        const { controller, mainCtrl } = await prepareTest(seedStoredTrending())
+        await controller.init()
+        expect(controller.trendingTokens).toEqual([storedToken])
+        const onUpdate = jest.fn()
+        const unsubscribe = controller.onUpdate(onUpdate)
+
+        await mainCtrl.featureFlags.setFeatureFlag('swapAndBridgeTokenInfo', false)
+        expect(onUpdate).toHaveBeenCalled()
+        expect(controller.trendingTokens).toEqual([])
+
+        onUpdate.mockClear()
+        await mainCtrl.featureFlags.setFeatureFlag('swapAndBridgeTokenInfo', true)
+        expect(onUpdate).toHaveBeenCalled()
+        expect(controller.trendingTokens).toEqual([storedToken])
+        unsubscribe()
+      })
+
+      test('hides them under max privacy when the option was never saved', async () => {
+        const { controller } = await prepareTest(async (storageCtrl) => {
+          await seedStoredTrending({})(storageCtrl)
+          await storageCtrl.set('maxPrivacy', true)
+        })
+        await controller.init()
+
+        expect(controller.trendingTokens).toEqual([])
+      })
+    })
+
     test('keeps trending empty and throws when the fetch fails', async () => {
       const { restore } = suppressConsole()
       const { controller } = await prepareTest(seedStorage, async (url: string, ...args: any) => {
@@ -3037,6 +3341,615 @@ describe('DappsController', () => {
       )
       expect(missingMarketDataFields).toEqual([])
     }, 40000)
+  })
+  describe('app catalog opt-out', () => {
+    // Not the app version of the tests, so the catalog is due for a download
+    const OLD_APP_VERSION = 'old-version'
+    const ownConnectedDapp = makeDapp({
+      id: 'own-connected.xyz',
+      name: 'Own Connected',
+      url: 'https://own-connected.xyz',
+      isConnected: true,
+      connectedSources: ['injected']
+    })
+    const ownCustomDapp = makeDapp({
+      id: 'own-custom.xyz',
+      name: 'Own Custom',
+      url: 'https://own-custom.xyz',
+      isCustom: true
+    })
+    // A starred app the user didn't add is a catalog app, which a catalog rebuild keeps only while
+    // the catalog lists it, so it's one of the mock catalog. A TVL high enough to pass the catalog
+    // filters, which apply to starred apps too
+    const ownStarredDapp = makeDapp({
+      id: 'aave.com',
+      name: 'Aave V3',
+      url: 'https://aave.com',
+      favorite: true,
+      tvl: 20_000_000
+    })
+    const OWN_DAPP_IDS = [ownConnectedDapp.id, ownCustomDapp.id, ownStarredDapp.id].sort()
+
+    const seedStorage =
+      ({
+        lastDappsUpdateVersion,
+        flags,
+        maxPrivacy
+      }: {
+        lastDappsUpdateVersion: string
+        flags?: Record<string, boolean>
+        maxPrivacy?: boolean
+      }) =>
+      async (storageCtrl: IStorageController) => {
+        await storageCtrl.set('dappsV2', [
+          ...predefinedDapps,
+          ownConnectedDapp,
+          ownCustomDapp,
+          ownStarredDapp
+        ])
+        await storageCtrl.set('lastDappsUpdateVersion', lastDappsUpdateVersion)
+        if (flags) await storageCtrl.set('flags', flags)
+        if (maxPrivacy) await storageCtrl.set('maxPrivacy', true)
+      }
+
+    const makeCatalogFetch = (catalogRequests: string[], shouldFail = false) => {
+      return async (url: string, ...args: any) => {
+        if (url === 'https://api.llama.fi/protocols' || url === 'https://api.llama.fi/v2/chains') {
+          catalogRequests.push(url)
+          if (shouldFail) return { ok: false, status: 500, json: async () => ({}) }
+
+          const body = url === 'https://api.llama.fi/protocols' ? mockDapps : mockChains
+          return { ok: true, status: 200, json: async () => body }
+        }
+
+        return fetch(url, ...args)
+      }
+    }
+
+    const getSortedDappIds = (dapps: Dapp[]) => dapps.map((d) => d.id).sort()
+
+    test('does not download the catalog when the user opted out', async () => {
+      const catalogRequests: string[] = []
+      const { controller } = await prepareTest(
+        seedStorage({ lastDappsUpdateVersion: OLD_APP_VERSION, flags: { dappCatalog: false } }),
+        makeCatalogFetch(catalogRequests)
+      )
+      await controller.init()
+      await wait(1)
+
+      expect(catalogRequests).toEqual([])
+      expect(controller.fetchAndUpdatePromise).toBeUndefined()
+      expect(controller.isReadyToDisplayDapps).toBe(true)
+      // Only the apps of the user are listed, not the predefined ones of the catalog
+      expect(getSortedDappIds(controller.dapps)).toEqual(OWN_DAPP_IDS)
+      expect(controller.categories).toEqual([])
+    })
+
+    test('does not download the catalog under max privacy when the setting was never saved', async () => {
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage({ lastDappsUpdateVersion: OLD_APP_VERSION, flags: {}, maxPrivacy: true }),
+        makeCatalogFetch(catalogRequests)
+      )
+      await controller.init()
+      await wait(1)
+
+      expect(mainCtrl.featureFlags.isFeatureEnabled('dappCatalog')).toBe(false)
+      expect(catalogRequests).toEqual([])
+      expect(getSortedDappIds(controller.dapps)).toEqual(OWN_DAPP_IDS)
+    })
+
+    test('downloads the catalog right away when turned back on', async () => {
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage({ lastDappsUpdateVersion: OLD_APP_VERSION, flags: { dappCatalog: false } }),
+        makeCatalogFetch(catalogRequests)
+      )
+      await controller.init()
+
+      await mainCtrl.featureFlags.setFeatureFlag('dappCatalog', true)
+      await controller.fetchAndUpdatePromise
+
+      expect(catalogRequests.sort()).toEqual([
+        'https://api.llama.fi/protocols',
+        'https://api.llama.fi/v2/chains'
+      ])
+      expect(controller.isReadyToDisplayDapps).toBe(true)
+      expect(controller.dapps.some((d) => d.name === 'Lido')).toBe(true)
+      // The own apps stay through the catalog rebuild
+      OWN_DAPP_IDS.forEach((id) => expect(controller.dapps.some((d) => d.id === id)).toBe(true))
+      expect(await mainCtrl.storage.get('lastDappsUpdateVersion', null)).toBe('1.0.0')
+    })
+
+    test('lists the stored catalog again without downloading it when it is up to date', async () => {
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage({ lastDappsUpdateVersion: '1.0.0', flags: { dappCatalog: false } }),
+        makeCatalogFetch(catalogRequests)
+      )
+      await controller.init()
+      expect(getSortedDappIds(controller.dapps)).toEqual(OWN_DAPP_IDS)
+
+      await mainCtrl.featureFlags.setFeatureFlag('dappCatalog', true)
+      await controller.fetchAndUpdatePromise
+
+      expect(catalogRequests).toEqual([])
+      expect(controller.dapps.length).toBe(predefinedDapps.length + OWN_DAPP_IDS.length)
+    })
+
+    test('hides the catalog apps when turned off, but keeps them stored', async () => {
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage({ lastDappsUpdateVersion: '1.0.0' }),
+        makeCatalogFetch(catalogRequests)
+      )
+      await controller.init()
+      expect(controller.dapps.length).toBe(predefinedDapps.length + OWN_DAPP_IDS.length)
+      const onUpdate = jest.fn()
+      const unsubscribe = controller.onUpdate(onUpdate)
+
+      await mainCtrl.featureFlags.setFeatureFlag('dappCatalog', false)
+
+      expect(onUpdate).toHaveBeenCalled()
+      expect(getSortedDappIds(controller.dapps)).toEqual(OWN_DAPP_IDS)
+      // An own app stays reachable, e.g. for its connection and permissions
+      expect(controller.getDapp(ownConnectedDapp.id)?.isConnected).toBe(true)
+      const storedDapps = await mainCtrl.storage.get('dappsV2', [])
+      expect(storedDapps.length).toBe(predefinedDapps.length + OWN_DAPP_IDS.length)
+      expect(catalogRequests).toEqual([])
+      unsubscribe()
+    })
+
+    test('a request to download the catalog does nothing while it is off', async () => {
+      const catalogRequests: string[] = []
+      const { controller } = await prepareTest(
+        seedStorage({ lastDappsUpdateVersion: OLD_APP_VERSION, flags: { dappCatalog: false } }),
+        makeCatalogFetch(catalogRequests)
+      )
+      await controller.init()
+
+      await controller.fetchAndUpdateDapps()
+
+      expect(catalogRequests).toEqual([])
+      expect(controller.isReadyToDisplayDapps).toBe(true)
+    })
+
+    test('shows no not-in-catalog warning while the catalog is off', async () => {
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage({ lastDappsUpdateVersion: '1.0.0' }),
+        makeCatalogFetch([])
+      )
+      await controller.init()
+      // Stored as verified, and outside the catalog as the user added it
+      const ownCustomDappUrl = controller.getDapp(ownCustomDapp.id)!.url
+      expect(controller.getDappVerificationBanner([ownCustomDappUrl])?.id).toBe(
+        DAPP_VERIFICATION_BANNER_IDS.NOT_IN_CATALOG
+      )
+
+      await mainCtrl.featureFlags.setFeatureFlag('dappCatalog', false)
+
+      expect(controller.getDappVerificationBanner([ownCustomDappUrl])).toBeNull()
+    })
+
+    test('still warns about unsafe apps while the catalog is off', async () => {
+      const { controller } = await prepareTest(async (storageCtrl) => {
+        await seedStorage({ lastDappsUpdateVersion: '1.0.0', flags: { dappCatalog: false } })(
+          storageCtrl
+        )
+        await storageCtrl.set('dappsV2', [blacklistedDapp])
+      }, makeCatalogFetch([]))
+      await controller.init()
+
+      expect(controller.getDappVerificationBanner([blacklistedDapp.url])?.id).toBe(
+        DAPP_VERIFICATION_BANNER_IDS.BLACKLISTED
+      )
+    })
+
+    test('turning it on before the stored apps load keeps them, and the load brings the catalog', async () => {
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage({ lastDappsUpdateVersion: OLD_APP_VERSION, flags: { dappCatalog: false } }),
+        makeCatalogFetch(catalogRequests),
+        true
+      )
+
+      await mainCtrl.featureFlags.setFeatureFlag('dappCatalog', true)
+
+      expect(controller.isReady).toBe(false)
+      expect(controller.fetchAndUpdatePromise).toBeUndefined()
+      expect(catalogRequests).toEqual([])
+
+      await controller.init()
+      await controller.fetchAndUpdatePromise
+
+      expect(catalogRequests.length).toBe(2)
+      expect(controller.dapps.some((d) => d.name === 'Lido')).toBe(true)
+      const storedDapps = await mainCtrl.storage.get('dappsV2', [])
+      OWN_DAPP_IDS.forEach((id) => expect(storedDapps.some((d) => d.id === id)).toBe(true))
+    })
+
+    test('still checks the scam status of the stored apps while it is off', async () => {
+      const updateDomainsSpy = jest
+        .spyOn(PhishingController.prototype, 'updateDomainsBlacklistedStatus')
+        .mockImplementation(async (_urls, callback) => {
+          callback({ 'own-connected.xyz': 'VERIFIED' } as { [key: string]: BlacklistedStatus })
+        })
+
+      try {
+        const { controller } = await prepareTest(async (storageCtrl) => {
+          await seedStorage({
+            lastDappsUpdateVersion: OLD_APP_VERSION,
+            flags: { dappCatalog: false }
+          })(storageCtrl)
+          await storageCtrl.set('dappsV2', [{ ...ownConnectedDapp, blacklisted: 'LOADING' }])
+        }, makeCatalogFetch([]))
+        await controller.init()
+        // The re-check yields to the main thread between slices
+        await wait(50)
+
+        expect(updateDomainsSpy).toHaveBeenCalledWith([ownConnectedDapp.url], expect.any(Function))
+        expect(controller.getDapp(ownConnectedDapp.id)?.blacklisted).toBe('VERIFIED')
+      } finally {
+        updateDomainsSpy.mockRestore()
+      }
+    })
+
+    describe('icons of the hidden catalog apps', () => {
+      const CATALOG_ICON = 'https://icons.llama.fi/catalog-app.png'
+      const catalogDapp = makeDapp({
+        id: 'catalog-app.xyz',
+        name: 'Catalog App',
+        url: 'https://catalog-app.xyz',
+        icon: CATALOG_ICON
+      })
+      const ownStarredCatalogDapp = makeDapp({
+        id: 'starred-catalog-app.xyz',
+        name: 'Starred Catalog App',
+        url: 'https://starred-catalog-app.xyz',
+        icon: 'https://icons.llama.fi/starred-catalog-app.png',
+        favorite: true,
+        tvl: 20_000_000
+      })
+
+      const prepareWithCatalogApps = async (isDappCatalogEnabled: boolean) => {
+        const { controller, mainCtrl } = await prepareTest(async (storageCtrl) => {
+          await storageCtrl.set('dappsV2', [...predefinedDapps, catalogDapp, ownStarredCatalogDapp])
+          await storageCtrl.set('lastDappsUpdateVersion', '1.0.0')
+          await storageCtrl.set('flags', { dappCatalog: isDappCatalogEnabled })
+          await storageCtrl.set('recentDapps', [
+            { id: catalogDapp.id, openedAt: 2 },
+            { id: ownStarredCatalogDapp.id, openedAt: 1 }
+          ])
+        }, makeCatalogFetch([]))
+        await controller.init()
+
+        return { controller, mainCtrl }
+      }
+
+      test('are left out of the recent apps and lookups while the catalog is off', async () => {
+        const { controller } = await prepareWithCatalogApps(false)
+
+        const [recentCatalogDapp, recentOwnDapp] = controller.recentDapps
+        expect(recentCatalogDapp?.id).toBe(catalogDapp.id)
+        expect(recentCatalogDapp?.icon).toBeNull()
+        // The user's own apps keep theirs
+        expect(recentOwnDapp?.icon).toBe(ownStarredCatalogDapp.icon)
+        expect(controller.getDapp(catalogDapp.id)?.icon).toBeNull()
+        expect(controller.getDappByDomain(catalogDapp.url)?.icon).toBeNull()
+        expect(controller.getDapp(ownStarredCatalogDapp.id)?.icon).toBe(ownStarredCatalogDapp.icon)
+      })
+
+      test('are kept while the catalog is on', async () => {
+        const { controller } = await prepareWithCatalogApps(true)
+
+        expect(controller.recentDapps[0]?.icon).toBe(CATALOG_ICON)
+        expect(controller.getDapp(catalogDapp.id)?.icon).toBe(CATALOG_ICON)
+      })
+
+      test('are left out of the app of the current tab while the catalog is off', async () => {
+        const { controller, mainCtrl } = await prepareWithCatalogApps(false)
+        const sendUiMessageSpy = jest.spyOn(mainCtrl.ui.message, 'sendUiMessage')
+
+        await controller.getCurrentDappAndSendResToUi({
+          requestId: 'current-app',
+          dappId: catalogDapp.id
+        })
+
+        expect(sendUiMessageSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            requestId: 'current-app',
+            res: expect.objectContaining({ id: catalogDapp.id, icon: null })
+          })
+        )
+        sendUiMessageSpy.mockRestore()
+      })
+
+      test('connecting stores the site own icon, not the catalog one, while the catalog is off', async () => {
+        const { controller } = await prepareWithCatalogApps(false)
+
+        await controller.addDappFromIdentity(
+          {
+            id: catalogDapp.id,
+            name: catalogDapp.name,
+            url: catalogDapp.url,
+            icon: 'https://catalog-app.xyz/logo.png'
+          },
+          'wc'
+        )
+
+        const connected = controller.getDapp(catalogDapp.id)!
+        expect(connected.isConnected).toBe(true)
+        expect(connected.icon).toBe('https://catalog-app.xyz/logo.png')
+        expect(controller.dapps.find((d) => d.id === catalogDapp.id)?.icon).toBe(
+          'https://catalog-app.xyz/logo.png'
+        )
+      })
+
+      test('connecting does not load an icon from another host while the catalog is off', async () => {
+        const { controller } = await prepareWithCatalogApps(false)
+
+        await controller.addDappFromIdentity(
+          {
+            id: catalogDapp.id,
+            name: catalogDapp.name,
+            url: catalogDapp.url,
+            icon: 'https://cdn.other-host.xyz/logo.png'
+          },
+          'wc'
+        )
+
+        expect(controller.getDapp(catalogDapp.id)?.icon).toBe('')
+      })
+
+      test('adding a catalog record from the UI does not store its catalog icon while the catalog is off', async () => {
+        const { controller } = await prepareWithCatalogApps(false)
+        const uiRecord = makeDapp({
+          id: 'other-catalog-app.xyz',
+          name: 'Other Catalog App',
+          url: 'https://other-catalog-app.xyz',
+          icon: 'https://icons.llama.fi/other-catalog-app.png',
+          isConnected: true
+        })
+
+        await controller.addDapp(uiRecord)
+
+        expect(controller.getDapp(uiRecord.id)?.icon).toBe('')
+      })
+
+      test('a site of a hidden catalog app gets its own icon for its requests', async () => {
+        const { controller } = await prepareWithCatalogApps(false)
+        const session = await controller.getOrCreateDappSession({
+          url: 'https://app.catalog-app.xyz',
+          tabId: 1
+        })
+        // What the extension sends on check-in: the stored app's icon, else the declared one
+        const storedApp =
+          controller.getDapp(session.id) || controller.getDappByDomain(session.origin)
+        const declaredIcon = 'https://app.catalog-app.xyz/favicon.ico'
+
+        controller.setSessionProp(session.sessionId, {
+          name: 'Catalog App',
+          icon: storedApp?.icon || declaredIcon
+        })
+
+        expect(session.icon).toBe(declaredIcon)
+      })
+
+      test("the user's own catalog apps keep their catalog icon for their requests", async () => {
+        const { controller } = await prepareWithCatalogApps(false)
+        const session = await controller.getOrCreateDappSession({
+          url: ownStarredCatalogDapp.url,
+          tabId: 2
+        })
+
+        controller.setSessionProp(session.sessionId, {
+          name: ownStarredCatalogDapp.name,
+          icon: controller.getDapp(session.id)?.icon || undefined
+        })
+
+        expect(session.icon).toBe(ownStarredCatalogDapp.icon)
+      })
+
+      test('a new app on the domain of a hidden catalog app does not take its icon', async () => {
+        const { controller } = await prepareWithCatalogApps(false)
+
+        await controller.addDappFromIdentity(
+          {
+            id: 'app.catalog-app.xyz',
+            name: 'Catalog App Subdomain',
+            url: 'https://app.catalog-app.xyz',
+            icon: null
+          },
+          'wc'
+        )
+
+        expect(controller.getDapp('app.catalog-app.xyz')?.icon).toBe('')
+      })
+    })
+
+    test('stops retrying a failed download when turned off', async () => {
+      const { restore } = suppressConsole()
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage({ lastDappsUpdateVersion: OLD_APP_VERSION }),
+        makeCatalogFetch(catalogRequests, true)
+      )
+      await controller.init()
+      await controller.fetchAndUpdatePromise?.catch(() => {})
+      await wait(1)
+      expect(controller.shouldRetryFetchAndUpdate).toBe(true)
+      expect(controller.retryFetchAndUpdateInterval.running).toBe(true)
+
+      await mainCtrl.featureFlags.setFeatureFlag('dappCatalog', false)
+
+      expect(controller.shouldRetryFetchAndUpdate).toBe(false)
+      expect(controller.retryFetchAndUpdateAttempts).toBe(0)
+      expect(controller.retryFetchAndUpdateInterval.running).toBe(false)
+      restore()
+    })
+  })
+  describe('catalog download before the app asks for it', () => {
+    // Not the app version of the tests, so the catalog is due for a download, as on a fresh install
+    const OLD_APP_VERSION = 'old-version'
+    const ownConnectedDapp = makeDapp({
+      id: 'own-connected.xyz',
+      name: 'Own Connected',
+      url: 'https://own-connected.xyz',
+      isConnected: true,
+      connectedSources: ['injected']
+    })
+
+    const seedStorage =
+      ({ flags }: { flags?: Record<string, boolean> } = {}) =>
+      async (storageCtrl: IStorageController) => {
+        await storageCtrl.set('dappsV2', [...predefinedDapps, ownConnectedDapp])
+        await storageCtrl.set('lastDappsUpdateVersion', OLD_APP_VERSION)
+        if (flags) await storageCtrl.set('flags', flags)
+      }
+
+    const makeCatalogFetch = (catalogRequests: string[]) => {
+      return async (url: string, ...args: any) => {
+        if (url === 'https://api.llama.fi/protocols' || url === 'https://api.llama.fi/v2/chains') {
+          catalogRequests.push(url)
+          const body = url === 'https://api.llama.fi/protocols' ? mockDapps : mockChains
+          return { ok: true, status: 200, json: async () => body }
+        }
+
+        return fetch(url, ...args)
+      }
+    }
+
+    test('loads the stored apps, but does not download the catalog', async () => {
+      const catalogRequests: string[] = []
+      const { controller } = await prepareTest(
+        seedStorage(),
+        makeCatalogFetch(catalogRequests),
+        false,
+        false
+      )
+      await wait(1)
+
+      expect(controller.isReady).toBe(true)
+      expect(catalogRequests).toEqual([])
+      expect(controller.fetchAndUpdatePromise).toBeUndefined()
+      expect(controller.isReadyToDisplayDapps).toBe(true)
+      expect(controller.getDapp(ownConnectedDapp.id)).toBeDefined()
+    })
+
+    test('downloads the catalog once the app asks for it, and only once', async () => {
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage(),
+        makeCatalogFetch(catalogRequests),
+        false,
+        false
+      )
+
+      controller.startExploreDownloads()
+      await controller.fetchAndUpdatePromise
+      controller.startExploreDownloads()
+      await wait(1)
+
+      expect(catalogRequests.sort()).toEqual([
+        'https://api.llama.fi/protocols',
+        'https://api.llama.fi/v2/chains'
+      ])
+      expect(controller.dapps.some((d) => d.name === 'Lido')).toBe(true)
+      expect(controller.getDapp(ownConnectedDapp.id)).toBeDefined()
+      expect(await mainCtrl.storage.get('lastDappsUpdateVersion', null)).toBe('1.0.0')
+    })
+
+    test('asking before the stored apps load leaves the download to the load', async () => {
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage(),
+        makeCatalogFetch(catalogRequests),
+        true,
+        false
+      )
+
+      controller.startExploreDownloads()
+
+      expect(controller.fetchAndUpdatePromise).toBeUndefined()
+      expect(catalogRequests).toEqual([])
+
+      await controller.init()
+      await controller.fetchAndUpdatePromise
+
+      expect(catalogRequests.length).toBe(2)
+      // The rebuild kept the stored apps
+      const storedDapps = await mainCtrl.storage.get('dappsV2', [])
+      expect(storedDapps.some((d) => d.id === ownConnectedDapp.id)).toBe(true)
+    })
+
+    test('turning the catalog on does not download it before the app asks for it', async () => {
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage({ flags: { dappCatalog: false } }),
+        makeCatalogFetch(catalogRequests),
+        false,
+        false
+      )
+
+      await mainCtrl.featureFlags.setFeatureFlag('dappCatalog', true)
+      await wait(1)
+
+      expect(catalogRequests).toEqual([])
+      expect(controller.fetchAndUpdatePromise).toBeUndefined()
+
+      controller.startExploreDownloads()
+      await controller.fetchAndUpdatePromise
+
+      expect(catalogRequests.length).toBe(2)
+    })
+
+    test('does not download the catalog when the app asks for it after the user opted out', async () => {
+      const catalogRequests: string[] = []
+      const { controller, mainCtrl } = await prepareTest(
+        seedStorage(),
+        makeCatalogFetch(catalogRequests),
+        false,
+        false
+      )
+      // E.g. by picking max privacy during onboarding
+      await mainCtrl.featureFlags.setFeatureFlag('dappCatalog', false)
+
+      controller.startExploreDownloads()
+      await wait(1)
+
+      expect(catalogRequests).toEqual([])
+      expect(controller.fetchAndUpdatePromise).toBeUndefined()
+      expect(controller.isReadyToDisplayDapps).toBe(true)
+    })
+
+    test('still checks the scam status of the stored apps', async () => {
+      const updateDomainsSpy = jest
+        .spyOn(PhishingController.prototype, 'updateDomainsBlacklistedStatus')
+        .mockImplementation(async (_urls, callback) => {
+          callback({ 'own-connected.xyz': 'VERIFIED' } as { [key: string]: BlacklistedStatus })
+        })
+
+      try {
+        const catalogRequests: string[] = []
+        const { controller } = await prepareTest(
+          async (storageCtrl) => {
+            await seedStorage()(storageCtrl)
+            await storageCtrl.set('dappsV2', [{ ...ownConnectedDapp, blacklisted: 'LOADING' }])
+          },
+          makeCatalogFetch(catalogRequests),
+          false,
+          false
+        )
+        // The re-check yields to the main thread between slices
+        await wait(50)
+
+        expect(catalogRequests).toEqual([])
+        expect(updateDomainsSpy).toHaveBeenCalledWith([ownConnectedDapp.url], expect.any(Function))
+        expect(controller.getDapp(ownConnectedDapp.id)?.blacklisted).toBe('VERIFIED')
+      } finally {
+        updateDomainsSpy.mockRestore()
+      }
+    })
   })
   describe('deferred init', () => {
     const seedAave = async (storageCtrl: IStorageController) => {
@@ -3141,18 +4054,6 @@ describe('DappsController', () => {
     const SCAM_CHECKER_URL = 'https://cena.ambire.com/api/v3/scamchecker'
     const AAVE_ID = 'aave.com'
 
-    // CI runs with IS_TESTING, which makes the phishing check skip both the local list and the
-    // scam checker and answer VERIFIED - the very path these tests are about would not run
-    let isTestingEnv: string | undefined
-    beforeEach(() => {
-      isTestingEnv = process.env.IS_TESTING
-      delete process.env.IS_TESTING
-    })
-    afterEach(() => {
-      if (isTestingEnv === undefined) return
-      process.env.IS_TESTING = isTestingEnv
-    })
-
     /**
      * Records the status `getStatus` returns after every microtask until stopped. Any `await`
      * inside the rebuild is a point where other code - e.g. an incoming sign-in request - could
@@ -3199,6 +4100,16 @@ describe('DappsController', () => {
           ])
           // Differs from the app version, so loading rebuilds the catalog
           await storageCtrl.set('lastDappsUpdateVersion', 'test-version')
+          // The phishing list is downloaded only once the user has an account
+          await storageCtrl.set('accounts', [
+            {
+              addr: '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8',
+              associatedKeys: ['0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'],
+              initialPrivileges: [],
+              creation: null,
+              preferences: { label: '', pfp: '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8' }
+            }
+          ])
           if (localPhishingDomains.length) {
             await storageCtrl.set('phishing', {
               version: 1,
@@ -3608,6 +4519,170 @@ describe('DappsController', () => {
 
       expect(controller.getDapp(AAVE_ID)?.isConnected).toBe(true)
       expect(controller.getDapp(CUSTOM_ID)).toBeDefined()
+    })
+  })
+
+  describe('dApp icons from other hosts', () => {
+    const SITE_URL = 'https://icon-test-dapp.xyz'
+    const OWN_ICON = 'https://icon-test-dapp.xyz/logo.png'
+    const THIRD_PARTY_ICON = 'https://res.cloudinary.com/logo.png'
+    // The icon of an app on the hand-picked impersonation list, used by a site posing as it
+    const IMPERSONATED_APP_ICON = 'https://app.uniswap.org/favicon.png'
+
+    const makeConnectRequest = (session: Session): DappConnectRequest => ({
+      id: 1,
+      kind: 'dappConnect',
+      meta: { params: {} },
+      dappPromises: [{ id: '', resolve: () => {}, reject: () => {}, meta: {}, session }]
+    })
+
+    const prepareSession = async (icon: string, name = 'Icon Test Dapp') => {
+      const { controller, mainCtrl } = await prepareTest()
+      await controller.initialLoadPromise
+      const session = await controller.getOrCreateDappSession({ tabId: 90, url: SITE_URL })
+      controller.setSessionProp(session.sessionId, { name, icon })
+
+      return { controller, mainCtrl, session }
+    }
+
+    test('a session keeps an icon on the site own domain', async () => {
+      const { session } = await prepareSession(OWN_ICON)
+
+      expect(session.icon).toBe(OWN_ICON)
+      expect(session.declaredIcon).toBe(OWN_ICON)
+    })
+
+    test('a session drops an icon on another host, keeping it only for the security checks', async () => {
+      const { session } = await prepareSession(THIRD_PARTY_ICON)
+
+      expect(session.icon).toBe('')
+      expect(session.declaredIcon).toBe(THIRD_PARTY_ICON)
+      // Never part of the state sent to the UI
+      expect(JSON.stringify(session.toJSON())).not.toContain(THIRD_PARTY_ICON)
+    })
+
+    test('a catalog app keeps its icon from any host', async () => {
+      const { controller } = await prepareTest(async (storageCtrl) => {
+        await storageCtrl.set('dappsV2', predefinedDapps)
+        await storageCtrl.set('lastDappsUpdateVersion', '1.0.0')
+      })
+      await controller.initialLoadPromise
+      const catalogDapp = predefinedDapps.find((d) => d.url.startsWith('https://'))!
+      const session = await controller.getOrCreateDappSession({ tabId: 91, url: catalogDapp.url })
+
+      controller.setSessionProp(session.sessionId, { icon: THIRD_PARTY_ICON })
+
+      expect(session.icon).toBe(THIRD_PARTY_ICON)
+    })
+
+    test('the app to connect gets no icon from another host', async () => {
+      const { controller, mainCtrl, session } = await prepareSession(THIRD_PARTY_ICON)
+      await mainCtrl.featureFlags.setFeatureFlag('scamAndPhishingChecker', false)
+
+      await controller.setDappToConnectIfNeeded(makeConnectRequest(session))
+
+      expect(controller.dappToConnect?.icon).toBe('')
+      expect(JSON.stringify(controller.toJSON().dappToConnect)).not.toContain(THIRD_PARTY_ICON)
+    })
+
+    test('flags a site that uses the icon of a well-known app, although the icon is not shown', async () => {
+      const { controller, mainCtrl, session } = await prepareSession(
+        IMPERSONATED_APP_ICON,
+        'Claim Rewards'
+      )
+      await mainCtrl.featureFlags.setFeatureFlag('scamAndPhishingChecker', false)
+
+      await controller.setDappToConnectIfNeeded(makeConnectRequest(session))
+
+      expect(controller.dappToConnect?.icon).toBe('')
+      expect(controller.dappToConnectImpersonation).toMatchObject({
+        appName: 'Uniswap',
+        reason: 'icon'
+      })
+    })
+
+    test('a site already on the scam lists gets no impersonation warning', async () => {
+      const { controller, mainCtrl, session } = await prepareSession(
+        IMPERSONATED_APP_ICON,
+        'Claim Rewards'
+      )
+      const updateDomainsSpy = jest
+        .spyOn(mainCtrl.phishing, 'updateDomainsBlacklistedStatus')
+        .mockImplementation(async (_urls, callback) => {
+          callback({ [session.id]: 'BLACKLISTED' })
+        })
+
+      try {
+        await controller.setDappToConnectIfNeeded(makeConnectRequest(session))
+
+        expect(controller.dappToConnect?.blacklisted).toBe('BLACKLISTED')
+        expect(controller.dappToConnectImpersonation).toBe(null)
+      } finally {
+        updateDomainsSpy.mockRestore()
+      }
+    })
+
+    test('clears the impersonation warning when there is no app to connect anymore', async () => {
+      const { controller, mainCtrl, session } = await prepareSession(
+        IMPERSONATED_APP_ICON,
+        'Claim Rewards'
+      )
+      await mainCtrl.featureFlags.setFeatureFlag('scamAndPhishingChecker', false)
+      await controller.setDappToConnectIfNeeded(makeConnectRequest(session))
+      expect(controller.dappToConnectImpersonation).not.toBe(null)
+
+      await controller.setDappToConnectIfNeeded(null)
+
+      expect(controller.dappToConnectImpersonation).toBe(null)
+    })
+
+    test('an app added from the UI with an icon on another host is stored without it', async () => {
+      const { controller } = await prepareTest()
+      await controller.initialLoadPromise
+
+      await controller.addDapp(
+        makeDapp({
+          id: 'icon-test-dapp.xyz',
+          name: 'Icon Test Dapp',
+          url: SITE_URL,
+          icon: THIRD_PARTY_ICON,
+          isCustom: true,
+          isConnected: true
+        })
+      )
+
+      expect(controller.getDapp('icon-test-dapp.xyz')?.icon).toBe('')
+    })
+
+    test('drops an icon on another host from apps stored before it was checked', async () => {
+      const { controller } = await prepareTest(async (storageCtrl) => {
+        await storageCtrl.set('dappsV2', [
+          makeDapp({
+            id: 'icon-test-dapp.xyz',
+            name: 'Icon Test Dapp',
+            url: SITE_URL,
+            icon: THIRD_PARTY_ICON,
+            isCustom: true,
+            isConnected: true,
+            connectedSources: ['injected']
+          }),
+          makeDapp({
+            id: 'own-icon-dapp.xyz',
+            name: 'Own Icon Dapp',
+            url: 'https://own-icon-dapp.xyz',
+            icon: 'https://own-icon-dapp.xyz/logo.png',
+            isCustom: true,
+            isConnected: true,
+            connectedSources: ['injected']
+          })
+        ])
+      })
+      await controller.initialLoadPromise
+
+      expect(controller.getDapp('icon-test-dapp.xyz')?.icon).toBe('')
+      expect(controller.getDapp('own-icon-dapp.xyz')?.icon).toBe(
+        'https://own-icon-dapp.xyz/logo.png'
+      )
     })
   })
 })

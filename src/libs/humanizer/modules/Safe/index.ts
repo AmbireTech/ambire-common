@@ -8,10 +8,15 @@ import {
   zeroAddress
 } from 'viem'
 
-import { allowedFallbackHandlers, allowedMulticallContracts } from '../../../../consts/safe'
+import { allowedFallbackHandlers } from '../../../../consts/safe'
 import { AccountOp, isSafeRejectionCall } from '../../../accountOp/accountOp'
 import { getCancelledNonce, isCancelAccountOp } from '../../../accountOp/cancel'
-import { decodeMultiSend } from '../../../safe/helpers'
+import { decodeMultiSend, isMultiSendContract } from '../../../safe/helpers'
+import {
+  getExecTransactionGasRefund,
+  getGasRefundVisualization,
+  getGasRefundWarning
+} from '../../erc7730/safeTxGasRefund'
 import {
   HumanizerCallModule,
   HumanizerVisualization,
@@ -23,12 +28,14 @@ import {
   getAddressVisualization,
   getBreak,
   getLabel,
+  getStructuredVisualization,
   getText,
   getToken,
   getWarning,
   HexIrCall,
   isHexCall,
-  padCallData
+  padCallData,
+  toLowerCaseHex
 } from '../../utils'
 
 const addOwnerWithThresholdAbi = parseAbi([
@@ -55,6 +62,7 @@ const execTransactionAbi = parseAbi([
   'function execTransaction(address to, uint256 value, bytes data, uint8 operation, uint256 safeTxGas, uint256 baseGas, uint256 gasPrice, address gasToken, address refundReceiver, bytes signatures) payable returns (bool)'
 ])
 const multiSendAbi = parseAbi(['function multiSend(bytes transactions)'])
+const approveHashAbi = parseAbi(['function approveHash(bytes32 hashToApprove)'])
 const createProxyWithNonceAbi = parseAbi([
   'function createProxyWithNonce(address _singleton, bytes initializer, uint256 saltNonce)'
 ])
@@ -66,12 +74,22 @@ const createProxyWithNonceL2Abi = parseAbi([
 // so a maliciously self-referential payload can't recurse getSafeHumanization indefinitely
 const MAX_SAFE_SETUP_HOOK_DEPTH = 4
 
+/**
+ * The action of an owner approving a Safe transaction onchain (`approveHash`), e.g. a smart
+ * account owner, which can't sign it. Matched by the activity to label the transaction
+ */
+export const SAFE_APPROVE_HASH_ACTION = 'Approve Safe transaction'
+
+/**
+ * Whether a Safe transaction with this operation and target needs the delegate call warning.
+ * Anything but a plain call (0) counts as a delegate call: `operation` is read from a whole ABI
+ * word, which can hold more than the 0 or 1 Safe accepts, and decoders differ on such a value
+ * (e.g. ethers keeps only its last byte, viem keeps all of it)
+ */
 export const shouldDisplaySafeDelegateCallWarning = (
   operation: bigint | number,
   to?: string
-): boolean =>
-  BigInt(operation) === 1n &&
-  (!to || !isAddress(to) || !allowedMulticallContracts.includes(getAddress(to)))
+): boolean => BigInt(operation) !== 0n && (!to || !isAddress(to) || !isMultiSendContract(to))
 
 export const getDelegateCallWarning = (
   operation: bigint | number,
@@ -82,7 +100,7 @@ export const getDelegateCallWarning = (
   if (shouldDisplaySafeDelegateCallWarning(operation, to))
     warnings.push(
       getWarning(
-        'You are about to delegate permissions to a contract not whitelisted by Safe. Proceed with caution',
+        "This lets a contract that isn't part of Safe act with full control of your Safe. Only continue if you trust it.",
         'SAFE{WALLET}_DELEGATE_CALL',
         undefined,
         to && isAddress(to) ? getAddress(to) : undefined
@@ -91,6 +109,21 @@ export const getDelegateCallWarning = (
 
   return warnings
 }
+
+/**
+ * A warning for a signed Safe transaction that can't be broken down into calls that do exactly
+ * what it does (see getSafeTxCallsFromMessage), so what it does may differ from what's shown.
+ * It has to be confirmed before signing, the same as on the sign transaction screen
+ * (see WARNINGS.safeTxNotShownAsCalls)
+ */
+export const getSafeTxNotBrokenDownWarning = (): HumanizerWarning => ({
+  ...getWarning(
+    "It can give another contract full control of your Safe, and we can't check what that contract will do. Some apps do this on purpose, but scammers do it too. Only sign it if you started it yourself in an app you trust.",
+    'SAFE{WALLET}_TX_NOT_BROKEN_DOWN'
+  ),
+  title: "We can't show what this transaction does",
+  promptBefore: ['sign']
+})
 
 const setupSelector = toFunctionSelector(setupAbi[0])
 const addOwnerWithThresholdSelector = toFunctionSelector(addOwnerWithThresholdAbi[0])
@@ -103,6 +136,7 @@ const setGuardSelector = toFunctionSelector(setGuardAbi[0])
 const setFallbackHandlerSelector = toFunctionSelector(setFallbackHandlerAbi[0])
 const setDomainVerifierSelector = toFunctionSelector(setDomainVerifierAbi[0])
 const multiSendSelector = toFunctionSelector(multiSendAbi[0])
+const approveHashSelector = toFunctionSelector(approveHashAbi[0])
 const execTransactionSelector = toFunctionSelector(execTransactionAbi[0])
 const createProxyWithNonceSelector = toFunctionSelector(createProxyWithNonceAbi[0])
 const createProxyWithNonceL2Selector = toFunctionSelector(createProxyWithNonceL2Abi[0])
@@ -111,18 +145,37 @@ export const getSafeHumanization = (
   safeAddr?: string,
   to?: string,
   value?: string | number | bigint,
-  data?: string,
+  rawData?: string,
   setupHookDepth = 0,
-  nonce?: string | number | bigint | null
-): { visuals?: HumanizerVisualization[]; warnings?: HumanizerWarning[] } | undefined => {
-  if (!data || !isHex(data)) return
+  nonce?: string | number | bigint | null,
+  /**
+   * Whether the call is the whole transaction and not one of several calls in it. Only a whole
+   * transaction can be a cancel: an empty call to the Safe among other calls cancels nothing
+   */
+  isWholeTransaction = true
+):
+  | {
+      visuals?: HumanizerVisualization[]
+      warnings?: HumanizerWarning[]
+      /** Whether this humanization is shown over the call's clear signing (ERC-7730) one */
+      preferredOverErc7730?: boolean
+    }
+  | undefined => {
+  if (!rawData || !isHex(rawData)) return
+  // this is also called directly with calldata from signed messages (e.g. a SafeTx), which never
+  // passes through humanizeCallWithModules, so upper-case calldata must be normalized here too,
+  // otherwise it would skip every selector check below along with its warnings
+  const data = toLowerCaseHex(rawData)
 
   const fullVisualization: HumanizerVisualization[] = []
   const warnings: HumanizerWarning[] = []
 
   const selector = data.substring(0, 10)
 
+  // the calls of a batch or a setup hook (setupHookDepth > 0) are never the whole transaction
   if (
+    isWholeTransaction &&
+    setupHookDepth === 0 &&
     to !== undefined &&
     value !== undefined &&
     isSafeRejectionCall([{ to, value: BigInt(value), data }], safeAddr ?? '')
@@ -403,7 +456,30 @@ export const getSafeHumanization = (
     }
   }
 
-  if (selector === multiSendSelector) {
+  if (selector === approveHashSelector) {
+    fullVisualization.push(getAction(SAFE_APPROVE_HASH_ACTION))
+    if (to && isAddress(to)) fullVisualization.push(getLabel('of'), getAddressVisualization(to))
+
+    // a malformed approval still gets the action label, only the hash is skipped
+    try {
+      const { args } = decodeFunctionData({ abi: approveHashAbi, data: padCallData(data, 1) })
+      const [safeTxHash] = args
+      fullVisualization.push(getBreak(), getLabel('Safe transaction hash'), getText(safeTxHash))
+    } catch (error) {
+      console.warn('Safe humanizer: failed to decode an approveHash call', error)
+    }
+
+    return {
+      visuals: fullVisualization,
+      // The Safe's own clear signing (ERC-7730) descriptor isn't listed on every network for every
+      // Safe version, so this one always wins to keep the approval looking the same everywhere
+      preferredOverErc7730: true
+    }
+  }
+
+  // Only Safe's own batch contracts are known to run the calls they're given. Any other contract
+  // can take the same calldata and do something else, so its calls aren't listed as a batch
+  if (selector === multiSendSelector && !!to && isMultiSendContract(to)) {
     fullVisualization.push(getAction('Batch of transactions'))
 
     let decodedTransactions: ReturnType<typeof decodeMultiSend> = []
@@ -459,7 +535,6 @@ const SafeModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall): IrCall
   const matcher = {
     [execTransactionSelector]: (matchedCall: HexIrCall): IrCall | undefined => {
       if (!matchedCall.to) return
-      if (matchedCall.value) return
       let args: unknown[]
 
       try {
@@ -484,15 +559,10 @@ const SafeModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall): IrCall
 
       // this decoded call is a nested `execTransaction` invocation (e.g. a relayer executing on
       // behalf of the Safe), so `accOp.nonce` does not necessarily reflect this inner Safe
-      // transaction's nonce and is intentionally not passed here
-      const safeSpecificHumanization = getSafeHumanization(
-        accOp.accountAddr,
-        to,
-        bigintValue,
-        data,
-        0,
-        accOp.nonce
-      )
+      // transaction's nonce and is intentionally not passed here. The Safe running the
+      // transaction is the one being called (`matchedCall.to`), which isn't the signing account
+      // when an owner executes it
+      const safeSpecificHumanization = getSafeHumanization(matchedCall.to, to, bigintValue, data)
       const fullVisualization = [
         getAction('Execute a Safe{WALLET} transaction'),
         getLabel('from'),
@@ -506,6 +576,17 @@ const SafeModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall): IrCall
           ...[getLabel('and'), getAction('Send'), getToken(zeroAddress, bigintValue)]
         )
 
+      // Value sent with the `execTransaction` call itself goes to the Safe, on top of what the
+      // Safe transaction does
+      if (matchedCall.value)
+        fullVisualization.push(
+          getBreak(),
+          getAction('Send'),
+          getToken(zeroAddress, matchedCall.value),
+          getLabel('to'),
+          getAddressVisualization(matchedCall.to)
+        )
+
       const warnings: HumanizerWarning[] = []
 
       if (safeSpecificHumanization) {
@@ -517,7 +598,17 @@ const SafeModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall): IrCall
       const delegateCallWarnings = getDelegateCallWarning(bigintOperation, to)
       if (delegateCallWarnings.length) warnings.push(...delegateCallWarnings)
 
-      return { ...matchedCall, fullVisualization, warnings }
+      // Paid by the Safe on top of what the Safe transaction does, so it's shown even when the
+      // transaction is shown some other way (e.g. with an ERC-7730 descriptor)
+      const gasRefund = getExecTransactionGasRefund(matchedCall.data)
+      if (gasRefund) fullVisualization.push(getBreak(), ...getGasRefundVisualization(gasRefund))
+      warnings.push(...getGasRefundWarning(gasRefund))
+
+      return {
+        ...matchedCall,
+        fullVisualization: getStructuredVisualization(fullVisualization),
+        warnings
+      }
     }
   }
   let newCall = call
@@ -532,13 +623,17 @@ const SafeModule: HumanizerCallModule = (accOp: AccountOp, call: IrCall): IrCall
     call.value,
     call.data,
     0,
-    displayedNonce
+    displayedNonce,
+    accOp.calls.length <= 1
   )
   if (safeSpecificHumanization) {
     newCall = {
       ...call,
-      fullVisualization: safeSpecificHumanization.visuals,
-      warnings: safeSpecificHumanization.warnings
+      fullVisualization: safeSpecificHumanization.visuals
+        ? getStructuredVisualization(safeSpecificHumanization.visuals)
+        : undefined,
+      warnings: safeSpecificHumanization.warnings,
+      ...(safeSpecificHumanization.preferredOverErc7730 && { preferredOverErc7730: true })
     }
   } else if (isHexCall(call)) {
     const match = matcher[call.data.slice(0, 10)]

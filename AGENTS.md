@@ -15,8 +15,8 @@ Note: This package does not include compiled JS and TS output in the repository.
 ## Common commands
 - Install dependencies: `npm install`
 - Run one Jest test file: `npm run jest -- path/to/file.test.ts`
-- Type-check: `npm run type:check`
-- Lint and auto-fix source files: `npm run lint:fix`
+- Type-check: `npm run type:check-new`. It fails only on errors that are not in `.tsc-baseline.json`. A standalone install and the app checkout report different errors and the baseline covers both, so never regenerate it from one setup only
+- Lint and auto-fix source files: `npm run lint:fix`. Errors in `eslint-suppressions.json` are allowed. After you fix one, run `npx eslint ./src --prune-suppressions`
 - Compile contracts: `npm run compile:contracts`
 - Run Hardhat compile + tests: `npm run hardhat`
 
@@ -26,6 +26,16 @@ Note: This package does not include compiled JS and TS output in the repository.
 - Use `npm` for package management
 - All code must be environment-agnostic; do not use platform-specific APIs (e.g. `window`, `document`, `React Native` APIs)
 - NO new RPC providers should be constructed. ALWAYS use `ProvidersController`.
+- Before changing the bundled ERC-7730 registry (`scripts/erc7730/`, `src/consts/erc7730/`), read `scripts/erc7730/AGENTS.md`
+
+### Public repository:
+This repository is public. Anyone can read the code comments, test names, log messages, commit messages, branch names, PR titles, PR descriptions and PR comments. Follow responsible disclosure and keep it professional:
+- Security fixes: describe **what** the change does (e.g. "Validate `chainId` before signing"). Same for `BUG:` test names. Describe how the old code could be exploited (attack steps, impact) only in the private `ambire-app` repo (PR description, PR comment or issue) and link to it from here
+- No secrets, API keys, private endpoints or links to internal tools (error tracking like Sentry, staging, dashboards, private docs)
+- No data that can identify real users: blockchain addresses, emails, usernames (Discord, Telegram, X) or other details from support chats, tickets or logs. Test addresses and addresses of public contracts are fine
+- No information shared with us in confidence (e.g. by partners or under an NDA)
+- Keep the tone factual. Don't blame people, partners or other projects
+- When you work from `ambire-app`, its private context (Sentry issues, user reports, exploit details) must not end up in this repo. If reviewers need more context, put it in the private `ambire-app` repo and link to it, e.g. `AmbireTech/ambire-app#123`
 
 ### Code quality:
 - Code usually runs continuously for long periods of time (especially in browser extension environments), so memory leaks, listeners, and orphaned async processes can accumulate and cause performance, stability, or reliability issues over time.
@@ -41,7 +51,7 @@ Note: This package does not include compiled JS and TS output in the repository.
 - Comments of reusable functions, types and constants should be public to allow reading them on hover (but don't edit existing comments that are outside of the scope of the task).
 
 ## Tests:
-- ALWAYS write test cases that cover positive, negative, edge cases and security implications of the code you change or add.
+- ALWAYS cover the positive, negative, edge-case and security behaviour of the code you change or add, with the fewest tests that would go red on a real regression. Assert several outcomes of one scenario in one test, and split only when the setup differs.
 - Before adding a new testing pattern, inspect nearby *.test.ts files or tests for a similar controller/library and follow the local style.
 - NEVER cover up bugs and security issues by writing tests that expect buggy behaviour. If you find a bug, write a test that fails because of it, prefix it with `BUG:`, and report it to the human in your answer.
 - `console.warn` is silenced in all tests (`test/silenceConsoleWarn.ts`), so a warning logged in a test never shows up in the output.

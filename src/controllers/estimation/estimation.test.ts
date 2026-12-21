@@ -46,7 +46,6 @@ const account: Account = {
 const network: Network = {
   ...predefinedNetworks.find((net) => net.chainId === CHAIN_ID)!,
   has7702: false,
-  hasRelayer: false,
   erc4337: { enabled: false, hasPaymaster: false, hasBundlerSupport: false }
 }
 

@@ -25,6 +25,11 @@ export interface TransferUpdate {
   /** Selecting a token switches the form out of NFT mode, if it was in it */
   selectedToken?: TokenResult
   amount?: string
+  /**
+   * Set only when `amount` comes from the amount input itself, which already shows it. Otherwise
+   * the controller tells the UI to show the new amount in the field.
+   */
+  isAmountUpdateFromField?: boolean
   shouldSetMaxAmount?: boolean
   addressState?: AddressStateOptional
   isRecipientAddressUnknownAgreed?: boolean
@@ -41,6 +46,17 @@ export type AddressPoisoningMatch = {
   matchedSuffixCharsCount: number
   // Number of positions where the address body differs. A very low count means a likely typo.
   differingCharsCount: number
+  // Set when the matched address is one of the user's own accounts, instead of an address
+  // they have sent to before
+  matchedOwnAccountLabel?: string
+}
+
+/**
+ * A domain the user has sent to before that the typed recipient domain most likely misspells.
+ * `matchedDomain` is lowercased, so it can be put back in the recipient field as it is.
+ */
+export type DomainTypoMatch = {
+  matchedDomain: string
 }
 
 export type AmountAdjustmentInfo = {

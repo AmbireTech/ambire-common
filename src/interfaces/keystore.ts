@@ -11,6 +11,7 @@ import { Account } from './account'
 import { ControllerInterface } from './controller'
 import { Hex } from './hex'
 import { Network } from './network'
+import { PrivacyProviderId } from './privateAccount'
 import { EIP7702Signature } from './signatures'
 // TODO: Handle better to prevent dep cycle
 import { TypedMessageUserRequest } from './userRequest'
@@ -35,8 +36,7 @@ export interface ExternalSignerController {
   isUnlocked?: (path?: string, expectedKeyOnThisPath?: string) => boolean
   unlock?: (
     path: ReturnType<typeof getHdPathFromTemplate>,
-    expectedKeyOnThisPath?: string,
-    shouldOpenLatticeConnectorInTab?: boolean // Lattice specific
+    expectedKeyOnThisPath?: string
   ) => Promise<'ALREADY_UNLOCKED' | 'JUST_UNLOCKED'>
   unlockedPath?: string
   unlockedPathKeyAddr?: string
@@ -51,7 +51,6 @@ export interface ExternalSignerController {
   isWebHID?: boolean // Ledger specific
   singerEth?: any // Ledger specific
   appName?: string // Lattice specific
-  creds?: any // Lattice specific
   network?: any // Lattice specific
   masterFingerprint?: string // Optional for some wallets, but can be used for additional info
   currentRequest?: QrRequest | null // Qr based specific
@@ -171,6 +170,17 @@ export type AESGCMEncrypted = {
 
 export type KeystoreEncryptedPayload = string | AESGCMEncrypted
 
+/**
+ * The saved session of a paired GridPlus Lattice1 (the gridplus-sdk client data), encrypted
+ * with the main key. It holds the key the Lattice was paired with, so it stays on this device:
+ * it is stored apart from the keys and seeds and never synced. `version` changes when the
+ * stored shape does, so an entry this app can't read is recognized and removed.
+ */
+export type StoredLatticeSession = {
+  version: number
+  encrypted: AESGCMEncrypted
+}
+
 export type MainKeyEncryptedWithSecret = {
   id: string
   scryptParams: ScryptParams
@@ -208,11 +218,20 @@ export type QrProtocolType = 'ur' | 'airgap'
 
 export type NfcWalletType = 'keycard' // We can add more supported NFC (tap-to-sign) cards here in the future
 
-export type ExternalKey = {
+type ExternalKeyBase = {
   addr: Account['addr']
-  type: 'trezor' | 'onekey' | 'ledger' | 'lattice' | 'qr' | 'nfc' | 'pq1'
   label: string
   dedicatedToOneSA: boolean
+}
+
+/** A key on a hardware wallet that derives it on a BIP-32 path (`hdPathTemplate` + `index`). */
+export type HdExternalKey = ExternalKeyBase & {
+  /**
+   * The maker (or the protocol, for `qr` and `nfc`), the model is in `meta.deviceModel`.
+   * `ambire` keys (the Ambire Ice) are signed for through the Trezor flows, as the Ambire Ice
+   * runs Trezor's firmware, but by their own device, so they're a type of their own
+   */
+  type: 'trezor' | 'ambire' | 'onekey' | 'ledger' | 'lattice' | 'qr' | 'nfc'
   meta: {
     deviceId: string
     deviceModel: string
@@ -228,6 +247,25 @@ export type ExternalKey = {
   }
 }
 
+/**
+ * A key on a PQ1 (post-quantum) hardware wallet. PQ1 has no BIP-32 derivation, so the key has
+ * no HD path: the device holds 256 numbered accounts, and `index` is the account's number.
+ * Its `meta` deliberately has no catch-all `[key: string]: any`, so code that reads
+ * `meta.hdPathTemplate` off any external key fails to compile until it handles PQ1 keys.
+ */
+export type Pq1ExternalKey = ExternalKeyBase & {
+  type: 'pq1'
+  meta: {
+    deviceId: string
+    deviceModel: string
+    /** The account's number on the device (0-255), which the device signs with */
+    index: number
+    createdAt: number | null
+  }
+}
+
+export type ExternalKey = HdExternalKey | Pq1ExternalKey
+
 export type StoredKey =
   | (InternalKey & { privKey: KeystoreEncryptedPayload })
   | (ExternalKey & { privKey: null })
@@ -236,7 +274,15 @@ export type KeystoreSeed = {
   id: string
   label: string
   seed: string
+  /** Set only when the user chose to save the passphrase on this device */
   seedPassphrase?: string | null
+  /**
+   * The BIP32 master fingerprint of the phrase with its passphrase, set for phrases added with
+   * a passphrase since it became optional to save. Tells the passphrase apart without storing it.
+   */
+  passphraseFingerprint?: string
+  /** What follows "Passphrase" in the name of a phrase added with a passphrase, e.g. "1" */
+  passphraseLabel?: string
   hdPathTemplate: HD_PATH_TEMPLATE_TYPE
   notBackedUp?: boolean
 }
@@ -247,13 +293,45 @@ export type StoredKeystoreSeed = Omit<KeystoreSeed, 'seed' | 'seedPassphrase'> &
    */
   seed: KeystoreEncryptedPayload
   seedPassphrase?: KeystoreEncryptedPayload | null
+  /**
+   * Per privacy provider, the key its accounts derive from (a `PrivacyKeyMaterial`), the only
+   * source of their keys. Stored on adding the provider's account when the passphrase isn't saved,
+   * as it can't be derived again without it, and on first use otherwise. Dropped when the account
+   * is removed, and never synced. AES-GCM only, as the legacy AES-CTR payloads aren't authenticated.
+   */
+  privacyKeys?: Partial<Record<PrivacyProviderId, AESGCMEncrypted>>
+}
+
+/**
+ * What a `privacyKeys` entry decrypts to: the HD node at the provider's root path, so all its
+ * keys derive from it and none outside it. A provider with another key scheme adds a kind.
+ */
+export type PrivacyKeyMaterial = {
+  kind: 'bip32Node'
+  /** Where `xprv` was derived, checked against the provider's root path on reading it */
+  path: string
+  /** The node's extended private key: its key and chain code, so the paths below it derive */
+  xprv: string
 }
 
 export type KeystoreTempSeed = {
   seed: string
   seedPassphrase?: string | null
+  /** Saves `seedPassphrase` on this device. Off unless the user turns it on */
+  shouldSavePassphrase?: boolean
   hdPathTemplate: HD_PATH_TEMPLATE_TYPE
   notBackedUp?: boolean
+}
+
+/**
+ * A recovery phrase decrypted from a sync, held until the synced accounts are added. `id` is
+ * its id on the other device, which the synced keys' `fromSeedId` point to.
+ */
+export type SyncedSeed = KeystoreTempSeed & {
+  id: StoredKeystoreSeed['id']
+  /** Brought instead of a passphrase that the other device doesn't save */
+  passphraseFingerprint?: string
+  passphraseLabel?: StoredKeystoreSeed['passphraseLabel']
 }
 
 export type KeystoreSignerType = {
@@ -274,13 +352,8 @@ export type ReadyToAddKeys = {
     dedicatedToOneSA: InternalKey['dedicatedToOneSA']
     meta: InternalKey['meta']
   }[]
-  external: {
-    addr: ExternalKey['addr']
-    label: string
-    type: ExternalKey['type']
-    dedicatedToOneSA: Key['dedicatedToOneSA']
-    meta: ExternalKey['meta']
-  }[]
+  // The whole union, rather than each field's, so a key's `meta` always matches its `type`
+  external: ExternalKey[]
 }
 
 export type KeyPreferences = {

@@ -1,13 +1,15 @@
-import { FeatureFlags } from '@/consts/featureFlags'
 import { RPCProvider } from '@/interfaces/provider'
 import { NameExpiry, ReverseLookupResult } from '@/services/ensDomains/ensDomains'
 
-export type NameServiceId = 'ens' | 'namoshi' | 'gns'
+export type NameServiceId = 'ens' | 'namoshi' | 'gns' | 'wns'
 
 export type NetworkMode = 'mainnet' | 'testnet'
 
 /** Resolved primary names for an address, keyed by name service. */
 export type ResolvedNames = Partial<Record<NameServiceId, string | null>>
+
+/** The name to display for an address, with the service that owns it. */
+export type PrimaryName = { id: NameServiceId; name: string }
 
 export type ResolveContext = {
   /**
@@ -17,6 +19,11 @@ export type ResolveContext = {
    */
   getProvider: (chainId: string) => RPCProvider | undefined
   networkMode: NetworkMode
+  /**
+   * Whether names stored offchain may resolve through the servers they point to
+   * (EIP-3668). When false, nothing is sent to those servers.
+   */
+  ccipRead: boolean
 }
 
 export type ForwardResolution = {
@@ -40,8 +47,6 @@ export interface NameResolver {
   readonly id: NameServiceId
   /** Human-readable service name shown to the user (e.g. 'ENS'). */
   readonly label: string
-  /** Omit to always enable; otherwise the service is gated by this feature flag. */
-  readonly featureFlag?: keyof FeatureFlags
   /**
    * Exactly one resolver is the fallback (ENS): it handles any name not claimed by a more specific
    * service. `matches` is consulted for specific services first, the fallback last.
@@ -75,4 +80,10 @@ export interface NameResolver {
    * Only meaningful when `capabilities.expiry` is true.
    */
   shouldRefetchExpiry?(name: string, cachedExpiry: NameExpiry | null | undefined): boolean
+  /**
+   * Whether the address still holds an expired name that it can renew. Only for a service whose names
+   * stop resolving on their expiry date (WNS), where a lookup can't tell an expired name from a moved
+   * one. Throws when the read fails.
+   */
+  isHeldInGracePeriod?(name: string, address: string, ctx: ResolveContext): Promise<boolean>
 }

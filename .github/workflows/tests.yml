@@ -13,6 +13,14 @@ on:
       - main
       - 'release/*'
     types: [opened, synchronize, reopened, ready_for_review]
+  # Called by `update-erc7730-registry.yml`, as a PR opened with the workflow's token doesn't start
+  # the workflows of the PR
+  workflow_call:
+    inputs:
+      ref:
+        description: 'The commit to check out (default: the commit of the event)'
+        type: string
+        required: false
 jobs:
   tests:
     name: Tests
@@ -21,15 +29,20 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.event_name == 'workflow_dispatch'
 
     concurrency:
-      group: ${{ github.workflow }}-${{ github.ref }}
+      # Prefixed, as `github.workflow` is the caller's name when called by another workflow, so
+      # without the prefix this job would share a group with the checks of the same caller
+      group: tests-${{ github.workflow }}-${{ github.ref }}
     steps:
       # - name: Add SSH key to chekout a private repo
-      #   uses: webfactory/ssh-agent@v0.9.1
+      #   uses: webfactory/ssh-agent@v0.10.0
       #   with:
       #     ssh-private-key: ${{ secrets.DEPLOY_KEY }}
 
       - name: Checkout code 🛎️
         uses: actions/checkout@v6
+        with:
+          # Empty, unless called by another workflow
+          ref: ${{ inputs.ref }}
 
       - name: Install Node.js ⚙️
         uses: actions/setup-node@v6

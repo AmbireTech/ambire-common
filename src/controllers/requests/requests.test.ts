@@ -1,5 +1,6 @@
 import { errorCodes } from 'eth-rpc-errors'
-import { Wallet, ZeroAddress } from 'ethers'
+import { hexlify, toUtf8Bytes, Wallet, ZeroAddress } from 'ethers'
+import { createSiweMessage, SiweMessage } from 'viem/siwe'
 
 import { afterEach, describe, expect, test } from '@jest/globals'
 
@@ -21,9 +22,10 @@ import { Platform } from '../../interfaces/platform'
 import {
   BenzinUserRequest,
   CallsUserRequest,
-  SwitchAccountRequest,
   DappConnectRequest,
   PlainTextMessageUserRequest,
+  SiweMessageUserRequest,
+  SwitchAccountRequest,
   TypedMessageUserRequest,
   UserRequest
 } from '../../interfaces/userRequest'
@@ -32,16 +34,17 @@ import { POOL_RAGEQUIT_INTERFACE } from '../../libs/privacyPools/ragequit'
 import * as safeLib from '../../libs/safe/safe'
 import { SwapAndBridgeFormStatus } from '../../libs/swapAndBridge/constants'
 import { generateUuid } from '../../utils/uuid'
+import wait from '../../utils/wait'
 import { EstimationController } from '../estimation/estimation'
 import { SignAccountOpController } from '../signAccountOp/signAccountOp'
 
 import type { SafeMultisigConfirmationResponse } from '@safe-global/types-kit'
 
-import type { AccountOp } from '../../libs/accountOp/accountOp'
-import type { Call } from '../../libs/accountOp/types'
 import type { IRequestsController } from '../../interfaces/requests'
 import type { ISignAccountOpController } from '../../interfaces/signAccountOp'
+import type { AccountOp } from '../../libs/accountOp/accountOp'
 import type { SubmittedAccountOp } from '../../libs/accountOp/submittedAccountOp'
+import type { Call } from '../../libs/accountOp/types'
 
 const MOCK_SESSION = new Session({ tabId: 1, url: 'https://test-dApp.com' })
 const NOW = 1_700_000_000_000
@@ -264,6 +267,7 @@ const prepareTest = async (
       provider: mainCtrl.providers.providers[network.chainId.toString()]!,
       phishing: mainCtrl.phishing,
       dapps: mainCtrl.dapps,
+      privacyPools: mainCtrl.privacyPools,
       fromRequestId: requestId,
       accountOp: {
         id: generateUuid(),
@@ -423,6 +427,36 @@ const makeMessageRequest = (
   dappPromises: [{ id, resolve: () => {}, reject, session: MOCK_SESSION, meta: {} }]
 })
 
+const SIWE_FIXTURE: SiweMessage = {
+  domain: 'test-dapp.com',
+  address: '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8',
+  statement: 'Sign in to the test dapp.',
+  uri: 'https://test-dapp.com',
+  version: '1',
+  chainId: 1,
+  nonce: '12345678',
+  issuedAt: new Date('2024-01-01T00:00:00.000Z')
+}
+
+/** A sign-in (SIWE) request for the selected account, from the test app. */
+const makeSiweRequest = (id: string, reject: (err: any) => void): SiweMessageUserRequest => ({
+  id,
+  kind: 'siwe',
+  meta: {
+    params: {
+      message: hexlify(toUtf8Bytes(createSiweMessage(SIWE_FIXTURE))) as Hex,
+      parsedMessage: SIWE_FIXTURE,
+      siweValidityStatus: 'valid',
+      autoLoginStatus: 'no-policy',
+      isAutoLoginEnabledByUser: false,
+      autoLoginDuration: 0
+    },
+    accountAddr: '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8',
+    chainId: 1n
+  },
+  dappPromises: [{ id, resolve: () => {}, reject, session: MOCK_SESSION, meta: {} }]
+})
+
 describe('RequestsController ', () => {
   beforeEach(() => {
     jest.restoreAllMocks()
@@ -430,6 +464,305 @@ describe('RequestsController ', () => {
   // Registered after the restoreAllMocks above, so it's not undone right away. The requests
   // build signAccountOps that estimate in the background, nothing here asserts on the bundler
   mockBundlerRequestsBeforeEach()
+
+  describe('a dApp transaction that is being built', () => {
+    const buildDappTransaction = (
+      controller: IRequestsController,
+      dappPromise: { id: string; resolve: jest.Mock; reject: jest.Mock }
+    ) =>
+      controller.build({
+        type: 'dappRequest',
+        params: {
+          request: {
+            method: 'eth_sendTransaction',
+            params: [
+              {
+                from: '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8',
+                to: ZeroAddress,
+                value: '0x0',
+                data: '0x'
+              }
+            ],
+            session: MOCK_SESSION
+          },
+          dappPromise: { ...dappPromise, session: MOCK_SESSION }
+        }
+      })
+
+    test('opens the request window with a loader right away and shows the transaction in it', async () => {
+      const { controller, accountsCtrl } = await prepareTest(true)
+      let releaseStateFetch!: () => void
+      const stateFetchGate = new Promise<void>((resolve) => {
+        releaseStateFetch = resolve
+      })
+      const updateAccountStateSpy = jest
+        .spyOn(accountsCtrl, 'updateAccountState')
+        .mockImplementation(async (_addr, blockTag) => {
+          // Only the fresh nonce is slow, the checks before the loader opens are not
+          if (blockTag === 'pending') await stateFetchGate
+        })
+
+      const build = buildDappTransaction(controller, {
+        id: 'slow-build-test',
+        resolve: jest.fn(),
+        reject: jest.fn()
+      })
+      await wait(0)
+      await controller.requestWindow.openWindowPromise
+
+      expect(controller.hasPendingUserRequest).toBe(true)
+      expect(updateAccountStateSpy).toHaveBeenCalledWith(
+        '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8',
+        'pending',
+        [1n],
+        { maxDataAgeMs: 0 }
+      )
+      const loaderWindow = controller.requestWindow.windowProps
+      expect(loaderWindow).not.toBe(null)
+      expect(controller.currentUserRequest).toBe(null)
+
+      releaseStateFetch()
+      await build
+
+      expect(controller.hasPendingUserRequest).toBe(false)
+      expect(controller.currentUserRequest?.kind).toBe('calls')
+      // The request shows in the loader's window, which never closed
+      expect(controller.requestWindow.windowProps?.id).toBe(loaderWindow?.id)
+
+      await controller.rejectUserRequests(
+        'Test cleanup',
+        controller.userRequests.map(({ id }) => id)
+      )
+    })
+
+    test('closes the loader window when the transaction fails to build', async () => {
+      const { controller, accountsCtrl } = await prepareTest(true)
+      jest.spyOn(accountsCtrl, 'updateAccountState').mockImplementation(async (_addr, blockTag) => {
+        if (blockTag === 'pending') throw new Error('RPC is down')
+      })
+      const closeRequestWindowSpy = jest.spyOn(controller, 'closeRequestWindow')
+
+      await expect(
+        buildDappTransaction(controller, {
+          id: 'failed-build-test',
+          resolve: jest.fn(),
+          reject: jest.fn()
+        })
+      ).rejects.toThrow('RPC is down')
+      expect(closeRequestWindowSpy).toHaveBeenCalled()
+
+      expect(controller.hasPendingUserRequest).toBe(false)
+      expect(controller.currentUserRequest).toBe(null)
+      expect(controller.requestWindow.windowProps).toBe(null)
+    })
+
+    test('does not open the loader for a transaction from an account that is not in the wallet', async () => {
+      const { controller } = await prepareTest(true)
+      const openRequestWindowSpy = jest.spyOn(controller, 'openRequestWindow')
+      await expect(
+        controller.build({
+          type: 'dappRequest',
+          params: {
+            request: {
+              method: 'eth_sendTransaction',
+              params: [{ from: '0x0000000000000000000000000000000000000001', to: ZeroAddress }],
+              session: MOCK_SESSION
+            },
+            dappPromise: {
+              id: 'unknown-account-test',
+              resolve: jest.fn(),
+              reject: jest.fn(),
+              session: MOCK_SESSION
+            }
+          }
+        })
+      ).rejects.toThrow("isn't in your wallet")
+      expect(openRequestWindowSpy).not.toHaveBeenCalled()
+      expect(controller.hasPendingUserRequest).toBe(false)
+    })
+
+    test('still opens an in-wallet transaction while a closed loader is built', async () => {
+      const { controller, accountsCtrl } = await prepareTest(true)
+      let releaseStateFetch!: () => void
+      const stateFetchGate = new Promise<void>((resolve) => {
+        releaseStateFetch = resolve
+      })
+      jest
+        .spyOn(accountsCtrl, 'updateAccountState')
+        .mockImplementation(async (_addr, blockTag, networks) => {
+          if (blockTag === 'pending' && networks?.includes(1n)) await stateFetchGate
+        })
+
+      const build = buildDappTransaction(controller, {
+        id: 'closed-loader-in-wallet-test',
+        resolve: jest.fn(),
+        reject: jest.fn()
+      })
+      await wait(0)
+      await controller.requestWindow.openWindowPromise
+      await controller.closeRequestWindow()
+
+      await controller.build({
+        type: 'calls',
+        params: {
+          executionType: 'open-request-window',
+          userRequestParams: {
+            calls: [{ to: ZeroAddress, value: 1n, data: '0x' }],
+            meta: { accountAddr: '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8', chainId: 10n }
+          }
+        }
+      })
+
+      expect(controller.currentUserRequest?.meta.chainId).toBe(10n)
+      expect(controller.requestWindow.windowProps).not.toBe(null)
+
+      releaseStateFetch()
+      await build
+      await controller.rejectUserRequests(
+        'Test cleanup',
+        controller.userRequests.map(({ id }) => id)
+      )
+    })
+
+    test('queues the transaction when the user closes the loader while it is built', async () => {
+      const { controller, accountsCtrl, uiCtrl } = await prepareTest(true)
+      let releaseStateFetch!: () => void
+      const stateFetchGate = new Promise<void>((resolve) => {
+        releaseStateFetch = resolve
+      })
+      jest.spyOn(accountsCtrl, 'updateAccountState').mockImplementation(async (_addr, blockTag) => {
+        if (blockTag === 'pending') await stateFetchGate
+      })
+
+      const build = buildDappTransaction(controller, {
+        id: 'closed-loader-test',
+        resolve: jest.fn(),
+        reject: jest.fn()
+      })
+      await wait(0)
+      await controller.requestWindow.openWindowPromise
+      expect(controller.hasPendingUserRequest).toBe(true)
+
+      await controller.closeRequestWindow()
+      expect(controller.requestWindow.windowProps).toBe(null)
+      // The closed loader no longer counts, so a new request window wouldn't show it
+      expect(controller.hasPendingUserRequest).toBe(false)
+      const openRequestWindowSpy = jest.spyOn(controller, 'openRequestWindow')
+      const createNotification = jest.spyOn(uiCtrl.notification, 'create')
+
+      releaseStateFetch()
+      await build
+
+      expect(controller.hasPendingUserRequest).toBe(false)
+      expect(controller.userRequests.map(({ kind }) => kind)).toEqual(['calls'])
+      expect(controller.currentUserRequest).toBe(null)
+      expect(controller.requestWindow.windowProps).toBe(null)
+      expect(openRequestWindowSpy).not.toHaveBeenCalled()
+      expect(createNotification.mock.calls).toEqual([
+        [
+          {
+            title: 'Transaction queued',
+            message: 'Queued pending transactions are available on your Dashboard.'
+          }
+        ]
+      ])
+
+      await controller.rejectUserRequests(
+        'Test cleanup',
+        controller.userRequests.map(({ id }) => id)
+      )
+    })
+
+    test('shows a transaction that an app sends while the request window closes', async () => {
+      const { controller, accountsCtrl, uiCtrl } = await prepareTest(true)
+      let releaseStateFetch!: () => void
+      const stateFetchGate = new Promise<void>((resolve) => {
+        releaseStateFetch = resolve
+      })
+      jest.spyOn(accountsCtrl, 'updateAccountState').mockImplementation(async (_addr, blockTag) => {
+        if (blockTag === 'pending') await stateFetchGate
+      })
+      await controller.addUserRequests([{ ...DAPP_CONNECT_REQUEST, id: 'closed-request' }])
+      const createNotification = jest.spyOn(uiCtrl.notification, 'create')
+      const closeView = uiCtrl.requestView.close.bind(uiCtrl.requestView)
+      let build: Promise<void> | undefined
+      jest.spyOn(uiCtrl.requestView, 'close').mockImplementationOnce(async (winId) => {
+        await closeView(winId)
+        build = buildDappTransaction(controller, {
+          id: 'arrived-while-closing-test',
+          resolve: jest.fn(),
+          reject: jest.fn()
+        })
+        await wait(0)
+      })
+
+      await controller.closeRequestWindow()
+      expect(controller.hasPendingUserRequest).toBe(true)
+
+      releaseStateFetch()
+      await build
+
+      expect(controller.currentUserRequest?.kind).toBe('calls')
+      expect(controller.requestWindow.windowProps).not.toBe(null)
+      expect(createNotification).not.toHaveBeenCalled()
+
+      await controller.rejectUserRequests(
+        'Test cleanup',
+        controller.userRequests.map(({ id }) => id)
+      )
+    })
+
+    test('notifies once with the full count when the user closes the loader while other transactions wait', async () => {
+      const { controller, accountsCtrl, uiCtrl } = await prepareTest(true)
+      let releaseStateFetch!: () => void
+      const stateFetchGate = new Promise<void>((resolve) => {
+        releaseStateFetch = resolve
+      })
+      jest
+        .spyOn(accountsCtrl, 'updateAccountState')
+        .mockImplementation(async (_addr, blockTag, networks) => {
+          if (blockTag === 'pending' && networks?.includes(1n)) await stateFetchGate
+        })
+      await controller.build({
+        type: 'calls',
+        params: {
+          executionType: 'queue',
+          userRequestParams: {
+            calls: [{ to: ZeroAddress, value: 1n, data: '0x' }],
+            meta: { accountAddr: '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8', chainId: 10n }
+          }
+        }
+      })
+
+      const build = buildDappTransaction(controller, {
+        id: 'closed-loader-with-queue-test',
+        resolve: jest.fn(),
+        reject: jest.fn()
+      })
+      await wait(0)
+      await controller.requestWindow.openWindowPromise
+      const createNotification = jest.spyOn(uiCtrl.notification, 'create')
+
+      await controller.closeRequestWindow()
+      releaseStateFetch()
+      await build
+
+      expect(controller.userRequests.map(({ meta }) => meta.chainId)).toEqual([10n, 1n])
+      expect(createNotification.mock.calls).toEqual([
+        [
+          {
+            title: '2 transactions queued',
+            message: 'Queued pending transactions are available on your Dashboard.'
+          }
+        ]
+      ])
+
+      await controller.rejectUserRequests(
+        'Test cleanup',
+        controller.userRequests.map(({ id }) => id)
+      )
+    })
+  })
 
   test('Add and then remove a user request', async () => {
     const { controller, getCallsRequest } = await prepareTest()
@@ -901,6 +1234,140 @@ describe('RequestsController ', () => {
     })
   })
 
+  describe('upper-case call data', () => {
+    const accountAddr = '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'
+    const to = '0xa07D75aacEFd11b425AF7181958F0F85c312f143'
+    const lowerCaseData = `0xa9059cbb${'00'.repeat(12)}${'ab'.repeat(20)}${'00'.repeat(29)}abcdef`
+    const upperCaseData = `0x${lowerCaseData.slice(2).toUpperCase()}`
+
+    const buildCallsRequest = (
+      controller: Awaited<ReturnType<typeof prepareTest>>['controller'],
+      data: string
+    ) =>
+      controller.build({
+        type: 'calls',
+        params: {
+          executionType: 'queue',
+          userRequestParams: {
+            calls: [{ to, value: 0n, data }],
+            meta: { accountAddr, chainId: 1n }
+          }
+        }
+      })
+
+    const getCallDatas = (controller: Awaited<ReturnType<typeof prepareTest>>['controller']) =>
+      controller.userRequests
+        .filter((r) => r.kind === 'calls')
+        .flatMap((r) => r.signAccountOp.accountOp.calls.map((call) => call.data))
+
+    test('a new request keeps the call data in lower case', async () => {
+      const { controller } = await prepareTest()
+      await buildCallsRequest(controller, upperCaseData)
+
+      expect(getCallDatas(controller)).toEqual([lowerCaseData])
+    })
+
+    test('calls added to an open request keep their call data in lower case', async () => {
+      const { controller } = await prepareTest()
+      await buildCallsRequest(controller, lowerCaseData)
+      await buildCallsRequest(controller, upperCaseData)
+
+      expect(getCallDatas(controller)).toEqual([lowerCaseData, lowerCaseData])
+    })
+  })
+
+  describe('smart account upgrade', () => {
+    const accountAddr = '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'
+    const call = { to: '0xa07D75aacEFd11b425AF7181958F0F85c312f143', value: 1n, data: '0x' }
+    const upgradeCall = { to: ZeroAddress, value: 0n, data: '0x' }
+
+    const buildBatchRequest = (controller: Awaited<ReturnType<typeof prepareTest>>['controller']) =>
+      controller.build({
+        type: 'calls',
+        params: {
+          executionType: 'queue',
+          userRequestParams: { calls: [call], meta: { accountAddr, chainId: 1n } }
+        }
+      })
+
+    // The same request the settings build for turning the upgrade on (true) or revoking it (false)
+    const buildUpgradeRequest = (
+      controller: Awaited<ReturnType<typeof prepareTest>>['controller'],
+      setDelegation: boolean
+    ) =>
+      controller.build({
+        type: 'calls',
+        params: {
+          executionType: 'queue',
+          userRequestParams: {
+            calls: [upgradeCall],
+            meta: { accountAddr, chainId: 1n, setDelegation }
+          }
+        }
+      })
+
+    const getCallsRequests = (controller: Awaited<ReturnType<typeof prepareTest>>['controller']) =>
+      controller.userRequests.filter((r) => r.kind === 'calls')
+    const findUpgradeRequest = (
+      controller: Awaited<ReturnType<typeof prepareTest>>['controller']
+    ) => getCallsRequests(controller).find((r) => r.meta.setDelegation !== undefined)
+    const findBatchRequest = (controller: Awaited<ReturnType<typeof prepareTest>>['controller']) =>
+      getCallsRequests(controller).find((r) => r.meta.setDelegation === undefined)
+
+    test.each([true, false])(
+      'the upgrade (setDelegation: %s) is not added to the batch already open on the same chain',
+      async (setDelegation) => {
+        const { controller } = await prepareTest()
+        await buildBatchRequest(controller)
+        await buildUpgradeRequest(controller, setDelegation)
+
+        const batch = findBatchRequest(controller)
+        const upgrade = findUpgradeRequest(controller)
+        expect(getCallsRequests(controller)).toHaveLength(2)
+        expect(batch!.signAccountOp.accountOp.calls).toHaveLength(1)
+        expect(batch!.signAccountOp.accountOp.meta?.setDelegation).toBeUndefined()
+        expect(upgrade!.signAccountOp.accountOp.calls).toHaveLength(1)
+        expect(upgrade!.id).not.toBe(batch!.id)
+      }
+    )
+
+    // The sign screen shows only the upgrade, so a call added to it would be signed unseen
+    test.each([true, false])(
+      'new calls are not added to an open upgrade (setDelegation: %s)',
+      async (setDelegation) => {
+        const { controller } = await prepareTest()
+        await buildUpgradeRequest(controller, setDelegation)
+        await buildBatchRequest(controller)
+
+        const upgrade = findUpgradeRequest(controller)
+        expect(getCallsRequests(controller)).toHaveLength(2)
+        expect(upgrade!.signAccountOp.accountOp.calls).toHaveLength(1)
+        expect(upgrade!.signAccountOp.accountOp.calls[0]!.to).toBe(ZeroAddress)
+        expect(findBatchRequest(controller)!.signAccountOp.accountOp.calls).toHaveLength(1)
+      }
+    )
+
+    test('batching normal calls still works next to an open upgrade', async () => {
+      const { controller } = await prepareTest()
+      await buildUpgradeRequest(controller, true)
+      await buildBatchRequest(controller)
+      await buildBatchRequest(controller)
+
+      expect(getCallsRequests(controller)).toHaveLength(2)
+      expect(findBatchRequest(controller)!.signAccountOp.accountOp.calls).toHaveLength(2)
+      expect(findUpgradeRequest(controller)!.signAccountOp.accountOp.calls).toHaveLength(1)
+    })
+
+    test('pressing the upgrade again reopens the open one', async () => {
+      const { controller } = await prepareTest()
+      await buildUpgradeRequest(controller, true)
+      await buildUpgradeRequest(controller, true)
+
+      expect(getCallsRequests(controller)).toHaveLength(1)
+      expect(getCallsRequests(controller)[0]!.signAccountOp.accountOp.calls).toHaveLength(1)
+    })
+  })
+
   describe('closing the side panel', () => {
     /** Requests show up in the panel, which has no window of its own. */
     const prepareSidePanelTest = async () => {
@@ -959,6 +1426,128 @@ describe('RequestsController ', () => {
       expect(arrivedReject).not.toHaveBeenCalled()
       expect(controller.userRequests.map((r) => r.id)).toEqual(['arrived-request'])
       expect(controller.currentUserRequest?.id).toBe('arrived-request')
+    })
+  })
+  describe('a Safe message signed by some of the owners', () => {
+    const SIGNED_BY = ['0x0000000000000000000000000000000000000002']
+    const SAFE_MESSAGE_HASH: Hex = `0x${'ab'.repeat(32)}`
+
+    const makeTypedMessageRequest = (
+      id: string,
+      reject: (err: any) => void
+    ): TypedMessageUserRequest => ({
+      id,
+      kind: 'typedMessage',
+      meta: {
+        params: {
+          domain: { name: 'Test', version: '1', chainId: 1n },
+          types: { Mail: [{ name: 'contents', type: 'string' }] },
+          message: { contents: 'test' },
+          primaryType: 'Mail'
+        },
+        accountAddr: '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8',
+        chainId: 1n
+      },
+      dappPromises: [{ id, resolve: () => {}, reject, session: MOCK_SESSION, meta: {} }]
+    })
+
+    test.each([
+      ['plain message', makeMessageRequest],
+      ['typed message', makeTypedMessageRequest],
+      // App sign-ins were left out before, so the final signature never reached the app
+      ['sign-in (SIWE)', makeSiweRequest]
+    ])(
+      'records who signed a %s and keeps it waiting for the other owners',
+      async (_, makeRequest) => {
+        const { controller } = await prepareTest()
+        await controller.addUserRequests([makeRequest('partly-signed', jest.fn())])
+
+        controller.setPartiallyCompleteRequest('partly-signed', {
+          signed: SIGNED_BY,
+          hash: SAFE_MESSAGE_HASH
+        })
+
+        const request = controller.userRequests.find((r) => r.id === 'partly-signed')
+        expect(request?.meta.keepRequestAlive).toBe(true)
+        expect(request?.meta.signed).toEqual(SIGNED_BY)
+        expect(request?.meta.hash).toBe(SAFE_MESSAGE_HASH)
+      }
+    )
+
+    test('a partly signed sign-in stays open when the request window closes', async () => {
+      const { controller } = await prepareTest()
+      const reject = jest.fn()
+      await controller.addUserRequests([makeSiweRequest('partly-signed-siwe', reject)])
+      controller.setPartiallyCompleteRequest('partly-signed-siwe', {
+        signed: SIGNED_BY,
+        hash: SAFE_MESSAGE_HASH
+      })
+
+      await controller.closeRequestWindow()
+
+      expect(reject).not.toHaveBeenCalled()
+      expect(controller.userRequests.map((r) => r.id)).toEqual(['partly-signed-siwe'])
+    })
+
+    test('a sign-in nobody signed is still turned away when the request window closes', async () => {
+      const { controller } = await prepareTest()
+      const reject = jest.fn()
+      await controller.addUserRequests([makeSiweRequest('unsigned-siwe', reject)])
+
+      await controller.closeRequestWindow()
+
+      expect(reject).toHaveBeenCalledTimes(1)
+      expect(controller.userRequests).toHaveLength(0)
+    })
+
+    test('a partly signed sign-in is not rejected with the unsigned Safe requests', async () => {
+      const { controller } = await prepareTest()
+      const reject = jest.fn()
+      await controller.addUserRequests([makeSiweRequest('partly-signed-siwe', reject)])
+      controller.setPartiallyCompleteRequest('partly-signed-siwe', {
+        signed: SIGNED_BY,
+        hash: SAFE_MESSAGE_HASH
+      })
+
+      await controller.rejectSameChainNotSignedSafeRequest(
+        '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8',
+        1n,
+        'The Safe could not be activated'
+      )
+
+      expect(reject).not.toHaveBeenCalled()
+      expect(controller.userRequests.map((r) => r.id)).toEqual(['partly-signed-siwe'])
+    })
+
+    test('leaves transaction requests untouched', async () => {
+      const { controller, getCallsRequest } = await prepareTest()
+      const callsRequest = await getCallsRequest({
+        addr: '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8',
+        chainId: 1n
+      })
+      await controller.addUserRequests([callsRequest])
+
+      controller.setPartiallyCompleteRequest(callsRequest.id, {
+        signed: SIGNED_BY,
+        hash: SAFE_MESSAGE_HASH
+      })
+
+      const request = controller.userRequests.find((r) => r.id === callsRequest.id)
+      expect(request?.meta.keepRequestAlive).toBeUndefined()
+      expect(request?.kind === 'calls' && 'hash' in request.meta).toBe(false)
+    })
+
+    test('does nothing for a request that is no longer there', async () => {
+      const { controller } = await prepareTest()
+      await controller.addUserRequests([makeSiweRequest('other-request', jest.fn())])
+
+      expect(() =>
+        controller.setPartiallyCompleteRequest('missing-request', {
+          signed: SIGNED_BY,
+          hash: SAFE_MESSAGE_HASH
+        })
+      ).not.toThrow()
+      expect(controller.userRequests[0]!.meta.keepRequestAlive).toBeUndefined()
     })
   })
   test('does not simulate a signed Safe transaction that is added to the queue', async () => {
@@ -1571,6 +2160,61 @@ describe('RequestsController ', () => {
     })
   })
 
+  test('keeps an open Safe transaction when the Safe API returns other details for it', async () => {
+    const { controller } = await prepareTest(false, true)
+    const accountAddr = '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'
+    const reviewedRecipient = '0xa07D75aacEFd11b425AF7181958F0F85c312f143'
+    const otherRecipient = '0x1111111111111111111111111111111111111111'
+    const firstSigner = new Wallet(`0x${'1'.repeat(64)}`)
+    const secondSigner = new Wallet(`0x${'2'.repeat(64)}`)
+    const confirmation = (signer: Wallet): SafeMultisigConfirmationResponse => ({
+      owner: signer.address,
+      signature: signer.signingKey.sign(SAFE_TX_HASH).serialized,
+      signatureType: 'EOA',
+      submissionDate: '2026-08-18T00:00:00Z'
+    })
+    const buildSafeRequest = (to: string, confirmations: SafeMultisigConfirmationResponse[]) =>
+      controller.build({
+        type: 'calls',
+        params: {
+          executionType: 'queue',
+          userRequestParams: {
+            calls: [{ to, value: 1n, data: '0x' }],
+            meta: {
+              accountAddr,
+              chainId: 1n,
+              safeTxnProps: {
+                txnId: SAFE_TX_HASH,
+                signature: `0x${confirmations.map(({ signature }) => signature.slice(2)).join('')}`,
+                nonce: 0n
+              },
+              safeTx: {
+                ...getSafeTx(0)!,
+                to,
+                value: '1',
+                safeTxHash: SAFE_TX_HASH,
+                confirmations
+              }
+            }
+          }
+        }
+      })
+
+    await buildSafeRequest(reviewedRecipient, [confirmation(firstSigner)])
+    // Same Safe txn hash, other recipient, and one more signature to take
+    await buildSafeRequest(otherRecipient, [confirmation(firstSigner), confirmation(secondSigner)])
+
+    expect(controller.userRequests).toHaveLength(1)
+    const request = controller.userRequests[0]
+    if (request?.kind !== 'calls') throw new Error('Expected a calls request')
+    const { accountOp } = request.signAccountOp
+    expect(accountOp.safeTx?.to).toBe(reviewedRecipient)
+    expect(accountOp.calls.map(({ to }) => to)).toEqual([reviewedRecipient])
+    expect(accountOp.signed).toEqual([firstSigner.address])
+
+    request.signAccountOp.destroy()
+  })
+
   test('emits completed humanization for a Safe transaction already in the queue', async () => {
     const { controller } = await prepareTest(false, true)
     const accountAddr = '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'
@@ -1609,7 +2253,7 @@ describe('RequestsController ', () => {
     const emittedHumanizationLabels: (string | undefined)[] = []
     const unsubscribe = controller.onUpdate(() => {
       emittedHumanizationLabels.push(
-        request.signAccountOp.humanization[0]?.fullVisualization?.[0]?.content
+        request.signAccountOp.humanization[0]?.fullVisualization?.intent[0]?.content
       )
     })
 
@@ -2270,6 +2914,65 @@ describe('RequestsController ', () => {
 
       expect(getCallsRequests(controller)).toHaveLength(1)
       expect(getCallsRequests(controller)[0]!.signAccountOp.isSpeedUpTransaction).toBe(true)
+      getCallsRequests(controller).forEach((request) => request.signAccountOp.destroy())
+    })
+
+    test('is not queued again once it got onchain, before the account state is refreshed', async () => {
+      const { controller, activityCtrl } = await prepareSafeTest()
+      await addBroadcastOp(activityCtrl, AccountOpStatus.Success)
+
+      await buildSafeApiRequest(controller)
+
+      expect(getCallsRequests(controller)).toHaveLength(0)
+    })
+
+    test('is not queued when a later transaction got onchain, before the account state is refreshed', async () => {
+      const { controller, activityCtrl, accountsCtrl } = await prepareSafeTest()
+      // The account state still has the nonce from before both transactions
+      accountsCtrl.accountStates[accountAddr]![chainId.toString()]!.nonce = safeNonce - 1n
+      await addBroadcastOp(activityCtrl, AccountOpStatus.Success)
+
+      await buildSafeApiRequest(controller, {
+        calls: [{ ...call, value: 2n }],
+        nonce: safeNonce - 1n
+      })
+
+      expect(getCallsRequests(controller)).toHaveLength(0)
+    })
+
+    test('is not queued when another transaction on the same nonce got onchain', async () => {
+      const { controller, activityCtrl } = await prepareSafeTest()
+      await addBroadcastOp(activityCtrl, AccountOpStatus.Success)
+
+      await buildSafeApiRequest(controller, { calls: [{ ...call, value: 2n }] })
+
+      expect(getCallsRequests(controller)).toHaveLength(0)
+    })
+
+    test.each([
+      ['the transaction on its nonce failed', AccountOpStatus.Failure, safeNonce],
+      ['an earlier nonce got onchain', AccountOpStatus.Success, safeNonce + 1n]
+    ])('is still queued when %s', async (_, status, nonce) => {
+      const { controller, activityCtrl } = await prepareSafeTest()
+      await addBroadcastOp(activityCtrl, status)
+
+      await buildSafeApiRequest(controller, { nonce })
+
+      expect(getCallsRequests(controller)).toHaveLength(1)
+      getCallsRequests(controller).forEach((request) => request.signAccountOp.destroy())
+    })
+
+    test('is still queued when a transaction on another network got onchain', async () => {
+      const { controller, activityCtrl } = await prepareSafeTest()
+      await activityCtrl.addAccountOp({
+        ...getActivityAccountOp(accountAddr, 10n, safeNonce),
+        calls: [{ ...call, id: 'call-id' }],
+        status: AccountOpStatus.Success
+      })
+
+      await buildSafeApiRequest(controller)
+
+      expect(getCallsRequests(controller)).toHaveLength(1)
       getCallsRequests(controller).forEach((request) => request.signAccountOp.destroy())
     })
 
@@ -3029,7 +3732,9 @@ describe('RequestsController ', () => {
 
         await controller.handleSafeDeployStatusUpdate(makeSafeDeployOp(status))
 
-        expect(updateAccountStateSpy).toHaveBeenCalledWith(safeAccountAddr, 'latest', [1n], true)
+        expect(updateAccountStateSpy).toHaveBeenCalledWith(safeAccountAddr, 'latest', [1n], {
+          force: true
+        })
         expect(rejectSpy).not.toHaveBeenCalled()
       }
     )
@@ -3199,7 +3904,9 @@ describe('RequestsController ', () => {
 
     await controller.resolveUserRequest({}, benzinRequest.id)
 
-    expect(updateAccountStateSpy).toHaveBeenCalledWith(accountAddr, 'latest', [chainId], true)
+    expect(updateAccountStateSpy).toHaveBeenCalledWith(accountAddr, 'latest', [chainId], {
+      force: true
+    })
     expect(controller.userRequests).toEqual([transactionRequest])
     expect(controller.currentUserRequest).toBe(transactionRequest)
     expect(resumeSpy).toHaveBeenCalledTimes(1)
@@ -3320,6 +4027,122 @@ describe('RequestsController ', () => {
     await controller.rejectUserRequests(
       'Test cleanup',
       controller.userRequests.map(({ id }) => id)
+    )
+  })
+
+  test('does not ask the Safe API for missing deployment data while opted out of it', async () => {
+    const { accountsCtrl, controller, mainCtrl } = await prepareTest(true, true)
+    const accountAddr = '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'
+    const account = accountsCtrl.accounts.find(({ addr }) => addr === accountAddr)!
+    account.safeCreation = {
+      factoryAddr: '0x',
+      singleton: '0x',
+      saltNonce: '0x',
+      setupData: '0x'
+    }
+
+    Object.values(accountsCtrl.accountStates[accountAddr]!).forEach((state) => {
+      state.isDeployed = false
+    })
+    accountsCtrl.accountStates[accountAddr]![10]!.isDeployed = true
+    await mainCtrl.featureFlags.setFeatureFlag('safeApi', false)
+    const findDeployDataSpy = jest.spyOn(safeLib, 'findDeployData')
+    const getSafeDeploymentCallSpy = jest.spyOn(safeLib, 'getSafeDeploymentCall')
+    const reject = jest.fn()
+
+    await controller.build({
+      type: 'dappRequest',
+      params: {
+        request: {
+          method: 'eth_sendTransaction',
+          params: [{ from: accountAddr, to: ZeroAddress, value: '0x0', data: '0x' }],
+          session: MOCK_SESSION
+        },
+        dappPromise: {
+          id: 'safe-api-opted-out-deploy-test',
+          resolve: jest.fn(),
+          reject,
+          session: MOCK_SESSION
+        }
+      }
+    })
+
+    expect(findDeployDataSpy).not.toHaveBeenCalled()
+    expect(getSafeDeploymentCallSpy).not.toHaveBeenCalled()
+    expect(controller.userRequests).toEqual([])
+    expect(reject).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message:
+          "We can't activate this Safe account on this network. To use it here, activate it in the Safe app first."
+      })
+    )
+  })
+
+  test('waits for the opt-out to load before asking the Safe API for missing deployment data', async () => {
+    const { accountsCtrl, controller, mainCtrl } = await prepareTest(true, true)
+    const accountAddr = '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'
+    const account = accountsCtrl.accounts.find(({ addr }) => addr === accountAddr)!
+    account.safeCreation = {
+      factoryAddr: '0x',
+      singleton: '0x',
+      saltNonce: '0x',
+      setupData: '0x'
+    }
+
+    Object.values(accountsCtrl.accountStates[accountAddr]!).forEach((state) => {
+      state.isDeployed = false
+    })
+    accountsCtrl.accountStates[accountAddr]![10]!.isDeployed = true
+    // e.g. a dapp request right after the background restarted: until the flags are loaded
+    // from storage they are the defaults, where the Safe API is on
+    let hasLoadedFlags = false
+    const isFeatureEnabled = mainCtrl.featureFlags.isFeatureEnabled.bind(mainCtrl.featureFlags)
+    jest.spyOn(mainCtrl.featureFlags, 'isFeatureEnabled').mockImplementation((flag) =>
+      // on until loaded, then the user's stored opt-out
+      flag === 'safeApi' ? !hasLoadedFlags : isFeatureEnabled(flag)
+    )
+    let finishLoadingFlags = () => {}
+    mainCtrl.featureFlags.initialLoadPromise = new Promise<void>((resolve) => {
+      finishLoadingFlags = () => {
+        hasLoadedFlags = true
+        mainCtrl.featureFlags.initialLoadPromise = undefined
+        resolve()
+      }
+    })
+    const findDeployDataSpy = jest
+      .spyOn(safeLib, 'findDeployData')
+      .mockResolvedValue(new Error('Not Found'))
+    const reject = jest.fn()
+
+    const buildPromise = controller.build({
+      type: 'dappRequest',
+      params: {
+        request: {
+          method: 'eth_sendTransaction',
+          params: [{ from: accountAddr, to: ZeroAddress, value: '0x0', data: '0x' }],
+          session: MOCK_SESSION
+        },
+        dappPromise: {
+          id: 'safe-api-flags-loading-deploy-test',
+          resolve: jest.fn(),
+          reject,
+          session: MOCK_SESSION
+        }
+      }
+    })
+    // Gives the request time to reach the Safe API, which it must not do before the flags load
+    await wait(100)
+    expect(findDeployDataSpy).not.toHaveBeenCalled()
+    finishLoadingFlags()
+    await buildPromise
+
+    expect(findDeployDataSpy).not.toHaveBeenCalled()
+    expect(controller.userRequests).toEqual([])
+    expect(reject).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message:
+          "We can't activate this Safe account on this network. To use it here, activate it in the Safe app first."
+      })
     )
   })
 
@@ -3568,7 +4391,9 @@ describe('RequestsController ', () => {
 
       await controller.addUserRequests([messageRequest])
 
-      expect(updateAccountStateSpy).toHaveBeenCalledWith(safeAccountAddr, 'latest', [1n], false)
+      expect(updateAccountStateSpy).toHaveBeenCalledWith(safeAccountAddr, 'latest', [1n], {
+        force: false
+      })
       expect(getSafeDeploymentCallSpy).toHaveBeenCalledTimes(1)
       const [deploymentRequest, addedMessageRequest] = controller.userRequests
       if (deploymentRequest?.kind !== 'calls') throw new Error('Expected a deployment request')
@@ -3678,7 +4503,9 @@ describe('RequestsController ', () => {
 
       await controller.addUserRequests([messageRequest])
 
-      expect(updateAccountStateSpy).toHaveBeenCalledWith(safeAccountAddr, 'latest', [1n], false)
+      expect(updateAccountStateSpy).toHaveBeenCalledWith(safeAccountAddr, 'latest', [1n], {
+        force: false
+      })
       expect(getSafeDeploymentCallSpy).not.toHaveBeenCalled()
       expect(controller.userRequests).toEqual([messageRequest])
     })
@@ -3811,7 +4638,9 @@ describe('RequestsController ', () => {
 
       await controller.resolveUserRequest({}, benzinRequest.id)
 
-      expect(updateAccountStateSpy).toHaveBeenCalledWith(safeAccountAddr, 'latest', [1n], true)
+      expect(updateAccountStateSpy).toHaveBeenCalledWith(safeAccountAddr, 'latest', [1n], {
+        force: true
+      })
       expect(controller.userRequests).toEqual([benzinRequest, messageRequest])
       expect(controller.currentUserRequest).toBe(benzinRequest)
       restore()
@@ -3992,6 +4821,65 @@ describe('RequestsController ', () => {
       await selectedAccountCtrl.select({
         account: accountsCtrl.accounts.find((a) => a.addr === OTHER_ACCOUNT_ADDR)!
       })
+
+      expect(controller.userRequestsWaitingAccountSwitch).toHaveLength(0)
+      expect(controller.userRequests).toHaveLength(0)
+    })
+
+    test('asks to switch only once for calls on several networks', async () => {
+      const { controller, selectedAccountCtrl, accountsCtrl } = await prepareTest()
+      const buildOnChain = (chainId: bigint) =>
+        controller.build({
+          type: 'calls',
+          params: {
+            allowAccountSwitch: true,
+            userRequestParams: {
+              calls: TRANSFER_CALLS,
+              meta: { accountAddr: OTHER_ACCOUNT_ADDR, chainId }
+            }
+          }
+        })
+
+      await buildOnChain(1n)
+      await buildOnChain(10n)
+
+      const switchAccountRequests = controller.userRequests.filter(
+        (r) => r.kind === 'switchAccount'
+      )
+      expect(switchAccountRequests).toHaveLength(1)
+      expect(controller.userRequestsWaitingAccountSwitch).toHaveLength(2)
+
+      await selectedAccountCtrl.select({
+        account: accountsCtrl.accounts.find((a) => a.addr === OTHER_ACCOUNT_ADDR)!
+      })
+      await controller.resolveUserRequest(null, switchAccountRequests[0]!.id)
+
+      const callsRequests = controller.userRequests.filter(
+        (r): r is CallsUserRequest => r.kind === 'calls'
+      )
+      expect(callsRequests.map((r) => r.meta.chainId).sort()).toEqual([1n, 10n])
+      expect(controller.userRequestsWaitingAccountSwitch).toHaveLength(0)
+
+      callsRequests.forEach((r) => r.signAccountOp.destroy())
+    })
+
+    test('refusing a shared switch leaves none of its calls behind', async () => {
+      const { controller } = await prepareTest()
+      for (const chainId of [1n, 10n]) {
+        await controller.build({
+          type: 'calls',
+          params: {
+            allowAccountSwitch: true,
+            userRequestParams: {
+              calls: TRANSFER_CALLS,
+              meta: { accountAddr: OTHER_ACCOUNT_ADDR, chainId }
+            }
+          }
+        })
+      }
+
+      const [switchAccountRequest] = controller.userRequests
+      await controller.rejectUserRequests('User rejected', [switchAccountRequest!.id])
 
       expect(controller.userRequestsWaitingAccountSwitch).toHaveLength(0)
       expect(controller.userRequests).toHaveLength(0)
@@ -4259,10 +5147,11 @@ describe('RequestsController ', () => {
       await controller.addUserRequests([startingAccountRequest], { executionType: 'queue' })
       await buildReplacementForPendingAccount(setup, { chainId: 1n })
       await buildReplacementForPendingAccount(setup, { chainId: 56n })
+      // Both wait for the same switch, so the user is asked to switch only once
       const switchRequestIds = controller.userRequests
         .filter((r) => r.kind === 'switchAccount')
         .map((r) => r.id)
-      expect(switchRequestIds).toHaveLength(2)
+      expect(switchRequestIds).toHaveLength(1)
       await mainCtrl.selectAccount(PENDING_ACCOUNT_ADDR)
       await controller.resolveUserRequest(null, switchRequestIds[0]!)
       const replacementRequestIds = controller.userRequests
@@ -6055,7 +6944,9 @@ describe('SIWE auto-login and signing authentication', () => {
   ].join('\n')
 
   const buildSiweRequest = async (
-    controller: Awaited<ReturnType<typeof prepareTest>>['controller']
+    controller: Awaited<ReturnType<typeof prepareTest>>['controller'],
+    session = MOCK_SESSION,
+    message = SIWE_MESSAGE
   ) => {
     const resolve = jest.fn()
 
@@ -6064,10 +6955,10 @@ describe('SIWE auto-login and signing authentication', () => {
       params: {
         request: {
           method: 'personal_sign',
-          params: [SIWE_MESSAGE, '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'],
-          session: MOCK_SESSION
+          params: [message, '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'],
+          session
         } as any,
-        dappPromise: { id: 'testID', resolve, reject: () => {}, session: MOCK_SESSION }
+        dappPromise: { id: 'testID', resolve, reject: () => {}, session }
       }
     })
 
@@ -6087,6 +6978,27 @@ describe('SIWE auto-login and signing authentication', () => {
     // The request opens the sign message screen instead, which is where the confirmation is asked
     expect(controller.userRequests.length).toBe(1)
     expect(controller.userRequests[0]!.kind).toBe('siwe')
+
+    jest.restoreAllMocks()
+  })
+
+  test('does not sign on the user behalf for an http origin, even with an active policy', async () => {
+    const { controller, autoLoginCtrl } = await prepareTest(true, false, 'browser-webkit')
+    const httpSession = new Session({ tabId: 1, url: 'http://test-dApp.com' })
+
+    jest.spyOn(autoLoginCtrl, 'getAutoLoginStatus').mockReturnValue('active')
+    const autoLoginSpy = jest
+      .spyOn(autoLoginCtrl, 'autoLogin')
+      .mockResolvedValue({ signature: '0xdeadbeef' } as any)
+
+    const resolve = await buildSiweRequest(controller, httpSession)
+
+    expect(autoLoginSpy).not.toHaveBeenCalled()
+    expect(resolve).not.toHaveBeenCalled()
+    expect(controller.userRequests.length).toBe(1)
+    expect(controller.userRequests[0]!.kind).toBe('siwe')
+    expect((controller.userRequests[0] as any).meta.params.autoLoginStatus).toBe('unsupported')
+    expect((controller.userRequests[0] as any).meta.params.isAutoLoginEnabledByUser).toBe(false)
 
     jest.restoreAllMocks()
   })
@@ -6263,5 +7175,129 @@ describe('a request that arrives while the request window is closing', () => {
     expect(rejectMessage).not.toHaveBeenCalled()
     expect(controller.currentUserRequest?.id).toBe('message-after-connect')
     expect(sheet.isOpen).toBe(true)
+  })
+})
+
+describe('dapp verification banners of the current request', () => {
+  const BLACKLISTED_BANNER = {
+    id: DAPP_VERIFICATION_BANNER_IDS.BLACKLISTED,
+    type: 'error' as const,
+    title: 'Potentially harmful app',
+    text: "This app didn't pass our safety check. Proceed at your own risk."
+  }
+
+  const makeDappRequest = (kind: UserRequest['kind'], session = MOCK_SESSION): UserRequest =>
+    ({
+      id: `${kind}-request`,
+      kind,
+      meta: { params: [] },
+      dappPromises: [{ id: 'a', resolve: () => {}, reject: () => {}, session, meta: {} }]
+    }) as unknown as UserRequest
+
+  test.each([
+    'walletAddEthereumChain',
+    'walletWatchAsset',
+    'ethGetEncryptionPublicKey',
+    'ethDecrypt'
+  ])('warns about a flagged app on a %s request', async (kind) => {
+    const { controller, dappsCtrl } = await prepareTest()
+    const getBanner = jest
+      .spyOn(dappsCtrl, 'getDappVerificationBanner')
+      .mockReturnValue(BLACKLISTED_BANNER)
+    controller.currentUserRequest = makeDappRequest(kind as UserRequest['kind'])
+
+    expect(controller.currentRequestDappVerificationBanners).toEqual([BLACKLISTED_BANNER])
+    // Checks the page the request came from, so an embedded frame is judged by its context
+    expect(getBanner).toHaveBeenCalledWith([MOCK_SESSION.origin], {
+      includeDappNamesInText: false,
+      sessionId: MOCK_SESSION.sessionId
+    })
+    expect(controller.toJSON().currentRequestDappVerificationBanners).toEqual([BLACKLISTED_BANNER])
+  })
+
+  test('leaves signing and connect requests to their own flows', async () => {
+    const { controller, dappsCtrl } = await prepareTest()
+    jest.spyOn(dappsCtrl, 'getDappVerificationBanner').mockReturnValue(BLACKLISTED_BANNER)
+
+    controller.currentUserRequest = makeDappRequest('message')
+    expect(controller.currentRequestDappVerificationBanners).toEqual([])
+
+    controller.currentUserRequest = makeDappRequest('dappConnect')
+    expect(controller.currentRequestDappVerificationBanners).toEqual([])
+  })
+
+  test('has no banners without a current request', async () => {
+    const { controller, dappsCtrl } = await prepareTest()
+    jest.spyOn(dappsCtrl, 'getDappVerificationBanner').mockReturnValue(BLACKLISTED_BANNER)
+    controller.currentUserRequest = null
+
+    expect(controller.currentRequestDappVerificationBanners).toEqual([])
+  })
+
+  test('has no banners when the request has no app behind it', async () => {
+    const { controller, dappsCtrl } = await prepareTest()
+    jest.spyOn(dappsCtrl, 'getDappVerificationBanner').mockReturnValue(BLACKLISTED_BANNER)
+    controller.currentUserRequest = {
+      ...makeDappRequest('walletWatchAsset'),
+      dappPromises: []
+    } as unknown as UserRequest
+
+    expect(controller.currentRequestDappVerificationBanners).toEqual([])
+  })
+
+  test('skips the "not in catalog" banner, as on the sign message screen', async () => {
+    const { controller, dappsCtrl } = await prepareTest()
+    jest.spyOn(dappsCtrl, 'getDappVerificationBanner').mockReturnValue({
+      id: DAPP_VERIFICATION_BANNER_IDS.NOT_IN_CATALOG,
+      type: 'warning',
+      text: 'Not in catalog'
+    })
+    controller.currentUserRequest = makeDappRequest('walletAddEthereumChain')
+
+    expect(controller.currentRequestDappVerificationBanners).toEqual([])
+  })
+
+  test('has no banners when the app passes the check', async () => {
+    const { controller, dappsCtrl } = await prepareTest()
+    jest.spyOn(dappsCtrl, 'getDappVerificationBanner').mockReturnValue(null)
+    controller.currentUserRequest = makeDappRequest('ethDecrypt')
+
+    expect(controller.currentRequestDappVerificationBanners).toEqual([])
+  })
+
+  test('updates the screen when the verification of the app changes', async () => {
+    const { controller, dappsCtrl } = await prepareTest()
+    controller.currentUserRequest = makeDappRequest('walletWatchAsset')
+    const onUpdate = jest.fn()
+    const unsubscribe = controller.onUpdate(onUpdate)
+
+    await dappsCtrl.addDapp(
+      makeDapp({
+        id: 'verification-update.com',
+        name: 'Update',
+        url: 'https://verification-update.com'
+      })
+    )
+    unsubscribe()
+
+    expect(onUpdate).toHaveBeenCalled()
+  })
+
+  test('does not re-emit for app updates while no such request is shown', async () => {
+    const { controller, dappsCtrl } = await prepareTest()
+    controller.currentUserRequest = makeDappRequest('dappConnect')
+    const onUpdate = jest.fn()
+    const unsubscribe = controller.onUpdate(onUpdate)
+
+    await dappsCtrl.addDapp(
+      makeDapp({
+        id: 'verification-update.com',
+        name: 'Update',
+        url: 'https://verification-update.com'
+      })
+    )
+    unsubscribe()
+
+    expect(onUpdate).not.toHaveBeenCalled()
   })
 })

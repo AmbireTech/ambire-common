@@ -1,5 +1,5 @@
 import { NameExpiry } from '../services/ensDomains/ensDomains'
-import { NameServiceId, ResolvedNames } from '../services/nameResolvers'
+import { NameServiceId, PrimaryName, ResolvedNames } from '../services/nameResolvers'
 import { ControllerInterface } from './controller'
 
 export type IDomainsController = ControllerInterface<
@@ -21,7 +21,7 @@ export type Domains = {
     updatedAt?: number
     updateFailedAt?: number
     /**
-     * Registration expiry of the primary name (only ENS names have one today):
+     * Registration expiry of the primary name (only ENS and WNS names have one today):
      * - undefined: not fetched yet
      * - a value: fetched; the name has a registration expiry
      * - null: fetched, but not relevant (no expirable primary name / unregistered)
@@ -30,16 +30,33 @@ export type Domains = {
   }
 }
 
+/** Why a name did not resolve, for the failures the user can fix from the address field. */
+export type ResolveDomainErrorId = 'name_stored_offchain'
+
+/** A resolution failure as shown to the user. */
+export type ResolveDomainFailure = { message: string; id?: ResolveDomainErrorId }
+
 export type ResolvedReverseEntry =
   | { address: string; failed: true }
-  | { address: string; failed: false; names: ResolvedNames }
+  | {
+      address: string
+      failed: false
+      names: ResolvedNames
+      /** Services whose lookup failed. Their names in `names` are the cached ones. */
+      failedServiceIds: NameServiceId[]
+    }
 
-export type ExtraReverseData = { avatar: string | null; expiry: NameExpiry | null | undefined }
+export type ExtraReverseData = {
+  avatar: string | null
+  expiry: NameExpiry | null | undefined
+  /** An expired name that the address still holds and can renew, though it no longer resolves */
+  heldName: PrimaryName | null
+}
 
 type ReverseLookupOptions = {
   /**
    * Decides when a reverse lookup is allowed to hit the network. Ignored when
-   * `keepEnsProfilesUpToDate` is true (the opt-out), which forces `whenStale` everywhere.
+   * the `domainsLookupAllAccounts` flag is on, which forces `whenStale` everywhere.
    * whenStale - Refresh once the cached value is older than the TTL.
    * never - Never trigger a lookup; serve from cache only (used for address lists to avoid linking accounts)
    */

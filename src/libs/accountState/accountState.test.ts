@@ -1,6 +1,6 @@
 import { ethers } from 'ethers'
 
-import { describe, expect, test } from '@jest/globals'
+import { afterEach, describe, expect, jest, test } from '@jest/globals'
 
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
 import {
@@ -12,9 +12,11 @@ import { networks } from '../../consts/networks'
 import { Account } from '../../interfaces/account'
 import { Key } from '../../interfaces/keystore'
 import { getRpcProvider } from '../../services/provider'
+import { Deployless } from '../deployless/deployless'
+import { RPC_HARDCODED_ERRORS } from '../errorDecoder/handlers/rpc'
 import { get4437Bytecode, getBytecode } from '../proxyDeploy/bytecode'
 import { getAmbireAccountAddress } from '../proxyDeploy/getAmbireAddressTwo'
-import { getAccountState } from './accountState'
+import { EOA_REQUESTS_TIMEOUT_MS, getAccountState } from './accountState'
 
 // import { get4437Bytecode } from ''
 
@@ -268,14 +270,16 @@ describe('AccountState', () => {
     })
   })
   test('should fetch the account state for a 7702 EOA', async () => {
+    // An EOA delegated to the Ambire 7702 contract on Ethereum
+    const ACCOUNT_7702_ADDR = '0xd6e371526cdaeE04cd8AF225D42e37Bc14688D9E'
     const account7702: Account = {
-      addr: '0xD8293ad21678c6F09Da139b4B62D38e514a03B78',
-      associatedKeys: ['0xD8293ad21678c6F09Da139b4B62D38e514a03B78'],
+      addr: ACCOUNT_7702_ADDR,
+      associatedKeys: [ACCOUNT_7702_ADDR],
       initialPrivileges: [],
       creation: null,
       preferences: {
         label: DEFAULT_ACCOUNT_LABEL,
-        pfp: '0xD8293ad21678c6F09Da139b4B62D38e514a03B78'
+        pfp: ACCOUNT_7702_ADDR
       }
     }
 
@@ -290,7 +294,7 @@ describe('AccountState', () => {
     expect(eoa7702.isDeployed).toBeTruthy()
     expect(eoa7702.isSmarterEoa).toBeTruthy()
     expect(eoa7702.isErc4337Enabled).toBeTruthy()
-    expect(eoa7702.associatedKeys[0]).toBe('0xD8293ad21678c6F09Da139b4B62D38e514a03B78')
+    expect(eoa7702.associatedKeys[0]).toBe(ACCOUNT_7702_ADDR)
     expect(eoa7702.threshold).toBe(0)
     expect(eoa7702.safeVersion).toBeNull()
   })
@@ -406,5 +410,67 @@ describe('AccountState', () => {
     expect(state[0]!.safeVersion).toBeNull()
     expect(state[1]!.isDeployed).toBeFalsy()
     expect(state[1]!.safeVersion).toBeNull()
+  })
+
+  describe('when the RPC answers the account state call, but not the EOA requests', () => {
+    const never = <T>() => new Promise<T>(() => {})
+    const eoaAddr = ethers.Wallet.createRandom().address
+    const eoa: Account = {
+      addr: eoaAddr,
+      associatedKeys: [eoaAddr],
+      initialPrivileges: [],
+      creation: null,
+      preferences: { label: DEFAULT_ACCOUNT_LABEL, pfp: eoaAddr }
+    }
+    const ethereumWith7702 = { ...ethereum, has7702: true }
+
+    const prepareHangingRpc = (hangingRequest: 'getTransactionCount' | 'getCode') => {
+      const hangingProvider = getRpcProvider(ethereum.rpcUrls, ethereum.chainId)
+      jest.spyOn(Deployless.prototype, 'call').mockResolvedValue([])
+      jest.spyOn(hangingProvider, 'getTransactionCount').mockResolvedValue(0)
+      jest.spyOn(hangingProvider, 'getCode').mockResolvedValue('0x')
+      jest.spyOn(hangingProvider, hangingRequest).mockImplementation(() => never())
+      jest.useFakeTimers()
+
+      return { hangingProvider }
+    }
+
+    afterEach(() => {
+      jest.useRealTimers()
+      jest.restoreAllMocks()
+    })
+
+    test.each(['getTransactionCount', 'getCode'] as const)(
+      'should fail with an RPC timeout when %s never answers',
+      async (hangingRequest) => {
+        const { hangingProvider } = prepareHangingRpc(hangingRequest)
+
+        const statePromise = getAccountState(hangingProvider, ethereumWith7702, [eoa], [])
+        const assertion = expect(statePromise).rejects.toMatchObject({
+          message: RPC_HARDCODED_ERRORS.rpcTimeout
+        })
+        await jest.advanceTimersByTimeAsync(EOA_REQUESTS_TIMEOUT_MS)
+
+        await assertion
+      }
+    )
+
+    test('should keep waiting for the EOA requests until the timeout', async () => {
+      const { hangingProvider } = prepareHangingRpc('getTransactionCount')
+
+      let isSettled = false
+      const statePromise = getAccountState(hangingProvider, ethereumWith7702, [eoa], []).finally(
+        () => {
+          isSettled = true
+        }
+      )
+      await jest.advanceTimersByTimeAsync(EOA_REQUESTS_TIMEOUT_MS - 1)
+
+      expect(isSettled).toBe(false)
+
+      const assertion = expect(statePromise).rejects.toThrow(RPC_HARDCODED_ERRORS.rpcTimeout)
+      await jest.advanceTimersByTimeAsync(1)
+      await assertion
+    })
   })
 })

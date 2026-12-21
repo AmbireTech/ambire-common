@@ -6,9 +6,9 @@ import { FeatureFlags } from '../consts/featureFlags'
 import { FeePayersHistory, SentToHistory, SignedMessage } from '../controllers/activity/types'
 import { SubmittedAccountOp, SubmittedAccountOpLike } from '../libs/accountOp/submittedAccountOp'
 import { NetworksWithPositionsByAccounts } from '../libs/defiPositions/types'
-import { Erc7730PersistedRegistryCache } from '../libs/humanizer/erc7730/types'
 import { CustomToken, TokenPreference } from '../libs/portfolio/customToken'
 import { WalletStakingRelayerLog } from '../libs/walletStaking/pendingWithdrawal'
+import { NameServiceId } from '../services/nameResolvers/types'
 import {
   AccountAssetsState as PortfolioAccountAssetsState,
   LearnedAssets,
@@ -21,9 +21,15 @@ import { Selectors } from './contractInfo'
 import { ControllerInterface } from './controller'
 import { Dapp, RecentDappEntry, TrendingToken } from './dapp'
 import { Domains } from './domains'
-import { Key, MainKeyEncryptedWithSecret, StoredKey, StoredKeystoreSeed } from './keystore'
+import {
+  Key,
+  MainKeyEncryptedWithSecret,
+  StoredKey,
+  StoredKeystoreSeed,
+  StoredLatticeSession
+} from './keystore'
 import { Network } from './network'
-import { PrivacyPoolsAccount } from './privacyPools'
+import { PrivacyPoolsAccount, PrivacyPoolsBroadcaster } from './privacyPools'
 import { SwapAndBridgeActiveRoute } from './swapAndBridge'
 
 import type { FeeSpeed } from './signAccountOp'
@@ -58,6 +64,8 @@ export type StorageProps = {
   feePayersHistory: FeePayersHistory
   // Set once feePayersHistory was backfilled from every stored op, so the pass runs only once
   feePayersHistoryBackfilled: boolean
+  // Set once the Safe ops stored with the bundler's nonce instead of the Safe nonce were deleted
+  safeOpsWithBundlerNonceDeleted: boolean
   /**
    * Which backend the transaction history was last written to. Recorded rather than a
    * "migrated" boolean because it says what is true rather than what happened: a session that
@@ -74,6 +82,7 @@ export type StorageProps = {
   keyPreferences: { addr: Key['addr']; type: Key['type']; label: string }[]
   keystoreKeys: StoredKey[]
   keystoreSeeds: StoredKeystoreSeed[]
+  keystoreLatticeSession: StoredLatticeSession | null
   // Dapps
   dappsV2: Dapp[]
   dapps: Dapp[]
@@ -89,6 +98,8 @@ export type StorageProps = {
   /** Seed id of the selected Privacy Pools account. Exclusive with `selectedAccount`. */
   selectedPrivacyPoolsAccount: string | null
   selectedAccountDismissedBannerIds: { [key: string]: string[] }
+  /** Whether the total balance subtracts the money borrowed in DeFi apps. Off by default. */
+  shouldSubtractBorrowedFunds: boolean
   // Email vault
   emailVault: {
     email: { [email: string]: EmailVaultData }
@@ -122,6 +133,8 @@ export type StorageProps = {
   privacyPoolsState: { [key: string]: string }
   /** The wallet's Privacy Pools accounts, at most one per stored recovery phrase. */
   privacyPoolsAccounts: PrivacyPoolsAccount[]
+  /** Who sends transfers out of Privacy Pools accounts, as the user chose. */
+  privacyPoolsBroadcaster: PrivacyPoolsBroadcaster
   // Other
   signAccountOpFeeTokenPreference: {
     [chainId: string]: string | 'gasTank'
@@ -137,6 +150,7 @@ export type StorageProps = {
   isPinned: boolean
   isPrivacyModeEnabled: boolean
   isSidePanelModeEnabled: boolean
+  areNotificationsEnabled: boolean
   phishing: {
     version: number
     updatedAt: number
@@ -145,14 +159,14 @@ export type StorageProps = {
   }
   swapAndBridgeActiveRoutes: SwapAndBridgeActiveRoute[]
   disabledSwapProviderIds: string[]
+  // Name services the user turned off (see `DomainsController.disabledNameServiceIds`)
+  disabledNameServiceIds: NameServiceId[]
   // Persisted reverse ENS/Namoshi lookup cache, kept indefinitely so accounts
   // don't need to be re-resolved after a service worker restart.
   domainsCache: Domains
-  // Persisted ERC-7730 "clear signing" descriptor cache (calldata/EIP-712 index + resolved
-  // descriptor JSON), so descriptors fetched once from the relayer survive reloads and are
-  // reusable by history/Benzin without a fresh network round trip. Purely a cache - safe to clear.
-  erc7730RegistryCache: Erc7730PersistedRegistryCache
   flags: Partial<FeatureFlags>
+  // Whether the user turned on max privacy (see `FeatureFlagsController.maxPrivacy`)
+  maxPrivacy: boolean
   isDefaultWallet: boolean
   shouldSkipTransactionQueuedModal: boolean
   isBatchingEnabled: boolean

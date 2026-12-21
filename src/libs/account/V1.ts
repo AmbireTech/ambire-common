@@ -4,10 +4,7 @@ import { Interface } from 'ethers'
 import AmbireAccount from '../../../contracts/compiled/AmbireAccount.json'
 import AmbireFactory from '../../../contracts/compiled/AmbireFactory.json'
 import { ARBITRUM_CHAIN_ID } from '../../consts/networks'
-import { IActivityController } from '../../interfaces/activity'
 import { Hex } from '../../interfaces/hex'
-import { RPCProvider } from '../../interfaces/provider'
-import { getRelayerNonce } from '../../utils/nonce'
 import { AccountOp, getSignableCalls } from '../accountOp/accountOp'
 import { BROADCAST_OPTIONS } from '../broadcast/broadcast'
 import { FeePaymentOption, FullEstimation, FullEstimationSummary } from '../estimate/interfaces'
@@ -15,6 +12,8 @@ import { getBroadcastGas } from '../gasPrice/gasPrice'
 import { TokenResult } from '../portfolio'
 import { getSpoof } from './account'
 import { BaseAccount } from './BaseAccount'
+import { USER_OP_SIGNING_NOT_SUPPORTED_MESSAGE } from './consts'
+import { UserOpSigningData } from './types'
 
 // this class describes a plain EOA that cannot transition
 // to 7702 either because the network or the hardware wallet doesnt' support it
@@ -72,6 +71,11 @@ export class V1 extends BaseAccount {
     return BROADCAST_OPTIONS.byOtherEOA
   }
 
+  /** A V1 account has no entry point, so its fee is always paid by another wallet */
+  getUserOpSigningData(): UserOpSigningData {
+    throw new Error(USER_OP_SIGNING_NOT_SUPPORTED_MESSAGE)
+  }
+
   canUseReceivingNativeForFee(): boolean {
     return true
   }
@@ -101,14 +105,6 @@ export class V1 extends BaseAccount {
   getNonceId(): string {
     // v1 accounts can only have an ambire smart contract nonce
     return this.accountState.nonce.toString()
-  }
-
-  async getBroadcastNonce(
-    activity: IActivityController,
-    op: AccountOp,
-    provider: RPCProvider
-  ): Promise<bigint> {
-    return getRelayerNonce(activity, op, provider)
   }
 
   /**

@@ -1,4 +1,11 @@
 import { JsonRpcProvider, makeError, Network } from 'ethers'
+import {
+  HttpRequestError,
+  InvalidParamsRpcError,
+  MethodNotFoundRpcError,
+  RpcRequestError,
+  TimeoutError
+} from 'viem'
 
 import { SafeMultisigTransactionResponse } from '@safe-global/types-kit'
 
@@ -8,11 +15,14 @@ import {
   getFeeTokenPriceUnavailableWarning,
   getSafeDelegateCallWarning,
   getSafeGasRefundWarning,
+  getSafeTxNotShownAsCallsWarning,
   isNonceTooLow,
   isReplacementRefused,
-  isTxnAlreadyKnown,
-  isUnderpriced
+  isUnderpriced,
+  MEV_PROTECTION_FAILED_MESSAGE,
+  toMevProtectionError
 } from './helper'
+import { getHumanReadableBroadcastError } from '../../libs/errorHumanizer/broadcastErrorHumanizer'
 
 const buildSafeTxFixture = (
   overrides: Partial<SafeMultisigTransactionResponse>
@@ -92,6 +102,54 @@ describe('getSafeDelegateCallWarning', () => {
 
   test('does not warn when accountOp.safeTx is not set', () => {
     expect(getSafeDelegateCallWarning(accountOp)).toBeNull()
+  })
+})
+
+describe('getSafeTxNotShownAsCallsWarning', () => {
+  const TARGET = '0x9999999999999999999999999999999999999999'
+
+  test('does not warn when the calls are exactly the Safe tx', () => {
+    const accOpWithSafeTx: AccountOp = {
+      ...accountOp,
+      calls: [{ to: TARGET, value: 1n, data: '0x1234' }],
+      safeTx: buildSafeTxFixture({ to: TARGET, value: '1', data: '0x1234', operation: 0 })
+    }
+
+    expect(getSafeTxNotShownAsCallsWarning(accOpWithSafeTx)).toBeNull()
+  })
+
+  test('warns when the Safe tx is a delegate call that is shown as a plain call', () => {
+    const accOpWithSafeTx: AccountOp = {
+      ...accountOp,
+      calls: [{ to: TARGET, value: 0n, data: '0x1234' }],
+      safeTx: buildSafeTxFixture({ to: TARGET, value: '0', data: '0x1234', operation: 1 })
+    }
+
+    expect(getSafeTxNotShownAsCallsWarning(accOpWithSafeTx)?.id).toBe('safeTxNotShownAsCalls')
+  })
+
+  test('has to be confirmed before signing', () => {
+    const accOpWithSafeTx: AccountOp = {
+      ...accountOp,
+      calls: [{ to: TARGET, value: 0n, data: '0x1234' }],
+      safeTx: buildSafeTxFixture({ to: TARGET, value: '0', data: '0x1234', operation: 1 })
+    }
+
+    expect(getSafeTxNotShownAsCallsWarning(accOpWithSafeTx)?.promptBefore).toEqual(['sign'])
+  })
+
+  test('warns when the calls do not send what the Safe tx sends', () => {
+    const accOpWithSafeTx: AccountOp = {
+      ...accountOp,
+      calls: [{ to: TARGET, value: 0n, data: '0x1234' }],
+      safeTx: buildSafeTxFixture({ to: TARGET, value: '1', data: '0x1234', operation: 0 })
+    }
+
+    expect(getSafeTxNotShownAsCallsWarning(accOpWithSafeTx)?.id).toBe('safeTxNotShownAsCalls')
+  })
+
+  test('does not warn when accountOp.safeTx is not set', () => {
+    expect(getSafeTxNotShownAsCallsWarning(accountOp)).toBeNull()
   })
 })
 
@@ -195,16 +253,6 @@ describe('broadcast error checks', () => {
     expect(isNonceTooLow(new Error('nonce too low'))).toBe(true)
     expect(isNonceTooLow(nodeError('replacement transaction underpriced'))).toBe(false)
   })
-
-  test('isTxnAlreadyKnown matches only a node that already has the txn', () => {
-    expect(isTxnAlreadyKnown(nodeError('already known'))).toBe(true)
-    expect(isTxnAlreadyKnown(new Error('already known'))).toBe(true)
-    // The txn never went out, so it must not count as sent
-    expect(isTxnAlreadyKnown(nodeError('unknown transaction type'))).toBe(false)
-    expect(isTxnAlreadyKnown(nodeError('nonce too low'))).toBe(false)
-    expect(isTxnAlreadyKnown(nodeError('replacement transaction underpriced'))).toBe(false)
-    expect(isTxnAlreadyKnown('already known')).toBe(false)
-  })
 })
 describe('getBroadcastServiceErrorMessage', () => {
   const userOpPayload = {
@@ -264,5 +312,113 @@ describe('getBroadcastServiceErrorMessage', () => {
 
   test('returns an empty string when there is no error', () => {
     expect(getBroadcastServiceErrorMessage()).toBe('')
+  })
+})
+
+describe('toMevProtectionError', () => {
+  // A personal URL of an MEV protection service, with the user's refund address in it
+  const PERSONAL_URL =
+    'https://rpc.flashbots.net/fast?refund=0x000000000000000000000000000000000000dEaD:90'
+  const body = { method: 'eth_sendRawTransaction', params: ['0x02'] }
+
+  // Built the way viem builds it from the service's answer, also an answer with an HTTP
+  // error status, as Flashbots gives (400)
+  const serviceReply = (message: string, code = -32000) =>
+    new RpcRequestError({ body, error: { code, message }, url: PERSONAL_URL })
+
+  test('keeps a nonce too low answer, so the usual "pending transaction" handling still runs', () => {
+    const error = toMevProtectionError(serviceReply('nonce too low: next nonce 8, tx nonce 7'))
+
+    expect(isNonceTooLow(error)).toBe(true)
+  })
+
+  test('keeps a replacement fee refusal, so the user is asked for a higher fee', () => {
+    const error = toMevProtectionError(serviceReply('replacement transaction underpriced'))
+
+    expect(isReplacementRefused(error)).toBe(true)
+  })
+
+  test('keeps a fee too low answer', () => {
+    const error = toMevProtectionError(serviceReply('transaction underpriced'))
+
+    expect(isUnderpriced(getBroadcastServiceErrorMessage(error))).toBe(true)
+    expect(error.message).toBe('transaction underpriced')
+  })
+
+  test('keeps a reply mapped by viem to an error of its code', () => {
+    const error = toMevProtectionError(
+      new InvalidParamsRpcError(serviceReply('nonce too low', -32602))
+    )
+
+    expect(isNonceTooLow(error)).toBe(true)
+  })
+
+  test('keeps a not enough funds answer, so the user is told why', () => {
+    const error = toMevProtectionError(serviceReply('insufficient funds for gas * price + value'))
+
+    expect(error.message).toBe('insufficient funds for gas * price + value')
+  })
+
+  test('says the MEV protection service failed for any other refusal', () => {
+    const error = toMevProtectionError(
+      new MethodNotFoundRpcError(serviceReply('rpc method is not whitelisted', -32601))
+    )
+
+    expect(error.message).toBe(MEV_PROTECTION_FAILED_MESSAGE)
+  })
+
+  test('says the MEV protection service failed in full, not as a generic error', () => {
+    const error = toMevProtectionError(serviceReply('something else went wrong'))
+
+    // Shown to the user through the broadcast error humanizer, which must keep it as it is
+    expect(getHumanReadableBroadcastError(error).message).toBe(MEV_PROTECTION_FAILED_MESSAGE)
+  })
+
+  test('says the MEV protection service failed when it could not be reached', () => {
+    expect(toMevProtectionError(new TimeoutError({ body, url: PERSONAL_URL })).message).toBe(
+      MEV_PROTECTION_FAILED_MESSAGE
+    )
+    expect(
+      toMevProtectionError(
+        new HttpRequestError({
+          body,
+          details: 'Service Unavailable',
+          status: 503,
+          url: PERSONAL_URL
+        })
+      ).message
+    ).toBe(MEV_PROTECTION_FAILED_MESSAGE)
+  })
+
+  test('says the MEV protection service failed for something that is not an error', () => {
+    expect(toMevProtectionError('failed').message).toBe(MEV_PROTECTION_FAILED_MESSAGE)
+    expect(toMevProtectionError(undefined).message).toBe(MEV_PROTECTION_FAILED_MESSAGE)
+  })
+
+  test('never carries the URL of the service, as it may hold the user settings', () => {
+    const unreachable = new HttpRequestError({
+      body,
+      details: 'Service Unavailable',
+      status: 503,
+      url: PERSONAL_URL
+    })
+    // The viem error itself does carry it
+    expect(unreachable.message).toContain('refund')
+
+    const errors = [
+      unreachable,
+      new TimeoutError({ body, url: PERSONAL_URL }),
+      serviceReply('nonce too low'),
+      serviceReply('replacement transaction underpriced'),
+      serviceReply('transaction underpriced'),
+      serviceReply('insufficient funds for gas * price + value'),
+      serviceReply('something else went wrong')
+    ].map(toMevProtectionError)
+
+    errors.forEach((error) => {
+      const serialized = JSON.stringify({ ...error, message: error.message, stack: error.stack })
+      expect(serialized).not.toContain('flashbots')
+      expect(serialized).not.toContain('refund')
+    })
   })
 })

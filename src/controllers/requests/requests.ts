@@ -16,23 +16,25 @@ import { SwapAndBridgeFormStatus } from '@/libs/swapAndBridge/constants'
 
 import EmittableError from '../../classes/EmittableError'
 import SwapAndBridgeError from '../../classes/SwapAndBridgeError'
+import { ACCOUNT_STATE_FETCH_FALLBACK_TIMEOUT_MS } from '../../consts/account'
 import {
   SAFE_DEPLOYMENT_PREPARATION_FAILED_MESSAGE,
   SAFE_DEPLOYMENT_UNAVAILABLE_MESSAGE,
   SAFE_NETWORKS
 } from '../../consts/safe'
 import { MAX_DAPP_CALLS_PER_REQUEST } from '../../consts/safeguards/dappRequestSpam'
-import {
-  Account,
-  AccountOnchainState,
-  IAccountsController,
-  SafeAccountCreation
-} from '../../interfaces/account'
+import { Account, IAccountsController, SafeAccountCreation } from '../../interfaces/account'
 import { IActivityController } from '../../interfaces/activity'
 import { AutoLoginStatus, IAutoLoginController } from '../../interfaces/autoLogin'
 import { Banner } from '../../interfaces/banner'
 import { IContractInfoController } from '../../interfaces/contractInfo'
-import { Dapp, DappProviderRequest, IDappsController } from '../../interfaces/dapp'
+import {
+  Dapp,
+  DAPP_VERIFICATION_BANNER_IDS,
+  DappProviderRequest,
+  DappVerificationBanner,
+  IDappsController
+} from '../../interfaces/dapp'
 import { IErc7730Controller } from '../../interfaces/erc7730'
 import { IEventEmitterRegistryController, Statuses } from '../../interfaces/eventEmitter'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
@@ -42,6 +44,7 @@ import { INetworksController, Network } from '../../interfaces/network'
 import { IPhishingController } from '../../interfaces/phishing'
 import { Platform } from '../../interfaces/platform'
 import { IPortfolioController } from '../../interfaces/portfolio'
+import { IPrivacyPoolsController } from '../../interfaces/privacyPools'
 import { IProvidersController } from '../../interfaces/provider'
 import { BuildRequest, IRequestsController } from '../../interfaces/requests'
 import { ISafeController, SafeDeploymentRequestError } from '../../interfaces/safe'
@@ -70,6 +73,7 @@ import {
   HeldDappRequest,
   OpenRequestWindowParams,
   PendingDappPromise,
+  PendingUserRequest,
   PlainTextMessageUserRequest,
   RequestExecutionType,
   RequestPosition,
@@ -111,6 +115,7 @@ import {
   messageOnNewRequest
 } from '../../libs/requests/requests'
 import { parse } from '../../libs/richJson/richJson'
+import { getSafeTxn, isSameSafeTx, toSafeTx } from '../../libs/safe/helpers'
 import {
   findDeployData,
   getSafeDeploymentCall,
@@ -135,10 +140,10 @@ import { SignAccountOpController } from '../signAccountOp/signAccountOp'
 import { SignAccountOpPreferenceController } from '../signAccountOp/signAccountOpPreference'
 import { TxnReplacement } from '../signAccountOp/txnReplacement'
 
-import type { EIP712TypedData } from '@safe-global/types-kit'
+import type { EIP712TypedData, SafeMultisigTransactionResponse } from '@safe-global/types-kit'
 import type { SubmittedAccountOp } from '../../libs/accountOp/submittedAccountOp'
 import type { Call } from '../../libs/accountOp/types'
-import type { OnBroadcastFailed, OnBroadcastSuccess } from '../signAccountOp/signAccountOp'
+import type { OnBroadcastFailed, OnBroadcastSuccess } from '../signAccountOp/types'
 
 const STATUS_WRAPPED_METHODS = {
   buildSwapAndBridgeUserRequest: 'INITIAL'
@@ -146,6 +151,14 @@ const STATUS_WRAPPED_METHODS = {
 
 /** How long a resolved transitional request stays, so the app request it was blocking can arrive */
 const TRANSITIONAL_REQUEST_REMOVAL_DELAY_MS = 300
+
+/** Dapp requests whose screen warns about the app, without a signing controller doing it */
+const DAPP_VERIFICATION_REQUEST_KINDS: UserRequest['kind'][] = [
+  'walletAddEthereumChain',
+  'walletWatchAsset',
+  'ethGetEncryptionPublicKey',
+  'ethDecrypt'
+]
 
 const SAFE_DEPLOYMENT_NOT_CONFIRMED_MESSAGE =
   'Your Safe account is still being activated on this network. Wait a moment, then try again.'
@@ -259,6 +272,8 @@ export class RequestsController extends EventEmitter implements IRequestsControl
 
   #onBroadcastFailed: OnBroadcastFailed
 
+  #privacyPools: IPrivacyPoolsController
+
   userRequests: UserRequest[] = []
 
   userRequestsWaitingAccountSwitch: UserRequestWaitingAccountSwitch[] = []
@@ -305,6 +320,18 @@ export class RequestsController extends EventEmitter implements IRequestsControl
    * the request window in a quick succession.
    */
   #userRequestsBeingAdded = 0
+
+  /**
+   * Requests that can't be added yet, because building them needs async work first (an app's
+   * transaction waits for the account state). The request window shows a loader for them. If the
+   * user closes it meanwhile, the request is handled as closed once it is built.
+   */
+  #pendingUserRequests: PendingUserRequest[] = []
+
+  /** Whether the request window shows a loader, as an app's transaction is still being built */
+  get hasPendingUserRequest() {
+    return this.#pendingUserRequests.some((p) => !p.isClosed)
+  }
 
   /**
    * Set only while the wallet is closing a request window itself. Closing it fires
@@ -402,6 +429,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     onSetCurrentUserRequest,
     onBroadcastSuccess,
     onBroadcastFailed,
+    privacyPools,
     shouldSimulateAccountOps = true
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
@@ -440,6 +468,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     onSetCurrentUserRequest: (currentUserRequest: UserRequest | null) => void
     onBroadcastSuccess: OnBroadcastSuccess
     onBroadcastFailed: OnBroadcastFailed
+    privacyPools: IPrivacyPoolsController
     shouldSimulateAccountOps?: boolean
   }) {
     super(eventEmitterRegistry)
@@ -475,7 +504,16 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     this.#onSetCurrentUserRequest = onSetCurrentUserRequest
     this.#onBroadcastSuccess = onBroadcastSuccess
     this.#onBroadcastFailed = onBroadcastFailed
+    this.#privacyPools = privacyPools
     this.shouldSimulateAccountOps = shouldSimulateAccountOps
+
+    // `currentRequestDappVerificationBanners` is derived from DappsController state (the dapp
+    // verification status), so its updates must be propagated - otherwise a banner computed
+    // before the status resolves would stay stale in the UI.
+    // NOTE: No unsubscribe needed - both controllers are singletons living for the app lifetime.
+    this.#dapps.onUpdate((forceEmit) => {
+      if (this.#getCurrentRequestDappSessionForVerification()) this.propagateUpdate(forceEmit)
+    }, 'requests-dapps-verification')
 
     this.#ui.window.event.on('windowRemoved', async (winId: number) => {
       // When windowManager.focus is called, it may close and reopen the request window as part of its fallback logic.
@@ -643,26 +681,10 @@ export class RequestsController extends EventEmitter implements IRequestsControl
           continue
         }
 
-        const accountStateBefore =
-          this.#accounts.accountStates?.[meta.accountAddr]?.[meta.chainId.toString()]
-
-        // Try to update the account state for 2 seconds. If that fails, use the previous account state if it exists,
-        // otherwise wait for the fetch to complete (no matter how long it takes).
-        // This is done in an attempt to always have the latest nonce, but without blocking the UI for too long if the RPC is slow to respond.
-        let fallbackTimeoutId: ReturnType<typeof setTimeout> | undefined
-        const accountState = await Promise.race([
-          this.#accounts
-            .updateAccountState(meta.accountAddr, 'pending', [meta.chainId])
-            .then(() => this.#accounts.accountStates[meta.accountAddr]?.[meta.chainId.toString()]),
-          // Fallback to the old account state if it exists and the fetch takes too long
-          accountStateBefore
-            ? // `undefined` included intentionally - previous `accountStateBefore` may not always exist
-              new Promise<AccountOnchainState | undefined>((res) => {
-                fallbackTimeoutId = setTimeout(() => res(accountStateBefore), 2000)
-              })
-            : new Promise<AccountOnchainState>(() => {}) // Explicitly never-resolving promise
-        ])
-        clearTimeout(fallbackTimeoutId)
+        const accountState = await this.#accounts.getOrFetchAccountOnChainState(
+          meta.accountAddr,
+          meta.chainId
+        )
 
         if (!accountState) {
           const message =
@@ -850,6 +872,20 @@ export class RequestsController extends EventEmitter implements IRequestsControl
   }
 
   /**
+   * An open request that already turns the smart account upgrade on (or revokes it) for the
+   * account on the chain. Pressing the button again reopens it instead of building another one
+   */
+  #findOpenDelegationRequest(meta: CallsUserRequestParams['meta']): CallsUserRequest | undefined {
+    return this.userRequests.find(
+      (r): r is CallsUserRequest =>
+        r.kind === 'calls' &&
+        r.meta.setDelegation === meta.setDelegation &&
+        r.meta.accountAddr === meta.accountAddr &&
+        r.meta.chainId === meta.chainId
+    )
+  }
+
+  /**
    * An open request that already resends or cancels the same pending Safe transaction with a
    * Safe accountOp built in advance: same Safe nonce and same calls. Pressing the button again
    * reopens it, as a second one would compete with it for the same nonce. A cancel is an empty
@@ -952,6 +988,30 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     return broadcastOps.some(isSameSafeTxn)
   }
 
+  /**
+   * Whether a Safe nonce is already used: the account state says so, or a transaction this
+   * device sent got onchain with that nonce (or a later one) before the account state was
+   * refreshed. The Safe API keeps listing a confirmed transaction as pending for a moment, so
+   * without the second check it would be queued again until the account state catches up
+   */
+  #isSafeNonceUsed(
+    accountAddr: string,
+    chainId: bigint,
+    safeNonce: bigint,
+    accountStateNonce: bigint
+  ): boolean {
+    if (safeNonce < accountStateNonce) return true
+
+    return this.#activity.getAccountOpsForAccount({ accountAddr, sortAccOps: false }).some((op) => {
+      // A Safe deploy only calls the factory, so it doesn't use the Safe nonce
+      if (op.chainId !== chainId || op.status !== AccountOpStatus.Success || op.meta?.isSafeDeploy)
+        return false
+
+      const opNonce = getAccountOpNonce(op)
+      return opNonce !== null && opNonce >= safeNonce
+    })
+  }
+
   #getSafeDeployRequest(accountAddr: string, chainId: bigint): CallsUserRequest | undefined {
     return this.userRequests.find(
       (r): r is CallsUserRequest =>
@@ -973,7 +1033,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     chainId: bigint
   ): Promise<boolean> {
     try {
-      await this.#accounts.updateAccountState(accountAddr, 'latest', [chainId], true)
+      await this.#accounts.updateAccountState(accountAddr, 'latest', [chainId], { force: true })
 
       const accountState = this.#accounts.accountStates[accountAddr]?.[chainId.toString()]
 
@@ -998,6 +1058,30 @@ export class RequestsController extends EventEmitter implements IRequestsControl
       })
       return false
     }
+  }
+
+  /** Tells the user that the transactions waiting to be opened stay in the queue. */
+  async #notifyQueuedTransactions() {
+    // Signed Safe transactions were already waiting in the queue, so they don't count as new
+    const callsCount = this.#autoTriggerUserRequests.reduce((acc, request) => {
+      if (request.kind !== 'calls') return acc
+
+      return acc + (request.signAccountOp.accountOp.calls?.length || 0)
+    }, 0)
+
+    if (!callsCount) return
+
+    await this.#ui.notification.create({
+      title: callsCount > 1 ? `${callsCount} transactions queued` : 'Transaction queued',
+      message: 'Queued pending transactions are available on your Dashboard.'
+    })
+  }
+
+  /** Drops a request that is no longer pending. The loader window closes if nothing opened. */
+  async #removePendingUserRequest(pending: PendingUserRequest) {
+    this.#pendingUserRequests = this.#pendingUserRequests.filter((p) => p !== pending)
+    this.emitUpdate()
+    if (!this.currentUserRequest) await this.#setCurrentUserRequest(null)
   }
 
   async #setCurrentUserRequest(nextRequest: UserRequest | null, params?: OpenRequestWindowParams) {
@@ -1032,9 +1116,15 @@ export class RequestsController extends EventEmitter implements IRequestsControl
       return
     }
 
-    // Don't close the request window if there are still requests to open automatically or if a
-    // request is being added. Signed Safe transactions don't count, as they open only when picked.
-    if (this.#autoTriggerUserRequests.length || this.#userRequestsBeingAdded) return
+    // Don't close the request window if there are still requests to open automatically, if a
+    // request is being added or if it shows the loader of a pending request. Signed Safe
+    // transactions don't count, as they open only when picked.
+    if (
+      this.#autoTriggerUserRequests.length ||
+      this.#userRequestsBeingAdded ||
+      this.hasPendingUserRequest
+    )
+      return
 
     await this.closeRequestWindow()
   }
@@ -1164,6 +1254,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     // and that call must not find the next request on screen and dismiss it.
     const requestShownAtCall = this.currentUserRequest
     const requestIdsAtCall = new Set(this.userRequests.map((r) => r.id))
+    const pendingUserRequestsAtCall = [...this.#pendingUserRequests]
 
     await this.#awaitPendingPromises()
 
@@ -1174,6 +1265,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
       if (requestShownAtCall && this.userRequests.includes(requestShownAtCall)) {
         await this.#handleRequestWindowClose(undefined, {
           requestIdsSnapshot: requestIdsAtCall,
+          pendingUserRequestsSnapshot: pendingUserRequestsAtCall,
           isUserInitiated
         })
       }
@@ -1202,6 +1294,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
 
       await this.#handleRequestWindowClose(this.requestWindow.windowProps.id, {
         requestIdsSnapshot: requestIdsSnapshotAtClose,
+        pendingUserRequestsSnapshot: pendingUserRequestsAtCall,
         isUserInitiated
       })
     } finally {
@@ -1213,7 +1306,8 @@ export class RequestsController extends EventEmitter implements IRequestsControl
    * `winId` is omitted when the request was rendered inline and had no window of its own.
    * `requestIdsSnapshot` is passed by `closeRequestWindow` so the requests to reject are the
    * ones that existed when the close started, not when the close animation finished. It is
-   * omitted on the `windowRemoved` event path, where the close was not initiated here.
+   * omitted on the `windowRemoved` event path, where the close was not initiated here. The same
+   * goes for `pendingUserRequestsSnapshot`, the loaders the close is meant for.
    * `isUserInitiated` is false when the wallet closed the view on its own behalf.
    */
   async #handleRequestWindowClose(
@@ -1222,8 +1316,13 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     // did not say", which is what lets the remembered flag below answer for the event path
     {
       requestIdsSnapshot,
+      pendingUserRequestsSnapshot,
       isUserInitiated
-    }: { requestIdsSnapshot?: Set<UserRequest['id']>; isUserInitiated?: boolean } = {}
+    }: {
+      requestIdsSnapshot?: Set<UserRequest['id']>
+      pendingUserRequestsSnapshot?: PendingUserRequest[]
+      isUserInitiated?: boolean
+    } = {}
   ) {
     // The `windowRemoved` path has no caller to say who asked for the close, so it falls back
     // to what the wallet recorded when it started one.
@@ -1250,21 +1349,16 @@ export class RequestsController extends EventEmitter implements IRequestsControl
       this.requestWindow.windowProps = null
       this.requestWindow.loaded = false
       this.requestWindow.pendingMessage = null
+      const closedPendingUserRequests = isUserInitiatedClose
+        ? pendingUserRequestsSnapshot || this.#pendingUserRequests
+        : []
+      closedPendingUserRequests.forEach((p) => {
+        p.isClosed = true
+      })
       await this.#setCurrentUserRequest(null)
 
-      // Signed Safe transactions were already waiting in the queue, so they don't count as new
-      const callsCount = this.#autoTriggerUserRequests.reduce((acc, request) => {
-        if (request.kind !== 'calls') return acc
-
-        return acc + (request.signAccountOp.accountOp.calls?.length || 0)
-      }, 0)
-
-      if (callsCount) {
-        await this.#ui.notification.create({
-          title: callsCount > 1 ? `${callsCount} transactions queued` : 'Transaction queued',
-          message: 'Queued pending transactions are available on your Dashboard.'
-        })
-      }
+      // A closed loader notifies once its transaction is queued, and that count includes these
+      if (!closedPendingUserRequests.length) await this.#notifyQueuedTransactions()
 
       for (const r of this.userRequests) {
         // A prompt holding app requests is rejected with the view instead, as are its requests
@@ -1662,6 +1756,38 @@ export class RequestsController extends EventEmitter implements IRequestsControl
    * of its requests are queued, and whether it has been refused enough to be worth silencing.
    * Null when the request didn't come from an app.
    */
+  /**
+   * The dapp session of the current request, when it is one of the dapp requests whose screen
+   * shows the dapp verification banners from `currentRequestDappVerificationBanners`. Signing
+   * requests are left out, as their own controllers (SignMessage, SignAccountOp) compute them.
+   */
+  #getCurrentRequestDappSessionForVerification(): DappProviderRequest['session'] | null {
+    const request = this.currentUserRequest
+    if (!request) return null
+    if (!DAPP_VERIFICATION_REQUEST_KINDS.includes(request.kind)) return null
+
+    return request.dappPromises[0]?.session || null
+  }
+
+  /**
+   * Scam checker warnings for the app behind the current add network, add token, get encryption
+   * public key or decrypt request. Empty for any other request, or when no warning applies.
+   */
+  get currentRequestDappVerificationBanners(): DappVerificationBanner[] {
+    const session = this.#getCurrentRequestDappSessionForVerification()
+    if (!session?.origin) return []
+
+    const banner = this.#dapps.getDappVerificationBanner([session.origin], {
+      includeDappNamesInText: false,
+      sessionId: session.sessionId
+    })
+    if (!banner) return []
+    // Same as in the SignMessage flow - "not in catalog" is too noisy and not actionable on its own.
+    if (banner.id === DAPP_VERIFICATION_BANNER_IDS.NOT_IN_CATALOG) return []
+
+    return [banner]
+  }
+
   get currentRequestRejectOptions(): {
     dappRequestsCount: number
     canSilenceDapp: boolean
@@ -1890,7 +2016,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     force = false
   ): Promise<boolean> {
     try {
-      await this.#accounts.updateAccountState(accountAddr, 'latest', [chainId], force)
+      await this.#accounts.updateAccountState(accountAddr, 'latest', [chainId], { force })
     } catch (error) {
       this.emitError({
         level: 'silent',
@@ -2521,6 +2647,8 @@ export class RequestsController extends EventEmitter implements IRequestsControl
 
       const last = built[built.length - 1]!
 
+      // The window opens with a loader only from here, so a payload that is turned away never
+      // flashes it
       await this.#addCallsUserRequest(
         {
           calls: built.flatMap(({ params }) => params.calls),
@@ -2530,7 +2658,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
           dappPromises: built.map(({ params }) => params.dappPromise),
           dappSessionId: last.item.request.session.sessionId
         },
-        { allowAccountSwitch: true }
+        { allowAccountSwitch: true, baseWindowId: firstRequest.session.windowId }
       )
 
       built.forEach(({ item }) => item.settle())
@@ -2738,8 +2866,14 @@ export class RequestsController extends EventEmitter implements IRequestsControl
       )
     }
 
+    const isAutoLoginAllowedForOrigin = AutoLoginController.isAutoLoginAllowedForOrigin(
+      parsedSiwe,
+      request.session.origin
+    )
+    if (!isAutoLoginAllowedForOrigin) autoLoginStatus = 'unsupported'
+
     // Try to auto-login
-    if (status === 'valid' && parsedSiwe) {
+    if (status === 'valid' && parsedSiwe && isAutoLoginAllowedForOrigin) {
       try {
         autoLoginStatus = this.#autoLogin.getAutoLoginStatus(parsedSiwe)
 
@@ -2791,7 +2925,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
           parsedMessage: parsedSiwe,
           autoLoginStatus,
           siweValidityStatus: status,
-          isAutoLoginEnabledByUser: this.#autoLogin.settings.enabled,
+          isAutoLoginEnabledByUser: isAutoLoginAllowedForOrigin && this.#autoLogin.settings.enabled,
           autoLoginDuration: this.#autoLogin.settings.duration
         }
       }
@@ -3035,6 +3169,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
         }
       }
       await this.addUserRequests([req], { position: 'last', executionType: 'queue' })
+      return
     }
 
     const typedData = message as EIP712TypedData
@@ -3423,6 +3558,24 @@ export class RequestsController extends EventEmitter implements IRequestsControl
   }
 
   async #addSwitchAccountUserRequest(req: UserRequestWaitingAccountSwitch) {
+    // A request the wallet builds (e.g. one per network for the same change) waits for the
+    // switch the user is already asked for, so they are asked to switch only once. An app's
+    // request keeps a switch of its own, as refusing it must answer only that app
+    const sharedSwitchAccountRequestId = !req.dappPromises.length
+      ? this.userRequestsWaitingAccountSwitch.find(
+          (waitingRequest) =>
+            waitingRequest.meta.accountAddr === req.meta.accountAddr &&
+            !waitingRequest.dappPromises.length &&
+            !!waitingRequest.meta.switchAccountRequestId
+        )?.meta.switchAccountRequestId
+      : undefined
+    if (sharedSwitchAccountRequestId) {
+      req.meta.switchAccountRequestId = sharedSwitchAccountRequestId
+      this.userRequestsWaitingAccountSwitch.push(req)
+      this.emitUpdate()
+      return
+    }
+
     const switchAccountUserRequest = buildSwitchAccountUserRequest({
       switchToAccountAddr: req.meta.accountAddr,
       nextRequestKind: req.kind,
@@ -3523,6 +3676,13 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     account: Account,
     sourceNetworks: Network[]
   ): Promise<SafeAccountCreation | null> {
+    // The creation data comes from the Safe API, which the user opted out of. The request is
+    // turned away, asking the user to activate the Safe on this network in the Safe app instead.
+    // Read once the flags are loaded, as until then they are the defaults (e.g. a dapp request
+    // right after the background restarted)
+    await this.#featureFlags.initialLoadPromise
+    if (!this.#featureFlags.isFeatureEnabled('safeApi')) return null
+
     for (const network of sourceNetworks) {
       const provider = this.#providers.providers[network.chainId.toString()]
       if (!provider) return null
@@ -3700,6 +3860,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     }: {
       executionType?: RequestExecutionType
       allowAccountSwitch?: boolean
+      baseWindowId?: number
       position?: RequestPosition
       skipFocus?: boolean
     } = {}
@@ -3742,11 +3903,36 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     if (speedUpKey && this.#speedUpsBeingBuilt.has(speedUpKey)) return
     if (speedUpKey) this.#speedUpsBeingBuilt.add(speedUpKey)
 
+    // An app's transaction waits for the account state, so its window opens with a loader now
+    let pending: PendingUserRequest | undefined
+    if (params.dappPromises?.length) {
+      pending = { isClosed: false }
+      this.#pendingUserRequests.push(pending)
+      this.emitUpdate()
+      void this.openRequestWindow({
+        baseWindowId: addOptions.baseWindowId,
+        skipFocus: addOptions.skipFocus
+      })
+    }
+
     try {
       const userRequest = await this.#createOrUpdateCallsUserRequest(params, executionType)
-      if (userRequest) await this.addUserRequests([userRequest], { executionType, ...addOptions })
+      if (!userRequest) return
+
+      // Closing the loader keeps the request in the queue, as closing its window would
+      let addExecutionType = executionType
+      if (pending?.isClosed) {
+        userRequest.signAccountOp.pause()
+        addExecutionType = 'queue'
+      }
+      await this.addUserRequests([userRequest], { executionType: addExecutionType, ...addOptions })
     } finally {
       if (speedUpKey) this.#speedUpsBeingBuilt.delete(speedUpKey)
+      if (pending) await this.#removePendingUserRequest(pending)
+      // Sent once, after the last closed loader is done, even when its transaction failed to build
+      const isLastClosedPendingUserRequest =
+        pending?.isClosed && !this.#pendingUserRequests.some((p) => p.isClosed)
+      if (isLastClosedPendingUserRequest) await this.#notifyQueuedTransactions()
     }
   }
 
@@ -3776,9 +3962,42 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     return true
   }
 
+  /**
+   * Whether the Safe txn from the Safe API is the one the open request signs, so it only
+   * brings the signatures of more owners. What the user reviews and what gets signed must
+   * stay the same, so a different one is reported, and the caller must ignore it. The same
+   * Safe txn hash can't belong to another txn (see SafeController.fetchPending)
+   */
+  #isSameSafeTxAsOpen(request: CallsUserRequest, safeTx?: SafeMultisigTransactionResponse) {
+    if (!safeTx) return true
+
+    const { accountOp } = request.signAccountOp
+    const accountState =
+      this.#accounts.accountStates[accountOp.accountAddr]?.[accountOp.chainId.toString()]
+
+    let isSame = false
+    try {
+      isSame = !!accountState && isSameSafeTx(toSafeTx(safeTx), getSafeTxn(accountOp, accountState))
+    } catch {
+      // Malformed details (e.g. a value that isn't a number) can't be the open txn
+    }
+
+    if (!isSame) {
+      this.emitError({
+        level: 'silent',
+        message: 'Ignored an update that changes an open Safe transaction',
+        error: new Error(
+          `requestsController: the Safe API returned other details for the open Safe txn ${safeTx.safeTxHash} on chain ${accountOp.chainId}`
+        )
+      })
+    }
+
+    return isSame
+  }
+
   async #createOrUpdateCallsUserRequest(
     {
-      calls,
+      calls: rawCalls,
       meta,
       accountOp: providedAccountOp,
       dappPromises = [],
@@ -3787,6 +4006,15 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     executionType: RequestExecutionType = 'open-request-window',
     { accountOpNonce }: { accountOpNonce?: bigint } = {}
   ) {
+    // Every transaction request (app calls, queued Safe transactions, the wallet's own calls)
+    // comes through here. Hex is case-insensitive onchain, so the same bytes can arrive in upper
+    // or mixed case. Lower-case it once, so every check below and every consumer of the account
+    // op (humanizer, selector decoding, simulation) compares the same text. The bytes, the
+    // transaction hash and the safeTxHash do not change.
+    const calls = rawCalls.map((call) =>
+      call.data && isHex(call.data) ? { ...call, data: call.data.toLowerCase() } : call
+    )
+
     let callUserRequest: CallsUserRequest | undefined
     const isSafeAccount = !!this.#accounts.accounts.find((a) => a.addr === meta.accountAddr)
       ?.safeCreation
@@ -3795,6 +4023,10 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     // sent again as a new transaction instead of replacing the pending one. A speed up of the
     // same transaction that is already open is reopened instead of building another one
     const isSpeedUpRequest = !!providedAccountOp && TxnReplacement.isSpeedUp(providedAccountOp)
+
+    // The smart account upgrade (or its revoke) is always a request of its own too: it's never
+    // added to a batch and nothing gets added to it. The sign screen shows only the upgrade.
+    const isDelegationRequest = meta.setDelegation !== undefined
 
     // A Safe accountOp built in advance (e.g. resending an already sent transaction or cancelling
     // it) is pinned to that transaction's nonce, so it must always be a request of its own instead
@@ -3805,6 +4037,9 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     const openSafeCancelRequest =
       meta.safeTxnProps && this.#findOpenSafeCancelRequest(meta.safeTxnProps.txnId)
     if (meta.safeTxnProps && openSafeCancelRequest) {
+      // The Safe txn of the cancel the user reviews is never replaced
+      if (!this.#isSameSafeTxAsOpen(openSafeCancelRequest, meta.safeTx)) return
+
       // The rest is the same Safe transaction (same hash). The cancel takes the signatures of
       // owners who haven't signed it yet, compared by owner rather than by signature length
       openSafeCancelRequest.signAccountOp.update({
@@ -3820,34 +4055,39 @@ export class RequestsController extends EventEmitter implements IRequestsControl
       isSpeedUpRequest
         ? this.#findOpenSpeedUpRequest(accountOp)
         : this.#findOpenPrebuiltSafeRequest(accountOp)
-    const existingUserRequest =
-      (isSpeedUpRequest || isPrebuiltSafeAccountOp) && providedAccountOp
-        ? findOpenReplacementRequest(providedAccountOp)
-        : (this.userRequests.find(
-            (r) =>
-              r.kind === 'calls' &&
-              !r.signAccountOp.isSpeedUpTransaction &&
-              // done like this so 1) a safe onchain rejection tx is not bundled with a normal batch
-              // 2) a fetched rejection is bundled with the current local present rejection.
-              // Only for Safes - any other account would get a second request under the same id as
-              // its batch, which replaces the batch and drops what was in it
-              (!isSafeAccount ||
-                isSafeRejectionCall(calls, meta.accountAddr) ===
-                  isSafeRejectionCall(r.signAccountOp.accountOp.calls, meta.accountAddr)) &&
-              !!r.meta.isSafeDeploy === !!meta.isSafeDeploy &&
-              r.meta.accountAddr === meta.accountAddr &&
-              r.meta.chainId === meta.chainId &&
-              (accountOpNonce === undefined ||
-                (!r.signAccountOp.accountOp.signature &&
-                  getAccountOpNonce(r.signAccountOp.accountOp) === accountOpNonce)) &&
-              // find an accountOp with no txnId, if the meta does not have a Safe
-              // txnId. If it has, it should not get the existingUserRequest
-              ((!meta.safeTxnProps?.txnId && !r.signAccountOp.accountOp.txnId) ||
-                // if meta has txnId, the accountOp should have the same txnId
-                (meta.safeTxnProps?.txnId &&
-                  r.signAccountOp.accountOp.txnId &&
-                  meta.safeTxnProps?.txnId === r.signAccountOp.accountOp.txnId))
-          ) as CallsUserRequest | undefined)
+    const findExistingUserRequest = () => {
+      if ((isSpeedUpRequest || isPrebuiltSafeAccountOp) && providedAccountOp)
+        return findOpenReplacementRequest(providedAccountOp)
+      if (isDelegationRequest) return this.#findOpenDelegationRequest(meta)
+
+      return this.userRequests.find(
+        (r) =>
+          r.kind === 'calls' &&
+          !r.signAccountOp.isSpeedUpTransaction &&
+          r.meta.setDelegation === undefined &&
+          // done like this so 1) a safe onchain rejection tx is not bundled with a normal batch
+          // 2) a fetched rejection is bundled with the current local present rejection.
+          // Only for Safes - any other account would get a second request under the same id as
+          // its batch, which replaces the batch and drops what was in it
+          (!isSafeAccount ||
+            isSafeRejectionCall(calls, meta.accountAddr) ===
+              isSafeRejectionCall(r.signAccountOp.accountOp.calls, meta.accountAddr)) &&
+          !!r.meta.isSafeDeploy === !!meta.isSafeDeploy &&
+          r.meta.accountAddr === meta.accountAddr &&
+          r.meta.chainId === meta.chainId &&
+          (accountOpNonce === undefined ||
+            (!r.signAccountOp.accountOp.signature &&
+              getAccountOpNonce(r.signAccountOp.accountOp) === accountOpNonce)) &&
+          // find an accountOp with no txnId, if the meta does not have a Safe
+          // txnId. If it has, it should not get the existingUserRequest
+          ((!meta.safeTxnProps?.txnId && !r.signAccountOp.accountOp.txnId) ||
+            // if meta has txnId, the accountOp should have the same txnId
+            (meta.safeTxnProps?.txnId &&
+              r.signAccountOp.accountOp.txnId &&
+              meta.safeTxnProps?.txnId === r.signAccountOp.accountOp.txnId))
+      ) as CallsUserRequest | undefined
+    }
+    const existingUserRequest = findExistingUserRequest()
 
     // A Safe is deployed once per chain, so a pending deployment is reused as it is. Adding
     // the deployment to it a second time would make the whole transaction fail
@@ -3894,6 +4134,9 @@ export class RequestsController extends EventEmitter implements IRequestsControl
         // we're allowing updates only on the signature field for
         // already signed accountOps
         if (meta.safeTxnProps) {
+          // The Safe txn of an open request is never replaced, only its signatures are added
+          if (!this.#isSameSafeTxAsOpen(existingUserRequest, meta.safeTx)) return
+
           const safeGlobalSig = meta.safeTxnProps.signature
           const accOpSig = existingUserRequest.signAccountOp.accountOp.signature
           if ((accOpSig?.length || 0) < safeGlobalSig.length) {
@@ -3912,7 +4155,8 @@ export class RequestsController extends EventEmitter implements IRequestsControl
           return
         } else if (
           !existingUserRequest.signAccountOp.isSpeedUpTransaction &&
-          !isPrebuiltSafeAccountOp
+          !isPrebuiltSafeAccountOp &&
+          !isDelegationRequest
         ) {
           existingUserRequest.signAccountOp.update({
             accountOpData: {
@@ -3958,25 +4202,18 @@ export class RequestsController extends EventEmitter implements IRequestsControl
       }
     } else {
       const account = this.#accounts.accounts.find((x) => x.addr === meta.accountAddr)!
-      const accountStateBefore =
-        this.#accounts.accountStates?.[meta.accountAddr]?.[meta.chainId.toString()]
 
-      // Try to update the account state for 2 seconds. If that fails, use the previous account state if it exists,
-      // otherwise wait for the fetch to complete (no matter how long it takes).
-      // This is done in an attempt to always have the latest nonce, but without blocking the UI for too long if the RPC is slow to respond.
-      let fallbackTimeoutId: ReturnType<typeof setTimeout> | undefined
-      const accountState = await Promise.race([
-        this.#accounts
-          .updateAccountState(meta.accountAddr, 'pending', [meta.chainId])
-          .then(() => this.#accounts.accountStates[meta.accountAddr]?.[meta.chainId.toString()]),
-        // Fallback to the old account state if it exists and the fetch takes too long
-        accountStateBefore
-          ? new Promise<AccountOnchainState>((res) => {
-              fallbackTimeoutId = setTimeout(() => res(accountStateBefore), 2000)
-            })
-          : new Promise<AccountOnchainState>(() => {}) // Explicitly never-resolving promise
-      ])
-      clearTimeout(fallbackTimeoutId)
+      // Always fetched, to start with the latest nonce, but without blocking the UI for too long
+      // when the RPC is slow. With no saved state, it waits for the fetch however long it takes.
+      const accountState = await this.#accounts.getOrFetchAccountOnChainState(
+        meta.accountAddr,
+        meta.chainId,
+        {
+          blockTag: 'pending',
+          maxDataAgeMs: 0,
+          fallbackAfterMs: ACCOUNT_STATE_FETCH_FALLBACK_TIMEOUT_MS
+        }
+      )
 
       if (!accountState) {
         this.emitError({
@@ -3992,15 +4229,24 @@ export class RequestsController extends EventEmitter implements IRequestsControl
       }
 
       // do not build requests for expired Safe txns
-      if (meta.safeTxnProps && meta.safeTxnProps.nonce < accountState.nonce) return
+      if (
+        meta.safeTxnProps &&
+        this.#isSafeNonceUsed(
+          meta.accountAddr,
+          meta.chainId,
+          meta.safeTxnProps.nonce,
+          accountState.nonce
+        )
+      )
+        return
 
       const network = this.#networks.networks.find((n) => n.chainId === meta.chainId)!
 
       const baseRequestId = `${meta.accountAddr}-${meta.chainId}${meta.safeTxnProps?.txnId ? `-${meta.safeTxnProps.txnId}` : ''}`
-      // add a unique id for safe and speed up requests as we want to make sure
-      // new requests do not replace already existing ones (e.g. the batch on the same chain)
+      // add a unique id for safe, speed up and smart account upgrade requests as we want to make
+      // sure new requests do not replace already existing ones (e.g. the batch on the same chain)
       const requestId =
-        !!account.safeCreation || isSpeedUpRequest
+        !!account.safeCreation || isSpeedUpRequest || isDelegationRequest
           ? `${baseRequestId}-${generateUuid()}`
           : baseRequestId
       // A Safe accountOp built in advance (a speed up, a cancel or a resend) keeps the Safe nonce
@@ -4042,6 +4288,8 @@ export class RequestsController extends EventEmitter implements IRequestsControl
           dapps: this.#dapps,
           erc7730: this.#erc7730,
           contractInfo: this.#contractInfo,
+          privacyPools: this.#privacyPools,
+          getMevProtectionClient: () => this.#providers.getMevProtectionClient(network.chainId),
           fromRequestId: requestId,
           accountOp: providedAccountOp
             ? {
@@ -4319,12 +4567,18 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     )
   }
 
+  /**
+   * Keeps a Safe message request that still needs other owners' signatures alive and
+   * records who signed it and its Safe message hash, which is what matches it to the
+   * Safe API message once the other owners sign, so the app gets the final signature.
+   */
   setPartiallyCompleteRequest(
     requestId: UserRequest['id'],
     meta?: { signed?: string[]; hash?: Hex }
   ): void {
     const req = this.userRequests.find((uReq) => uReq.id === requestId)
-    if (!req || (req.kind !== 'message' && req.kind !== 'typedMessage')) return
+    if (!req || (req.kind !== 'message' && req.kind !== 'typedMessage' && req.kind !== 'siwe'))
+      return
 
     req.meta.keepRequestAlive = true
     if (meta?.signed) req.meta.signed = meta.signed
@@ -4338,6 +4592,8 @@ export class RequestsController extends EventEmitter implements IRequestsControl
       banners: this.banners,
       visibleUserRequests: this.visibleUserRequests,
       currentUserRequest: this.currentUserRequest,
+      hasPendingUserRequest: this.hasPendingUserRequest,
+      currentRequestDappVerificationBanners: this.currentRequestDappVerificationBanners,
       currentRequestRejectOptions: this.currentRequestRejectOptions
     }
   }

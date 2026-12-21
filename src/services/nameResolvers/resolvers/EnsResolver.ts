@@ -16,7 +16,7 @@ const isEnsSubname = (name: string) => name.split('.').length > 2
 
 /**
  * Ethereum Name Service. The fallback resolver: it owns `.eth` and any DNS name not claimed by a
- * more specific service, and is the only service with a registration expiry today.
+ * more specific service.
  */
 export class EnsResolver extends EnsCompatibleResolver {
   constructor() {

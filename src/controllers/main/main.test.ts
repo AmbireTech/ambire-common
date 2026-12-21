@@ -2,7 +2,7 @@ import { toBeHex, Wallet } from 'ethers'
 
 import EmittableError from '@/classes/EmittableError'
 import { Session } from '@/classes/session'
-import { DEFAULT_ACCOUNT_LABEL } from '@/consts/account'
+import { ACCOUNT_DATA_REFRESH_AGE, DEFAULT_ACCOUNT_LABEL } from '@/consts/account'
 import {
   BIP44_STANDARD_DERIVATION_TEMPLATE,
   LEGACY_POPULAR_DERIVATION_TEMPLATE
@@ -10,8 +10,8 @@ import {
 import { PRIVACY_POOLS_RAGEQUIT_DEPOSITOR_STATE_TIMEOUT_MS } from '@/consts/privacyPools'
 import { AccountOnchainState } from '@/interfaces/account'
 import { ErrorRef } from '@/interfaces/eventEmitter'
-import { SignMessageStatus } from '@/interfaces/signMessage'
 import { Hex } from '@/interfaces/hex'
+import { SignMessageStatus } from '@/interfaces/signMessage'
 import { DappConnectRequest, Message, PlainTextMessageUserRequest } from '@/interfaces/userRequest'
 import { isSmartAccount } from '@/libs/account/account'
 import { AccountOpStatus } from '@/libs/accountOp/types'
@@ -21,6 +21,11 @@ import { stringify } from '@/libs/richJson/richJson'
 import wait from '@/utils/wait'
 import { describe, expect, jest, test } from '@jest/globals'
 import { makeMainController } from '@test/helpers/mainController'
+
+import { LiFiAPI } from '../../services/lifi/api'
+import { SocketV3API } from '../../services/socketv3/api'
+import { NetworksController } from '../networks/networks'
+import { PortfolioController } from '../portfolio/portfolio'
 
 import { suppressConsole } from '../../../test/helpers/console'
 import { MainController } from './main'
@@ -142,6 +147,10 @@ describe('Main Controller ', () => {
     restore()
   })
 
+  const signers: { addr: string; type: 'internal' }[] = [
+    { addr: accounts[0]!.associatedKeys[0]!, type: 'internal' }
+  ]
+
   test('does not sign a message that replaced the approved one while its account state loads', async () => {
     const { mainCtrl } = await makeMainController(async (storageCtrl) => {
       await storageCtrl.set('accounts', accounts)
@@ -162,9 +171,85 @@ describe('Main Controller ', () => {
     })
     const signSpy = jest.spyOn(mainCtrl.signMessage, 'sign').mockResolvedValue(undefined)
 
-    await mainCtrl.handleSignMessage()
+    await mainCtrl.handleSignMessage(approvedMessage.fromRequestId, signers)
 
     expect(signSpy).not.toHaveBeenCalled()
+  })
+
+  test('signs only the message that was approved, with the key picked for it', async () => {
+    const { mainCtrl } = await makeMainController(async (storageCtrl) => {
+      await storageCtrl.set('accounts', accounts)
+    })
+    const accountAddr = accounts[0]!.addr
+    const currentMessage: Message = {
+      fromRequestId: 2,
+      content: { kind: 'message', message: '0x74657374' },
+      accountAddr,
+      chainId: 1n,
+      signature: null
+    }
+    mainCtrl.signMessage.messageToSign = currentMessage
+    mainCtrl.accounts.accountStates[accountAddr] = { '1': {} as AccountOnchainState }
+    const signSpy = jest.spyOn(mainCtrl.signMessage, 'sign').mockResolvedValue(undefined)
+    const errors: ErrorRef[] = []
+    mainCtrl.onError((error) => errors.push(error))
+    const { restore } = suppressConsole()
+
+    await mainCtrl.handleSignMessage(1, signers)
+    restore()
+
+    expect(signSpy).not.toHaveBeenCalled()
+    expect(mainCtrl.signMessage.signers).toBeUndefined()
+    expect(errors.map(({ message }) => message)).toEqual([
+      'The message changed after you reviewed it. Please review the new message and try again.'
+    ])
+
+    await mainCtrl.handleSignMessage(currentMessage.fromRequestId, signers)
+
+    expect(signSpy).toHaveBeenCalledTimes(1)
+    expect(mainCtrl.signMessage.signers).toEqual(signers)
+  })
+
+  describe('portfolio update after the auto discovery setting changes', () => {
+    test('marks every account as outdated and updates the portfolio right away when the setting is turned off and on', async () => {
+      const { mainCtrl } = await makeMainController(async (storageCtrl) => {
+        await storageCtrl.set('accounts', accounts)
+      })
+      await mainCtrl.featureFlags.initialLoadPromise
+      const updateSpy = jest
+        .spyOn(mainCtrl, 'updateSelectedAccountPortfolio')
+        .mockResolvedValue(undefined)
+      // makeMainController already replaced it with a mock, which was called on the initial load
+      updateSpy.mockClear()
+      const markAsOutdatedSpy = jest.spyOn(mainCtrl.portfolio, 'markAllAccountsAsOutdated')
+
+      await mainCtrl.featureFlags.setFeatureFlag('tokenAndDefiAutoDiscovery', false)
+      await mainCtrl.featureFlags.setFeatureFlag('tokenAndDefiAutoDiscovery', true)
+
+      expect(markAsOutdatedSpy).toHaveBeenCalledTimes(2)
+      // `defiMaxDataAgeMs: 0`, as an update that was already running can save its data as fresh
+      // again after it was marked as outdated
+      expect(updateSpy.mock.calls).toEqual([[{ defiMaxDataAgeMs: 0 }], [{ defiMaxDataAgeMs: 0 }]])
+    })
+
+    test('does not update the portfolio when another setting changes', async () => {
+      const { mainCtrl } = await makeMainController(async (storageCtrl) => {
+        await storageCtrl.set('accounts', accounts)
+      })
+      await mainCtrl.featureFlags.initialLoadPromise
+      const updateSpy = jest
+        .spyOn(mainCtrl, 'updateSelectedAccountPortfolio')
+        .mockResolvedValue(undefined)
+      // makeMainController already replaced it with a mock, which was called on the initial load
+      updateSpy.mockClear()
+      const markAsOutdatedSpy = jest.spyOn(mainCtrl.portfolio, 'markAllAccountsAsOutdated')
+
+      await mainCtrl.featureFlags.setFeatureFlag('gasTank', false)
+      await mainCtrl.featureFlags.setFeatureFlag('tokenAndDefiAutoDiscovery', true)
+
+      expect(markAsOutdatedSpy).not.toHaveBeenCalled()
+      expect(updateSpy).not.toHaveBeenCalled()
+    })
   })
 
   describe('portfolio update after a signed message', () => {
@@ -194,7 +279,7 @@ describe('Main Controller ', () => {
       jest.spyOn(mainCtrl.activity, 'addSignedMessage').mockResolvedValue(undefined)
       jest.spyOn(mainCtrl.requests, 'resolveUserRequest').mockResolvedValue(undefined)
 
-      await mainCtrl.handleSignMessage()
+      await mainCtrl.handleSignMessage(messageToSign.fromRequestId, signers)
 
       return mainCtrl.portfolio.scheduledUpdateChainIds[accountAddr]
     }
@@ -258,6 +343,43 @@ describe('Main Controller ', () => {
 
     expect(controller.statuses.refreshSafeTxns).toBe('INITIAL')
     fetchSafeTxnsSpy.mockRestore()
+  })
+
+  test('a forced Safe fetch waits for the running one instead of taking its result', async () => {
+    // Each fetch starts by reading the flags' initialLoadPromise, so the reads count the fetches
+    let finishFirstFetch = () => {}
+    const firstFetchLoading = new Promise<void>((resolve) => {
+      finishFirstFetch = resolve
+    })
+    let fetchesStarted = 0
+    const { featureFlags } = controller
+    const originalDescriptor = Object.getOwnPropertyDescriptor(featureFlags, 'initialLoadPromise')
+    Object.defineProperty(featureFlags, 'initialLoadPromise', {
+      configurable: true,
+      get: () => {
+        fetchesStarted++
+        return fetchesStarted === 1 ? firstFetchLoading : Promise.resolve()
+      }
+    })
+
+    try {
+      const regularFetch = controller.fetchSafeTxns()
+      const forcedFetch = controller.fetchSafeTxns([], true)
+      await Promise.resolve()
+      expect(fetchesStarted).toBe(1)
+
+      finishFirstFetch()
+      await Promise.all([regularFetch, forcedFetch])
+      expect(fetchesStarted).toBe(2)
+
+      // a regular fetch still takes the result of the running one
+      await Promise.all([controller.fetchSafeTxns(), controller.fetchSafeTxns()])
+      expect(fetchesStarted).toBe(3)
+    } finally {
+      if (originalDescriptor)
+        Object.defineProperty(featureFlags, 'initialLoadPromise', originalDescriptor)
+      else delete (featureFlags as { initialLoadPromise?: Promise<void> }).initialLoadPromise
+    }
   })
 
   test('refetches the Safe transactions only on the chains a reload is filtered by', async () => {
@@ -337,11 +459,13 @@ describe('Main Controller ', () => {
         '137': { isDeployed: true, threshold: 1, nonce: 0n }
       } as any)
     const isUnlockedSpy = jest.spyOn(controller.keystore, 'isUnlocked', 'get').mockReturnValue(true)
-    const fetchPendingSpy = jest.spyOn(controller.safe, 'fetchPending').mockImplementation(async () => {
-      // the wallet gets locked while the first chain is fetched
-      isUnlockedSpy.mockReturnValue(false)
-      return null
-    })
+    const fetchPendingSpy = jest
+      .spyOn(controller.safe, 'fetchPending')
+      .mockImplementation(async () => {
+        // the wallet gets locked while the first chain is fetched
+        isUnlockedSpy.mockReturnValue(false)
+        return null
+      })
 
     try {
       await controller.fetchSafeTxns([], true)
@@ -364,7 +488,9 @@ describe('Main Controller ', () => {
     } as any
     const getAccountStatesSpy = jest.spyOn(controller.accounts, 'getOrFetchAccountStates')
     const fetchPendingSpy = jest.spyOn(controller.safe, 'fetchPending').mockResolvedValue(null)
-    const isUnlockedSpy = jest.spyOn(controller.keystore, 'isUnlocked', 'get').mockReturnValue(false)
+    const isUnlockedSpy = jest
+      .spyOn(controller.keystore, 'isUnlocked', 'get')
+      .mockReturnValue(false)
 
     try {
       // a forced refetch, like the dashboard refresh, does not get past the lock either
@@ -426,7 +552,12 @@ describe('Main Controller ', () => {
 
       controller.ui.uiEvent.emit('viewFocus', { id: 'focus-mobile', type: 'mobile' } as any)
       await wait(0)
-      expect(updateAccountStateSpy).toHaveBeenCalledWith(controller.selectedAccount.account!.addr)
+      expect(updateAccountStateSpy).toHaveBeenCalledWith(
+        controller.selectedAccount.account!.addr,
+        'latest',
+        [],
+        { maxDataAgeMs: ACCOUNT_DATA_REFRESH_AGE }
+      )
     } finally {
       jest.restoreAllMocks()
     }
@@ -652,6 +783,34 @@ describe('Main Controller ', () => {
       expect(mainCtrl.keystore.hasKeystoreTempSeed).toBe(true)
     })
 
+    test('marks the picker as running on a new recovery phrase until it is reset', async () => {
+      const { picker } = await prepareNewSeedFlow()
+
+      await picker.init()
+      expect(picker.isFromNewSeed).toBe(true)
+
+      await picker.reset()
+      expect(picker.isFromNewSeed).toBe(false)
+    })
+
+    test('does not mark an entered recovery phrase as new', async () => {
+      const { mainCtrl, picker } = await prepareNewSeedFlow()
+      await picker.reset()
+      await mainCtrl.keystore.addTempSeed({
+        seed: process.env.SEED!,
+        seedPassphrase: null,
+        hdPathTemplate: BIP44_STANDARD_DERIVATION_TEMPLATE
+      })
+      await picker.setInitParams({
+        keyIterator: new KeyIterator(process.env.SEED),
+        hdPathTemplate: BIP44_STANDARD_DERIVATION_TEMPLATE
+      })
+
+      await picker.init()
+
+      expect(picker.isFromNewSeed).toBe(false)
+    })
+
     test('adds the prepared account, its key and the new recovery phrase on proceeding', async () => {
       const { mainCtrl, picker, snapshot } = await prepareNewSeedFlow()
       const before = snapshot()
@@ -730,6 +889,102 @@ describe('Main Controller ', () => {
       expect(snapshot().keys).toEqual(before.keys)
     })
 
+    test('keeps the name of an account the wallet has already, unless a sync overrides it', async () => {
+      const { mainCtrl, picker } = await prepareNewSeedFlow()
+      const [walletAccount] = mainCtrl.accounts.accounts
+      const withOtherName = {
+        ...walletAccount!,
+        preferences: { ...walletAccount!.preferences, label: 'Other name' }
+      }
+
+      await picker.prepareAccounts({ accounts: [withOtherName] })
+      expect(picker.readyToAddAccounts[0]!.preferences.label).toBe(walletAccount!.preferences.label)
+
+      await picker.prepareAccounts({ accounts: [withOtherName], shouldOverridePreferences: true })
+      expect(picker.readyToAddAccounts[0]!.preferences.label).toBe('Other name')
+      await picker.addPreparedAccounts()
+      expect(mainCtrl.accounts.accounts[0]!.preferences.label).toBe('Other name')
+    })
+
+    test('tells the accounts the wallet has that come with a key it does not hold', async () => {
+      const { mainCtrl, picker } = await prepareNewSeedFlow()
+      const [walletAccount] = mainCtrl.accounts.accounts
+      const keyAddr = walletAccount!.associatedKeys[0]!
+      const newWallet = Wallet.createRandom()
+      const notInWallet = {
+        addr: newWallet.address,
+        associatedKeys: [newWallet.address],
+        initialPrivileges: [],
+        creation: null,
+        preferences: { label: 'New', pfp: newWallet.address }
+      }
+      const internalKey = {
+        addr: keyAddr,
+        type: 'internal' as const,
+        label: 'Key 1',
+        privateKey: Wallet.createRandom().privateKey,
+        dedicatedToOneSA: false,
+        meta: { createdAt: Date.now() }
+      }
+
+      // A new account is added, not updated, whatever keys it brings
+      await picker.prepareAccounts({
+        accounts: [walletAccount!, notInWallet],
+        keys: { internal: [internalKey], external: [] }
+      })
+      expect(picker.readyToUpdateKeysAccountAddrs).toEqual([walletAccount!.addr])
+
+      await picker.addPreparedAccounts()
+      expect(picker.readyToUpdateKeysAccountAddrs).toEqual([])
+
+      // The same key again brings nothing new
+      await picker.prepareAccounts({
+        accounts: [walletAccount!],
+        keys: { internal: [internalKey], external: [] }
+      })
+      expect(picker.readyToUpdateKeysAccountAddrs).toEqual([])
+
+      // A key of another type for the same address is another way to sign
+      await picker.prepareAccounts({
+        accounts: [walletAccount!],
+        keys: {
+          internal: [],
+          external: [
+            {
+              addr: keyAddr,
+              type: 'ledger',
+              label: 'Ledger Key 1',
+              dedicatedToOneSA: false,
+              meta: {
+                deviceId: '1',
+                deviceModel: 'nanoX',
+                hdPathTemplate: BIP44_STANDARD_DERIVATION_TEMPLATE,
+                index: 0,
+                createdAt: Date.now()
+              }
+            }
+          ]
+        }
+      })
+      expect(picker.readyToUpdateKeysAccountAddrs).toEqual([walletAccount!.addr])
+
+      // Without keys (view-only) there is nothing to update
+      await picker.prepareAccounts({ accounts: [walletAccount!] })
+      expect(picker.readyToUpdateKeysAccountAddrs).toEqual([])
+    })
+
+    test('tells a selected account the wallet has view-only as getting a key', async () => {
+      const { mainCtrl, picker } = await prepareNewSeedFlow()
+      await picker.init()
+      const [derived] = picker.readyToAddAccounts
+      expect(picker.readyToUpdateKeysAccountAddrs).toEqual([])
+
+      await mainCtrl.accounts.addAccounts([derived!])
+      picker.prepareSelectedAccounts()
+
+      expect(picker.readyToUpdateKeysAccountAddrs).toEqual([derived!.addr])
+    })
+
     test('adds the key of the prepared account after another derivation path was browsed', async () => {
       const { mainCtrl, picker } = await prepareNewSeedFlow()
       await picker.init()
@@ -803,6 +1058,60 @@ describe('Main Controller ', () => {
       await enterPhrase()
 
       expect(mainCtrl.keystore.hasKeystoreTempSeed).toBe(true)
+    })
+
+    test('drops the prepared accounts, keys and recovery phrases on lock', async () => {
+      const { mainCtrl, picker, snapshot } = await prepareNewSeedFlow()
+      const before = snapshot()
+      const wallet = Wallet.createRandom()
+      const syncedSeedId = 'synced-seed-id'
+      const syncedAccount = {
+        addr: wallet.address,
+        associatedKeys: [wallet.address],
+        initialPrivileges: [],
+        creation: null,
+        preferences: { label: 'Synced', pfp: wallet.address }
+      }
+      await picker.prepareAccounts({
+        accounts: [syncedAccount],
+        keys: {
+          internal: [
+            {
+              addr: wallet.address,
+              type: 'internal',
+              label: 'Synced key',
+              privateKey: wallet.privateKey,
+              dedicatedToOneSA: false,
+              meta: { createdAt: Date.now(), fromSeedId: syncedSeedId }
+            }
+          ],
+          external: []
+        },
+        seeds: [
+          {
+            id: syncedSeedId,
+            seed: wallet.mnemonic!.phrase,
+            hdPathTemplate: BIP44_STANDARD_DERIVATION_TEMPLATE
+          }
+        ]
+      })
+      expect(picker.readyToAddAccounts).toEqual([syncedAccount])
+
+      const isReset = new Promise<void>((resolve) => {
+        const unsubscribe = picker.onUpdate(() => {
+          if (picker.readyToAddAccounts.length) return
+          unsubscribe()
+          resolve()
+        })
+      })
+      mainCtrl.lock()
+      await isReset
+
+      expect(picker.isInitialized).toBe(false)
+      // Proceeding after unlocking adds nothing from before the lock
+      await mainCtrl.keystore.unlockWithSecret('password', '12345678')
+      await picker.addPreparedAccounts()
+      expect(snapshot()).toEqual(before)
     })
 
     test('never sends the private keys of the prepared accounts to the UI', async () => {
@@ -1123,6 +1432,273 @@ describe('Main Controller ', () => {
     })
   })
 
+  describe('deleteKey', () => {
+    const wallet = Wallet.createRandom()
+    const otherAddr = '0x1111111111111111111111111111111111111111'
+    const getAccount = (addr: string, associatedKeys: string[]) => ({
+      addr,
+      associatedKeys,
+      initialPrivileges: [],
+      creation: accounts[0]!.creation,
+      preferences: { label: DEFAULT_ACCOUNT_LABEL, pfp: addr }
+    })
+
+    const makeWithKey = async () => {
+      const { mainCtrl } = await makeMainController(async (storageCtrl) => {
+        await storageCtrl.set('accounts', [
+          getAccount(wallet.address, [wallet.address]),
+          getAccount(otherAddr, [otherAddr])
+        ])
+      })
+      await mainCtrl.initialLoadPromise
+      await mainCtrl.keystore.addSecret('password', 'password', '', true)
+      await mainCtrl.keystore.addKeys([
+        {
+          addr: wallet.address,
+          label: 'Key 1',
+          type: 'internal',
+          privateKey: wallet.privateKey,
+          dedicatedToOneSA: false,
+          meta: { createdAt: Date.now() }
+        }
+      ])
+      const [key] = mainCtrl.keystore.keys
+      // Only the account that counted the key has it in its state
+      mainCtrl.accounts.accountStates = {
+        [wallet.address]: { '1': { importedAccountKeys: [key] } as unknown as AccountOnchainState }
+      }
+      const updateAccountState = jest
+        .spyOn(mainCtrl.accounts, 'updateAccountState')
+        .mockResolvedValue(undefined)
+      const sendUiMessage = jest.spyOn(mainCtrl.ui.message, 'sendUiMessage')
+
+      return { mainCtrl, updateAccountState, sendUiMessage }
+    }
+
+    test('removes the key, replies to the UI and reloads only the accounts that had it', async () => {
+      const { mainCtrl, updateAccountState, sendUiMessage } = await makeWithKey()
+
+      const isRemoved = await mainCtrl.deleteKey(wallet.address, 'internal', 'request-1')
+
+      expect(isRemoved).toBe(true)
+      expect(mainCtrl.keystore.keys).toHaveLength(0)
+      expect(sendUiMessage).toHaveBeenCalledWith({ requestId: 'request-1', ok: true, res: true })
+      expect(updateAccountState).toHaveBeenCalledTimes(1)
+      expect(updateAccountState).toHaveBeenCalledWith(wallet.address, 'latest', [], { force: true })
+    })
+
+    test('replies false and reloads nothing when the key does not exist', async () => {
+      const { mainCtrl, updateAccountState, sendUiMessage } = await makeWithKey()
+      const { restore } = suppressConsole()
+
+      const isRemoved = await mainCtrl.deleteKey(otherAddr, 'internal', 'request-2')
+      restore()
+
+      expect(isRemoved).toBe(false)
+      expect(mainCtrl.keystore.keys).toHaveLength(1)
+      expect(sendUiMessage).toHaveBeenCalledWith({ requestId: 'request-2', ok: true, res: false })
+      expect(updateAccountState).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('removing an account removes the keys only it signs with', () => {
+    const wallet = Wallet.createRandom()
+    const smartAccountAddr = '0x2222222222222222222222222222222222222222'
+    const safeAddr = '0x3333333333333333333333333333333333333333'
+
+    const getAccount = (addr: string, associatedKeys: string[]) => ({
+      addr,
+      associatedKeys,
+      initialPrivileges: [],
+      creation: accounts[0]!.creation,
+      preferences: { label: DEFAULT_ACCOUNT_LABEL, pfp: addr }
+    })
+    const smartAccount = getAccount(smartAccountAddr, [wallet.address])
+    const basicAccount = getAccount(wallet.address, [wallet.address])
+
+    const makeWithAccounts = async (storedAccounts: ReturnType<typeof getAccount>[]) => {
+      const { mainCtrl } = await makeMainController(async (storageCtrl) => {
+        await storageCtrl.set('accounts', storedAccounts)
+      })
+      await mainCtrl.initialLoadPromise
+      await mainCtrl.keystore.addSecret('password', 'password', '', true)
+      await mainCtrl.keystore.addKeys([
+        {
+          addr: wallet.address,
+          label: 'Key 1',
+          type: 'internal',
+          privateKey: wallet.privateKey,
+          dedicatedToOneSA: true,
+          meta: { createdAt: Date.now() }
+        }
+      ])
+
+      return mainCtrl
+    }
+
+    test('removes the key of a smart account that no other account signs with', async () => {
+      const mainCtrl = await makeWithAccounts([smartAccount])
+
+      await mainCtrl.removeAccount(smartAccountAddr)
+
+      expect(mainCtrl.accounts.accounts).toHaveLength(0)
+      expect(mainCtrl.keystore.keys).toHaveLength(0)
+    })
+
+    test('keeps a key that a Safe signs with, even when only its on-chain owners list it', async () => {
+      const mainCtrl = await makeWithAccounts([smartAccount, getAccount(safeAddr, [])])
+      mainCtrl.accounts.accountStates = {
+        [safeAddr]: {
+          '1': {
+            associatedKeys: [wallet.address.toLowerCase()]
+          } as unknown as AccountOnchainState
+        }
+      }
+
+      await mainCtrl.removeAccount(smartAccountAddr)
+
+      expect(mainCtrl.accounts.accounts.map(({ addr }) => addr)).toEqual([safeAddr])
+      expect(mainCtrl.keystore.keys.map(({ addr }) => addr)).toEqual([wallet.address])
+    })
+
+    test('keeps the key an account added in the same update signs with', async () => {
+      const mainCtrl = await makeWithAccounts([smartAccount])
+
+      await mainCtrl.updateAccounts({
+        accountsToAdd: [basicAccount],
+        accountAddressesToRemove: [smartAccountAddr]
+      })
+
+      expect(mainCtrl.accounts.accounts.map(({ addr }) => addr)).toEqual([wallet.address])
+      expect(mainCtrl.keystore.keys.map(({ addr }) => addr)).toEqual([wallet.address])
+    })
+  })
+
+  describe('accountPickerSetInitParamsFromSavedSeed', () => {
+    const PASSPHRASE = 'extra word'
+
+    const prepareSeedWithUnsavedPassphrase = async () => {
+      const { mainCtrl } = await makeMainController()
+      await mainCtrl.initialLoadPromise
+      await mainCtrl.keystore.addSecret('password', 'password', '', false)
+      await mainCtrl.keystore.unlockWithSecret('password', 'password')
+      await mainCtrl.keystore.addTempSeed({
+        seed: process.env.SEED!,
+        seedPassphrase: PASSPHRASE,
+        hdPathTemplate: BIP44_STANDARD_DERIVATION_TEMPLATE
+      })
+      await mainCtrl.keystore.persistTempSeed()
+
+      return { mainCtrl, seedId: mainCtrl.keystore.seeds[0]!.id }
+    }
+
+    const setInitParamsFromSavedSeed = async (
+      mainCtrl: MainController,
+      params: { id: string; seedPassphrase?: string; shouldSavePassphrase?: boolean }
+    ) => {
+      const setInitParamsSpy = jest.spyOn(mainCtrl.accountPicker, 'setInitParams')
+      const emittedErrors: ErrorRef[] = []
+      const statuses: string[] = []
+      const unsubscribeErrors = mainCtrl.onError((error) => emittedErrors.push(error))
+      const unsubscribeUpdates = mainCtrl.onUpdate(() =>
+        statuses.push(mainCtrl.statuses.accountPickerSetInitParamsFromSavedSeed)
+      )
+
+      await mainCtrl.accountPickerSetInitParamsFromSavedSeed(params)
+
+      unsubscribeErrors()
+      unsubscribeUpdates()
+      const initParams = setInitParamsSpy.mock.calls[0]?.[0]
+      setInitParamsSpy.mockRestore()
+
+      return { initParams, emittedErrors, statuses }
+    }
+
+    test('prepares the account picker with the entered passphrase', async () => {
+      const { mainCtrl, seedId } = await prepareSeedWithUnsavedPassphrase()
+
+      const { initParams, emittedErrors, statuses } = await setInitParamsFromSavedSeed(mainCtrl, {
+        id: seedId,
+        seedPassphrase: PASSPHRASE
+      })
+
+      expect(emittedErrors).toEqual([])
+      expect(statuses).toContain('SUCCESS')
+      expect(initParams?.keyIterator?.subType).toBe('seed')
+      expect(mainCtrl.statuses.accountPickerSetInitParamsFromSavedSeed).toBe('INITIAL')
+    })
+
+    test('leaves a wrong passphrase to the reply, without reporting an error', async () => {
+      const { mainCtrl, seedId } = await prepareSeedWithUnsavedPassphrase()
+
+      const { initParams, emittedErrors } = await setInitParamsFromSavedSeed(mainCtrl, {
+        id: seedId,
+        seedPassphrase: 'another word'
+      })
+
+      expect(initParams).toBeUndefined()
+      expect(emittedErrors).toEqual([])
+      expect(mainCtrl.statuses.accountPickerSetInitParamsFromSavedSeed).toBe('INITIAL')
+    })
+
+    test('replies to the request once set up, and with the wrong passphrase', async () => {
+      const { mainCtrl, seedId } = await prepareSeedWithUnsavedPassphrase()
+      const sendUiMessage = jest.spyOn(mainCtrl.ui.message, 'sendUiMessage')
+
+      await mainCtrl.accountPickerSetInitParamsFromSavedSeed(
+        { id: seedId, seedPassphrase: 'another word' },
+        'request-1'
+      )
+      await mainCtrl.accountPickerSetInitParamsFromSavedSeed(
+        { id: seedId, seedPassphrase: PASSPHRASE },
+        'request-2'
+      )
+
+      expect(sendUiMessage).toHaveBeenCalledWith({
+        requestId: 'request-1',
+        ok: true,
+        res: { isWrongPassphrase: true }
+      })
+      expect(sendUiMessage).toHaveBeenCalledWith({
+        requestId: 'request-2',
+        ok: true,
+        res: { isWrongPassphrase: false }
+      })
+      sendUiMessage.mockRestore()
+    })
+
+    test('checks the passphrase only once when saving it', async () => {
+      const { mainCtrl, seedId } = await prepareSeedWithUnsavedPassphrase()
+      const isSeedPassphraseCorrectSpy = jest.spyOn(mainCtrl.keystore, 'isSeedPassphraseCorrect')
+
+      const { initParams, emittedErrors } = await setInitParamsFromSavedSeed(mainCtrl, {
+        id: seedId,
+        seedPassphrase: PASSPHRASE,
+        shouldSavePassphrase: true
+      })
+
+      expect(isSeedPassphraseCorrectSpy).toHaveBeenCalledTimes(1)
+      isSeedPassphraseCorrectSpy.mockRestore()
+      expect(emittedErrors).toEqual([])
+      expect(initParams?.keyIterator?.subType).toBe('seed')
+      expect(mainCtrl.keystore.seeds[0]!.isPassphraseNeeded).toBe(false)
+    })
+
+    test('neither saves a wrong passphrase nor opens the picker with it', async () => {
+      const { mainCtrl, seedId } = await prepareSeedWithUnsavedPassphrase()
+
+      const { initParams, emittedErrors } = await setInitParamsFromSavedSeed(mainCtrl, {
+        id: seedId,
+        seedPassphrase: 'another word',
+        shouldSavePassphrase: true
+      })
+
+      expect(initParams).toBeUndefined()
+      expect(emittedErrors).toEqual([])
+      expect(mainCtrl.keystore.seeds[0]!.isPassphraseNeeded).toBe(true)
+    })
+  })
+
   describe('updateAccounts', () => {
     const getAccount = (addr: string) => ({
       addr,
@@ -1213,7 +1789,7 @@ describe('Main Controller ', () => {
     expect(saSupport).not.toBe(null)
     expect(saSupport).not.toBe(undefined)
     expect(saSupport!.level).toBe('success')
-    expect(saSupport!.title).toBe('Ambire Smart Accounts')
+    expect(saSupport!.title).toBe('Ambire Smart Accounts via ERC-4337 (Account Abstraction)')
 
     const simulation = eth?.features.find((feat) => feat.id === 'simulation')
     expect(simulation).not.toBe(null)
@@ -1312,6 +1888,81 @@ describe('Main Controller ', () => {
       expect(scheduleUpdateSpy).not.toHaveBeenCalled()
     })
 
+    test('should tell Privacy Pools about the ops that got their outcome, together and not the pending ones, even when nothing else needs an update', async () => {
+      const mainCtrl = await setupController()
+      const finalizedOp = {
+        accountAddr: senderAccount,
+        chainId: 1n,
+        status: AccountOpStatus.Success,
+        calls: []
+      } as any
+      const failedOp = { ...finalizedOp, status: AccountOpStatus.Failure }
+      const pendingOp = { ...finalizedOp, status: AccountOpStatus.BroadcastedButNotConfirmed }
+      const finalizedOnPrivacyPoolsSpy = jest
+        .spyOn(mainCtrl.privacyPools, 'onAccountOpsFinalized')
+        .mockResolvedValue(undefined)
+
+      jest
+        .spyOn(mainCtrl.activity, 'broadcastedButNotConfirmed', 'get')
+        .mockReturnValue({ [senderAccount]: [{ id: 'pending-op', calls: [] } as any] })
+      jest.spyOn(mainCtrl.activity, 'updateAccountsOpsStatuses').mockResolvedValue({
+        [senderAccount]: {
+          shouldEmitUpdate: true,
+          chainsToUpdate: [],
+          portfoliosToUpdate: {},
+          shouldFetchSafeTxns: false,
+          newestOpTimestamp: Date.now(),
+          updatedAccountsOps: [finalizedOp, pendingOp, failedOp]
+        }
+      })
+
+      await mainCtrl.updateAccountsOpsStatuses()
+      await flushAsyncUpdates()
+
+      expect(finalizedOnPrivacyPoolsSpy.mock.calls).toEqual([[[finalizedOp, failedOp]]])
+    })
+
+    test('gives the subscribers the ops that are no longer pending, with their status', async () => {
+      const mainCtrl = await setupController()
+      const confirmedOp = {
+        accountAddr: senderAccount,
+        chainId: 1n,
+        status: AccountOpStatus.Success,
+        calls: []
+      } as any
+      const stuckOp = { ...confirmedOp, status: AccountOpStatus.BroadcastButStuck }
+      const pendingOp = { ...confirmedOp, status: AccountOpStatus.BroadcastedButNotConfirmed }
+      jest.spyOn(mainCtrl.privacyPools, 'onAccountOpsFinalized').mockResolvedValue(undefined)
+      jest
+        .spyOn(mainCtrl.activity, 'broadcastedButNotConfirmed', 'get')
+        .mockReturnValue({ [senderAccount]: [{ id: 'pending-op', calls: [] } as any] })
+      jest.spyOn(mainCtrl.activity, 'updateAccountsOpsStatuses').mockResolvedValue({
+        [senderAccount]: {
+          shouldEmitUpdate: true,
+          chainsToUpdate: [],
+          portfoliosToUpdate: {},
+          shouldFetchSafeTxns: false,
+          newestOpTimestamp: Date.now(),
+          updatedAccountsOps: [confirmedOp, pendingOp, stuckOp]
+        }
+      })
+      const failingListener = jest.fn(() => {
+        throw new Error('listener failed')
+      })
+      const listener = jest.fn()
+      const unsubscribedListener = jest.fn()
+      mainCtrl.onAccountOpsFinalized(failingListener)
+      mainCtrl.onAccountOpsFinalized(listener)
+      mainCtrl.onAccountOpsFinalized(unsubscribedListener)()
+
+      await mainCtrl.updateAccountsOpsStatuses()
+      await flushAsyncUpdates()
+
+      // A failing subscriber doesn't keep the others from hearing about them
+      expect(listener.mock.calls).toEqual([[[confirmedOp, stuckOp]]])
+      expect(unsubscribedListener).not.toHaveBeenCalled()
+    })
+
     test('removes the safs of the Safe on the same chain when an internal deployment fails', async () => {
       const mainCtrl = await setupController()
       const rejectSafRequestsSpy = jest
@@ -1395,7 +2046,9 @@ describe('Main Controller ', () => {
       await mainCtrl.updateAccountsOpsStatuses()
       await flushAsyncUpdates()
 
-      expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n], true)
+      expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n], {
+        force: true
+      })
       expect(discardSimulationSpy).toHaveBeenCalledWith([finalizedAccountOp])
       // A cache-busting update is scheduled for the updated chain.
       expect(scheduleUpdateSpy).toHaveBeenCalledTimes(1)
@@ -1585,8 +2238,12 @@ describe('Main Controller ', () => {
         await flushAsyncUpdates()
 
         expect(blockNumberReadsBeforeRefresh).toEqual([3, 3])
-        expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n], true)
-        expect(updateAccountStateSpy).toHaveBeenCalledWith(recipientAccount, 'latest', [1n], true)
+        expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n], {
+          force: true
+        })
+        expect(updateAccountStateSpy).toHaveBeenCalledWith(recipientAccount, 'latest', [1n], {
+          force: true
+        })
         expect(discardSimulationSpy).toHaveBeenCalledWith([confirmedAccountOp])
         expect(updateSelectedAccountSpy).toHaveBeenCalledWith(
           recipientAccount,
@@ -1676,7 +2333,9 @@ describe('Main Controller ', () => {
       await flushAsyncUpdates()
 
       expect(mainCtrl.selectedAccount.account?.addr).toBe(selectedAccountAddr)
-      expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n], true)
+      expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n], {
+        force: true
+      })
       expect(discardSimulationSpy).toHaveBeenCalledWith([finalizedAccountOp])
       // Scheduling targets the tx account, not the selected one.
       expect(scheduleUpdateSpy).toHaveBeenCalledWith({
@@ -1723,7 +2382,9 @@ describe('Main Controller ', () => {
       await mainCtrl.updateAccountsOpsStatuses()
       await flushAsyncUpdates()
 
-      expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n, 10n], true)
+      expect(updateAccountStateSpy).toHaveBeenCalledWith(senderAccount, 'latest', [1n, 10n], {
+        force: true
+      })
       expect(scheduleUpdateSpy).toHaveBeenCalledTimes(2)
       expect(scheduleUpdateSpy).toHaveBeenCalledWith({
         accountId: senderAccount,
@@ -1962,6 +2623,28 @@ describe('Main Controller ', () => {
     })
   })
 
+  describe('pending transactions told to Privacy Pools', () => {
+    test('are the broadcast ones of every account and those of the calls requests, and no other request', async () => {
+      const { mainCtrl } = await makeMainController()
+      const broadcastOps = [
+        { id: 'op-1', chainId: 1n, calls: [] },
+        { id: 'op-2', chainId: 10n, calls: [] }
+      ]
+      const requestedAccountOp = { id: 'op-3', chainId: 1n, calls: [] }
+      jest.spyOn(mainCtrl.activity, 'broadcastedButNotConfirmed', 'get').mockReturnValue({
+        [accounts[0]!.addr]: [broadcastOps[0]],
+        [accounts[1]!.addr]: [broadcastOps[1]]
+      } as any)
+      mainCtrl.requests.userRequests = [
+        { id: 1, kind: 'calls', signAccountOp: { accountOp: requestedAccountOp } },
+        { id: 2, kind: 'dappConnect' }
+      ] as any
+
+      // @ts-expect-error protected, called directly to test what Privacy Pools is given
+      expect(mainCtrl.getPendingAccountOps()).toEqual([...broadcastOps, requestedAccountOp])
+    })
+  })
+
   describe('privacyPoolsRagequit', () => {
     const [depositor, otherAccount, viewOnlyAccount] = accounts
     const RAGEQUIT_CALL = {
@@ -2173,6 +2856,167 @@ describe('Main Controller ', () => {
       ])
       expect(mainCtrl.selectedAccount.account?.addr).toBe(otherAccount!.addr)
       expect(mainCtrl.requests.build).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('downloads held back during onboarding', () => {
+    const ONBOARDING_TEST_ADDR = '0xA11Ce00000000000000000000000000000000000'
+    const onboardingTestAccount = {
+      addr: ONBOARDING_TEST_ADDR,
+      associatedKeys: [ONBOARDING_TEST_ADDR],
+      initialPrivileges: [],
+      creation: null,
+      preferences: { label: '', pfp: ONBOARDING_TEST_ADDR }
+    }
+    const SECOND_TEST_ADDR = '0xB0b0000000000000000000000000000000000000'
+    const secondTestAccount = {
+      ...onboardingTestAccount,
+      addr: SECOND_TEST_ADDR,
+      associatedKeys: [SECOND_TEST_ADDR],
+      preferences: { label: '', pfp: SECOND_TEST_ADDR }
+    }
+
+    // The downloads, by the request that each sends
+    const HELD_REQUESTS = {
+      tokenBlacklist: 'cena.ambire.com/api/v3/tokens/black-list',
+      exchangeList: 'cena.ambire.com/api/v3/exchanges',
+      networksConfig: '/v2/config/networks'
+    }
+
+    const prepareOnboardingTest = async ({ hasAccount = false } = {}) => {
+      const heldRequests: string[] = []
+      const recordingFetch = (async (input: any) => {
+        const url = String(input)
+        const heldRequest = Object.values(HELD_REQUESTS).find((path) => url.includes(path))
+        if (!heldRequest) return new Response('{}', { status: 404 })
+
+        heldRequests.push(heldRequest)
+        if (heldRequest === HELD_REQUESTS.tokenBlacklist) {
+          return new Response(
+            JSON.stringify({ success: true, blacklistAddrs: {}, blacklistBySymbols: [] })
+          )
+        }
+        if (heldRequest === HELD_REQUESTS.exchangeList) {
+          return new Response(JSON.stringify({ data: {} }))
+        }
+        return new Response(
+          JSON.stringify({ success: true, data: { extensionConfigNetworks: {} } })
+        )
+      }) as unknown as typeof fetch
+
+      // Counted from here, as the stubs are shared by every test
+      jest.mocked(LiFiAPI.prototype.getSupportedChains)?.mockClear?.()
+      jest.mocked(SocketV3API.prototype.getSupportedChains)?.mockClear?.()
+      // Stubbed out by an earlier test of the file, and kept, as the prototype is shared.
+      // `skipPortfolioFetchBlacklistOnLoad: false` below only stops a new stub
+      jest.mocked(PortfolioController.prototype['fetchBlacklist'])?.mockRestore?.()
+
+      const { mainCtrl } = await makeMainController(
+        async (storageCtrl) => {
+          if (hasAccount) await storageCtrl.set('accounts', [onboardingTestAccount])
+        },
+        { skipPortfolioFetchBlacklistOnLoad: false, overrides: { fetch: recordingFetch } }
+      )
+      // The helper stubs them out for every other test. Restored after the load, so they are
+      // tested through the calls that the timers and the first account make
+      jest.mocked(PortfolioController.prototype.updateExchangeList).mockRestore()
+      jest.mocked(NetworksController.prototype.synchronizeNetworks).mockRestore()
+
+      const getSupportedChainsCallsCount = () =>
+        jest.mocked(LiFiAPI.prototype.getSupportedChains).mock.calls.length +
+        jest.mocked(SocketV3API.prototype.getSupportedChains).mock.calls.length
+
+      // What the timers and a view opening ask for during onboarding
+      const askForEveryDownload = async () => {
+        await Promise.all([
+          mainCtrl.portfolio.downloadListsIfNeeded(),
+          mainCtrl.portfolio.updateExchangeList(),
+          mainCtrl.networks.synchronizeNetworks(),
+          mainCtrl.swapAndBridge.fetchSupportedChainsIfNeeded()
+        ])
+      }
+
+      // As at the end of onboarding. The downloads it starts aren't awaited by it
+      const addAccount = async (account = onboardingTestAccount) => {
+        await mainCtrl.accounts.addAccounts([account])
+        await wait(50)
+      }
+
+      return {
+        mainCtrl,
+        heldRequests,
+        getSupportedChainsCallsCount,
+        askForEveryDownload,
+        addAccount
+      }
+    }
+
+    test('nothing is downloaded before the user has an account', async () => {
+      const { mainCtrl, heldRequests, getSupportedChainsCallsCount, askForEveryDownload } =
+        await prepareOnboardingTest()
+
+      await askForEveryDownload()
+
+      expect(heldRequests).toEqual([])
+      expect(getSupportedChainsCallsCount()).toBe(0)
+      // The predefined networks are used until then
+      expect(mainCtrl.networks.networks.length).toBeGreaterThan(0)
+      expect(mainCtrl.networks.areNetworksFetchingFromRelayer).toBe(false)
+    })
+
+    test('the first account added starts every download', async () => {
+      const { heldRequests, getSupportedChainsCallsCount, addAccount } =
+        await prepareOnboardingTest()
+
+      await addAccount()
+
+      expect(heldRequests).toEqual(
+        expect.arrayContaining([
+          HELD_REQUESTS.tokenBlacklist,
+          HELD_REQUESTS.exchangeList,
+          HELD_REQUESTS.networksConfig
+        ])
+      )
+      expect(heldRequests).toHaveLength(3)
+      expect(getSupportedChainsCallsCount()).toBeGreaterThan(0)
+    })
+
+    test('adding another account does not download again', async () => {
+      const { heldRequests, getSupportedChainsCallsCount, addAccount } =
+        await prepareOnboardingTest()
+      await addAccount()
+      const requestsCount = heldRequests.length
+      const supportedChainsCallsCount = getSupportedChainsCallsCount()
+
+      await addAccount(secondTestAccount)
+
+      expect(heldRequests).toHaveLength(requestsCount)
+      expect(getSupportedChainsCallsCount()).toBe(supportedChainsCallsCount)
+    })
+
+    test('a wallet that already has an account downloads as before', async () => {
+      const { heldRequests, getSupportedChainsCallsCount, askForEveryDownload } =
+        await prepareOnboardingTest({ hasAccount: true })
+
+      await askForEveryDownload()
+
+      expect(heldRequests).toEqual(
+        expect.arrayContaining([
+          HELD_REQUESTS.tokenBlacklist,
+          HELD_REQUESTS.exchangeList,
+          HELD_REQUESTS.networksConfig
+        ])
+      )
+      expect(getSupportedChainsCallsCount()).toBeGreaterThan(0)
+    })
+
+    test('nothing is downloaded when the user turned the downloads off during onboarding', async () => {
+      const { mainCtrl, heldRequests, addAccount } = await prepareOnboardingTest()
+      await mainCtrl.featureFlags.setMaxPrivacy(true)
+
+      await addAccount()
+
+      expect(heldRequests).toEqual([])
     })
   })
 })
