@@ -136,6 +136,10 @@ type SwapAndBridgeErrorType = {
 }
 
 const isSwapAndBridge = (route: string | undefined) => route === 'swap-and-bridge'
+
+/** Matches a portfolio token (bigint chainId) with a "to" token (number chainId) of any case. */
+const getHiddenTokenKey = (chainId: bigint | number, address: string) =>
+  `${chainId}:${address.toLowerCase()}`
 const COW_SWAP_PROVIDER_ID = 'cowswap'
 
 /** The statuses of an active route that has finished, whether it went through or not */
@@ -486,6 +490,13 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
    * the cache instead of being matched against stale fields.
    */
   #toTokenSearchFields = new WeakMap<SwapAndBridgeToToken, string[]>()
+
+  /**
+   * The tokens the user hid in their portfolio, keyed by `getHiddenTokenKey`. They are left out
+   * of the "from" list together with the portfolio tokens, and out of the "to" list here, as the
+   * service providers list them too.
+   */
+  #hiddenTokenKeys = new Set<string>()
 
   routePriority: 'output' | 'time' = 'output'
 
@@ -1691,6 +1702,12 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
   ) {
     this.#updateFeePercent(nextPortfolioTokenList)
 
+    this.#hiddenTokenKeys = new Set(
+      nextPortfolioTokenList
+        .filter((token) => token.flags.isHidden)
+        .map((token) => getHiddenTokenKey(token.chainId, token.address))
+    )
+
     // If the user has switched TOKEN -> NULL that would make the fromSelectedToken
     // null, so we need to keep it null, even if the portfolio token list is updated
     // until the user manually selects a new token
@@ -1711,9 +1728,9 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
         (token) =>
           // Filtering out hidden tokens here means: 1) They won't be displayed in
           // the "From" token list (`this.portfolioTokenList`) and 2) They won't be
-          // added to the "Receive" token list as additional tokens from portfolio,
-          // BUT 3) They will appear in the "Receive" if they are present in service
-          // provider's to token list. This is the desired behavior.
+          // added to the "Receive" token list as additional tokens from portfolio.
+          // The ones in the service provider's "to" token list are left out
+          // separately, with `#hiddenTokenKeys`.
           // Tokens without a USD price stay in the list: a legit token may just not be priced
           // (e.g. when prices come from the network alone), and the swap providers decide whether
           // it can be swapped or bridged.
@@ -2293,6 +2310,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
 
         // Swaps between same "from" and "to" tokens are not feasible, filter them out
         if (token.address === fromSelectedTokenAddress) continue
+        if (this.#isHiddenToToken(token)) continue
 
         shortList.push(token)
       }
@@ -2300,7 +2318,19 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       return shortList
     }
 
-    return tokens.slice(0, TO_TOKEN_LIST_LIMIT)
+    const shortList: SwapAndBridgeToToken[] = []
+    for (let i = 0; i < tokens.length && shortList.length < TO_TOKEN_LIST_LIMIT; i++) {
+      const token = tokens[i]!
+      if (!this.#isHiddenToToken(token)) shortList.push(token)
+    }
+
+    return shortList
+  }
+
+  #isHiddenToToken(token: SwapAndBridgeToToken) {
+    if (!this.#hiddenTokenKeys.size) return false
+
+    return this.#hiddenTokenKeys.has(getHiddenTokenKey(token.chainId, token.address))
   }
 
   /**
@@ -2617,6 +2647,12 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
         }
 
         if (field.includes(normalizedSearchTerm)) isPartialMatch = true
+      }
+
+      // A hidden token shows up only when the user looks for exactly that token, with a warning
+      if (this.#isHiddenToToken(token)) {
+        if (isExactMatch) exactMatches.push({ ...token, isHidden: true })
+        return
       }
 
       if (isExactMatch) exactMatches.push(token)

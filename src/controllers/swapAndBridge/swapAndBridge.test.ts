@@ -19,7 +19,7 @@ import { Network } from '../../interfaces/network'
 import { IProvidersController } from '../../interfaces/provider'
 import { IRequestsController } from '../../interfaces/requests'
 import { Storage } from '../../interfaces/storage'
-import { SocketAPIToken } from '../../interfaces/swapAndBridge'
+import { SocketAPIToken, SwapAndBridgeToToken } from '../../interfaces/swapAndBridge'
 import { HumanizerMeta } from '../../libs/humanizer/interfaces'
 import { getTokenInfo, TokenInfo } from '../../libs/portfolio/getTokenInfo'
 import { relayerCall } from '../../libs/relayerCall/relayerCall'
@@ -798,6 +798,51 @@ describe('SwapAndBridge Controller', () => {
     )
     expect(swapAndBridgeController.fromChainId).toEqual(10)
     expect(swapAndBridgeController.toChainId).toEqual(10)
+  })
+  test('should leave a hidden token out of the to list unless the user looks for exactly it', async () => {
+    const hiddenToToken = swapAndBridgeController.toTokenShortList[0]!
+    const hiddenPortfolioToken = {
+      ...PORTFOLIO_TOKENS[0]!,
+      // A different case, as the portfolio and the service providers may not agree on it
+      address: hiddenToToken.address.toUpperCase().replace('0X', '0x'),
+      symbol: hiddenToToken.symbol,
+      flags: { ...PORTFOLIO_TOKENS[0]!.flags, isHidden: true }
+    }
+    const getAddresses = (tokens: SwapAndBridgeToToken[]) => tokens.map(({ address }) => address)
+
+    try {
+      await swapAndBridgeController.updatePortfolioTokenList([
+        ...PORTFOLIO_TOKENS,
+        hiddenPortfolioToken
+      ])
+
+      expect(getAddresses(swapAndBridgeController.toTokenShortList)).not.toContain(
+        hiddenToToken.address
+      )
+
+      await swapAndBridgeController.searchToToken(hiddenToToken.symbol.slice(0, -1))
+      expect(getAddresses(swapAndBridgeController.toTokenSearchResults)).not.toContain(
+        hiddenToToken.address
+      )
+
+      await swapAndBridgeController.searchToToken(hiddenToToken.symbol)
+      expect(swapAndBridgeController.toTokenSearchResults).toContainEqual({
+        ...hiddenToToken,
+        isHidden: true
+      })
+
+      await swapAndBridgeController.searchToToken(hiddenToToken.address)
+      expect(swapAndBridgeController.toTokenSearchResults[0]).toEqual({
+        ...hiddenToToken,
+        isHidden: true
+      })
+      // The marker is set on a copy, the token in the list stays unmarked
+      expect(hiddenToToken.isHidden).toBeUndefined()
+    } finally {
+      await swapAndBridgeController.updatePortfolioTokenList(PORTFOLIO_TOKENS)
+    }
+
+    expect(swapAndBridgeController.toTokenShortList).toContainEqual(hiddenToToken)
   })
   test('should list the portfolio tokens without a price, whatever the price source', async () => {
     const controller = buildSwapAndBridgeController()

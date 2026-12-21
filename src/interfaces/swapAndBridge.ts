@@ -38,6 +38,12 @@ export interface SwapAndBridgeToToken {
    * so it is not verified by any provider.
    */
   unverified?: boolean
+  /**
+   * True for a token the user hid in their portfolio. Hidden tokens are left out of the "to"
+   * list, so it is set only on a search result that matches the token's address or symbol
+   * exactly, to warn the user that they hid it.
+   */
+  isHidden?: boolean
 }
 
 /**
