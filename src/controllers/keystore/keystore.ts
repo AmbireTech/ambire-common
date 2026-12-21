@@ -2248,7 +2248,8 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     )
     if (isDeviceStillUsed) return
 
-    delete this.#ambireIcePairingsToAddOnKeystoreReady[deviceId]
+    // Only a saved pairing can be here: keys are removed only when unlocked, so after the first
+    // password was set and the pairings queued before it were saved
     if (!this.#ambireIcePairings[deviceId]) return
 
     this.#ambireIcePairings = Object.fromEntries(
