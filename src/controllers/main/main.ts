@@ -104,7 +104,7 @@ import { ITransactionManagerController } from '@/interfaces/transactionManager'
 import { ITransferController } from '@/interfaces/transfer'
 import { ITransfersScannerController } from '@/interfaces/transferScanner'
 import { isExtensionOverlayView, IUiController, UiManager, View } from '@/interfaces/ui'
-import { BenzinUserRequest, CallsUserRequest } from '@/interfaces/userRequest'
+import { BenzinUserRequest, CallsUserRequest, Message } from '@/interfaces/userRequest'
 import { IVerificationController } from '@/interfaces/verification'
 import { IWalletTokenController } from '@/interfaces/walletToken'
 import { getDefaultSelectedAccount } from '@/libs/account/account'
@@ -1742,8 +1742,30 @@ export class MainController extends EventEmitter implements IMainController {
     )
   }
 
-  async handleSignMessage() {
+  /**
+   * Signs the message the user approved on screen. Signs nothing and shows an error if
+   * `fromRequestId` is not the current message.
+   */
+  async handleSignMessage(
+    fromRequestId: Message['fromRequestId'],
+    signers: { addr: Key['addr']; type: Key['type'] }[]
+  ) {
     const approvedMessage = this.signMessage.messageToSign
+
+    // Security: the approval is only for the message that was on screen
+    if (approvedMessage?.fromRequestId !== fromRequestId) {
+      return this.emitError({
+        level: 'expected',
+        message:
+          'The message changed after you reviewed it. Please review the new message and try again.',
+        error: new Error(
+          'handleSignMessage: the approved request does not match the current message'
+        )
+      })
+    }
+
+    this.signMessage.setSigners(signers)
+
     const accountAddr = approvedMessage?.accountAddr
     const chainId = approvedMessage?.chainId
 
