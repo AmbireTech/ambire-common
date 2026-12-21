@@ -38,7 +38,8 @@ const ALL_MIGRATION_KEYS = [
   'removeErc7730RegistryCache',
   'removeClearSigningFeatureFlag',
   'renameFeatureFlags',
-  'removeUnknownFeatureFlags'
+  'removeUnknownFeatureFlags',
+  'removePlainAmbireIcePairing'
 ]
 
 // Wraps a memory store and counts how many times each key is read and how many
@@ -547,6 +548,33 @@ describe('StorageController', () => {
       const storageCtrl = await bootWithPendingMigrations([MIGRATION_KEY], {})
 
       expect(await storageCtrl.get('passedMigrations', [])).toContain(MIGRATION_KEY)
+    })
+  })
+
+  describe('removePlainAmbireIcePairing', () => {
+    const MIGRATION_KEY = 'removePlainAmbireIcePairing'
+
+    test('removes the plain Ambire Ice pairing and leaves the encrypted ones', async () => {
+      const storage = produceMemoryStore()
+      const encryptedPairings = {
+        'ICE-1': { version: 1, encrypted: { cipherType: 'AES-GCM', ciphertext: 'aa', iv: 'bb' } }
+      }
+      const storageCtrl = await bootWithPendingMigrations(
+        [MIGRATION_KEY],
+        {
+          ambireIceThpPairing: { staticKey: 'ab'.repeat(32), credentials: [] },
+          keystoreAmbireIcePairings: encryptedPairings
+        },
+        storage
+      )
+      // Read through the controller, so that it waits for the migrations to complete
+      const passed = await storageCtrl.get('passedMigrations', [])
+
+      // Read from the raw storage without the key's type, as the key is not in `StorageProps`
+      const getRemovedKey = storage.get as (key: string, defaultValue: null) => Promise<unknown>
+      expect(await getRemovedKey('ambireIceThpPairing', null)).toBeNull()
+      expect(await storageCtrl.get('keystoreAmbireIcePairings', {})).toEqual(encryptedPairings)
+      expect(passed).toContain(MIGRATION_KEY)
     })
   })
 

@@ -110,6 +110,7 @@ export class StorageController extends EventEmitter implements IStorageControlle
       // Runs before #removeUnknownFeatureFlags, which would drop the old names as unknown flags
       await this.#renameFeatureFlags() // As of the domains privacy opt-outs release
       await this.#removeUnknownFeatureFlags() // As of the MainController options release
+      await this.#removePlainAmbireIcePairing() // As of the encrypted Ambire Ice pairings release
     } catch (error) {
       // Reported, because a failed migration skips all the ones after it on every start — and
       // the failure is invisible in the meantime, which for #indexSentToHistoryFromAccountsOps
@@ -239,6 +240,22 @@ export class StorageController extends EventEmitter implements IStorageControlle
       await this.#storage.set('tokenPreferences', tokenPreferencesWithChainId)
     }
 
+    await this.#markMigrationPassed(MIGRATION_KEY)
+  }
+
+  /**
+   * Removes the Ambire Ice pairing that earlier builds kept in plain storage, as one entry for
+   * all devices. The keystore keeps them encrypted now, one per device (see
+   * `KeystoreController.saveAmbireIcePairing`), so those devices get paired again. The accounts
+   * and keys stay as they are.
+   *
+   * Safe to re-run: removing a key that is not stored does nothing.
+   */
+  async #removePlainAmbireIcePairing() {
+    const MIGRATION_KEY = 'removePlainAmbireIcePairing'
+    if (this.#passedMigrations.has(MIGRATION_KEY)) return
+
+    await this.#storage.remove('ambireIceThpPairing')
     await this.#markMigrationPassed(MIGRATION_KEY)
   }
 
