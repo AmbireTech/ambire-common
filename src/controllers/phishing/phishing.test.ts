@@ -532,7 +532,6 @@ describe('PhishingController', () => {
       restoreListUpdates()
       const controller = mainCtrl.phishing
       const storageSetSpy = jest.spyOn(mainCtrl.storage, 'set')
-      const storageRemoveSpy = jest.spyOn(mainCtrl.storage, 'remove')
 
       const initAndUpdate = async () => {
         await controller.init()
@@ -545,7 +544,6 @@ describe('PhishingController', () => {
         storage: mainCtrl.storage,
         requests,
         storageSetSpy,
-        storageRemoveSpy,
         initAndUpdate
       }
     }
@@ -587,7 +585,7 @@ describe('PhishingController', () => {
 
     test('drops damaged stored changes and starts again from the bundled list', async () => {
       const { restore } = suppressConsole()
-      const { controller, requests, storageRemoveSpy, initAndUpdate } = await prepareChangesTest({
+      const { controller, requests, storageSetSpy, initAndUpdate } = await prepareChangesTest({
         seedStorage: async (storageCtrl) => {
           await storageCtrl.set('phishingListChanges', {
             baseVersion: BUNDLED_VERSION,
@@ -605,7 +603,17 @@ describe('PhishingController', () => {
       await initAndUpdate()
       restore()
 
-      expect(storageRemoveSpy).toHaveBeenCalledWith('phishingListChanges')
+      const changesWrites = storageSetSpy.mock.calls.filter(
+        ([key]) => key === 'phishingListChanges'
+      )
+      expect(changesWrites[0]?.[1]).toEqual({
+        baseVersion: BUNDLED_VERSION,
+        version: BUNDLED_VERSION,
+        addedDomains: [],
+        removedDomains: [],
+        addedAddresses: [],
+        removedAddresses: []
+      })
       expect(controller.getDomainBlacklistedStatus(`https://${BUNDLED_DOMAIN}`)).toBe('BLACKLISTED')
       expect(requests.map(({ url }) => url)).toEqual([
         `${SCAMCHECKER_BASE_URL}/get_update?version=${BUNDLED_VERSION}`
@@ -650,13 +658,20 @@ describe('PhishingController', () => {
 
     test('a storage failure while reading the stored changes leaves the checks on the bundled list', async () => {
       const { restore } = suppressConsole()
-      const { controller, requests, storageRemoveSpy, initAndUpdate } = await prepareChangesTest({
-        // Made by an older app version, so the load removes them
-        seedStorage: (storageCtrl) =>
-          seedListChanges(storageCtrl, BUNDLED_LIST, STORED_DELTA, BUNDLED_VERSION - 5)
-      })
-      storageRemoveSpy.mockImplementation(async () => {
-        throw new Error('The storage failed in this test')
+      const { controller, storage, requests, storageSetSpy, initAndUpdate } =
+        await prepareChangesTest({
+          // Made by an older app version, so the load replaces them
+          seedStorage: (storageCtrl) =>
+            seedListChanges(storageCtrl, BUNDLED_LIST, STORED_DELTA, BUNDLED_VERSION - 5)
+        })
+      const writeToStorage = storage.set.bind(storage)
+      let hasWriteFailed = false
+      storageSetSpy.mockImplementation(async (key: any, value: any) => {
+        if (key === 'phishingListChanges' && !hasWriteFailed) {
+          hasWriteFailed = true
+          throw new Error('The storage failed in this test')
+        }
+        return writeToStorage(key, value)
       })
       const callback = jest.fn()
 
@@ -675,6 +690,56 @@ describe('PhishingController', () => {
       expect(requests.map(({ url }) => url)).toEqual([
         `${SCAMCHECKER_BASE_URL}/get_update?version=${BUNDLED_VERSION}`
       ])
+    })
+
+    test('asks for the saved apps to be checked again on the first start with a bundled list only', async () => {
+      // List updates turned off, so no update ever stores changes or asks for a new check
+      const startApp = async (storedChanges: unknown) => {
+        const { mainCtrl } = await makeMainController(
+          async (storageCtrl) => {
+            await seedAccount(storageCtrl)
+            if (storedChanges) await storageCtrl.set('phishingListChanges', storedChanges as any)
+          },
+          {
+            skipDappsAndPhishingInit: true,
+            overrides: {
+              featureFlags: { scamAndPhishingChecker: false },
+              getBundledPhishingList: makeBundledPhishingListLoader(BUNDLED_LIST)
+            }
+          }
+        )
+        await mainCtrl.phishing.init()
+        return {
+          shouldSyncDapps: mainCtrl.phishing.shouldSyncDapps,
+          storedChanges: await mainCtrl.storage.get('phishingListChanges', null)
+        }
+      }
+
+      // The first start: nothing stored for this list
+      const firstStart = await startApp(null)
+      expect(firstStart.shouldSyncDapps).toBe(true)
+      expect(firstStart.storedChanges).toEqual({
+        baseVersion: BUNDLED_VERSION,
+        version: BUNDLED_VERSION,
+        addedDomains: [],
+        removedDomains: [],
+        addedAddresses: [],
+        removedAddresses: []
+      })
+
+      // The next start with the same bundled list
+      const nextStart = await startApp(firstStart.storedChanges)
+      expect(nextStart.shouldSyncDapps).toBe(false)
+      expect(nextStart.storedChanges).toEqual(firstStart.storedChanges)
+
+      // An app update that ships a newer list
+      const afterAppUpdate = await startApp({
+        ...firstStart.storedChanges,
+        baseVersion: BUNDLED_VERSION - 5,
+        version: BUNDLED_VERSION - 5
+      })
+      expect(afterAppUpdate.shouldSyncDapps).toBe(true)
+      expect(afterAppUpdate.storedChanges).toEqual(firstStart.storedChanges)
     })
 
     test('an update stores only the changes since the bundled list, never the whole list', async () => {

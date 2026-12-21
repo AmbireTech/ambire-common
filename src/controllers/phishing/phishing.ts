@@ -315,7 +315,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
         this.#changes = await this.#readStoredChanges(this.#bundle)
       } catch (error: any) {
         // The storage failed. The checks then use the bundled list alone, and the next update asks
-        // for the changes since it and stores them in place of what could not be read or removed.
+        // for the changes since it and stores them in place of what could not be read or written.
         this.emitError({
           level: 'silent',
           message: 'The saved updates of the scam and phishing list could not be loaded.',
@@ -337,28 +337,36 @@ export class PhishingController extends EventEmitter implements IPhishingControl
    * The changes stored for this bundled list, or none. Changes made for another bundled version -
    * the app was updated since - mean nothing on top of this one, so they are dropped and the next
    * update asks for the changes since the bundled version.
+   *
+   * Without changes stored for this bundled list, this is its first use on the device: the saved
+   * app statuses were checked against another list, or none, and the opt-out leaves no update to
+   * check them again. So they are checked again now, and an empty record for this list replaces
+   * what was stored, so the next start does not check them again.
    */
   async #readStoredChanges(bundle: BundledPhishingList): Promise<PhishingListChanges> {
     const stored = await this.#storage.get('phishingListChanges', null)
-    if (!stored) return getNoPhishingListChanges(bundle)
-
-    try {
-      const changes = fromStoredPhishingListChanges(stored)
-      if (changes.baseVersion === bundle.version) {
-        this.#updatedAt = typeof stored.updatedAt === 'number' ? stored.updatedAt : null
-        return changes
+    if (stored) {
+      try {
+        const changes = fromStoredPhishingListChanges(stored)
+        if (changes.baseVersion === bundle.version) {
+          this.#updatedAt = typeof stored.updatedAt === 'number' ? stored.updatedAt : null
+          return changes
+        }
+      } catch (error: any) {
+        this.emitError({
+          level: 'silent',
+          message: 'The saved updates of the scam and phishing list could not be read.',
+          error
+        })
       }
-    } catch (error: any) {
-      this.emitError({
-        level: 'silent',
-        message: 'The saved updates of the scam and phishing list could not be read.',
-        error
-      })
     }
 
-    await this.#storage.remove('phishingListChanges')
+    const noChanges = getNoPhishingListChanges(bundle)
+    // Before the write, so the saved apps are checked again even when the write fails
+    this.#shouldSyncDapps = true
+    await this.#storage.set('phishingListChanges', toStoredPhishingListChanges(noChanges))
 
-    return getNoPhishingListChanges(bundle)
+    return noChanges
   }
 
   /**

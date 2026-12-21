@@ -159,8 +159,11 @@ export type StorageProps = {
     domains: string[]
     addresses: string[]
   }
-  /** The phishing list changes downloaded since the list the app ships with (see `libs/phishingList`) */
-  phishingListChanges: StoredPhishingListChanges & { updatedAt: number }
+  /**
+   * The phishing list changes downloaded since the list the app ships with (see `libs/phishingList`).
+   * `updatedAt` is missing until an update is downloaded for this bundled list.
+   */
+  phishingListChanges: StoredPhishingListChanges & { updatedAt?: number }
   swapAndBridgeActiveRoutes: SwapAndBridgeActiveRoute[]
   disabledSwapProviderIds: string[]
   // Name services the user turned off (see `DomainsController.disabledNameServiceIds`)

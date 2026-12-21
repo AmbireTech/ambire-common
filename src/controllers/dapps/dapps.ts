@@ -299,17 +299,7 @@ export class DappsController extends EventEmitter implements IDappsController {
     this.#selectedAccount = selectedAccount
     this.#featureFlags = featureFlags
 
-    this.#phishing.onUpdate(() => {
-      if (!this.#phishing.shouldSyncDapps) return
-      this.#syncDappsBlacklistedStatusWithPhishing().catch((error) =>
-        this.emitError({
-          level: 'silent',
-          message: 'Failed to update the scam status of the apps',
-          error
-        })
-      )
-      this.#phishing.resetShouldSyncDapps()
-    })
+    this.#phishing.onUpdate(() => this.#syncDappsBlacklistedStatusIfPhishingChanged())
 
     // Retry fetching and updating dapps after 5 minutes of user inactivity if the initial attempt fails
     this.#retryFetchAndUpdateInterval = new RecurringTimeout(
@@ -561,6 +551,8 @@ export class DappsController extends EventEmitter implements IDappsController {
     this.#trendingTokensUpdatedAt = storedTrending.updatedAt || null
     this.#isReady = true
     this.emitUpdate()
+    // The phishing list loads at the same time, and may have changed before the saved apps loaded
+    this.#syncDappsBlacklistedStatusIfPhishingChanged()
 
     if (this.#areExploreDownloadsRequested) {
       void this.fetchAndUpdateDapps()
@@ -875,6 +867,23 @@ export class DappsController extends EventEmitter implements IDappsController {
         this.emitUpdate()
       }
     )
+  }
+
+  /**
+   * Checks the saved apps again when the phishing list asks for it. Not before the saved apps are
+   * loaded: the request stays until then, as a check with no apps would drop it.
+   */
+  #syncDappsBlacklistedStatusIfPhishingChanged() {
+    if (!this.#isReady || !this.#phishing.shouldSyncDapps) return
+
+    this.#syncDappsBlacklistedStatusWithPhishing().catch((error) =>
+      this.emitError({
+        level: 'silent',
+        message: 'Failed to update the scam status of the apps',
+        error
+      })
+    )
+    this.#phishing.resetShouldSyncDapps()
   }
 
   async #syncDappsBlacklistedStatusWithPhishing() {

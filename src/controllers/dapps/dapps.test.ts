@@ -1453,10 +1453,16 @@ describe('DappsController', () => {
     })
 
     test('a BLACKLISTED dApp visited with a trailing dot still shows the BLACKLISTED banner', async () => {
-      const { controller } = await prepareTest(async (storageCtrl) => {
-        await storageCtrl.set('dappsV2', [...predefinedDapps, blacklistedDapp])
-        await storageCtrl.set('lastDappsUpdateVersion', '1.0.0')
-      })
+      const { controller } = await prepareTest(
+        async (storageCtrl) => {
+          await storageCtrl.set('dappsV2', [...predefinedDapps, blacklistedDapp])
+          await storageCtrl.set('lastDappsUpdateVersion', '1.0.0')
+        },
+        undefined,
+        false,
+        true,
+        makeBundledPhishingListLoader({ domains: [blacklistedDapp.id] })
+      )
       await controller.fetchAndUpdatePromise
 
       expect(controller.getDappVerificationBanner(['https://blacklisted-dapp.com./'])?.id).toBe(
@@ -3521,12 +3527,18 @@ describe('DappsController', () => {
     })
 
     test('still warns about unsafe apps while the catalog is off', async () => {
-      const { controller } = await prepareTest(async (storageCtrl) => {
-        await seedStorage({ lastDappsUpdateVersion: '1.0.0', flags: { dappCatalog: false } })(
-          storageCtrl
-        )
-        await storageCtrl.set('dappsV2', [blacklistedDapp])
-      }, makeCatalogFetch([]))
+      const { controller } = await prepareTest(
+        async (storageCtrl) => {
+          await seedStorage({ lastDappsUpdateVersion: '1.0.0', flags: { dappCatalog: false } })(
+            storageCtrl
+          )
+          await storageCtrl.set('dappsV2', [blacklistedDapp])
+        },
+        makeCatalogFetch([]),
+        false,
+        true,
+        makeBundledPhishingListLoader({ domains: [blacklistedDapp.id] })
+      )
       await controller.init()
 
       expect(controller.getDappVerificationBanner([blacklistedDapp.url])?.id).toBe(
@@ -3581,6 +3593,68 @@ describe('DappsController', () => {
       } finally {
         updateDomainsSpy.mockRestore()
       }
+    })
+
+    // With the list updates turned off too, no update ever asks for the saved apps to be checked
+    // again, and the load does not check a saved app whose status is final again
+    describe('a newer scam list in the app, with the list updates turned off', () => {
+      const prepareNewerListTest = () =>
+        prepareTest(
+          async (storageCtrl) => {
+            await seedStorage({
+              lastDappsUpdateVersion: OLD_APP_VERSION,
+              flags: { dappCatalog: false, scamAndPhishingChecker: false }
+            })(storageCtrl)
+            // Checked against the list of the previous app version, which did not have it
+            await storageCtrl.set('dappsV2', [{ ...ownConnectedDapp, blacklisted: 'VERIFIED' }])
+            await storageCtrl.set('phishingListChanges', {
+              baseVersion: 10,
+              version: 10,
+              addedDomains: [],
+              removedDomains: [],
+              addedAddresses: [],
+              removedAddresses: []
+            })
+          },
+          makeCatalogFetch([]),
+          true,
+          true,
+          makeBundledPhishingListLoader({ version: 20, domains: [ownConnectedDapp.id] })
+        )
+
+      const expectNewlyListed = async (
+        controller: Awaited<ReturnType<typeof prepareTest>>['controller'],
+        storage: Awaited<ReturnType<typeof prepareTest>>['mainCtrl']['storage']
+      ) => {
+        // The check yields to the main thread between slices
+        await wait(50)
+        expect(controller.getDapp(ownConnectedDapp.id)?.blacklisted).toBe('BLACKLISTED')
+        expect(controller.getDappVerificationBanner([ownConnectedDapp.url])?.id).toBe(
+          DAPP_VERIFICATION_BANNER_IDS.BLACKLISTED
+        )
+        const storedDapps = await storage.get('dappsV2', [])
+        expect(storedDapps.find((d) => d.id === ownConnectedDapp.id)?.blacklisted).toBe(
+          'BLACKLISTED'
+        )
+      }
+
+      test('checks the saved apps again when the list loads after them', async () => {
+        const { controller, mainCtrl } = await prepareNewerListTest()
+
+        await controller.init()
+        await mainCtrl.phishing.init()
+
+        await expectNewlyListed(controller, mainCtrl.storage)
+      })
+
+      test('checks the saved apps again when the list loads before them', async () => {
+        const { controller, mainCtrl } = await prepareNewerListTest()
+
+        await mainCtrl.phishing.init()
+        await controller.init()
+
+        await expectNewlyListed(controller, mainCtrl.storage)
+      })
     })
 
     describe('icons of the hidden catalog apps', () => {
