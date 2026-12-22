@@ -149,20 +149,13 @@ describe('PhishingController', () => {
     await controller.init()
     expect(controller.updatePhishingInterval.running).toBe(false)
 
-    const domainCallback = jest.fn()
     const addressCallback = jest.fn()
     await controller.continuouslyUpdatePhishing()
-    await controller.updateDomainsBlacklistedStatus(
-      ['https://foourmemez.com', 'https://example.com'],
-      domainCallback
-    )
     await controller.updateAddressesBlacklistedStatus([scamAddress], addressCallback)
 
     expect(requests).toEqual([])
-    expect(domainCallback).toHaveBeenLastCalledWith({
-      'foourmemez.com': 'BLACKLISTED',
-      'example.com': 'VERIFIED'
-    })
+    expect(controller.getDomainBlacklistedStatus('https://foourmemez.com')).toBe('BLACKLISTED')
+    expect(controller.getDomainBlacklistedStatus('https://example.com')).toBe('VERIFIED')
     expect(addressCallback).toHaveBeenLastCalledWith({ [scamAddress]: 'BLACKLISTED' })
   })
 
@@ -250,6 +243,34 @@ describe('PhishingController', () => {
     // The hostname, then its registrable domain
     expect(computeSha256).toHaveBeenCalledWith('app.scam.example')
     expect(computeSha256).toHaveBeenCalledWith('scam.example')
+    controller.updatePhishingInterval.stop()
+  })
+
+  test('works the status of a domain out once for the same list, and again after the list changes', async () => {
+    const url = 'https://app.scam.example'
+    const { mockFetch } = makeScamcheckerFetch(() => ({
+      ok: true,
+      status: 200,
+      body: { toVersion: 2, domains: [{ op: 'add', domain: 'scam.example' }], addresses: [] }
+    }))
+    const computeSha256 = jest.fn((text: string) =>
+      Uint8Array.from(createHash('sha256').update(text).digest())
+    )
+    const { mainCtrl } = await makeMainController(seedAccount, {
+      overrides: { fetch: mockFetch, computeSha256 }
+    })
+    restoreListUpdates()
+    const controller = mainCtrl.phishing
+
+    expect(controller.getDomainBlacklistedStatus(url)).toBe('VERIFIED')
+    const hashCount = computeSha256.mock.calls.length
+    expect(hashCount).toBeGreaterThan(0)
+    expect(controller.getDomainBlacklistedStatus(url)).toBe('VERIFIED')
+    expect(computeSha256).toHaveBeenCalledTimes(hashCount)
+
+    await controller.continuouslyUpdatePhishing()
+    expect(controller.getDomainBlacklistedStatus(url)).toBe('BLACKLISTED')
+
     controller.updatePhishingInterval.stop()
   })
 
@@ -620,7 +641,7 @@ describe('PhishingController', () => {
       ])
     })
 
-    test('a check waits for the stored changes, and never answers VERIFIED for a bundled domain while they load', async () => {
+    test('a check answers LOADING, and never VERIFIED, for a bundled domain while the stored changes load', async () => {
       const { controller, storage, initAndUpdate } = await prepareChangesTest({})
       let markChangesRequested: () => void = () => {}
       const changesRequested = new Promise<void>((resolve) => {
@@ -638,21 +659,15 @@ describe('PhishingController', () => {
         }
         return readStorage(key, defaultValue)
       })
-      const callback = jest.fn()
 
       const loading = initAndUpdate()
       // The bundled list is read, the stored changes are not yet
       await changesRequested
-      expect(controller.getDomainBlacklistedStatus(`https://${BUNDLED_DOMAIN}`)).toBeUndefined()
-      await controller.updateDomainsBlacklistedStatus([`https://${BUNDLED_DOMAIN}`], callback)
-      expect(callback).toHaveBeenLastCalledWith({ [BUNDLED_DOMAIN]: 'LOADING' })
+      expect(controller.getDomainBlacklistedStatus(`https://${BUNDLED_DOMAIN}`)).toBe('LOADING')
 
       releaseChanges()
       await loading
-      await flushPendingWork()
 
-      expect(callback).toHaveBeenLastCalledWith({ [BUNDLED_DOMAIN]: 'BLACKLISTED' })
-      expect(callback).not.toHaveBeenCalledWith({ [BUNDLED_DOMAIN]: 'VERIFIED' })
       expect(controller.getDomainBlacklistedStatus(`https://${BUNDLED_DOMAIN}`)).toBe('BLACKLISTED')
     })
 
@@ -673,14 +688,12 @@ describe('PhishingController', () => {
         }
         return writeToStorage(key, value)
       })
-      const callback = jest.fn()
 
       await expect(initAndUpdate()).resolves.toBeUndefined()
-      await controller.updateDomainsBlacklistedStatus([`https://${BUNDLED_DOMAIN}`], callback)
       restore()
 
       expect(controller.isReady).toBe(true)
-      expect(callback).toHaveBeenLastCalledWith({ [BUNDLED_DOMAIN]: 'BLACKLISTED' })
+      expect(controller.getDomainBlacklistedStatus(`https://${BUNDLED_DOMAIN}`)).toBe('BLACKLISTED')
       // The changes of the older bundle are not used
       expect(controller.getDomainBlacklistedStatus(`https://${ADDED_DOMAIN}`)).toBe('VERIFIED')
       expect(controller.emittedErrors.map(({ message }) => message)).toContain(
@@ -978,54 +991,46 @@ describe('PhishingController', () => {
       }
     }
 
-    test('waits as LOADING for the bundled list, loads it without init(), and never sends the domains', async () => {
-      const { controller, callback, requests, releaseBundledList, cleanup } =
-        await prepareListLoadTest()
+    test('answers LOADING for a domain until the bundled list loads, and never sends the domains', async () => {
+      const { controller, requests, releaseBundledList, cleanup } = await prepareListLoadTest()
+      const loading = controller.init()
 
-      // Returns without waiting for the list, so that its callers are not held up by its load.
-      // init() is never called, as on mobile before the dashboard is shown
-      await controller.updateDomainsBlacklistedStatus(urls, callback)
-
-      expect(callback).toHaveBeenCalledTimes(1)
-      expect(callback).toHaveBeenLastCalledWith({
-        [SCAM_DOMAIN]: 'LOADING',
-        [SAFE_DOMAIN]: 'LOADING'
-      })
+      expect(urls.map((url) => controller.getDomainBlacklistedStatus(url))).toEqual([
+        'LOADING',
+        'LOADING'
+      ])
 
       releaseBundledList()
-      await flushPendingWork()
+      await loading
       await controller.updatePhishingInterval.promise
-      await flushPendingWork()
 
-      expect(callback).toHaveBeenCalledTimes(2)
-      expect(callback).toHaveBeenLastCalledWith({
-        [SCAM_DOMAIN]: 'BLACKLISTED',
-        [SAFE_DOMAIN]: 'VERIFIED'
-      })
+      expect(urls.map((url) => controller.getDomainBlacklistedStatus(url))).toEqual([
+        'BLACKLISTED',
+        'VERIFIED'
+      ])
       // Only the changes to the list were asked for - no request carries a visited domain
       expect(requests.map(({ url }) => url)).toEqual([
         `${SCAMCHECKER_BASE_URL}/get_update?version=1`
       ])
       expect(requests.every(({ body }) => body === undefined)).toBe(true)
-      expect(controller.getDomainBlacklistedStatus(urls[0] as string)).toBe('BLACKLISTED')
 
       cleanup()
     })
 
-    test('ends as FAILED_TO_GET, not LOADING, and downloads nothing when the bundled list cannot be read', async () => {
+    test('answers FAILED_TO_GET, not LOADING, and downloads nothing when the bundled list cannot be read', async () => {
       const { restore } = suppressConsole()
-      const { controller, callback, requests, releaseBundledList, cleanup } =
-        await prepareListLoadTest({ isListReadFailing: true })
+      const { controller, requests, releaseBundledList, cleanup } = await prepareListLoadTest({
+        isListReadFailing: true
+      })
 
-      await controller.updateDomainsBlacklistedStatus(urls, callback)
       releaseBundledList()
       await controller.init()
       await flushPendingWork()
 
-      expect(callback).toHaveBeenLastCalledWith({
-        [SCAM_DOMAIN]: 'FAILED_TO_GET',
-        [SAFE_DOMAIN]: 'FAILED_TO_GET'
-      })
+      expect(urls.map((url) => controller.getDomainBlacklistedStatus(url))).toEqual([
+        'FAILED_TO_GET',
+        'FAILED_TO_GET'
+      ])
       // Updates are changes to the bundled list, so there is nothing to apply them to
       expect(requests).toHaveLength(0)
 
@@ -1033,22 +1038,35 @@ describe('PhishingController', () => {
       restore()
     })
 
-    test('answers at once from a loaded list, with no LOADING', async () => {
-      const { controller, callback, requests, releaseBundledList, cleanup } =
-        await prepareListLoadTest()
+    test('answers LOADING for a domain on shared hosting too, as it may be on the list', async () => {
+      const { controller, releaseBundledList, cleanup } = await prepareListLoadTest()
+      const sharedHostingUrl = 'https://my-dapp.vercel.app'
+
+      expect(controller.getDomainBlacklistedStatus(sharedHostingUrl)).toBe('LOADING')
 
       releaseBundledList()
       await controller.init()
-      await controller.updateDomainsBlacklistedStatus(urls, callback)
 
-      expect(callback).toHaveBeenCalledTimes(1)
-      expect(callback).toHaveBeenCalledWith({
-        [SCAM_DOMAIN]: 'BLACKLISTED',
-        [SAFE_DOMAIN]: 'VERIFIED'
-      })
-      expect(requests.every(({ url }) => !url.includes(SCAM_DOMAIN))).toBe(true)
+      expect(controller.getDomainBlacklistedStatus(sharedHostingUrl)).toBe('SUSPICIOUS_HOSTING')
 
       cleanup()
+    })
+
+    test('still flags a domain on shared hosting when the bundled list cannot be read', async () => {
+      const { restore } = suppressConsole()
+      const { controller, releaseBundledList, cleanup } = await prepareListLoadTest({
+        isListReadFailing: true
+      })
+
+      releaseBundledList()
+      await controller.init()
+
+      expect(controller.getDomainBlacklistedStatus('https://my-dapp.vercel.app')).toBe(
+        'SUSPICIOUS_HOSTING'
+      )
+
+      cleanup()
+      restore()
     })
 
     test('waits as LOADING for the bundled list, resolves addresses from it, and never sends them', async () => {
@@ -1200,20 +1218,6 @@ describe('PhishingController', () => {
         'SUSPICIOUS_HOSTING'
       )
     })
-
-    test('updateDomainsBlacklistedStatus callback receives SUSPICIOUS_HOSTING for all suspicious hosting domains', async () => {
-      const { controller } = await prepareTest()
-      const results: Record<string, string> = {}
-
-      await controller.updateDomainsBlacklistedStatus(
-        SUSPICIOUS_HOSTING_DOMAINS.map(({ hostSuffix }) => `https://${hostSuffix}/fake-dapp`),
-        (statuses) => Object.assign(results, statuses)
-      )
-
-      for (const { hostSuffix: domain } of SUSPICIOUS_HOSTING_DOMAINS) {
-        expect(results[domain]).toBe('SUSPICIOUS_HOSTING')
-      }
-    })
   })
 
   describe('canBeTrustedByUser', () => {
@@ -1296,19 +1300,6 @@ describe('PhishingController', () => {
       const { controller } = await prepareTest(['example.web.app'])
 
       expect(controller.getDomainBlacklistedStatus('https://rewards.ambire.com./')).toBe('VERIFIED')
-    })
-
-    test('updateDomainsBlacklistedStatus keys the callback by the canonical dApp id', async () => {
-      const { controller } = await prepareTest(['some-other-phishing-site.com'])
-      const results: Record<string, string> = {}
-
-      await controller.updateDomainsBlacklistedStatus(
-        ['https://example.web.app./claim'],
-        (statuses) => Object.assign(results, statuses)
-      )
-
-      expect(results['example.web.app']).toBe('SUSPICIOUS_HOSTING')
-      expect(results['example.web.app.']).toBeUndefined()
     })
   })
 })

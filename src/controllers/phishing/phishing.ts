@@ -31,7 +31,6 @@ import {
   toStoredPhishingListChanges
 } from '../../libs/phishingList/phishingList'
 import { fetchWithTimeout } from '../../utils/fetch'
-import { forEachInSlices } from '../../utils/scheduler'
 import EventEmitter from '../eventEmitter/eventEmitter'
 import { SUSPICIOUS_HOSTING_DOMAINS } from './suspiciousHostingDomains'
 
@@ -127,7 +126,11 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
   #updatedAt: number | null = null
 
-  #domainsBlacklistedStatus = new Map<string, BlacklistedStatus>()
+  /**
+   * The answers of `getDomainBlacklistedStatus` for the list in use, as the same apps are asked for
+   * on every update of the `DappsController`. In memory only, and dropped when the list changes.
+   */
+  #domainStatuses = new Map<string, BlacklistedStatus>()
 
   #addressesBlacklistedStatus = new Map<string, BlacklistedStatus>()
 
@@ -281,7 +284,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
   /**
    * Not called immediately on construction because the list is large and kept off the boot path
-   * of the mobile app. A check that comes first loads it on demand.
+   * of the mobile app. An address check or a request of an app that comes first loads it on demand.
    */
   async init() {
     if (this.initialLoadPromise) return this.initialLoadPromise
@@ -372,9 +375,9 @@ export class PhishingController extends EventEmitter implements IPhishingControl
   }
 
   /**
-   * Resolves once a domain or address check can be answered: the list is loaded, or its load
-   * finished without a list. Starts the load if nothing did yet, so a check that comes before the
-   * app's own init() (e.g. a connect request while the mobile app is starting) does not wait for it.
+   * Resolves once an address check can be answered: the list is loaded, or its load finished
+   * without a list. Starts the load if nothing did yet, so a check that comes before the app's own
+   * init() (e.g. a transaction request while the mobile app is starting) does not wait for it.
    */
   async #waitForListToLoad(): Promise<void> {
     if (this.#isListLoaded || this.isReady) return
@@ -498,6 +501,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     }
 
     this.#changes = changes
+    this.#domainStatuses.clear()
     this.emitUpdate()
 
     const updatedAt = Date.now()
@@ -518,97 +522,6 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     // console.log(
     //   `[PhishingController] Update applied (version=${changes.version}, baseVersion=${changes.baseVersion})`
     // )
-  }
-
-  /**
-   * Takes a list of dapp domains and returns each with blacklist status. The domains are checked
-   * against the local phishing list only - they are never sent to a server, as they reveal which
-   * apps the user visits.
-   */
-  async #fetchAndSetDomainsBlacklistedStatus(
-    urls: string[],
-    callback?: (res: { [dappId: string]: BlacklistedStatus }) => void
-  ) {
-    if (!urls.length) return
-
-    // In slices, as the app catalog checks thousands of urls at once and the thread is shared with
-    // the UI on mobile
-    const dappsData: { dappId: string; url: string }[] = []
-    await forEachInSlices(urls, (url) => dappsData.push({ dappId: getDappIdFromUrl(url), url }))
-
-    // Priority: BLACKLISTED (phishing DB) > SUSPICIOUS_HOSTING > VERIFIED.
-    const isListLoaded = this.#isListLoaded
-    await forEachInSlices(dappsData, ({ url, dappId }) => {
-      if (isListLoaded && this.#isDomainListed(dappId)) {
-        this.#domainsBlacklistedStatus.set(dappId, 'BLACKLISTED')
-        return
-      }
-      if (isSuspiciousHostingDomain(url)) {
-        this.#domainsBlacklistedStatus.set(dappId, 'SUSPICIOUS_HOSTING')
-        return
-      }
-      if (isListLoaded) this.#domainsBlacklistedStatus.set(dappId, 'VERIFIED')
-    })
-
-    // The visited domains are never sent to a server. Without the local list a domain can only be
-    // resolved once the bundled list is loaded, so it stays LOADING until then.
-    const dappsAwaitingList = dappsData.filter(({ dappId }) => {
-      const status = this.#domainsBlacklistedStatus.get(dappId)
-      if (!status) return true
-      if (['FAILED_TO_GET', 'LOADING'].includes(status)) return true
-
-      return false
-    })
-
-    dappsAwaitingList.forEach(({ dappId }) => {
-      this.#domainsBlacklistedStatus.set(dappId, 'LOADING')
-    })
-
-    !!callback &&
-      callback(
-        Object.fromEntries(
-          dappsData.map(({ dappId }) => [dappId, this.#domainsBlacklistedStatus.get(dappId)])
-        ) as Record<string, BlacklistedStatus>
-      )
-    this.emitUpdate()
-
-    if (!dappsAwaitingList.length) return // there will be dappsAwaitingList only if the list is not loaded yet
-
-    // Not awaited: callers like the app catalog update and the connect prompt must not be held up
-    // by the load of the list. The callback delivers the final status once it is here.
-    this.#resolveDomainsOnceListLoads(dappsAwaitingList, dappsData, callback).catch((error) =>
-      this.emitError({
-        message: 'Failed to resolve the domains blacklisted status after the list was loaded',
-        error,
-        level: 'silent'
-      })
-    )
-  }
-
-  async #resolveDomainsOnceListLoads(
-    dappsAwaitingList: { dappId: string; url: string }[],
-    dappsData: { dappId: string; url: string }[],
-    callback?: (res: { [dappId: string]: BlacklistedStatus }) => void
-  ) {
-    await this.#waitForListToLoad()
-
-    // A list that still is not here (the bundled list could not be read) leaves the domain
-    // unchecked, which is reported as FAILED_TO_GET rather than left LOADING forever.
-    dappsAwaitingList.forEach(({ dappId, url }) => {
-      this.#domainsBlacklistedStatus.set(
-        dappId,
-        this.getDomainBlacklistedStatus(url) || 'FAILED_TO_GET'
-      )
-    })
-
-    !!callback &&
-      callback(
-        Object.fromEntries(
-          dappsData.map(({ dappId }) => [dappId, this.#domainsBlacklistedStatus.get(dappId)])
-        ) as Record<string, BlacklistedStatus>
-      )
-
-    this.emitUpdate()
   }
 
   async #fetchAndSetAddressesBlacklistedStatus(
@@ -675,22 +588,6 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     this.emitUpdate()
   }
 
-  /** Checks the domains also when list updates are turned off, against the list the app has. */
-  async updateDomainsBlacklistedStatus(
-    urls: string[],
-    callback: (res: { [dappId: string]: BlacklistedStatus }) => void
-  ) {
-    try {
-      await this.#fetchAndSetDomainsBlacklistedStatus(urls, callback)
-    } catch (err: any) {
-      this.emitError({
-        message: 'Failed to fetch and update domains blacklisted status',
-        error: err,
-        level: 'silent'
-      })
-    }
-  }
-
   /** Checks the addresses also when list updates are turned off, against the list the app has. */
   async updateAddressesBlacklistedStatus(
     urls: string[],
@@ -707,19 +604,37 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     }
   }
 
-  getDomainBlacklistedStatus(url: string): BlacklistedStatus | undefined {
-    const dappId = getDappIdFromUrl(url)
-    if (!dappId) return undefined
+  /**
+   * The scam status of a site, checked against the list in use, also when the list updates are
+   * turned off. The site is never sent to a server, as it reveals which apps the user visits. The
+   * answer is not saved anywhere, so it can't outlive the list it came from: ask again when the
+   * list is loaded or changes.
+   *
+   * LOADING until the list is loaded, also for a site on shared hosting, as it may turn out to be
+   * on the list. A list that could not be read leaves the site unchecked: FAILED_TO_GET.
+   */
+  getDomainBlacklistedStatus(url: string): BlacklistedStatus {
+    if (!this.#isListLoaded) {
+      if (!this.isReady) return 'LOADING'
 
-    // BLACKLISTED (phishing DB) always takes highest priority.
-    if (this.#isListLoaded) {
-      if (this.#isDomainListed(dappId)) return 'BLACKLISTED'
-      if (isSuspiciousHostingDomain(url)) return 'SUSPICIOUS_HOSTING'
-      return 'VERIFIED'
+      return isSuspiciousHostingDomain(url) ? 'SUSPICIOUS_HOSTING' : 'FAILED_TO_GET'
     }
-    // DB not yet loaded - SUSPICIOUS_HOSTING_DOMAINS still detectable without it.
+
+    const knownStatus = this.#domainStatuses.get(url)
+    if (knownStatus) return knownStatus
+
+    const status = this.#checkDomain(url)
+    this.#domainStatuses.set(url, status)
+
+    return status
+  }
+
+  /** Priority: BLACKLISTED (phishing list) > SUSPICIOUS_HOSTING > VERIFIED. */
+  #checkDomain(url: string): BlacklistedStatus {
+    if (this.#isDomainListed(getDappIdFromUrl(url))) return 'BLACKLISTED'
     if (isSuspiciousHostingDomain(url)) return 'SUSPICIOUS_HOSTING'
-    return undefined
+
+    return 'VERIFIED'
   }
 
   /**

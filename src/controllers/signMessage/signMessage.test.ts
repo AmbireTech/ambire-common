@@ -9,6 +9,7 @@ import {
   getDappRequestData,
   getDappVerificationTestDapps,
   loadingDapp,
+  mockDappVerificationStatuses,
   makeDapp,
   suspiciousHostingDapp,
   verifiedDapp
@@ -174,8 +175,6 @@ describe('SignMessageController', () => {
         await storageCtrl.set('selectedAccount', account.addr)
         await storageCtrl.set('dappsV2', getDappVerificationTestDapps())
         await storageCtrl.set('lastDappsUpdateVersion', '1.0.0')
-        // Checked against the list of the test app already, so the statuses above are kept
-        await storageCtrl.set('dappsPhishingListVersion', 1)
       },
       { skipAccountStateLoad: false, overrides: { keystoreSigners: { internal: InternalSigner } } }
     )
@@ -1917,6 +1916,15 @@ describe('SignMessageController', () => {
   })
 
   describe('dapp verification banners', () => {
+    let statusesSpy: ReturnType<typeof mockDappVerificationStatuses>
+
+    beforeEach(() => {
+      statusesSpy = mockDappVerificationStatuses()
+    })
+    afterEach(() => {
+      statusesSpy.mockRestore()
+    })
+
     test('should return loading banners', () => {
       signMessageController.dapp = getDappRequestData(loadingDapp)
 

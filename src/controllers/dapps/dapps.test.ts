@@ -16,7 +16,8 @@ import { DAPP_SILENCE_DURATION } from '../../consts/safeguards/dappRequestSpam'
 import { Dapp, DAPP_VERIFICATION_BANNER_IDS } from '../../interfaces/dapp'
 import { Messenger } from '../../interfaces/messenger'
 import { IStorageController } from '../../interfaces/storage'
-import { DappConnectRequest } from '../../interfaces/userRequest'
+import { DappConnectRequest, UserRequest } from '../../interfaces/userRequest'
+import { getDappIdFromUrl } from '../../libs/dapps/helpers'
 import * as ensContenthashModule from '../../services/ensDomains/ensContenthash'
 import { EnsWebsiteContentUpdate } from '../../services/ensDomains/ensContenthash'
 import { PhishingController } from '../phishing/phishing'
@@ -143,11 +144,29 @@ const prepareTest = async (
   return { controller, mainCtrl }
 }
 
-// setDappToConnectIfNeeded starts the security check of the app to connect without waiting for it
-const waitForDappToConnectSecurityCheck = async (
-  controller: Awaited<ReturnType<typeof prepareTest>>['controller']
-) => {
-  while (controller.dappToConnect?.blacklisted === 'LOADING') await wait(0)
+const makeDappConnectRequest = (session: Session): DappConnectRequest => ({
+  id: 1,
+  kind: 'dappConnect',
+  meta: { params: {} },
+  dappPromises: [{ id: '', resolve: () => {}, reject: () => {}, meta: {}, session }]
+})
+
+/**
+ * Makes every step of a loop that runs in slices (`forEachInSlices`) a slice of its own, with
+ * `onPause` run between the slices. Returns a function that brings the usual slices back.
+ */
+const pauseAfterEveryItem = (onPause: () => Promise<void>) => {
+  let now = 0
+  const nowSpy = jest.spyOn(performance, 'now').mockImplementation(() => {
+    now += 1000
+    return now
+  })
+  ;(globalThis as any).scheduler = { yield: onPause }
+
+  return () => {
+    nowSpy.mockRestore()
+    delete (globalThis as any).scheduler
+  }
 }
 
 describe('DappsController', () => {
@@ -284,23 +303,9 @@ describe('DappsController', () => {
     jest.clearAllTimers()
     restore()
   })
-  test('should add dapp to connect and update blacklisted status', async () => {
-    const MOCK_SESSION = new Session({ tabId: 1, url: 'https://test-dApp.com' })
-    MOCK_SESSION.setProp({ name: 'Test Dapp' })
-    const DAPP_CONNECT_REQUEST: DappConnectRequest = {
-      id: 1,
-      kind: 'dappConnect',
-      meta: { params: {} },
-      dappPromises: [
-        {
-          id: '',
-          resolve: () => {},
-          reject: () => {},
-          meta: {},
-          session: MOCK_SESSION
-        }
-      ]
-    }
+  test('should add dapp to connect together with its scam status', async () => {
+    const session = new Session({ tabId: 1, url: 'https://test-dApp.com' })
+    session.setProp({ name: 'Test Dapp' })
 
     const { controller } = await prepareTest(async (storageCtrl) => {
       await storageCtrl.set('dappsV2', predefinedDapps)
@@ -310,23 +315,14 @@ describe('DappsController', () => {
 
     await wait(1)
 
-    void controller.setDappToConnectIfNeeded(DAPP_CONNECT_REQUEST)
+    void controller.setDappToConnectIfNeeded(makeDappConnectRequest(session))
 
     await new Promise((resolve) => {
-      let emitCounter = 0
       const unsubscribe = controller.onUpdate(() => {
-        if (emitCounter === 0) {
-          expect(controller.dappToConnect).not.toBe(null)
-          expect(controller.dappToConnect!.name).toBe(MOCK_SESSION.name)
-          expect(controller.dappToConnect!.blacklisted).toBe('LOADING')
-        }
-        if (emitCounter === 1) {
-          expect(controller.dappToConnect!.blacklisted).toBe('VERIFIED')
-          unsubscribe()
-          resolve(null)
-        }
-
-        emitCounter++
+        expect(controller.dappToConnect!.name).toBe(session.name)
+        expect(controller.dappToConnect!.blacklisted).toBe('VERIFIED')
+        unsubscribe()
+        resolve(null)
       })
     })
   })
@@ -334,20 +330,6 @@ describe('DappsController', () => {
   test('checks the app to connect when the scam list updates are turned off', async () => {
     const session = new Session({ tabId: 1, url: 'https://scam-list-entry.example/connect' })
     session.setProp({ name: 'Listed app' })
-    const request: DappConnectRequest = {
-      id: 1,
-      kind: 'dappConnect',
-      meta: { params: {} },
-      dappPromises: [
-        {
-          id: '',
-          resolve: () => {},
-          reject: () => {},
-          meta: {},
-          session
-        }
-      ]
-    }
 
     const { controller, mainCtrl } = await prepareTest(
       async (storageCtrl) => {
@@ -362,49 +344,56 @@ describe('DappsController', () => {
     await controller.initialLoadPromise
     await mainCtrl.featureFlags.setFeatureFlag('scamAndPhishingChecker', false)
 
-    await controller.setDappToConnectIfNeeded(request)
-    await waitForDappToConnectSecurityCheck(controller)
+    await controller.setDappToConnectIfNeeded(makeDappConnectRequest(session))
 
     expect(controller.dappToConnect?.blacklisted).toBe('BLACKLISTED')
   })
 
-  describe('check of all apps when the scam list changes', () => {
+  describe('scam status of the apps', () => {
     const LIST_VERSION = 20
-    const savedDapp = makeDapp({
+    const connectedDapp = makeDapp({
       id: 'test-dapp.com',
       name: 'Test dapp',
       url: 'https://test-dapp.com',
       isCustom: true,
-      blacklisted: 'VERIFIED'
+      isConnected: true,
+      connectedSources: ['injected']
     })
-    // Checked first, so a check can be stopped before it gets to `savedDapp`
-    const otherSavedDapp = makeDapp({
-      id: 'other-dapp.com',
-      name: 'Other dapp',
-      url: 'https://other-dapp.com',
+    const sharedHostingDapp = makeDapp({
+      id: 'my-dapp.vercel.app',
+      name: 'App on shared hosting',
+      url: 'https://my-dapp.vercel.app',
       isCustom: true,
-      blacklisted: 'VERIFIED'
+      isConnected: true,
+      connectedSources: ['injected']
     })
-    const AAVE_ID = 'aave.com'
     const ACCOUNT_ADDR = '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'
 
-    /** Two saved apps, last checked against `checkedListVersion` of the list */
-    const startApp = async ({
-      checkedListVersion,
-      listedDomains = [savedDapp.id],
+    /** An app that is not loaded yet. The scam list it ships with loads once `releaseList` is called. */
+    const makeApp = async ({
+      savedDapps = [connectedDapp],
+      listedDomains = [],
       listUpdate = { toVersion: LIST_VERSION, domains: [], addresses: [] },
-      lastDappsUpdateVersion = '1.0.0'
+      isListBroken = false
     }: {
-      checkedListVersion: number | null
+      /** `Dapp` and not `SavedDapp`, as older versions stored the status too */
+      savedDapps?: Dapp[]
       listedDomains?: string[]
       listUpdate?: any
-      lastDappsUpdateVersion?: string
-    }) => {
+      isListBroken?: boolean
+    } = {}) => {
+      let releaseList = () => {}
+      const isListReleased = new Promise<void>((resolve) => {
+        releaseList = resolve
+      })
+      const readList = makeBundledPhishingListLoader({
+        version: LIST_VERSION,
+        domains: listedDomains
+      })
       const { controller, mainCtrl } = await prepareTest(
         async (storageCtrl) => {
-          await storageCtrl.set('dappsV2', [otherSavedDapp, savedDapp])
-          await storageCtrl.set('lastDappsUpdateVersion', lastDappsUpdateVersion)
-          await storageCtrl.set('dappsPhishingListVersion', checkedListVersion)
+          await storageCtrl.set('dappsV2', savedDapps)
+          await storageCtrl.set('lastDappsUpdateVersion', '1.0.0')
           // The phishing list is downloaded only once the user has an account
           await storageCtrl.set('accounts', [
             {
@@ -417,21 +406,38 @@ describe('DappsController', () => {
           ])
         },
         async (url: string) => {
-          const respond = (body: any) => ({ ok: true, status: 200, url, json: async () => body })
-          if (url === 'https://api.llama.fi/protocols') return respond(mockDapps)
-          if (url === 'https://api.llama.fi/v2/chains') return respond(mockChains)
-          if (url.includes('/scamchecker/get_update')) return respond(listUpdate)
+          if (url.includes('/scamchecker/get_update'))
+            return { ok: true, status: 200, url, json: async () => listUpdate }
 
           return { ok: false, status: 500, url, json: async () => ({}) }
         },
         true,
         true,
-        makeBundledPhishingListLoader({ version: LIST_VERSION, domains: listedDomains })
+        async () => {
+          await isListReleased
+          if (isListBroken) throw new Error('The list is missing from the package')
+
+          return readList()
+        }
       )
 
       return {
         controller,
         mainCtrl,
+        releaseList,
+        // Ends after the check for a newer catalog, which emits updates of its own and holds
+        // Explore back too. A test that goes on earlier could take those for the list's.
+        initDapps: async () => {
+          await controller.init()
+          await controller.fetchAndUpdatePromise
+          await wait(1)
+        },
+        loadList: async () => {
+          releaseList()
+          await mainCtrl.phishing.init()
+          // The apps are read again on the update that the list load emits
+          await wait(1)
+        },
         // makeMainController stubs the list update out, so it runs only when a test asks for it
         downloadListUpdate: async () => {
           ;(
@@ -440,199 +446,305 @@ describe('DappsController', () => {
             >
           ).mockRestore()
           await mainCtrl.phishing.continuouslyUpdatePhishing()
+          await wait(1)
         },
-        loadListAndApps: async () => {
-          await mainCtrl.phishing.init()
-          await controller.init()
-          await controller.fetchAndUpdatePromise
-          // The check is not awaited by the load
-          await wait(20)
-        },
-        getStoredVersion: () => mainCtrl.storage.get('dappsPhishingListVersion', null)
+        getStatus: (id: string) => controller.dapps.find((d) => d.id === id)?.blacklisted
       }
     }
 
-    /** Every checked item becomes a slice of its own, with `onPause` run between the slices. */
-    const pauseAfterEveryItem = (onPause: () => Promise<void>) => {
-      let now = 0
-      const nowSpy = jest.spyOn(performance, 'now').mockImplementation(() => {
-        now += 1000
-        return now
+    test('comes from the list in use, not from a status that an older version saved', async () => {
+      const { initDapps, loadList, getStatus } = await makeApp({
+        savedDapps: [
+          { ...connectedDapp, blacklisted: 'VERIFIED' },
+          { ...sharedHostingDapp, blacklisted: 'BLACKLISTED' }
+        ],
+        listedDomains: [connectedDapp.id]
       })
-      ;(globalThis as any).scheduler = { yield: onPause }
+      await initDapps()
+      await loadList()
 
-      return () => {
-        nowSpy.mockRestore()
-        delete (globalThis as any).scheduler
+      expect(getStatus(connectedDapp.id)).toBe('BLACKLISTED')
+      expect(getStatus(sharedHostingDapp.id)).toBe('SUSPICIOUS_HOSTING')
+    })
+
+    test('is never saved, and the next save drops the one that an older version saved', async () => {
+      const { controller, mainCtrl, initDapps, loadList } = await makeApp({
+        savedDapps: [{ ...connectedDapp, blacklisted: 'VERIFIED' }]
+      })
+      await initDapps()
+      await loadList()
+
+      controller.updateDapp(connectedDapp.id, { favorite: true })
+      // The connect prompt sends back the record it got, with the status in it
+      await controller.addDapp(
+        makeDapp({
+          id: 'new-dapp.com',
+          name: 'New dapp',
+          url: 'https://new-dapp.com',
+          isCustom: true,
+          isConnected: true,
+          blacklisted: 'VERIFIED'
+        })
+      )
+
+      const storedDapps = await mainCtrl.storage.get('dappsV2', [])
+      expect(storedDapps.map(({ id }) => id)).toEqual([connectedDapp.id, 'new-dapp.com'])
+      storedDapps.forEach((dapp) => expect(dapp).not.toHaveProperty('blacklisted'))
+    })
+
+    test('is LOADING until the list loads, also on shared hosting, and then shows without a new request', async () => {
+      const { controller, initDapps, loadList, getStatus } = await makeApp({
+        savedDapps: [connectedDapp, sharedHostingDapp],
+        // Listed too, so "shared hosting" would be the weaker of the two warnings
+        listedDomains: [sharedHostingDapp.id]
+      })
+      await initDapps()
+      expect(getStatus(connectedDapp.id)).toBe('LOADING')
+      expect(getStatus(sharedHostingDapp.id)).toBe('LOADING')
+      expect(controller.getDappVerificationBanner([sharedHostingDapp.url])?.id).toBe(
+        DAPP_VERIFICATION_BANNER_IDS.LOADING
+      )
+      const onDappsUpdate = jest.fn()
+      controller.onUpdate(onDappsUpdate)
+
+      await loadList()
+
+      expect(onDappsUpdate).toHaveBeenCalled()
+      expect(getStatus(connectedDapp.id)).toBe('VERIFIED')
+      expect(getStatus(sharedHostingDapp.id)).toBe('BLACKLISTED')
+      expect(controller.getDappVerificationBanner([sharedHostingDapp.url])?.id).toBe(
+        DAPP_VERIFICATION_BANNER_IDS.BLACKLISTED
+      )
+    })
+
+    test('says that the check failed when the list can not be read', async () => {
+      const { restore } = suppressConsole()
+      try {
+        const { controller, initDapps, loadList, getStatus } = await makeApp({
+          savedDapps: [connectedDapp, sharedHostingDapp],
+          isListBroken: true
+        })
+        await initDapps()
+        expect(controller.isReadyToDisplayDapps).toBe(false)
+        const onDappsUpdate = jest.fn()
+        controller.onUpdate(onDappsUpdate)
+
+        await loadList()
+
+        expect(onDappsUpdate).toHaveBeenCalled()
+        expect(getStatus(connectedDapp.id)).toBe('FAILED_TO_GET')
+        // Needs no list
+        expect(getStatus(sharedHostingDapp.id)).toBe('SUSPICIOUS_HOSTING')
+        // Explore must not wait for a list that never comes
+        expect(controller.isReadyToDisplayDapps).toBe(true)
+      } finally {
+        restore()
       }
-    }
-
-    const OTHER_VERSIONS = [
-      { situation: 'were never checked against a list', checkedListVersion: null },
-      { situation: 'were checked against an older list', checkedListVersion: LIST_VERSION - 5 },
-      // An app update may ship a list that is older than the last downloaded changes
-      { situation: 'were checked against a newer list', checkedListVersion: LIST_VERSION + 5 }
-    ]
-    OTHER_VERSIONS.forEach(({ situation, checkedListVersion }) => {
-      test(`runs when the apps ${situation}, and stores the version`, async () => {
-        const { controller, mainCtrl, loadListAndApps, getStoredVersion } = await startApp({
-          checkedListVersion
-        })
-
-        await loadListAndApps()
-
-        expect(controller.getDapp(savedDapp.id)?.blacklisted).toBe('BLACKLISTED')
-        expect(await getStoredVersion()).toBe(LIST_VERSION)
-        const storedDapps = await mainCtrl.storage.get('dappsV2', [])
-        expect(storedDapps.find((d) => d.id === savedDapp.id)?.blacklisted).toBe('BLACKLISTED')
-      })
     })
 
-    test('waits for the list when the apps load while it is still loading', async () => {
-      const { controller, mainCtrl } = await startApp({ checkedListVersion: null })
-      const writeToStorage = mainCtrl.storage.set.bind(mainCtrl.storage)
-      let continueListLoad = () => {}
-      const listLoadPaused = new Promise<void>((resolvePaused) => {
-        jest.spyOn(mainCtrl.storage, 'set').mockImplementation(async (key: any, value: any) => {
-          // The last step of the list load
-          if (key === 'phishingListChanges') {
-            await new Promise<void>((resolve) => {
-              continueListLoad = resolve
-              resolvePaused()
-            })
-          }
-          return writeToStorage(key, value)
-        })
-      })
-
-      const listLoad = mainCtrl.phishing.init()
-      await listLoadPaused
-      await controller.init()
-      expect(controller.getDapp(savedDapp.id)?.blacklisted).toBe('VERIFIED')
-      continueListLoad()
-      await listLoad
-      await wait(20)
-
-      expect(controller.getDapp(savedDapp.id)?.blacklisted).toBe('BLACKLISTED')
-    })
-
-    test('does not run when the apps were checked against the same version', async () => {
-      const { controller, loadListAndApps } = await startApp({ checkedListVersion: LIST_VERSION })
-
-      await loadListAndApps()
-
-      // Listed, so a check would have changed the saved status
-      expect(controller.getDapp(savedDapp.id)?.blacklisted).toBe('VERIFIED')
-    })
-
-    test('runs after a downloaded update with changes, and stores its version', async () => {
-      const { controller, loadListAndApps, downloadListUpdate, getStoredVersion } = await startApp({
-        checkedListVersion: LIST_VERSION,
-        listedDomains: [],
+    test('changes with a downloaded update of the list, also in an open connect prompt', async () => {
+      const { controller, initDapps, loadList, downloadListUpdate, getStatus } = await makeApp({
         listUpdate: {
           toVersion: LIST_VERSION + 1,
-          domains: [{ op: 'add', domain: savedDapp.id }],
+          domains: [
+            { op: 'add', domain: connectedDapp.id },
+            { op: 'add', domain: 'asking-dapp.com' }
+          ],
           addresses: []
         }
       })
-      await loadListAndApps()
+      await initDapps()
+      await loadList()
+      await controller.setDappToConnectIfNeeded(
+        makeDappConnectRequest(new Session({ tabId: 1, url: 'https://asking-dapp.com' }))
+      )
+      await wait(1)
+      expect(getStatus(connectedDapp.id)).toBe('VERIFIED')
+      expect(controller.dappToConnect?.blacklisted).toBe('VERIFIED')
+      const onDappsUpdate = jest.fn()
+      controller.onUpdate(onDappsUpdate)
 
       await downloadListUpdate()
-      await wait(20)
 
-      expect(controller.getDapp(savedDapp.id)?.blacklisted).toBe('BLACKLISTED')
-      expect(await getStoredVersion()).toBe(LIST_VERSION + 1)
+      expect(onDappsUpdate).toHaveBeenCalled()
+      expect(getStatus(connectedDapp.id)).toBe('BLACKLISTED')
+      expect(controller.dappToConnect?.blacklisted).toBe('BLACKLISTED')
     })
 
-    test('does not run after a downloaded update without changes', async () => {
-      const { controller, loadListAndApps, downloadListUpdate } = await startApp({
-        checkedListVersion: LIST_VERSION
+    test('is part of the recent apps, of the app of the current tab, and of the answer for unverified apps', async () => {
+      const { controller, mainCtrl, initDapps, loadList } = await makeApp({
+        savedDapps: [connectedDapp, sharedHostingDapp],
+        listedDomains: [connectedDapp.id]
       })
-      await loadListAndApps()
+      await initDapps()
+      await loadList()
+      const sendUiMessageSpy = jest.spyOn(mainCtrl.ui.message, 'sendUiMessage')
 
-      await downloadListUpdate()
-      await wait(20)
-
-      // Listed, so a check would have changed the saved status
-      expect(controller.getDapp(savedDapp.id)?.blacklisted).toBe('VERIFIED')
-    })
-
-    test('runs again on the next start when the app is closed during it', async () => {
-      const closedApp = await startApp({ checkedListVersion: LIST_VERSION - 5 })
-      let hasPaused = false
-      // Never continues after the first app
-      const stopPausing = pauseAfterEveryItem(() => {
-        hasPaused = true
-        return new Promise<void>(() => {})
+      await controller.addToRecentDapps(connectedDapp.id)
+      await controller.getCurrentDappAndSendResToUi({
+        requestId: 'current-app',
+        dappId: connectedDapp.id
       })
-      try {
-        await closedApp.loadListAndApps()
-      } finally {
-        stopPausing()
-      }
-
-      expect(hasPaused).toBe(true)
-      expect(closedApp.controller.getDapp(savedDapp.id)?.blacklisted).toBe('VERIFIED')
-      const storedVersion = await closedApp.getStoredVersion()
-      expect(storedVersion).toBe(LIST_VERSION - 5)
-
-      const nextStart = await startApp({ checkedListVersion: storedVersion })
-      await nextStart.loadListAndApps()
-
-      expect(nextStart.controller.getDapp(savedDapp.id)?.blacklisted).toBe('BLACKLISTED')
-      expect(await nextStart.getStoredVersion()).toBe(LIST_VERSION)
-    })
-
-    test('covers an app of a rebuilt catalog that was checked right before the list changed', async () => {
-      const { controller, loadListAndApps, downloadListUpdate, getStoredVersion } = await startApp({
-        checkedListVersion: LIST_VERSION,
-        listedDomains: [],
-        listUpdate: {
-          toVersion: LIST_VERSION + 1,
-          domains: [{ op: 'add', domain: AAVE_ID }],
-          addresses: []
-        },
-        // Differs from the app version, so the load rebuilds the catalog
-        lastDappsUpdateVersion: 'test-version'
+      await controller.hasUnverifiedDappsAndSendResToUi({
+        requestId: 'unverified-apps',
+        dapps: [connectedDapp.url]
       })
-      const checkDomains = PhishingController.prototype.updateDomainsBlacklistedStatus
-      let pausesUntilAaveIsChecked = Infinity
-      const checkDomainsSpy = jest
-        .spyOn(PhishingController.prototype, 'updateDomainsBlacklistedStatus')
-        .mockImplementation(async function (this: PhishingController, urls, callback) {
-          // The check reads the ids of all urls first, with a pause after each but the last one
-          pausesUntilAaveIsChecked = urls.length - 1 + urls.indexOf('https://aave.com') + 1
-          await checkDomains.call(this, urls, callback)
+
+      expect(controller.recentDapps.map((d) => d.blacklisted)).toEqual(['BLACKLISTED'])
+      expect(sendUiMessageSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          requestId: 'current-app',
+          res: expect.objectContaining({ id: connectedDapp.id, blacklisted: 'BLACKLISTED' })
         })
-      const stopPausing = pauseAfterEveryItem(async () => {
-        pausesUntilAaveIsChecked -= 1
-        if (pausesUntilAaveIsChecked === 0) await downloadListUpdate()
-      })
-      try {
-        await loadListAndApps()
-      } finally {
-        stopPausing()
-        checkDomainsSpy.mockRestore()
-      }
+      )
+      expect(sendUiMessageSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ requestId: 'unverified-apps', res: true })
+      )
+      sendUiMessageSpy.mockRestore()
+    })
 
-      expect(pausesUntilAaveIsChecked).toBeLessThan(0)
-      // The catalog was really rebuilt from the downloaded list
-      expect(controller.dapps.some((d) => d.name === 'Lido')).toBe(true)
-      expect(controller.getDapp(AAVE_ID)?.blacklisted).toBe('BLACKLISTED')
-      expect(await getStoredVersion()).toBe(LIST_VERSION + 1)
+    test('emits no update when the list stays the same', async () => {
+      const { controller, mainCtrl, initDapps, loadList, downloadListUpdate } = await makeApp()
+      await initDapps()
+      await loadList()
+      const onPhishingUpdate = jest.fn()
+      mainCtrl.phishing.onUpdate(onPhishingUpdate)
+      const onDappsUpdate = jest.fn()
+      controller.onUpdate(onDappsUpdate)
+
+      await downloadListUpdate()
+      await mainCtrl.phishing.updateAddressesBlacklistedStatus([ACCOUNT_ADDR], () => {})
+      await wait(1)
+
+      expect(onPhishingUpdate).toHaveBeenCalledTimes(2)
+      expect(onDappsUpdate).not.toHaveBeenCalled()
+    })
+
+    test('Explore is not ready until the list loads, as it could show a blacklisted app', async () => {
+      const listedCatalogDapp = predefinedDapps.find((d) => d.url.startsWith('https://'))!
+      const { controller, initDapps, loadList, getStatus } = await makeApp({
+        savedDapps: predefinedDapps,
+        listedDomains: [listedCatalogDapp.id]
+      })
+      await initDapps()
+      expect(controller.isReadyToDisplayDapps).toBe(false)
+      expect(controller.toJSON().isReadyToDisplayDapps).toBe(false)
+
+      await loadList()
+
+      expect(controller.isReadyToDisplayDapps).toBe(true)
+      expect(controller.toJSON().isReadyToDisplayDapps).toBe(true)
+      expect(getStatus(listedCatalogDapp.id)).toBeUndefined()
+      expect(controller.dapps.length).toBe(predefinedDapps.length - 1)
+    })
+
+    test('a connect prompt starts the load of the list, and waits for it', async () => {
+      const { controller, mainCtrl, initDapps, releaseList } = await makeApp({
+        listedDomains: ['uniswap-claim.xyz']
+      })
+      await initDapps()
+      expect(mainCtrl.phishing.initialLoadPromise).toBeUndefined()
+
+      await controller.setDappToConnectIfNeeded(
+        makeDappConnectRequest(new Session({ tabId: 1, url: 'https://uniswap-claim.xyz' }))
+      )
+
+      expect(controller.dappToConnect?.blacklisted).toBe('LOADING')
+      expect(controller.dappToConnectImpersonation).toBeNull()
+
+      releaseList()
+      await mainCtrl.phishing.initialLoadPromise
+
+      expect(controller.dappToConnect?.blacklisted).toBe('BLACKLISTED')
+      expect(controller.dappToConnectImpersonation).toBeNull()
+    })
+
+    test('any other request starts the load of the list too, as it shows the status of its app', async () => {
+      const { controller, mainCtrl, initDapps } = await makeApp()
+      await initDapps()
+
+      await controller.setDappToConnectIfNeeded(null)
+      expect(mainCtrl.phishing.initialLoadPromise).toBeUndefined()
+
+      await controller.setDappToConnectIfNeeded({ kind: 'message' } as UserRequest)
+      expect(mainCtrl.phishing.initialLoadPromise).toBeDefined()
+    })
+
+    test('is known for an app that WalletConnect adds without a connect prompt', async () => {
+      const { controller, initDapps, loadList, getStatus } = await makeApp({
+        listedDomains: ['wc-scam.com']
+      })
+      await initDapps()
+      await loadList()
+
+      await controller.addDappFromIdentity(
+        { id: 'wc-dapp.com', name: 'WC dapp', url: 'https://wc-dapp.com', icon: null },
+        'wc'
+      )
+      await controller.addDappFromIdentity(
+        { id: 'wc-scam.com', name: 'WC scam', url: 'https://wc-scam.com', icon: null },
+        'wc'
+      )
+
+      expect(getStatus('wc-dapp.com')).toBe('VERIFIED')
+      expect(getStatus('wc-scam.com')).toBe('BLACKLISTED')
+    })
+
+    test('is worked out only for the listed apps, not for the whole catalog', async () => {
+      const unlistedCatalogDapp = makeDapp({
+        id: 'low-tvl.xyz',
+        name: 'Low TVL',
+        url: 'https://low-tvl.xyz',
+        tvl: 1
+      })
+      const { mainCtrl, initDapps, loadList, getStatus } = await makeApp({
+        savedDapps: [connectedDapp, unlistedCatalogDapp]
+      })
+      await initDapps()
+      await loadList()
+      const getStatusSpy = jest.spyOn(mainCtrl.phishing, 'getDomainBlacklistedStatus')
+
+      expect(getStatus(unlistedCatalogDapp.id)).toBeUndefined()
+
+      expect(getStatusSpy).toHaveBeenCalledWith(connectedDapp.url)
+      expect(getStatusSpy).not.toHaveBeenCalledWith(unlistedCatalogDapp.url)
+      getStatusSpy.mockRestore()
+    })
+
+    test('a blacklisted app does not hide the app on its root domain', async () => {
+      const rootDomainDapp = makeDapp({
+        id: 'listed-app.xyz',
+        name: 'Root domain',
+        url: 'https://listed-app.xyz',
+        isFeatured: true
+      })
+      const blacklistedSubdomainDapp = makeDapp({
+        id: 'claim.listed-app.xyz',
+        name: 'Subdomain',
+        url: 'https://claim.listed-app.xyz',
+        isFeatured: true
+      })
+      const { initDapps, loadList, getStatus } = await makeApp({
+        savedDapps: [rootDomainDapp, blacklistedSubdomainDapp],
+        listedDomains: [blacklistedSubdomainDapp.id]
+      })
+      await initDapps()
+      await loadList()
+
+      expect(getStatus(blacklistedSubdomainDapp.id)).toBeUndefined()
+      expect(getStatus(rootDomainDapp.id)).toBe('VERIFIED')
     })
   })
 
   describe('getDappVerificationBanner', () => {
-    const mockDappVerificationStatuses = (statuses: Record<string, Dapp['blacklisted']>) =>
+    /** Sets the scam status of the apps with these ids. The other sites are verified. */
+    const mockDappVerificationStatuses = (statuses: Record<string, BlacklistedStatus>) =>
       jest
-        .spyOn(PhishingController.prototype, 'updateDomainsBlacklistedStatus')
-        .mockImplementation(async (_urls, callback) => {
-          callback(statuses as { [key: string]: BlacklistedStatus })
-        })
+        .spyOn(PhishingController.prototype, 'getDomainBlacklistedStatus')
+        .mockImplementation((url) => statuses[getDappIdFromUrl(url)] ?? 'VERIFIED')
 
     test('returns scam checker banners when the scam list updates are turned off', async () => {
-      const updateDomainsSpy = mockDappVerificationStatuses({ 'aave.com': 'BLACKLISTED' })
+      const statusesSpy = mockDappVerificationStatuses({ 'aave.com': 'BLACKLISTED' })
 
       try {
         const { controller, mainCtrl } = await prepareTest(async (storageCtrl) => {
@@ -652,12 +764,12 @@ describe('DappsController', () => {
           DAPP_VERIFICATION_BANNER_IDS.BLACKLISTED
         )
       } finally {
-        updateDomainsSpy.mockRestore()
+        statusesSpy.mockRestore()
       }
     })
 
     test('should return loading banner for dapps with pending verification', async () => {
-      const updateDomainsSpy = mockDappVerificationStatuses({ 'aave.com': 'LOADING' })
+      const statusesSpy = mockDappVerificationStatuses({ 'aave.com': 'LOADING' })
 
       try {
         const { controller } = await prepareTest(async (storageCtrl) => {
@@ -667,7 +779,6 @@ describe('DappsController', () => {
         await controller.fetchAndUpdatePromise
 
         const aave = controller.getDapp('aave.com')!
-        expect(updateDomainsSpy).toHaveBeenCalled()
         expect(controller.getDappVerificationBanner([aave.url])).toEqual({
           id: DAPP_VERIFICATION_BANNER_IDS.LOADING,
           type: 'warning',
@@ -675,12 +786,12 @@ describe('DappsController', () => {
           text: "We're still verifying the app. Please wait, or make sure you trust it before signing requests: AAVE"
         })
       } finally {
-        updateDomainsSpy.mockRestore()
+        statusesSpy.mockRestore()
       }
     })
 
     test('should return loading banner while the initial storage load is still pending', async () => {
-      const updateDomainsSpy = mockDappVerificationStatuses({ 'aave.com': 'FAILED_TO_GET' })
+      const statusesSpy = mockDappVerificationStatuses({ 'aave.com': 'FAILED_TO_GET' })
 
       try {
         const { controller } = await prepareTest(async (storageCtrl) => {
@@ -711,12 +822,12 @@ describe('DappsController', () => {
           text: "We couldn't verify the app. Make sure you trust it before signing requests: AAVE"
         })
       } finally {
-        updateDomainsSpy.mockRestore()
+        statusesSpy.mockRestore()
       }
     })
 
     test('should return failed banner for dapps with failed verification', async () => {
-      const updateDomainsSpy = mockDappVerificationStatuses({ 'aave.com': 'FAILED_TO_GET' })
+      const statusesSpy = mockDappVerificationStatuses({ 'aave.com': 'FAILED_TO_GET' })
 
       try {
         const { controller } = await prepareTest(async (storageCtrl) => {
@@ -726,7 +837,6 @@ describe('DappsController', () => {
         await controller.fetchAndUpdatePromise
 
         const aave = controller.getDapp('aave.com')!
-        expect(updateDomainsSpy).toHaveBeenCalled()
         expect(controller.getDappVerificationBanner([aave.url])).toEqual({
           id: DAPP_VERIFICATION_BANNER_IDS.FAILED_TO_GET_OR_UNKNOWN,
           type: 'warning',
@@ -734,12 +844,12 @@ describe('DappsController', () => {
           text: "We couldn't verify the app. Make sure you trust it before signing requests: AAVE"
         })
       } finally {
-        updateDomainsSpy.mockRestore()
+        statusesSpy.mockRestore()
       }
     })
 
     test('should return blacklisted banner for blacklisted dapps', async () => {
-      const updateDomainsSpy = mockDappVerificationStatuses({ 'aave.com': 'BLACKLISTED' })
+      const statusesSpy = mockDappVerificationStatuses({ 'aave.com': 'BLACKLISTED' })
 
       try {
         const { controller } = await prepareTest(async (storageCtrl) => {
@@ -749,7 +859,6 @@ describe('DappsController', () => {
         await controller.fetchAndUpdatePromise
 
         const aave = controller.getDapp('aave.com')!
-        expect(updateDomainsSpy).toHaveBeenCalled()
         expect(controller.getDappVerificationBanner([aave.url])).toEqual({
           id: DAPP_VERIFICATION_BANNER_IDS.BLACKLISTED,
           type: 'error',
@@ -757,7 +866,7 @@ describe('DappsController', () => {
           text: "This app didn't pass our safety check. Proceed at your own risk: AAVE"
         })
       } finally {
-        updateDomainsSpy.mockRestore()
+        statusesSpy.mockRestore()
       }
     })
 
@@ -766,10 +875,9 @@ describe('DappsController', () => {
         id: 'custom-dapp.com',
         name: 'Custom Dapp',
         url: 'https://custom-dapp.com',
-        blacklisted: 'LOADING',
         isCustom: true
       })
-      const updateDomainsSpy = mockDappVerificationStatuses({ 'custom-dapp.com': 'VERIFIED' })
+      const statusesSpy = mockDappVerificationStatuses({ 'custom-dapp.com': 'VERIFIED' })
 
       try {
         const { controller } = await prepareTest(async (storageCtrl) => {
@@ -779,7 +887,6 @@ describe('DappsController', () => {
         await controller.fetchAndUpdatePromise
 
         const verifiedCustomDapp = controller.getDapp(customDapp.id)!
-        expect(updateDomainsSpy).toHaveBeenCalled()
         expect(controller.getDappVerificationBanner([verifiedCustomDapp.url])).toEqual({
           id: DAPP_VERIFICATION_BANNER_IDS.NOT_IN_CATALOG,
           type: 'warning',
@@ -787,7 +894,7 @@ describe('DappsController', () => {
           text: 'App is not on the default Ambire App Catalog. Make sure you trust it before signing requests: Custom Dapp'
         })
       } finally {
-        updateDomainsSpy.mockRestore()
+        statusesSpy.mockRestore()
       }
     })
 
@@ -854,27 +961,16 @@ describe('DappsController', () => {
     })
 
     test('should not return banner for verified dapps in the default catalog', async () => {
-      const updateDomainsSpy = jest.spyOn(
-        PhishingController.prototype,
-        'updateDomainsBlacklistedStatus'
-      )
+      const { controller } = await prepareTest(async (storageCtrl) => {
+        await storageCtrl.set('dappsV2', predefinedDapps)
+        await storageCtrl.set('lastDappsUpdateVersion', 'test-version')
+      })
 
-      try {
-        const { controller } = await prepareTest(async (storageCtrl) => {
-          await storageCtrl.set('dappsV2', predefinedDapps)
-          await storageCtrl.set('lastDappsUpdateVersion', 'test-version')
-        })
+      await controller.fetchAndUpdatePromise
 
-        await controller.fetchAndUpdatePromise
-
-        const aave = controller.dapps.find((dapp) => dapp.name === 'AAVE')!
-        expect(updateDomainsSpy).toHaveBeenCalled()
-        expect(updateDomainsSpy.mock.calls.some(([urls]) => urls.includes(aave.url))).toBe(true)
-        expect(aave.blacklisted).toBe('VERIFIED')
-        expect(controller.getDappVerificationBanner([aave.url])).toBe(null)
-      } finally {
-        updateDomainsSpy.mockRestore()
-      }
+      const aave = controller.dapps.find((dapp) => dapp.name === 'AAVE')!
+      expect(aave.blacklisted).toBe('VERIFIED')
+      expect(controller.getDappVerificationBanner([aave.url])).toBe(null)
     })
 
     // Suspicious hosting scenarios
@@ -886,7 +982,6 @@ describe('DappsController', () => {
         id: 'my-dapp.vercel.app',
         name: 'Fake Uniswap on Vercel',
         url: 'https://my-dapp.vercel.app',
-        blacklisted: 'LOADING',
         isCustom: true
       })
 
@@ -908,7 +1003,6 @@ describe('DappsController', () => {
         id: 'ipfs.io',
         name: 'IPFS Dapp',
         url: 'https://ipfs.io/ipfs/bafkrei',
-        blacklisted: 'LOADING',
         isCustom: true
       })
 
@@ -930,10 +1024,9 @@ describe('DappsController', () => {
         id: 'sites.google.com',
         name: 'Fake Uniswap',
         url: 'https://sites.google.com/view/fake-uniswap',
-        blacklisted: 'LOADING',
         isCustom: true
       })
-      const updateDomainsSpy = mockDappVerificationStatuses({ 'sites.google.com': 'BLACKLISTED' })
+      const statusesSpy = mockDappVerificationStatuses({ 'sites.google.com': 'BLACKLISTED' })
 
       try {
         const { controller } = await prepareTest(async (storageCtrl) => {
@@ -946,7 +1039,7 @@ describe('DappsController', () => {
           DAPP_VERIFICATION_BANNER_IDS.BLACKLISTED
         )
       } finally {
-        updateDomainsSpy.mockRestore()
+        statusesSpy.mockRestore()
       }
     })
 
@@ -1048,10 +1141,9 @@ describe('DappsController', () => {
         id: 'aave.com',
         name: 'AAVE',
         url: 'https://aave.com',
-        blacklisted: 'BLACKLISTED',
         isCustom: false
       })
-      const updateDomainsSpy = mockDappVerificationStatuses({ 'aave.com': 'BLACKLISTED' })
+      const statusesSpy = mockDappVerificationStatuses({ 'aave.com': 'BLACKLISTED' })
 
       try {
         const { controller } = await prepareTest(async (storageCtrl) => {
@@ -1074,7 +1166,7 @@ describe('DappsController', () => {
         })
         expect(banner?.id).toBe(DAPP_VERIFICATION_BANNER_IDS.BLACKLISTED)
       } finally {
-        updateDomainsSpy.mockRestore()
+        statusesSpy.mockRestore()
       }
     })
 
@@ -1196,8 +1288,8 @@ describe('DappsController', () => {
       expect(banner).toBeNull()
     })
 
-    // Extra: context status must not contaminate the dApp's global status in #dapps
-    test('dApp global status in #dapps is not contaminated by frame context SUSPICIOUS_HOSTING', async () => {
+    // Extra: context status must not contaminate the dApp's global status
+    test('dApp global status is not contaminated by frame context SUSPICIOUS_HOSTING', async () => {
       const { controller } = await prepareTest(async (storageCtrl) => {
         await storageCtrl.set('dappsV2', predefinedDapps)
         await storageCtrl.set('lastDappsUpdateVersion', 'test-version')
@@ -1221,8 +1313,8 @@ describe('DappsController', () => {
       })
       expect(banner?.id).toBe(DAPP_VERIFICATION_BANNER_IDS.SUSPICIOUS_HOSTING)
 
-      // But the global dApp status in #dapps is unchanged
-      expect(controller.getDapp(aave.id)?.blacklisted).toBe('VERIFIED')
+      // But the global status of the dApp is unchanged
+      expect(controller.dapps.find((d) => d.id === aave.id)?.blacklisted).toBe('VERIFIED')
     })
   })
 
@@ -1231,14 +1323,12 @@ describe('DappsController', () => {
       id: 'my-dapp.vercel.app',
       name: 'My Dapp',
       url: 'https://my-dapp.vercel.app',
-      blacklisted: 'SUSPICIOUS_HOSTING',
       isCustom: true
     })
     const googleSitesDapp = makeDapp({
       id: 'sites.google.com',
       name: 'Dapp On Google Sites',
       url: 'https://sites.google.com/view/my-dapp',
-      blacklisted: 'SUSPICIOUS_HOSTING',
       isCustom: true
     })
 
@@ -1277,8 +1367,8 @@ describe('DappsController', () => {
       const dapp = controller.dapps.find((d) => d.id === vercelDapp.id)!
       expect(dapp.isTrustedByUser).toBe(true)
       expect(dapp.canBeTrustedByUser).toBe(true)
-      // The stored status stays as the checks found it, so the UI can still tell the user why the
-      // app is marked as trusted in the first place.
+      // The status stays as the checks found it, so the UI can still tell the user why the app is
+      // marked as trusted in the first place.
       expect(dapp.blacklisted).toBe('SUSPICIOUS_HOSTING')
     })
 
@@ -1356,27 +1446,22 @@ describe('DappsController', () => {
     test('SECURITY: the trust never silences BLACKLISTED', async () => {
       // The phishing DB is what makes a dApp BLACKLISTED; on a suspicious hosting platform it
       // outranks the hosting warning, so this is the status the checks would really report.
-      const updateDomainsSpy = jest
-        .spyOn(PhishingController.prototype, 'updateDomainsBlacklistedStatus')
-        .mockImplementation(async (_urls, callback) => {
-          callback({ [vercelDapp.id]: 'BLACKLISTED' })
-        })
+      const statusSpy = jest
+        .spyOn(PhishingController.prototype, 'getDomainBlacklistedStatus')
+        .mockReturnValue('BLACKLISTED')
 
       try {
-        const { controller } = await prepareTrustTest([
-          makeDapp({ ...vercelDapp, blacklisted: 'LOADING' })
-        ])
+        const { controller } = await prepareTrustTest()
         await controller.fetchAndUpdatePromise
-
-        expect(controller.getDapp(vercelDapp.id)?.blacklisted).toBe('BLACKLISTED')
 
         await controller.trustDapp(vercelDapp.url)
 
+        expect(controller.getDapp(vercelDapp.id)?.isTrustedByUser).toBe(true)
         expect(controller.getDappVerificationBanner([vercelDapp.url])?.id).toBe(
           DAPP_VERIFICATION_BANNER_IDS.BLACKLISTED
         )
       } finally {
-        updateDomainsSpy.mockRestore()
+        statusSpy.mockRestore()
       }
     })
 
@@ -1428,7 +1513,6 @@ describe('DappsController', () => {
           }
         ]
       })
-      await wait(1)
 
       await controller.trustDapp(vercelDapp.url)
 
@@ -1445,8 +1529,7 @@ describe('DappsController', () => {
 
     /**
      * Opens the connect prompt for a dApp the user already trusts and returns dappToConnect the
-     * way the UI receives it - the trust flags are stamped on serialization, so they are only
-     * visible on toJSON(), not on the controller field.
+     * way the UI receives it, with the trust flags.
      */
     const connectTrustedVercelDappFrom = async (session: Session) => {
       const { controller } = await prepareTrustTest()
@@ -1459,9 +1542,6 @@ describe('DappsController', () => {
         meta: { params: {} },
         dappPromises: [{ id: '', resolve: () => {}, reject: () => {}, meta: {}, session }]
       })
-      // The status is filled in by the phishing check that setDappToConnectIfNeeded deliberately
-      // does not await, so let it settle before reading the flags.
-      await wait(1)
 
       return controller.toJSON().dappToConnect!
     }
@@ -1636,7 +1716,6 @@ describe('DappsController', () => {
         id: 'my-dapp.vercel.app',
         name: 'Fake Uniswap on Vercel',
         url: 'https://my-dapp.vercel.app',
-        blacklisted: 'LOADING',
         isCustom: true
       })
 
@@ -1737,22 +1816,19 @@ describe('DappsController', () => {
       const canonicalDapp = makeDapp({
         id: 'my-dapp.vercel.app',
         name: 'Canonical',
-        url: 'https://my-dapp.vercel.app',
-        blacklisted: 'SUSPICIOUS_HOSTING'
+        url: 'https://my-dapp.vercel.app'
       })
       const dottedDuplicate = makeDapp({
         id: 'my-dapp.vercel.app.',
         name: 'Trailing dot duplicate',
         url: 'https://my-dapp.vercel.app./',
-        blacklisted: 'VERIFIED',
         isConnected: true,
         connectedSources: ['injected']
       })
       const dottedOnly = makeDapp({
         id: 'other-dapp.vercel.app.',
         name: 'Trailing dot only',
-        url: 'https://other-dapp.vercel.app./',
-        blacklisted: 'VERIFIED'
+        url: 'https://other-dapp.vercel.app./'
       })
 
       const { controller } = await prepareTest(async (storageCtrl) => {
@@ -1903,11 +1979,8 @@ describe('DappsController', () => {
 
     test('updates dappToConnect when id matches; emits silent error for null or mismatched id', async () => {
       const { controller } = await prepareWithDapps([])
-      const pendingDapp = makeDapp({
-        id: 'pending-dapp.com',
-        name: 'Pending Dapp',
-        url: 'https://pending-dapp.com'
-      })
+      const session = new Session({ tabId: 1, url: 'https://pending-dapp.com' })
+      session.setProp({ name: 'Pending Dapp' })
       // Silence console.log from emitError
       const emitErrorSpy = jest.spyOn(controller as any, 'emitError').mockImplementation(() => {})
 
@@ -1916,7 +1989,8 @@ describe('DappsController', () => {
       expect(emitErrorSpy).toHaveBeenCalledWith(expect.objectContaining({ level: 'silent' }))
       emitErrorSpy.mockClear()
 
-      controller.dappToConnect = pendingDapp
+      await controller.setDappToConnectIfNeeded(makeDappConnectRequest(session))
+      await wait(1)
 
       // Error when id doesn't match current dappToConnect
       controller.updateDappToConnect('other-dapp.com', { name: 'Updated' })
@@ -2377,11 +2451,9 @@ describe('DappsController', () => {
     test('drops the preferences of the dapp to connect once it may see every account', async () => {
       const dappId = 'connecting-dapp.com'
       const { controller } = await prepareWithDapps([])
-      controller.dappToConnect = makeDapp({
-        id: dappId,
-        name: 'Connecting Dapp',
-        url: `https://${dappId}`
-      })
+      await controller.setDappToConnectIfNeeded(
+        makeDappConnectRequest(new Session({ tabId: 1, url: `https://${dappId}` }))
+      )
       const limitedPreferences = { enabled: true, selectedAccount: ADDR_1, accounts: [ADDR_1] }
 
       controller.updateDappToConnect(dappId, { accountPreferences: limitedPreferences })
@@ -3768,34 +3840,7 @@ describe('DappsController', () => {
       OWN_DAPP_IDS.forEach((id) => expect(storedDapps.some((d) => d.id === id)).toBe(true))
     })
 
-    test('still checks the scam status of the stored apps while it is off', async () => {
-      const updateDomainsSpy = jest
-        .spyOn(PhishingController.prototype, 'updateDomainsBlacklistedStatus')
-        .mockImplementation(async (_urls, callback) => {
-          callback({ 'own-connected.xyz': 'VERIFIED' } as { [key: string]: BlacklistedStatus })
-        })
-
-      try {
-        const { controller } = await prepareTest(async (storageCtrl) => {
-          await seedStorage({
-            lastDappsUpdateVersion: OLD_APP_VERSION,
-            flags: { dappCatalog: false }
-          })(storageCtrl)
-          await storageCtrl.set('dappsV2', [{ ...ownConnectedDapp, blacklisted: 'LOADING' }])
-        }, makeCatalogFetch([]))
-        await controller.init()
-        // The re-check yields to the main thread between slices
-        await wait(50)
-
-        expect(updateDomainsSpy).toHaveBeenCalledWith([ownConnectedDapp.url], expect.any(Function))
-        expect(controller.getDapp(ownConnectedDapp.id)?.blacklisted).toBe('VERIFIED')
-      } finally {
-        updateDomainsSpy.mockRestore()
-      }
-    })
-
-    // With the list updates turned off too, no update ever asks for the saved apps to be checked
-    // again, and the load does not check a saved app whose status is final again
+    // With the list updates turned off too, only an app update brings a newer list
     describe('a newer scam list in the app, with the list updates turned off', () => {
       const prepareNewerListTest = () =>
         prepareTest(
@@ -3804,8 +3849,8 @@ describe('DappsController', () => {
               lastDappsUpdateVersion: OLD_APP_VERSION,
               flags: { dappCatalog: false, scamAndPhishingChecker: false }
             })(storageCtrl)
-            // Checked against the list of the previous app version, which did not have it
-            await storageCtrl.set('dappsV2', [{ ...ownConnectedDapp, blacklisted: 'VERIFIED' }])
+            await storageCtrl.set('dappsV2', [ownConnectedDapp])
+            // Saved by the previous app version, whose list did not have the app
             await storageCtrl.set('phishingListChanges', {
               baseVersion: 10,
               version: 10,
@@ -3821,38 +3866,33 @@ describe('DappsController', () => {
           makeBundledPhishingListLoader({ version: 20, domains: [ownConnectedDapp.id] })
         )
 
-      const expectNewlyListed = async (
-        controller: Awaited<ReturnType<typeof prepareTest>>['controller'],
-        storage: Awaited<ReturnType<typeof prepareTest>>['mainCtrl']['storage']
+      const expectNewlyListed = (
+        controller: Awaited<ReturnType<typeof prepareTest>>['controller']
       ) => {
-        // The check yields to the main thread between slices
-        await wait(50)
-        expect(controller.getDapp(ownConnectedDapp.id)?.blacklisted).toBe('BLACKLISTED')
+        expect(controller.dapps.map((d) => [d.id, d.blacklisted])).toEqual([
+          [ownConnectedDapp.id, 'BLACKLISTED']
+        ])
         expect(controller.getDappVerificationBanner([ownConnectedDapp.url])?.id).toBe(
           DAPP_VERIFICATION_BANNER_IDS.BLACKLISTED
         )
-        const storedDapps = await storage.get('dappsV2', [])
-        expect(storedDapps.find((d) => d.id === ownConnectedDapp.id)?.blacklisted).toBe(
-          'BLACKLISTED'
-        )
       }
 
-      test('checks the saved apps again when the list loads after them', async () => {
+      test('is used for the saved apps when it loads after them', async () => {
         const { controller, mainCtrl } = await prepareNewerListTest()
 
         await controller.init()
         await mainCtrl.phishing.init()
 
-        await expectNewlyListed(controller, mainCtrl.storage)
+        expectNewlyListed(controller)
       })
 
-      test('checks the saved apps again when the list loads before them', async () => {
+      test('is used for the saved apps when it loads before them', async () => {
         const { controller, mainCtrl } = await prepareNewerListTest()
 
         await mainCtrl.phishing.init()
         await controller.init()
 
-        await expectNewlyListed(controller, mainCtrl.storage)
+        expectNewlyListed(controller)
       })
     })
 
@@ -4185,32 +4225,19 @@ describe('DappsController', () => {
     })
 
     test('still checks the scam status of the stored apps', async () => {
-      const updateDomainsSpy = jest
-        .spyOn(PhishingController.prototype, 'updateDomainsBlacklistedStatus')
-        .mockImplementation(async (_urls, callback) => {
-          callback({ 'own-connected.xyz': 'VERIFIED' } as { [key: string]: BlacklistedStatus })
-        })
+      const catalogRequests: string[] = []
+      const { controller } = await prepareTest(
+        seedStorage(),
+        makeCatalogFetch(catalogRequests),
+        false,
+        false,
+        makeBundledPhishingListLoader({ domains: [ownConnectedDapp.id] })
+      )
 
-      try {
-        const catalogRequests: string[] = []
-        const { controller } = await prepareTest(
-          async (storageCtrl) => {
-            await seedStorage()(storageCtrl)
-            await storageCtrl.set('dappsV2', [{ ...ownConnectedDapp, blacklisted: 'LOADING' }])
-          },
-          makeCatalogFetch(catalogRequests),
-          false,
-          false
-        )
-        // The re-check yields to the main thread between slices
-        await wait(50)
-
-        expect(catalogRequests).toEqual([])
-        expect(updateDomainsSpy).toHaveBeenCalledWith([ownConnectedDapp.url], expect.any(Function))
-        expect(controller.getDapp(ownConnectedDapp.id)?.blacklisted).toBe('VERIFIED')
-      } finally {
-        updateDomainsSpy.mockRestore()
-      }
+      expect(catalogRequests).toEqual([])
+      expect(controller.dapps.find((d) => d.id === ownConnectedDapp.id)?.blacklisted).toBe(
+        'BLACKLISTED'
+      )
     })
   })
   describe('deferred init', () => {
@@ -4223,8 +4250,7 @@ describe('DappsController', () => {
           isCustom: true,
           isConnected: true,
           connectedSources: ['injected'],
-          chainId: 1,
-          blacklisted: 'VERIFIED'
+          chainId: 1
         })
       ])
       await storageCtrl.set('lastDappsUpdateVersion', '1.0.0')
@@ -4310,8 +4336,8 @@ describe('DappsController', () => {
     })
   })
 
-  // Auto-login signs while an app's status reads LOADING, so a catalog rebuild - which recreates
-  // every catalog app as LOADING - must not leave a window where a request can see that status.
+  // A request that comes during a catalog rebuild, which replaces every catalog app, must see the
+  // same scam status as before and after it. Auto-login signs unless the app is flagged.
   describe('scam check during an app catalog rebuild', () => {
     const SCAM_CHECKER_URL = 'https://cena.ambire.com/api/v3/scamchecker'
     const AAVE_ID = 'aave.com'
@@ -4321,8 +4347,8 @@ describe('DappsController', () => {
      * inside the rebuild is a point where other code - e.g. an incoming sign-in request - could
      * run, so a status the sampler never sees is one no such code can see either.
      */
-    const startStatusSampler = (getStatus: () => Dapp['blacklisted'] | undefined) => {
-      const seenStatuses = new Set<Dapp['blacklisted'] | undefined>()
+    const startStatusSampler = (getStatus: () => string | undefined) => {
+      const seenStatuses = new Set<string | undefined>()
       let isStopped = false
       const samplingPromise = (async () => {
         let iteration = 0
@@ -4364,8 +4390,7 @@ describe('DappsController', () => {
             makeDapp({
               id: AAVE_ID,
               name: 'AAVE',
-              url: 'https://aave.com',
-              blacklisted: 'BLACKLISTED'
+              url: 'https://aave.com'
             })
           ])
           // Differs from the app version, so loading rebuilds the catalog
@@ -4420,14 +4445,17 @@ describe('DappsController', () => {
         >
       ).mockRestore()
 
-      const sampler = startStatusSampler(() => controller.getDapp(AAVE_ID)?.blacklisted)
+      // What a sign request shows for the app, from the moment the saved apps are loaded
+      const sampler = startStatusSampler(() =>
+        controller.isReady
+          ? controller.getDappVerificationBanner(['https://aave.com'])?.id
+          : undefined
+      )
       // Usually the bundled list is read long before the catalog finishes downloading
       const phishingLoadPromise = mainCtrl.phishing.init()
       if (!isListReadLate) await phishingLoadPromise
       await controller.init()
       await controller.fetchAndUpdatePromise
-      // The checks that waited for the list finish after the rebuilt catalog is live
-      while (isListReadLate && !controller.dapps.some((d) => d.name === 'Lido')) await wait(0)
       // A turn for the sampler, as a slow read of the list would give
       await new Promise<void>((resolve) => {
         setImmediate(resolve)
@@ -4451,8 +4479,7 @@ describe('DappsController', () => {
 
       // The catalog was really rebuilt from the downloaded list
       expect(controller.dapps.some((d) => d.name === 'Lido')).toBe(true)
-      expect(seenStatuses.has('LOADING')).toBe(false)
-      expect(controller.getDapp(AAVE_ID)?.blacklisted).toBe('BLACKLISTED')
+      expect(seenStatuses).toEqual(new Set([undefined, DAPP_VERIFICATION_BANNER_IDS.BLACKLISTED]))
     })
 
     // Control: proves the sampler does catch LOADING when there is a window to catch
@@ -4462,11 +4489,14 @@ describe('DappsController', () => {
 
       // Only the changes since the bundled list were asked for
       expect(scamCheckerRequestedUrls).toEqual([`${SCAM_CHECKER_URL}/get_update?version=1`])
-      expect(seenStatuses.has('LOADING')).toBe(true)
-      expect(controller.getDapp(AAVE_ID)?.blacklisted).toBe('BLACKLISTED')
-      expect(
-        controller.dapps.every((dapp) => dapp.blacklisted !== 'LOADING' || dapp.isConnected)
-      ).toBe(true)
+      expect(seenStatuses).toEqual(
+        new Set([
+          undefined,
+          DAPP_VERIFICATION_BANNER_IDS.LOADING,
+          DAPP_VERIFICATION_BANNER_IDS.BLACKLISTED
+        ])
+      )
+      expect(controller.dapps.some((dapp) => dapp.blacklisted === 'LOADING')).toBe(false)
     })
   })
 
@@ -4707,8 +4737,8 @@ describe('DappsController', () => {
     })
 
     /**
-     * Rebuilds the catalog, making `userChange` right before the rebuilt apps are checked against
-     * the phishing list - after the catalog was built from its snapshot, before it goes live.
+     * Rebuilds the catalog, making `userChange` the first time the rebuild yields - after it took
+     * its snapshot of the apps, before the rebuilt catalog goes live.
      */
     const rebuildCatalogWithUserChange = async (
       userChange: (controller: Awaited<ReturnType<typeof prepareTest>>['controller']) => unknown
@@ -4721,18 +4751,12 @@ describe('DappsController', () => {
           resolveController = resolve
         }
       )
-      const checkStatuses = PhishingController.prototype.updateDomainsBlacklistedStatus
       let hasChanged = false
-      jest
-        .spyOn(PhishingController.prototype, 'updateDomainsBlacklistedStatus')
-        .mockImplementation(async function (this: PhishingController, urls, callback) {
-          if (!hasChanged) {
-            hasChanged = true
-            await userChange(await controllerPromise)
-          }
-
-          return checkStatuses.call(this, urls, callback)
-        })
+      const stopPausing = pauseAfterEveryItem(async () => {
+        if (hasChanged) return
+        hasChanged = true
+        await userChange(await controllerPromise)
+      })
 
       const { controller } = await prepareTest(async (storageCtrl) => {
         await storageCtrl.set('dappsV2', [
@@ -4755,6 +4779,7 @@ describe('DappsController', () => {
       })
       resolveController(controller)
       await controller.fetchAndUpdatePromise
+      stopPausing()
 
       expect(hasChanged).toBe(true)
       // The catalog was really rebuilt from the downloaded list
@@ -4866,10 +4891,9 @@ describe('DappsController', () => {
       await mainCtrl.featureFlags.setFeatureFlag('scamAndPhishingChecker', false)
 
       await controller.setDappToConnectIfNeeded(makeConnectRequest(session))
-      await waitForDappToConnectSecurityCheck(controller)
 
       expect(controller.dappToConnect?.icon).toBe('')
-      expect(controller.dappToConnectImpersonation).toMatchObject({
+      expect(controller.toJSON().dappToConnectImpersonation).toMatchObject({
         appName: 'Uniswap',
         reason: 'icon'
       })
@@ -4880,11 +4904,9 @@ describe('DappsController', () => {
         IMPERSONATED_APP_ICON,
         'Claim Rewards'
       )
-      const updateDomainsSpy = jest
-        .spyOn(mainCtrl.phishing, 'updateDomainsBlacklistedStatus')
-        .mockImplementation(async (_urls, callback) => {
-          callback({ [session.id]: 'BLACKLISTED' })
-        })
+      const statusSpy = jest
+        .spyOn(mainCtrl.phishing, 'getDomainBlacklistedStatus')
+        .mockReturnValue('BLACKLISTED')
 
       try {
         await controller.setDappToConnectIfNeeded(makeConnectRequest(session))
@@ -4892,7 +4914,7 @@ describe('DappsController', () => {
         expect(controller.dappToConnect?.blacklisted).toBe('BLACKLISTED')
         expect(controller.dappToConnectImpersonation).toBe(null)
       } finally {
-        updateDomainsSpy.mockRestore()
+        statusSpy.mockRestore()
       }
     })
 
@@ -4903,7 +4925,6 @@ describe('DappsController', () => {
       )
       await mainCtrl.featureFlags.setFeatureFlag('scamAndPhishingChecker', false)
       await controller.setDappToConnectIfNeeded(makeConnectRequest(session))
-      await waitForDappToConnectSecurityCheck(controller)
       expect(controller.dappToConnectImpersonation).not.toBe(null)
 
       await controller.setDappToConnectIfNeeded(null)

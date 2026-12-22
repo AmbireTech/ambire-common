@@ -7103,6 +7103,33 @@ describe('SIWE auto-login and signing authentication', () => {
     jest.restoreAllMocks()
   })
 
+  test('waits for the scam list before it signs on the user behalf', async () => {
+    const { mainCtrl, controller, autoLoginCtrl } = await prepareTest(true, false, 'browser-webkit')
+
+    // E.g. right after a service worker wake-up, when a blacklisted app still reads as LOADING
+    let isListLoaded = false
+    jest.spyOn(mainCtrl.phishing, 'init').mockImplementation(async () => {
+      await Promise.resolve()
+      isListLoaded = true
+    })
+    jest
+      .spyOn(mainCtrl.phishing, 'getDomainBlacklistedStatus')
+      .mockImplementation(() => (isListLoaded ? 'BLACKLISTED' : 'LOADING'))
+    jest.spyOn(autoLoginCtrl, 'getAutoLoginStatus').mockReturnValue('active')
+    const autoLoginSpy = jest
+      .spyOn(autoLoginCtrl, 'autoLogin')
+      .mockResolvedValue({ signature: '0xdeadbeef' } as any)
+
+    const resolve = await buildSiweRequest(controller)
+
+    expect(autoLoginSpy).not.toHaveBeenCalled()
+    expect(resolve).not.toHaveBeenCalled()
+    expect(controller.userRequests.length).toBe(1)
+    expect(controller.userRequests[0]!.kind).toBe('siwe')
+
+    jest.restoreAllMocks()
+  })
+
   test('signs on the user behalf when the scam checker is turned off', async () => {
     const { controller, autoLoginCtrl, dappsCtrl } = await prepareTest(
       true,

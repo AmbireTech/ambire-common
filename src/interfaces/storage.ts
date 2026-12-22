@@ -20,7 +20,7 @@ import { Account, AccountId, AccountPreferences } from './account'
 import { AutoLoginPoliciesByAccount, AutoLoginSettings } from './autoLogin'
 import { Selectors } from './contractInfo'
 import { ControllerInterface } from './controller'
-import { Dapp, RecentDappEntry, TrendingToken } from './dapp'
+import { Dapp, RecentDappEntry, SavedDapp, TrendingToken } from './dapp'
 import { Domains } from './domains'
 import {
   Key,
@@ -85,15 +85,10 @@ export type StorageProps = {
   keystoreSeeds: StoredKeystoreSeed[]
   keystoreLatticeSession: StoredLatticeSession | null
   // Dapps
-  dappsV2: Dapp[]
+  dappsV2: SavedDapp[]
   dapps: Dapp[]
   recentDapps: RecentDappEntry[]
   disguisedAsMetaMaskDapps: string[]
-  /**
-   * The version of the phishing list that all of `dappsV2` was last checked against. Written only
-   * once such a check ends.
-   */
-  dappsPhishingListVersion: number | null
   trending: {
     updatedAt: number
     tokens: TrendingToken[]
