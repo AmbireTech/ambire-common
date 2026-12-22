@@ -3836,11 +3836,9 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
 
     if (isObsolete()) return
 
-    // if no txn is provided because of a route failure (large slippage),
-    // auto select the next route and continue on
-    if (!userTxn || !userTxn.success) {
+    const handleRouteFailure = (disabledReason: string = 'Invalid quote') => {
       // eslint-disable-next-line @typescript-eslint/no-floating-promises
-      this.markSelectedRouteAsFailed(userTxn?.title || 'Invalid quote')
+      this.markSelectedRouteAsFailed(disabledReason)
 
       if (!this.quote?.selectedRoute?.isSelectedManually) {
         // eslint-disable-next-line @typescript-eslint/no-floating-promises
@@ -3850,6 +3848,12 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
 
       this.updateQuoteStatus = 'INITIAL'
       this.emitUpdate()
+    }
+
+    // if no txn is provided because of a route failure (large slippage),
+    // auto select the next route and continue on
+    if (!userTxn || !userTxn.success) {
+      handleRouteFailure(userTxn?.title)
       return
     }
 
@@ -3864,7 +3868,21 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
         ) as CallsUserRequest
       )?.signAccountOp.accountOp.calls || []
 
-    const swapOrBridgeCalls = await getSwapAndBridgeCalls(userTxn, account, provider, accountState)
+    let swapOrBridgeCalls: Call[]
+    try {
+      swapOrBridgeCalls = await getSwapAndBridgeCalls(userTxn, account, provider, accountState)
+    } catch (error: any) {
+      if (isObsolete()) return
+
+      // The provider returned a transaction that can't be used, e.g. with an invalid amount
+      this.emitError({
+        level: 'silent',
+        message: 'Failed to prepare the transaction of the selected swap route',
+        error
+      })
+      handleRouteFailure()
+      return
+    }
 
     if (isObsolete()) return
 

@@ -1849,7 +1849,7 @@ describe('SwapAndBridge Controller', () => {
           controller.selectRoute(controller.quote!.routes.find((r) => r.routeId === 'second')!, {
             isManualSelection: true
           }),
-        prepareTransaction: (routeId: string) =>
+        prepareTransaction: (routeId: string, value: string = '0') =>
           transactions[routeId]!.resolve({
             activeRouteId: routeId,
             approvalData: null,
@@ -1857,7 +1857,7 @@ describe('SwapAndBridge Controller', () => {
             txData: getTxData(routeId),
             txTarget: '0x94b008aA00579c1307B0EF2c499aD98a8ce58e58',
             userTxIndex: 0,
-            value: '0'
+            value
           }),
         getSwapTxn: () => controller.signAccountOpController?.accountOp.meta?.swapTxn,
         cleanUp: () => {
@@ -1896,6 +1896,44 @@ describe('SwapAndBridge Controller', () => {
         activeRouteId: 'second',
         txData: getTxData('second')
       })
+      cleanUp()
+    })
+
+    test('disables a route with an invalid transaction, so another one can be selected', async () => {
+      const {
+        controller,
+        quotePromise,
+        selectSecondRoute,
+        prepareTransaction,
+        getSwapTxn,
+        cleanUp
+      } = await setup()
+      prepareTransaction('first')
+      await quotePromise
+
+      const selectPromise = selectSecondRoute()
+      prepareTransaction('second', 'not a number')
+      await selectPromise
+      expect(controller.formStatus).toBe(SwapAndBridgeFormStatus.InvalidRouteSelected)
+      expect(controller.quote!.routes.find((r) => r.routeId === 'second')!.disabled).toBe(true)
+
+      await controller.selectRoute(controller.quote!.routes.find((r) => r.routeId === 'first')!, {
+        isManualSelection: true
+      })
+      expect(controller.formStatus).toBe(SwapAndBridgeFormStatus.ReadyToSubmit)
+      expect(getSwapTxn()).toMatchObject({ activeRouteId: 'first' })
+      cleanUp()
+    })
+
+    test('selects the next route when the transaction of the one selected by default is invalid', async () => {
+      const { controller, quotePromise, prepareTransaction, getSwapTxn, cleanUp } = await setup()
+      prepareTransaction('first', 'not a number')
+      prepareTransaction('second')
+      await quotePromise
+      await wait(10)
+      expect(controller.quote!.selectedRoute!.routeId).toBe('second')
+      expect(controller.formStatus).toBe(SwapAndBridgeFormStatus.ReadyToSubmit)
+      expect(getSwapTxn()).toMatchObject({ activeRouteId: 'second' })
       cleanUp()
     })
 
