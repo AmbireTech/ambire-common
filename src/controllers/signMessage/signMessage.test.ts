@@ -26,7 +26,7 @@ import { Account, AccountOnchainState, IAccountsController } from '../../interfa
 import { DAPP_VERIFICATION_BANNER_IDS, IDappsController } from '../../interfaces/dapp'
 import { Hex } from '../../interfaces/hex'
 import { IInviteController } from '../../interfaces/invite'
-import { IKeystoreController, Key, KeystoreSignerInterface } from '../../interfaces/keystore'
+import { IKeystoreController, Key } from '../../interfaces/keystore'
 import { INetworksController } from '../../interfaces/network'
 import { ADDRESS_CHECK_BANNER_IDS } from '../../interfaces/phishing'
 import { IProvidersController } from '../../interfaces/provider'
@@ -211,7 +211,7 @@ describe('SignMessageController', () => {
     expect(signMessageController.isInitialized).toBeFalsy()
     expect(signMessageController.messageToSign).toBeNull()
     expect(signMessageController.signedMessage).toBeNull()
-    expect(signMessageController.signer).toBeUndefined()
+    expect(signMessageController.signingKeyType).toBeUndefined()
   })
 
   test('does not initialize after being reset while accounts are loading', async () => {
@@ -269,39 +269,8 @@ describe('SignMessageController', () => {
   })
 
   describe('cancelling the signing request', () => {
-    /** A signer with only what cancelling uses: the cleanup of a hardware wallet, if it has one */
-    const makeSigner = (signer: Pick<KeystoreSignerInterface, 'signingCleanup'>) =>
-      signer as KeystoreSignerInterface
-
-    test('stops the request waiting on the device, so the next signature can use it', async () => {
-      await signMessageController.init({ messageToSign })
-      const signingCleanup = jest.fn(async () => {})
-      signMessageController.signer = makeSigner({ signingCleanup })
-      signMessageController.statuses.sign = 'LOADING'
-      signMessageController.hardwareWalletSigningRequest = {
-        type: 'message',
-        data: messageToSign.content,
-        signerAddr: account.addr
-      }
-
-      signMessageController.cancelSignReq()
-
-      expect(signingCleanup).toHaveBeenCalledTimes(1)
-      expect(signMessageController.statuses.sign).toBe('INITIAL')
-      expect(signMessageController.hardwareWalletSigningRequest).toBeNull()
-    })
-
-    test('works for a signer without a device to clean up', async () => {
-      await signMessageController.init({ messageToSign })
-      signMessageController.signer = makeSigner({})
-      signMessageController.statuses.sign = 'LOADING'
-
-      expect(() => signMessageController.cancelSignReq()).not.toThrow()
-      expect(signMessageController.statuses.sign).toBe('INITIAL')
-    })
-
     test('works before anything was signed', () => {
-      expect(signMessageController.signer).toBeUndefined()
+      expect(signMessageController.signingKeyType).toBeUndefined()
 
       expect(() => signMessageController.cancelSignReq()).not.toThrow()
       expect(signMessageController.statuses.sign).toBe('INITIAL')
@@ -367,6 +336,43 @@ describe('SignMessageController', () => {
       afterEach(() => {
         jest.spyOn(keystoreCtrl, 'getSigner').mockRestore()
         jest.spyOn(accountsCtrl, 'getOrFetchAccountOnChainState').mockRestore()
+      })
+
+      test('stops the request waiting on the device, so the next signature can use it', async () => {
+        const { mockSigner, signingStarted } = mockDeviceSigner({ rejectOnCleanup: true })
+        const signPromise = startSigning(signingStarted)
+        await signingStarted
+        signMessageController.hardwareWalletSigningRequest = {
+          type: 'message',
+          data: messageToSign.content,
+          signerAddr: account.addr
+        }
+
+        signMessageController.cancelSignReq()
+
+        expect(mockSigner.signingCleanup).toHaveBeenCalledTimes(1)
+        expect(signMessageController.statuses.sign).toBe('INITIAL')
+        expect(signMessageController.hardwareWalletSigningRequest).toBeNull()
+        await signPromise
+      })
+
+      test('works for a signer without a device to clean up', async () => {
+        const { mockSigner, signingStarted, approveOnDevice } = mockDeviceSigner({
+          rejectOnCleanup: false
+        })
+        // @ts-expect-error mocked signer shape
+        jest.spyOn(keystoreCtrl, 'getSigner').mockResolvedValue({
+          ...mockSigner,
+          signingCleanup: undefined
+        })
+        const signPromise = startSigning(signingStarted)
+        await signingStarted
+
+        expect(() => signMessageController.cancelSignReq()).not.toThrow()
+        expect(signMessageController.statuses.sign).toBe('INITIAL')
+        approveOnDevice(deviceSignature)
+        await signPromise
+        expect(signMessageController.signedMessage).toBeNull()
       })
 
       test('shows no error when the device rejects the cancelled request', async () => {
@@ -589,7 +595,11 @@ describe('SignMessageController', () => {
           signingCleanup: jest.fn(async () => {}),
           key: { ...signingKey, dedicatedToOneSA: true, meta: {} }
         }
-        const nextSigner = { ...cancelledSigner, signMessage: jest.fn(async () => deviceSignature) }
+        const nextSigner = {
+          ...cancelledSigner,
+          signMessage: jest.fn(async () => deviceSignature),
+          signingCleanup: jest.fn(async () => {})
+        }
         const cancelledSignerFetch = createDeferred<typeof cancelledSigner>()
         let isNextSignerHandedOut = false
         const signerRequested = createDeferred<void>()
@@ -634,9 +644,12 @@ describe('SignMessageController', () => {
 
         expect(cancelledSigner.signMessage).not.toHaveBeenCalled()
         expect(nextSigner.signMessage).toHaveBeenCalledTimes(1)
-        expect(signMessageController.signer).toBe(nextSigner)
         expect(signMessageController.signedMessage?.signature).toBe(deviceSignature)
         expect(shownErrors()).toEqual([])
+        // The signer is private, so tell which one it kept by the one a cancel cleans up
+        signMessageController.cancelSignReq()
+        expect(nextSigner.signingCleanup).toHaveBeenCalledTimes(1)
+        expect(cancelledSigner.signingCleanup).not.toHaveBeenCalled()
       })
     })
   })
