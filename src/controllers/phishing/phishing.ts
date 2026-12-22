@@ -136,6 +136,9 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
   #updatePhishingInterval: RecurringTimeout
 
+  // Whether the app asked for the updates of the list, see `init`. Until then nothing is downloaded.
+  #areUpdatesRequested: boolean = false
+
   #continuouslyUpdatePhishingPromise?: Promise<void>
 
   get updatePhishingInterval() {
@@ -218,7 +221,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
       // We must ensure the controller is ready for the update, otherwise there will be
       // a nasty race condition
-      if (!this.isReady) {
+      if (!this.#canUpdateList) {
         this.#updatePhishingInterval.updateTimeout({ timeout: PHISHING_ACTIVE_UPDATE_INTERVAL })
         return
       }
@@ -240,7 +243,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
       )
         return
 
-      if (!this.isReady) {
+      if (!this.#canUpdateList) {
         this.#updatePhishingInterval.updateTimeout({ timeout: PHISHING_INACTIVE_UPDATE_INTERVAL })
         return
       }
@@ -258,7 +261,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
         return
       }
 
-      if (!this.isReady) return
+      if (!this.#canUpdateList) return
 
       const hasAtLeastOneActiveViewOpen = this.#ui.views.some((view) =>
         PHISHING_ACTIVE_VIEW_TYPES.has(view.type)
@@ -283,10 +286,41 @@ export class PhishingController extends EventEmitter implements IPhishingControl
   }
 
   /**
-   * Not called immediately on construction because the list is large and kept off the boot path
-   * of the mobile app. An address check or a request of an app that comes first loads it on demand.
+   * Whether the list may be updated: once it is loaded, as an update asks for the changes since the
+   * version it has, and once the app asked for the updates, see `init`.
+   */
+  get #canUpdateList() {
+    return this.isReady && this.#areUpdatesRequested
+  }
+
+  /**
+   * Loads the list, if nothing did yet, and starts its updates. The mobile app calls it once the
+   * dashboard is rendered, to keep the downloads off its boot path, and loads the list before that
+   * with `loadList`.
    */
   async init() {
+    if (!this.#areUpdatesRequested) {
+      this.#areUpdatesRequested = true
+      // A load that is still to finish starts the updates itself
+      if (this.isReady) this.#startUpdates()
+    }
+
+    return this.loadList()
+  }
+
+  #startUpdates() {
+    if (!this.#featureFlags.isFeatureEnabled('scamAndPhishingChecker')) return
+
+    this.updatePhishingInterval.start({ runImmediately: true })
+  }
+
+  /**
+   * Loads the list the app ships with and the stored changes to it, without starting the updates.
+   * Not called on construction, as the mobile app builds the controllers for a background wake-up
+   * too, which has no use for the list. An address check or a request of an app that comes first
+   * loads it on demand.
+   */
+  async loadList() {
     if (this.initialLoadPromise) return this.initialLoadPromise
     if (this.isReady) return
     this.initialLoadPromise = this.#load().finally(() => {
@@ -305,10 +339,18 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     } catch (error: any) {
       // The list ships with the app, so this is a broken build or package. Checks end as
       // FAILED_TO_GET, and nothing can be downloaded, since updates are changes to this list.
+      // Every user of the build may be affected, so it goes to the error tracking service. That
+      // gets only `error`, whose own message may be as general as "Failed to fetch".
       this.emitError({
         level: 'silent',
         message: 'The built-in scam and phishing list could not be read.',
-        error: error instanceof Error ? error : new Error(`Bundled phishing list error: ${error}`)
+        sendCrashReport: true,
+        error: new Error(
+          `The bundled phishing list could not be read: ${error?.message || error}`,
+          {
+            cause: error
+          }
+        )
       })
     }
 
@@ -327,9 +369,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
       }
     }
 
-    if (this.#featureFlags.isFeatureEnabled('scamAndPhishingChecker')) {
-      this.updatePhishingInterval.start({ runImmediately: true })
-    }
+    if (this.#areUpdatesRequested) this.#startUpdates()
 
     this.isReady = true
     this.emitUpdate()
@@ -377,12 +417,12 @@ export class PhishingController extends EventEmitter implements IPhishingControl
   /**
    * Resolves once an address check can be answered: the list is loaded, or its load finished
    * without a list. Starts the load if nothing did yet, so a check that comes before the app's own
-   * init() (e.g. a transaction request while the mobile app is starting) does not wait for it.
+   * load (e.g. a transaction request while the mobile app is starting) does not wait for it.
    */
   async #waitForListToLoad(): Promise<void> {
     if (this.#isListLoaded || this.isReady) return
 
-    await this.init()
+    await this.loadList()
   }
 
   #getNormalUpdateInterval() {
@@ -404,7 +444,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
     // The update asks for the changes since the version it has, so it must not run before the
     // bundled list and the stored changes are read. init() starts the interval once they are.
-    if (!this.isReady) return
+    if (!this.#canUpdateList) return
     // Not during onboarding, see `#isListDownloadAllowed`
     if (!this.#isListDownloadAllowed) return
 

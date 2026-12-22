@@ -1849,8 +1849,8 @@ export class DappsController extends EventEmitter implements IDappsController {
   async setDappToConnectIfNeeded(currentRequest: UserRequest | null) {
     try {
       // The request of an app shows the scam status of that app, which needs the scam list. On
-      // mobile it may come before the list is loaded, which otherwise waits for the dashboard.
-      if (currentRequest) void this.#phishing.init()
+      // mobile it may come before the app loads the list, e.g. while the app is starting.
+      if (currentRequest) void this.#phishing.loadList()
 
       if (currentRequest && currentRequest.kind === 'dappConnect') {
         const { dappPromises } = currentRequest

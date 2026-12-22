@@ -408,6 +408,7 @@ describe('PhishingController', () => {
 
       return {
         controller,
+        mainCtrl,
         ui: mainCtrl.ui,
         getFetchedUrls,
         releaseBundledList,
@@ -502,6 +503,64 @@ describe('PhishingController', () => {
         `${SCAMCHECKER_BASE_URL}/get_update?version=${BUNDLED_VERSION}`
       ])
       expect(controller.getAddressBlacklistedStatus(BUNDLED_SCAM_ADDRESS)).toBe('BLACKLISTED')
+
+      cleanup()
+    })
+
+    test('loadList() answers the checks and downloads nothing until init() asks for the updates', async () => {
+      const { controller, mainCtrl, ui, getFetchedUrls, releaseBundledList, cleanup } =
+        await prepareBootRaceTest()
+
+      releaseBundledList()
+      await controller.loadList()
+
+      expect(controller.isReady).toBe(true)
+      expect(controller.getDomainBlacklistedStatus(`https://${BUNDLED_SCAM_DOMAIN}`)).toBe(
+        'BLACKLISTED'
+      )
+
+      // Nothing else that starts an update does it before the app asks for them: a direct call (e.g.
+      // the first account added), an opened view, and the setting turned off and on again
+      await controller.continuouslyUpdatePhishing()
+      removeAllViews(ui)
+      ui.addView({ id: 'boot-tab', type: 'tab', currentRoute: 'dashboard', isReady: true })
+      await mainCtrl.featureFlags.setFeatureFlag('scamAndPhishingChecker', false)
+      await mainCtrl.featureFlags.setFeatureFlag('scamAndPhishingChecker', true)
+      await flushPendingWork()
+
+      expect(controller.updatePhishingInterval.running).toBe(false)
+      expect(getFetchedUrls()).toEqual([])
+
+      await controller.init()
+      await flushMicrotaskQueue()
+      await controller.updatePhishingInterval.promise
+
+      expect(controller.updatePhishingInterval.running).toBe(true)
+      expect(getFetchedUrls()).toEqual([
+        `${SCAMCHECKER_BASE_URL}/get_update?version=${BUNDLED_VERSION}`
+      ])
+
+      cleanup()
+    })
+
+    test('init() called while loadList() is loading starts the updates once, after the load', async () => {
+      const { controller, getFetchedUrls, releaseBundledList, cleanup } =
+        await prepareBootRaceTest()
+
+      const loadPromise = controller.loadList()
+      const initPromise = controller.init()
+      await flushPendingWork()
+      expect(getFetchedUrls()).toEqual([])
+
+      releaseBundledList()
+      await Promise.all([loadPromise, initPromise])
+      await controller.init()
+      await controller.updatePhishingInterval.promise
+      await flushPendingWork()
+
+      expect(getFetchedUrls()).toEqual([
+        `${SCAMCHECKER_BASE_URL}/get_update?version=${BUNDLED_VERSION}`
+      ])
 
       cleanup()
     })
@@ -1033,6 +1092,16 @@ describe('PhishingController', () => {
       ])
       // Updates are changes to the bundled list, so there is nothing to apply them to
       expect(requests).toHaveLength(0)
+      // Reported once, with a message that names the list and not only what the read failed with
+      expect(controller.emittedErrors).toEqual([
+        expect.objectContaining({
+          sendCrashReport: true,
+          error: expect.objectContaining({
+            message:
+              'The bundled phishing list could not be read: The bundled list is missing in this test'
+          })
+        })
+      ])
 
       cleanup()
       restore()

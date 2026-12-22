@@ -7108,7 +7108,7 @@ describe('SIWE auto-login and signing authentication', () => {
 
     // E.g. right after a service worker wake-up, when a blacklisted app still reads as LOADING
     let isListLoaded = false
-    jest.spyOn(mainCtrl.phishing, 'init').mockImplementation(async () => {
+    jest.spyOn(mainCtrl.phishing, 'loadList').mockImplementation(async () => {
       await Promise.resolve()
       isListLoaded = true
     })

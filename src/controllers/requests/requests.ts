@@ -2801,7 +2801,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
    */
   async #isDappFlaggedAsUnsafe(session: DappProviderRequest['session']): Promise<boolean> {
     // While the dApps or the scam list are still loading, a blacklisted dApp would read as LOADING
-    await Promise.all([this.#dapps.initialLoadPromise, this.#phishing.init()])
+    await Promise.all([this.#dapps.initialLoadPromise, this.#phishing.loadList()])
 
     return this.#dapps.isDappFlaggedAsUnsafe(session.origin, session.sessionId)
   }

@@ -1042,8 +1042,8 @@ export class MainController extends EventEmitter implements IMainController {
    * account, and this starts them once the first one is added. Each skips what is still fresh.
    */
   #startDownloadsHeldDuringOnboarding() {
-    // Does nothing before the scam list is loaded from storage (on mobile, until the dashboard),
-    // as its load downloads it
+    // Does nothing before the app asks for the updates of the scam list (on mobile, on the
+    // dashboard), as that downloads them
     this.phishing
       .continuouslyUpdatePhishing()
       .catch((error) =>
