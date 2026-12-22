@@ -2,7 +2,7 @@
  * Lookup in a list of fixed-width byte keys (e.g. 6-byte domain hashes or 20-byte addresses) kept in
  * one `Uint8Array`, sorted byte by byte and free of duplicates. Membership is a binary search, and
  * the list costs no more memory than its bytes: a few hundred thousand keys are a few MB, where the
- * same number of strings costs tens of MB (see `libs/sortedList` for the string version).
+ * same number of strings costs tens of MB.
  */
 
 /**

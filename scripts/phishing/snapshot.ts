@@ -1,5 +1,3 @@
-import { toSortedUnique } from '../../src/libs/sortedList/sortedList'
-
 // The checks and the file format of the phishing list snapshot that ships with the wallet (see
 // `scripts/updatePhishingSnapshot.ts`). An update that passes is not reviewed, so each check fails
 // the update on a list that is not in the shape the wallet expects, instead of shipping it.
@@ -100,11 +98,12 @@ const assertEntriesAreValid = (
   )
 }
 
+const toSortedUnique = (values: string[]) => [...new Set(values)].sort()
+
 /**
  * The snapshot of `list`: the addresses in lowercase, both lists sorted in the default JS string
- * order (the order `sortedIncludes` searches) and without duplicates. The domains are not changed
- * otherwise. Throws if an address or a domain is not valid (see `getAddressProblem` and
- * `getDomainProblem`)
+ * order and without duplicates. The domains are not changed otherwise. Throws if an address or a
+ * domain is not valid (see `getAddressProblem` and `getDomainProblem`)
  */
 export const buildPhishingSnapshot = ({
   version,
