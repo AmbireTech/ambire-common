@@ -169,6 +169,10 @@ export type StorageProps = {
   flags: Partial<FeatureFlags>
   // Whether the user turned on max privacy (see `FeatureFlagsController.maxPrivacy`)
   maxPrivacy: boolean
+  // Whether the features added in later versions start off (see
+  // `FeatureFlagsController.newFeaturesOff`). Missing for the users who haven't changed their
+  // privacy since it was saved apart from `maxPrivacy`
+  newFeaturesOff: boolean
   isDefaultWallet: boolean
   shouldSkipTransactionQueuedModal: boolean
   isBatchingEnabled: boolean

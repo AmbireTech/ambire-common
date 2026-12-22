@@ -161,7 +161,10 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
             featureFlags: Object.fromEntries(
               FEATURE_FLAG_NAMES.map((flag) => [flag, this.#featureFlags.isFeatureEnabled(flag)])
             ),
-            maxPrivacy: this.#featureFlags.maxPrivacy,
+            // The older versions read the new features here, as they had them and max privacy
+            // as one setting, so the max privacy goes apart
+            maxPrivacy: this.#featureFlags.newFeaturesOff,
+            isMaxPrivacyOn: this.#featureFlags.maxPrivacy,
             disabledSwapProviderIds: this.#swapAndBridge.getDisabledSwapProviderIds(),
             disabledNameServiceIds: [...this.#domains.disabledNameServiceIds],
             app: appSettings
@@ -250,10 +253,12 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
 
       // The app settings (like the theme) are kept by the app, so it applies them itself
       if (settings) {
-        // Under max privacy, a flag the other device's version doesn't know (so it isn't in the
-        // payload) starts off here, like a flag that isn't saved yet
+        // `maxPrivacy` is the new features, under the name the older versions read
+        const newFeaturesOff = settings.maxPrivacy
+        // With the new features off, a flag the other device's version doesn't know (so it isn't
+        // in the payload) starts off here, like a flag that isn't saved yet
         const baseFlags: Partial<FeatureFlags> =
-          settings.maxPrivacy === true ? { ...maxPrivacyFeatureFlags } : {}
+          newFeaturesOff === true ? { ...maxPrivacyFeatureFlags } : {}
         const featureFlags = FEATURE_FLAG_NAMES.reduce<Partial<FeatureFlags>>(
           (flags, flag) =>
             typeof settings.featureFlags[flag] === 'boolean'
@@ -265,7 +270,12 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
         // After the flags, so the ones synced are the ones kept. A payload of an older version
         // has none, and leaves it as it is
         if (typeof settings.maxPrivacy === 'boolean')
-          await this.#featureFlags.setNewFeaturesOff(settings.maxPrivacy)
+          await this.#featureFlags.setSyncedPrivacy({
+            // A version that had max privacy and the new features as one setting has no
+            // `isMaxPrivacyOn`, as the one setting was both
+            maxPrivacy: settings.isMaxPrivacyOn ?? settings.maxPrivacy,
+            newFeaturesOff: settings.maxPrivacy
+          })
         await this.#swapAndBridge.setDisabledSwapProviderIds(settings.disabledSwapProviderIds)
         // A payload of an older version has none, and leaves it as it is
         if (settings.disabledNameServiceIds)

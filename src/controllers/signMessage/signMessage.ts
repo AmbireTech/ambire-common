@@ -122,7 +122,12 @@ export class SignMessageController
    */
   #signingAttempt = 0
 
-  signer?: KeystoreSignerInterface
+  // Kept private, because external signers hold their device controller (and
+  // its SDK), which must not be serialized and sent to the UI
+  #signer?: KeystoreSignerInterface
+
+  /** The type of the key that signs the message, set once signing starts. */
+  signingKeyType?: Key['type']
 
   isInitialized: boolean = false
 
@@ -373,7 +378,8 @@ export class SignMessageController
     this.signed = []
     this.signatures = []
     this.signers = undefined
-    this.signer = undefined
+    this.#signer = undefined
+    this.signingKeyType = undefined
     this.status = SignMessageStatus.Initial
     this.emitUpdate()
   }
@@ -432,7 +438,7 @@ export class SignMessageController
     sign: () => Promise<T>
   ) {
     // The message is always signed by this controller's signer
-    this.#setHardwareWalletSigningRequest({ ...request, signerAddr: this.signer?.key.addr })
+    this.#setHardwareWalletSigningRequest({ ...request, signerAddr: this.#signer?.key.addr })
 
     try {
       return await sign()
@@ -685,8 +691,9 @@ export class SignMessageController
     if (signer.init) {
       signer.init(this.#externalSignerControllers[signerKey.type])
     }
-    this.signer = signer
-    this.emitUpdate() // pass the signer to the UI
+    this.#signer = signer
+    this.signingKeyType = signerKey.type
+    this.emitUpdate() // pass the signing key type to the UI
 
     try {
       if (!this.#account) {
@@ -812,7 +819,7 @@ export class SignMessageController
 
         if (this.messageToSign.content.kind === 'authorization-7702') {
           // TODO: Deprecated. Sync with the latest sign7702 method changes if used
-          // signature = this.signer.sign7702(this.messageToSign.content.message)
+          // signature = this.#signer.sign7702(this.messageToSign.content.message)
           throw new ExternalSignerError(
             'Signing EIP-7702 authorization via this flow is not implemented',
             { sendCrashReport: true }
@@ -963,8 +970,8 @@ export class SignMessageController
   }
 
   #onAbortOperation() {
-    if (this.signer?.signingCleanup) {
-      void this.signer.signingCleanup()
+    if (this.#signer?.signingCleanup) {
+      void this.#signer.signingCleanup()
     }
   }
 
