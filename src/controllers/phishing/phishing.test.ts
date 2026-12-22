@@ -611,6 +611,8 @@ describe('PhishingController', () => {
       )
       restoreListUpdates()
       const controller = mainCtrl.phishing
+      // Taken before the spy replaces `set`, so that a mocked write can still reach the storage
+      const writeToStorage = mainCtrl.storage.set.bind(mainCtrl.storage)
       const storageSetSpy = jest.spyOn(mainCtrl.storage, 'set')
 
       const initAndUpdate = async () => {
@@ -624,6 +626,7 @@ describe('PhishingController', () => {
         storage: mainCtrl.storage,
         requests,
         storageSetSpy,
+        writeToStorage,
         initAndUpdate
       }
     }
@@ -732,13 +735,12 @@ describe('PhishingController', () => {
 
     test('a storage failure while reading the stored changes leaves the checks on the bundled list', async () => {
       const { restore } = suppressConsole()
-      const { controller, storage, requests, storageSetSpy, initAndUpdate } =
+      const { controller, storage, requests, storageSetSpy, writeToStorage, initAndUpdate } =
         await prepareChangesTest({
           // Made by an older app version, so the load replaces them
           seedStorage: (storageCtrl) =>
             seedListChanges(storageCtrl, BUNDLED_LIST, STORED_DELTA, BUNDLED_VERSION - 5)
         })
-      const writeToStorage = storage.set.bind(storage)
       let hasWriteFailed = false
       storageSetSpy.mockImplementation(async (key: any, value: any) => {
         if (key === 'phishingListChanges' && !hasWriteFailed) {
@@ -762,6 +764,11 @@ describe('PhishingController', () => {
       expect(requests.map(({ url }) => url)).toEqual([
         `${SCAMCHECKER_BASE_URL}/get_update?version=${BUNDLED_VERSION}`
       ])
+      // The writes after the failed one reach the storage
+      expect(await storage.get('phishingListChanges', null)).toMatchObject({
+        baseVersion: BUNDLED_VERSION,
+        version: 13
+      })
     })
 
     test('stores an empty record in place of the changes made for another bundled list', async () => {
