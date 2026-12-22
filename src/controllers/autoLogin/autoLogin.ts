@@ -54,6 +54,33 @@ const normalizeSiweAuthority = (hostAndPort: string): string | null => {
   return port ? `${hostnameWithoutWww}:${port}` : hostnameWithoutWww
 }
 
+const LOCAL_HOSTNAMES = ['localhost', '127.0.0.1', '[::1]']
+
+/**
+ * Whether the url is served over https, or over http from the user's own machine.
+ * Returns false for anything that does not parse as a url.
+ */
+const isSecureOrigin = (url: string): boolean => {
+  try {
+    const { protocol, hostname } = new URL(url)
+
+    return protocol === 'https:' || (protocol === 'http:' && LOCAL_HOSTNAMES.includes(hostname))
+  } catch {
+    return false
+  }
+}
+
+/** The lowercase hostname of a url without a leading `www.` and without the port, or null if the url is invalid */
+const getUrlHostnameWithoutWww = (url: string): string | null => {
+  try {
+    const { hostname } = new URL(url)
+
+    return hostname.startsWith('www.') ? hostname.slice(4) : hostname
+  } catch {
+    return null
+  }
+}
+
 /**
  * A list of default policies for popular apps
  */
@@ -222,11 +249,57 @@ export class AutoLoginController extends EventEmitter implements IAutoLoginContr
     }
   }
 
+  /**
+   * Whether auto-login may be used for a SIWE message sent from the given request origin.
+   * The origin must be https (or http on localhost) and the SIWE uri, and the scheme when the
+   * message has one, must point to the same origin. Returns false when anything fails to parse.
+   */
+  static isAutoLoginAllowedForOrigin(parsedSiwe: SiweMessageType, requestOrigin: string): boolean {
+    if (!isSecureOrigin(requestOrigin)) return false
+
+    try {
+      const requestUrl = new URL(requestOrigin)
+      const siweUriUrl = new URL(parsedSiwe.uri)
+
+      if (siweUriUrl.protocol !== requestUrl.protocol) return false
+
+      if (parsedSiwe.scheme && `${parsedSiwe.scheme.toLowerCase()}:` !== requestUrl.protocol)
+        return false
+
+      const siweUriAuthority = normalizeSiweAuthority(siweUriUrl.host)
+
+      return !!siweUriAuthority && siweUriAuthority === normalizeSiweAuthority(requestUrl.host)
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Whether the SIWE message falls under the policy. The domain must be identical, the uri must be on
+   * the same origin as the policy uri and its path must be the policy path or sit below it.
+   * Returns false when either uri fails to parse.
+   */
   static isPolicyMatchingDomainAndUri(
     parsedSiwe: SiweMessageType,
     policy: Pick<AutoLoginPolicy, 'domain' | 'uriPrefix'>
   ): boolean {
-    return policy.domain === parsedSiwe.domain && parsedSiwe.uri.startsWith(policy.uriPrefix)
+    if (policy.domain !== parsedSiwe.domain) return false
+
+    try {
+      const siweUriUrl = new URL(parsedSiwe.uri)
+      const policyUriUrl = new URL(policy.uriPrefix)
+
+      if (siweUriUrl.protocol !== policyUriUrl.protocol || siweUriUrl.host !== policyUriUrl.host)
+        return false
+
+      const policyPath = policyUriUrl.pathname.endsWith('/')
+        ? policyUriUrl.pathname.slice(0, -1)
+        : policyUriUrl.pathname
+
+      return siweUriUrl.pathname === policyPath || siweUriUrl.pathname.startsWith(`${policyPath}/`)
+    } catch {
+      return false
+    }
   }
 
   async #load() {
@@ -353,18 +426,38 @@ export class AutoLoginController extends EventEmitter implements IAutoLoginContr
     })
   }
 
-  async revokeAllPoliciesForDomain(policyDomain: string, policyUriPrefix: string) {
+  /**
+   * Removes the policies of every account that belong to the host of the dApp url, whatever the
+   * policy uri path, port or leading `www.` is. Removes nothing when the url is invalid.
+   */
+  async revokeAllPoliciesForDomain(dappUrl: string) {
     await this.initialLoadPromise
 
     await this.withStatus('revokeAllPoliciesForDomain', async () => {
+      const dappHostname = getUrlHostnameWithoutWww(dappUrl)
+
+      if (!dappHostname) {
+        this.emitError({
+          level: 'silent',
+          message: 'Failed to revoke the auto-login policies because the app url is invalid.',
+          error: new Error(`autoLogin: invalid app url ${dappUrl}`)
+        })
+        return
+      }
+
       Object.keys(this.#policiesByAccount).forEach((accountAddress) => {
         const accountPolicies = this.#policiesByAccount[accountAddress] || []
 
         if (accountPolicies.length === 0) return
 
-        this.#policiesByAccount[accountAddress] = accountPolicies.filter(
-          (p) => !(p.domain === policyDomain && p.uriPrefix === policyUriPrefix)
-        )
+        this.#policiesByAccount[accountAddress] = accountPolicies.filter((p) => {
+          const policyDomainHostname = normalizeSiweAuthority(p.domain)?.split(':')[0]
+
+          return (
+            policyDomainHostname !== dappHostname &&
+            getUrlHostnameWithoutWww(p.uriPrefix) !== dappHostname
+          )
+        })
       })
 
       await this.#storage.set('autoLoginPolicies', this.#policiesByAccount)
@@ -379,6 +472,9 @@ export class AutoLoginController extends EventEmitter implements IAutoLoginContr
     await this.initialLoadPromise
 
     if (!isAutoLoginEnabledByUser) return null
+
+    // Policies are only created for https (or localhost) uris
+    if (!isSecureOrigin(parsedSiwe.uri)) return null
 
     // If there is a default policy skip creating a new one
     // The only downside is that we don't save the lastAuthenticated time

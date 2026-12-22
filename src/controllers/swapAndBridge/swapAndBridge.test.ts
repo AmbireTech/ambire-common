@@ -9,16 +9,20 @@ import { relayerUrl, velcroUrl } from '../../../test/config'
 import { produceMemoryStore } from '../../../test/helpers'
 import { suppressConsole } from '../../../test/helpers/console'
 import { mockUiManager } from '../../../test/helpers/ui'
+import { EMPTY_ERC7730_REGISTRY } from '../../../test/mocks/erc7730Registry'
 import { waitForFnToBeCalledAndExecuted } from '../../../test/recurringTimeout'
 import EmittableError from '../../classes/EmittableError'
 import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
 import humanizerInfo from '../../consts/humanizer/humanizerInfo.json'
 import { networks } from '../../consts/networks'
+import { Network } from '../../interfaces/network'
 import { IProvidersController } from '../../interfaces/provider'
 import { IRequestsController } from '../../interfaces/requests'
 import { Storage } from '../../interfaces/storage'
 import { SocketAPIToken } from '../../interfaces/swapAndBridge'
+import { AccountOp } from '../../libs/accountOp/accountOp'
 import { HumanizerMeta } from '../../libs/humanizer/interfaces'
+import { getTokenInfo, TokenInfo } from '../../libs/portfolio/getTokenInfo'
 import { relayerCall } from '../../libs/relayerCall/relayerCall'
 import wait from '../../utils/wait'
 import { AccountsController } from '../accounts/accounts'
@@ -35,13 +39,16 @@ import { KeystoreController } from '../keystore/keystore'
 import { NetworksController } from '../networks/networks'
 import { PhishingController } from '../phishing/phishing'
 import { PortfolioController } from '../portfolio/portfolio'
+import { PrivacyPoolsController } from '../privacyPools/privacyPools'
 import { ProvidersController } from '../providers/providers'
 import { RequestsController } from '../requests/requests'
 import { SafeController } from '../safe/safe'
 import { SelectedAccountController } from '../selectedAccount/selectedAccount'
+import * as signAccountOpModule from '../signAccountOp/signAccountOp'
 import { SignAccountOpPreferenceController } from '../signAccountOp/signAccountOpPreference'
 import { StorageController } from '../storage/storage'
 import { SurveyController } from '../survey/survey'
+import { TokenPricesController } from '../tokenPrices/tokenPrices'
 import { TransferController } from '../transfer/transfer'
 import { UiController } from '../ui/ui'
 import { SocketAPIMock } from './socketApiMock'
@@ -137,6 +144,8 @@ const getSubmittedAccountOp = (
 
 const storage: Storage = produceMemoryStore()
 const storageCtrl = new StorageController(storage)
+jest.mock('../../libs/portfolio/getTokenInfo')
+
 let providersCtrl: IProvidersController
 const networksCtrl = new NetworksController({
   storage: storageCtrl,
@@ -177,6 +186,9 @@ providersCtrl = new ProvidersController({
 
 const keystore = new KeystoreController('default', storageCtrl, {}, uiCtrl)
 
+// Before the accounts controller loads them: the supported chains are fetched only once the user
+// has an account, as nothing is downloaded during onboarding
+storage.set('accounts', accounts)
 storage.set('selectedAccount', accounts[0]!.addr)
 
 const accountsCtrl = new AccountsController(
@@ -217,7 +229,8 @@ const bannerCtrl = new BannerController(
     isBalanceReady: true
   }),
   surveyCtrl,
-  '1.0.0'
+  '1.0.0',
+  new FeatureFlagsController(storageCtrl)
 )
 const selectedAccountCtrl = new SelectedAccountController({
   storage: storageCtrl,
@@ -230,11 +243,9 @@ const selectedAccountCtrl = new SelectedAccountController({
 const addressBookCtrl = new AddressBookController(storageCtrl, accountsCtrl, selectedAccountCtrl)
 
 const callRelayer = relayerCall.bind({ url: '', fetch })
-const featureFlagsCtrl = new FeatureFlagsController({}, storageCtrl)
+const featureFlagsCtrl = new FeatureFlagsController(storageCtrl)
 const erc7730Ctrl = new Erc7730Controller({
-  storage: storageCtrl,
-  callRelayer,
-  featureFlags: featureFlagsCtrl,
+  registry: EMPTY_ERC7730_REGISTRY,
   providers: providersCtrl,
   ui: uiCtrl
 })
@@ -243,6 +254,11 @@ const contractInfoCtrl = new ContractInfoController({
   storage: storageCtrl,
   featureFlags: featureFlagsCtrl,
   ui: uiCtrl
+})
+
+const tokenPricesCtrl = new TokenPricesController({
+  fetch,
+  isTokenPricesEnabled: () => featureFlagsCtrl.isFeatureEnabled('tokenPrices')
 })
 
 const portfolioCtrl = new PortfolioController(
@@ -256,15 +272,32 @@ const portfolioCtrl = new PortfolioController(
   velcroUrl,
   bannerCtrl,
   featureFlagsCtrl,
-  uiCtrl
+  uiCtrl,
+  tokenPricesCtrl
 )
+
+const privacyPoolsCtrl = new PrivacyPoolsController({
+  keystore,
+  featureFlags: featureFlagsCtrl,
+  networks: networksCtrl,
+  providers: providersCtrl,
+  selectedAccount: selectedAccountCtrl,
+  storage: storageCtrl,
+  ui: uiCtrl,
+  fetch,
+  circuitsBaseUrl: '',
+  onAccountsRemoved: () => Promise.resolve(),
+  getPendingAccountOps: () => [],
+  tokenPrices: tokenPricesCtrl
+})
 
 const safe = new SafeController({
   networks: networksCtrl,
   providers: providersCtrl,
   storage: storageCtrl,
   accounts: accountsCtrl,
-  keystore
+  keystore,
+  featureFlags: featureFlagsCtrl
 })
 
 const activityCtrl = new ActivityController(
@@ -284,7 +317,7 @@ const activityCtrl = new ActivityController(
 const phishingCtrl = new PhishingController({
   fetch,
   storage: storageCtrl,
-  addressBook: addressBookCtrl,
+  accounts: accountsCtrl,
   ui: uiCtrl,
   featureFlags: featureFlagsCtrl
 })
@@ -335,7 +368,14 @@ const dappsControllerMock = {
   onUpdate: () => () => {}
 } as any
 
-const buildSwapAndBridgeController = (controllerStorage: StorageController = storageCtrl) =>
+/**
+ * Each controller gets its own UI controller by default, as the listeners of all the controllers
+ * built here would otherwise pile up on the shared one
+ */
+const buildSwapAndBridgeController = (
+  controllerStorage: StorageController = storageCtrl,
+  ui: UiController = new UiController({ uiManager })
+) =>
   new SwapAndBridgeController({
     callRelayer: async () => ({}),
     fetch: fetch as any,
@@ -350,6 +390,7 @@ const buildSwapAndBridgeController = (controllerStorage: StorageController = sto
     swapProvider: socketAPIMock as any,
     erc7730: erc7730Ctrl,
     contractInfo: contractInfoCtrl,
+    privacyPools: privacyPoolsCtrl,
     keystore,
     portfolio: portfolioCtrl,
     providers: providersCtrl,
@@ -358,13 +399,12 @@ const buildSwapAndBridgeController = (controllerStorage: StorageController = sto
     externalSignerControllers: {},
     relayerUrl,
     getUserRequests: () => [],
-    getVisibleUserRequests: () => (requestsCtrl ? requestsCtrl.visibleUserRequests : []),
     onBroadcastSuccess: () => Promise.resolve(),
     onBroadcastFailed: () => {},
-    ui: uiCtrl
+    ui
   })
 
-const swapAndBridgeController = buildSwapAndBridgeController()
+const swapAndBridgeController = buildSwapAndBridgeController(storageCtrl, uiCtrl)
 
 const createDeferred = <T>() => {
   let resolve!: (value: T) => void
@@ -397,7 +437,9 @@ const transferCtrl = new TransferController(
   uiCtrl,
   erc7730Ctrl,
   contractInfoCtrl,
-  'browser-webkit'
+  'browser-webkit',
+  () => ({}),
+  privacyPoolsCtrl
 )
 
 requestsCtrl = new RequestsController({
@@ -429,7 +471,8 @@ requestsCtrl = new RequestsController({
   addTokensToBeLearned: () => {},
   onSetCurrentUserRequest: () => {},
   onBroadcastSuccess: async () => {},
-  onBroadcastFailed: () => {}
+  onBroadcastFailed: () => {},
+  privacyPools: privacyPoolsCtrl
 })
 
 describe('SwapAndBridge Controller', () => {
@@ -453,7 +496,7 @@ describe('SwapAndBridge Controller', () => {
   test('should initialize', async () => {
     await storage.set('accounts', accounts)
     await selectedAccountCtrl.initialLoadPromise
-    await selectedAccountCtrl.setAccount(accounts[0]!)
+    await selectedAccountCtrl.select({ account: accounts[0]! })
 
     expect(swapAndBridgeController).toBeDefined()
     // TODO: move these in beforeEach with an exception for the continuous updates tests where mocks are not needed
@@ -609,6 +652,134 @@ describe('SwapAndBridge Controller', () => {
     )
     restoredController.unloadScreen('restore-disabled-providers-test', true)
   })
+  test('should restore only the swaps and bridges still in progress and clean up the rest', async () => {
+    const persistedStorage = new StorageController(produceMemoryStore())
+    const inProgressRoute = {
+      serviceProviderId: 'lifi',
+      fromAssetAddress: '0x0000000000000000000000000000000000000000',
+      toAssetAddress: '0x0000000000000000000000000000000000000000',
+      steps: [],
+      sender: '0x0000000000000000000000000000000000000001',
+      activeRouteId: 'restored-route',
+      userTxIndex: 0,
+      userTxHash: '0xhash',
+      identifiedBy: { type: 'Transaction', identifier: '0xhash' },
+      route: {
+        fromChainId: 8453,
+        toChainId: 42161,
+        providerId: 'lifi',
+        currentUserTxIndex: 0,
+        userTxs: [],
+        steps: []
+      },
+      routeStatus: 'in-progress'
+    }
+    const completedRoute = { ...inProgressRoute, activeRouteId: 'done', routeStatus: 'completed' }
+    const oldRoute = { ...inProgressRoute, activeRouteId: 123 }
+    await persistedStorage.set('swapAndBridgeActiveRoutes', [
+      inProgressRoute,
+      completedRoute,
+      oldRoute
+    ] as any)
+    jest
+      .spyOn(activityCtrl, 'getAccountOpsForAccount')
+      .mockReturnValue([getSubmittedAccountOp('0xhash', undefined, 'success')])
+
+    const restoredController = buildSwapAndBridgeController(persistedStorage)
+    await restoredController.initForm('restore-active-routes-test')
+
+    expect(restoredController.activeRoutes.map(({ activeRouteId }) => activeRouteId)).toEqual([
+      'restored-route'
+    ])
+    await expect(persistedStorage.get('swapAndBridgeActiveRoutes', [])).resolves.toEqual([
+      inProgressRoute
+    ])
+    restoredController.unloadScreen('restore-active-routes-test', true)
+    restoredController.activeRoutes = []
+  })
+  test('BUG: should remove a restored swap or bridge whose transaction is not in the activity', async () => {
+    const persistedStorage = new StorageController(produceMemoryStore())
+    const getStoredRoute = (activeRouteId: string, userTxHash: string) => ({
+      serviceProviderId: 'socket',
+      fromAssetAddress: '0x0000000000000000000000000000000000000000',
+      toAssetAddress: '0x0000000000000000000000000000000000000000',
+      steps: [],
+      sender: accounts[0]!.addr,
+      activeRouteId,
+      userTxIndex: 0,
+      userTxHash,
+      identifiedBy: { type: 'Transaction', identifier: userTxHash },
+      route: {
+        fromChainId: 1,
+        toChainId: 10,
+        providerId: 'socket',
+        currentUserTxIndex: 0,
+        userTxs: [],
+        steps: []
+      },
+      routeStatus: 'in-progress'
+    })
+    const trackedRoute = getStoredRoute('tracked-route', '0xtracked-route-transaction')
+    await persistedStorage.set('swapAndBridgeActiveRoutes', [
+      trackedRoute,
+      getStoredRoute('untracked-route', '0xuntracked-route-transaction')
+    ] as any)
+    jest
+      .spyOn(activityCtrl, 'getAccountOpsForAccount')
+      .mockReturnValue([getSubmittedAccountOp(trackedRoute.userTxHash, undefined, 'success')])
+
+    const restoredController = buildSwapAndBridgeController(persistedStorage)
+    await restoredController.initialLoadPromise
+    // the restored routes are checked against the activity once it loads, without waiting for it
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0)
+    })
+
+    expect(restoredController.activeRoutes.map(({ activeRouteId }) => activeRouteId)).toEqual([
+      'tracked-route'
+    ])
+    await expect(persistedStorage.get('swapAndBridgeActiveRoutes', [])).resolves.toEqual([
+      trackedRoute
+    ])
+    restoredController.activeRoutes = []
+  })
+  test('BUG: should update a restored swap or bridge whose status is checked right after a restart', async () => {
+    const persistedStorage = new StorageController(produceMemoryStore())
+    const userTxHash = '0xrestored-route-transaction'
+    await persistedStorage.set('swapAndBridgeActiveRoutes', [
+      {
+        serviceProviderId: 'socket',
+        fromAssetAddress: '0x0000000000000000000000000000000000000000',
+        toAssetAddress: '0x0000000000000000000000000000000000000000',
+        steps: [],
+        sender: accounts[0]!.addr,
+        activeRouteId: 'restored-route',
+        userTxIndex: 0,
+        userTxHash,
+        identifiedBy: { type: 'Transaction', identifier: userTxHash },
+        route: {
+          fromChainId: 1,
+          toChainId: 10,
+          providerId: 'socket',
+          currentUserTxIndex: 0,
+          userTxs: [],
+          steps: []
+        },
+        routeStatus: 'in-progress'
+      }
+    ] as any)
+    jest
+      .spyOn(activityCtrl, 'getAccountOpsForAccount')
+      .mockReturnValue([getSubmittedAccountOp(userTxHash, undefined, 'success', 1n)])
+    jest.spyOn(socketAPIMock, 'getRouteStatus').mockResolvedValue({ status: 'completed' })
+
+    const restoredController = buildSwapAndBridgeController(persistedStorage)
+    // a background wake-up checks the statuses as soon as the controllers are built
+    await restoredController.continuouslyUpdateActiveRoutes()
+
+    expect(restoredController.activeRoutes[0]?.routeStatus).toBe('completed')
+    restoredController.activeRoutes = []
+  })
   test('should initForm', async () => {
     await swapAndBridgeController.initForm('1')
     expect(swapAndBridgeController.sessionIds).toContain('1')
@@ -631,22 +802,47 @@ describe('SwapAndBridge Controller', () => {
     expect(swapAndBridgeController.fromChainId).toEqual(10)
     expect(swapAndBridgeController.toChainId).toEqual(10)
   })
-  test('should only require portfolio token prices when token prices are enabled', async () => {
+  test('should list the portfolio tokens without a price, whatever the price source', async () => {
     const controller = buildSwapAndBridgeController()
+    // On OP Mainnet, where the RPC can price every token
     const tokensWithoutPrices = PORTFOLIO_TOKENS.map((token) => ({ ...token, priceIn: [] }))
+    // The "from" token is picked only on the networks the swap provider supports, which a new
+    // controller fetches in the background, announcing them with an update
+    await new Promise<void>((resolve) => {
+      if (controller.supportedChainIds.length) {
+        resolve()
+        return
+      }
+
+      const unsubscribe = controller.onUpdate(() => {
+        if (!controller.supportedChainIds.length) return
+
+        unsubscribe()
+        resolve()
+      })
+    })
 
     try {
       await featureFlagsCtrl.setFeatureFlag('tokenPrices', true)
       await controller.updatePortfolioTokenList(tokensWithoutPrices)
-      expect(controller.portfolioTokenList).toEqual([])
+
+      expect(controller.portfolioTokenList).toHaveLength(tokensWithoutPrices.length)
+      expect(controller.fromSelectedToken).not.toBeNull()
 
       await featureFlagsCtrl.setFeatureFlag('tokenPrices', false)
       await controller.updatePortfolioTokenList(tokensWithoutPrices)
 
       expect(controller.portfolioTokenList).toHaveLength(tokensWithoutPrices.length)
-      expect(controller.fromSelectedToken).not.toBeNull()
+
+      // Prices only from the network and no auto discovery: the dashboard collapses these into
+      // the "Other" tokens, but a legit token may just not be priced, so it stays selectable
+      await featureFlagsCtrl.setFeatureFlag('tokenAndDefiAutoDiscovery', false)
+      await controller.updatePortfolioTokenList(tokensWithoutPrices)
+
+      expect(controller.portfolioTokenList).toHaveLength(tokensWithoutPrices.length)
     } finally {
       await featureFlagsCtrl.setFeatureFlag('tokenPrices', true)
+      await featureFlagsCtrl.setFeatureFlag('tokenAndDefiAutoDiscovery', true)
     }
   })
   test('should expose the wrap exemption before a quote is available', () => {
@@ -928,8 +1124,8 @@ describe('SwapAndBridge Controller', () => {
     await swapAndBridgeController.updatePortfolioTokenList(PORTFOLIO_TOKENS)
   })
   test('should keep a to token added by address when a slower provider answers later', async () => {
-    // A network no other test fetches the list of, so the list is never cached
-    const toChainId = 534352
+    // A network no other test fetches the list of, so the list is never cached (Gnosis)
+    const toChainId = 100
     const createToken = (address: string, symbol: string): SocketAPIToken => ({
       address,
       chainId: toChainId,
@@ -1179,7 +1375,7 @@ describe('SwapAndBridge Controller', () => {
     })
 
     test('is selected from the new list when the from token network changes while the list loads', async () => {
-      const toChainId = 534352
+      const toChainId = 143
       const fromToken = PORTFOLIO_TOKENS[2]! // ETH on Optimism
       const fromTokenOnAnotherChain = PORTFOLIO_TOKENS[1]! // cbBTC on Base
       const { requested, release } = holdToTokenList()
@@ -1202,6 +1398,106 @@ describe('SwapAndBridge Controller', () => {
       expect(swapAndBridgeController.fromChainId).toEqual(Number(fromTokenOnAnotherChain.chainId))
       expect(swapAndBridgeController.toChainId).toEqual(toChainId)
       expect(swapAndBridgeController.toSelectedToken?.address).toEqual(toTokenAddr)
+    })
+  })
+  describe('preselected to token when the form is kept from a previous screen', () => {
+    const toChainId = 8453
+    const toTokenAddr = '0x94b008aA00579c1307B0EF2c499aD98a8ce58e58' // USDT
+    const keptToTokenAddr = '0x2Ae3F1Ec7F1F5012CFEab0185bfc7aa3cf0DEc22' // cbETH
+    let controller: SwapAndBridgeController
+    let portfolioReplacement: { restore: () => void }
+
+    const openScreenWithKeptToToken = async (sessionId: string) => {
+      await controller.initForm(sessionId)
+      await controller.updateForm(
+        { toChainId, toSelectedTokenAddr: keptToTokenAddr },
+        { isToSelectionByUser: true }
+      )
+      expect(controller.toSelectedToken?.address).toEqual(keptToTokenAddr)
+    }
+
+    beforeEach(() => {
+      controller = buildSwapAndBridgeController()
+      // initForm reads the "from" tokens from the selected account's portfolio
+      portfolioReplacement = jest.replaceProperty(selectedAccountCtrl, 'portfolio', {
+        ...selectedAccountCtrl.portfolio,
+        tokens: PORTFOLIO_TOKENS
+      })
+    })
+
+    afterEach(() => {
+      ;[...controller.sessionIds].forEach((sessionId) => controller.unloadScreen(sessionId, true))
+      portfolioReplacement.restore()
+    })
+
+    test('is selected when the popup session kept the previous form', async () => {
+      await openScreenWithKeptToToken('popup')
+      // The popup keeps a filled form when the user leaves the screen
+      controller.unloadScreen('popup')
+      expect(controller.sessionIds).toEqual(['popup'])
+
+      await controller.initForm('popup', {
+        preselectedToToken: { address: toTokenAddr, chainId: BigInt(toChainId) }
+      })
+
+      expect(controller.sessionIds).toEqual(['popup'])
+      expect(controller.toChainId).toEqual(toChainId)
+      expect(controller.toSelectedToken?.address).toEqual(toTokenAddr)
+    })
+
+    test('is selected when another open screen keeps the form', async () => {
+      await openScreenWithKeptToToken('first-screen')
+      const keptFromTokenAddr = controller.fromSelectedToken?.address
+
+      await controller.initForm('second-screen', {
+        preselectedToToken: { address: toTokenAddr, chainId: BigInt(toChainId) }
+      })
+
+      expect(controller.sessionIds).toEqual(['first-screen', 'second-screen'])
+      expect(controller.fromSelectedToken?.address).toEqual(keptFromTokenAddr)
+      expect(controller.toSelectedToken?.address).toEqual(toTokenAddr)
+    })
+
+    test('replaces the kept to token when the from token was switched from a to token', async () => {
+      await openScreenWithKeptToToken('first-screen')
+      await controller.switchFromAndToTokens()
+      expect(controller.fromSelectedToken?.isSwitchedToToken).toBe(true)
+
+      await controller.initForm('second-screen', {
+        preselectedToToken: { address: toTokenAddr, chainId: BigInt(toChainId) }
+      })
+
+      expect(controller.fromSelectedToken?.isSwitchedToToken).toBeFalsy()
+      expect(controller.toSelectedToken?.address).toEqual(toTokenAddr)
+    })
+
+    test('does not keep the previous to token as the to token of a preselected from token', async () => {
+      const fromToken = PORTFOLIO_TOKENS[1]! // cbBTC on Base, also in the mocked to token list
+      await controller.initForm('popup')
+      await controller.updateForm(
+        { toChainId: Number(fromToken.chainId), toSelectedTokenAddr: fromToken.address },
+        { isToSelectionByUser: true }
+      )
+      expect(controller.toSelectedToken?.address).toEqual(fromToken.address)
+      controller.unloadScreen('popup')
+
+      await controller.initForm('popup', {
+        preselectedFromToken: { address: fromToken.address, chainId: fromToken.chainId }
+      })
+
+      expect(controller.fromSelectedToken?.address).toEqual(fromToken.address)
+      expect(controller.toSelectedToken).toBeNull()
+      expect(controller.toChainId).toEqual(Number(fromToken.chainId))
+    })
+
+    test('keeps the form when an open session is opened again without a preselected token', async () => {
+      await openScreenWithKeptToToken('popup')
+      controller.unloadScreen('popup')
+
+      await controller.initForm('popup')
+
+      expect(controller.sessionIds).toEqual(['popup'])
+      expect(controller.toSelectedToken?.address).toEqual(keptToTokenAddr)
     })
   })
   test('should update toChainId', (done) => {
@@ -1300,6 +1596,120 @@ describe('SwapAndBridge Controller', () => {
     unsubscribe()
     restore()
   })
+  describe('receive token that no provider lists', () => {
+    // A token added by address stays in the shared token list, so each test uses its own address
+    const getTokenAddress = (suffix: string) => `0x00000000000000000000000000000000000000${suffix}`
+    const makeChainToken = (address: string): TokenInfo => ({
+      address,
+      symbol: 'ONCHAIN',
+      name: 'On-chain token',
+      decimals: 6
+    })
+    let isTokenSupported: jest.Mock<() => Promise<boolean>>
+
+    const mockLookup = ({
+      isSupported,
+      chainResult
+    }: {
+      isSupported: boolean
+      chainResult: TokenInfo | null
+    }) => {
+      jest.spyOn(socketAPIMock, 'getToken').mockResolvedValue(null as never)
+      isTokenSupported = jest.fn<() => Promise<boolean>>().mockResolvedValue(isSupported)
+      Object.assign(socketAPIMock, { isTokenSupported })
+      return jest.mocked(getTokenInfo).mockReset().mockResolvedValue(chainResult)
+    }
+    const getSearchedAddresses = () =>
+      swapAndBridgeController.toTokenSearchResults.map(({ address }) => address)
+
+    afterEach(() => {
+      jest.mocked(socketAPIMock.getToken).mockRestore()
+      jest.mocked(getTokenInfo).mockReset()
+      delete (socketAPIMock as any).isTokenSupported
+    })
+
+    test('is read from the chain when a provider can trade it', async () => {
+      const address = getTokenAddress('cc')
+      const readSpy = mockLookup({
+        isSupported: true,
+        chainResult: makeChainToken(address)
+      })
+
+      await swapAndBridgeController.addToTokenByAddress(address)
+
+      expect(isTokenSupported).toHaveBeenCalledTimes(1)
+      expect(readSpy).toHaveBeenCalledTimes(1)
+      expect(readSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          address,
+          network: expect.objectContaining({ chainId: BigInt(swapAndBridgeController.toChainId!) })
+        })
+      )
+      expect(getSearchedAddresses()).toEqual([address])
+      expect(swapAndBridgeController.toTokenSearchResults[0]).toMatchObject({
+        symbol: 'ONCHAIN',
+        decimals: 6,
+        icon: '',
+        unverified: true
+      })
+    })
+
+    test('is not read from the chain when no provider can trade it', async () => {
+      const { restore } = suppressConsole()
+      const address = getTokenAddress('dd')
+      const readSpy = mockLookup({
+        isSupported: false,
+        chainResult: makeChainToken(address)
+      })
+
+      await swapAndBridgeController.addToTokenByAddress(address)
+
+      expect(isTokenSupported).toHaveBeenCalledTimes(1)
+      expect(readSpy).not.toHaveBeenCalled()
+      expect(getSearchedAddresses()).not.toContain(address)
+      restore()
+    })
+
+    test('is not added when the address is not a token on the chain', async () => {
+      const { restore } = suppressConsole()
+      const address = getTokenAddress('ee')
+      const readSpy = mockLookup({
+        isSupported: true,
+        chainResult: null
+      })
+
+      await swapAndBridgeController.addToTokenByAddress(address)
+
+      expect(readSpy).toHaveBeenCalledTimes(1)
+      expect(getSearchedAddresses()).not.toContain(address)
+      restore()
+    })
+
+    test('is not looked up on the chain when a provider lists it', async () => {
+      const address = getTokenAddress('ff')
+      const readSpy = mockLookup({
+        isSupported: true,
+        chainResult: makeChainToken(address)
+      })
+      jest.spyOn(socketAPIMock, 'getToken').mockResolvedValue({
+        address,
+        chainId: swapAndBridgeController.toChainId!,
+        decimals: 18,
+        name: 'Listed token',
+        symbol: 'LISTED',
+        icon: '',
+        logoURI: ''
+      } as never)
+
+      await swapAndBridgeController.addToTokenByAddress(address)
+
+      expect(isTokenSupported).not.toHaveBeenCalled()
+      expect(readSpy).not.toHaveBeenCalled()
+      expect(getSearchedAddresses()).toEqual([address])
+      expect(swapAndBridgeController.toTokenSearchResults[0]).toMatchObject({ symbol: 'LISTED' })
+      expect(swapAndBridgeController.toTokenSearchResults[0]?.unverified).toBeUndefined()
+    })
+  })
   test('should switch from and to tokens', async () => {
     const prevFromChainId = swapAndBridgeController.fromChainId
     const prevToChainId = swapAndBridgeController.toChainId
@@ -1362,26 +1772,156 @@ describe('SwapAndBridge Controller', () => {
     isSigningSpy.mockReturnValue(false)
     expect(swapAndBridgeController.formStatus).not.toBe(SwapAndBridgeFormStatus.Proceeded)
   })
-  test('should not be ready to submit while the transaction of a newly selected route is being prepared', () => {
-    const selectedRouteId = swapAndBridgeController.quote!.selectedRoute!.routeId
-    // A real sign controller can't be built here, as estimating the swap needs the network
-    const signAccountOpControllerSpy = jest.spyOn(
-      swapAndBridgeController,
-      'signAccountOpController',
-      'get'
-    )
-    const mockSignAccountOpControllerBuiltFor = (activeRouteId: string) =>
-      signAccountOpControllerSpy.mockReturnValue({
-        accountOp: { meta: { swapTxn: { activeRouteId } } },
-        estimation: { status: EstimationStatus.Success }
-      } as any)
+  describe('selecting another route', () => {
+    const [fromToken, , toToken] = PORTFOLIO_TOKENS as any[]
+    const createRoute = (routeId: string) => ({
+      routeId,
+      providerId: 'lifi',
+      steps: [],
+      userTxs: [],
+      fromChainId: 10,
+      toChainId: 10,
+      toAmount: '1000000000000000',
+      toToken: { ...toToken, priceUSD: '3660.27' }
+    })
+    const getTxData = (routeId: string) => `0x${Buffer.from(routeId).toString('hex')}`
 
-    mockSignAccountOpControllerBuiltFor(selectedRouteId)
-    expect(swapAndBridgeController.formStatus).toBe(SwapAndBridgeFormStatus.ReadyToSubmit)
+    /**
+     * Fetches a quote with 2 routes, the first of which gets selected. The transaction of each
+     * route is prepared once the test calls `prepareTransaction` for it
+     */
+    const setup = async () => {
+      // Mocked, as the real one estimates the swap, which needs the network
+      jest.spyOn(signAccountOpModule, 'SignAccountOpController').mockImplementation(((args: {
+        accountOp: AccountOp
+      }) => {
+        const signAccountOp = {
+          accountOp: args.accountOp,
+          estimation: { status: EstimationStatus.Success, onUpdate: () => () => {} },
+          onUpdate: () => () => {},
+          onError: () => () => {},
+          update: ({ accountOpData }: { accountOpData: Partial<AccountOp> }) => {
+            signAccountOp.accountOp = { ...signAccountOp.accountOp, ...accountOpData }
+          },
+          destroy: () => {}
+        }
+        return signAccountOp
+      }) as any)
+      jest
+        .spyOn(accountsCtrl, 'getOrFetchAccountOnChainState')
+        .mockResolvedValue({ nonce: 0n } as any)
+      jest.spyOn(portfolioCtrl, 'getTokenPrice').mockResolvedValue(3660.27)
 
-    // The estimation that succeeded is the one of the previously selected route
-    mockSignAccountOpControllerBuiltFor('previously-selected-route')
-    expect(swapAndBridgeController.formStatus).toBe(SwapAndBridgeFormStatus.ReadyToEstimate)
+      const transactions: Record<string, ReturnType<typeof createDeferred<any>>> = {
+        first: createDeferred<any>(),
+        second: createDeferred<any>()
+      }
+      const firstRouteRequested = createDeferred<void>()
+      jest.spyOn(socketAPIMock, 'startRoute').mockImplementation(((route: any) => {
+        firstRouteRequested.resolve()
+        return transactions[route.routeId]!.promise
+      }) as any)
+      jest.spyOn(socketAPIMock, 'quote').mockImplementation((async () => ({
+        fromAsset: fromToken,
+        fromChainId: 10,
+        toAsset: toToken,
+        toChainId: 10,
+        routes: [createRoute('first'), createRoute('second')]
+      })) as any)
+
+      const controller = buildSwapAndBridgeController(new StorageController(produceMemoryStore()))
+      jest
+        .spyOn(controller, 'validateFromAmount', 'get')
+        .mockReturnValue({ severity: 'success', message: '' })
+      controller.fromChainId = 10
+      controller.fromSelectedToken = fromToken
+      controller.fromAmount = '1'
+      controller.toChainId = 10
+      controller.toSelectedToken = toToken
+
+      const quotePromise = controller.updateQuote()
+      await firstRouteRequested.promise
+
+      return {
+        controller,
+        quotePromise,
+        selectSecondRoute: () =>
+          controller.selectRoute(controller.quote!.routes.find((r) => r.routeId === 'second')!, {
+            isManualSelection: true
+          }),
+        prepareTransaction: (routeId: string) =>
+          transactions[routeId]!.resolve({
+            activeRouteId: routeId,
+            approvalData: null,
+            chainId: 10,
+            txData: getTxData(routeId),
+            txTarget: '0x94b008aA00579c1307B0EF2c499aD98a8ce58e58',
+            userTxIndex: 0,
+            value: '0'
+          }),
+        getSwapTxn: () => controller.signAccountOpController?.accountOp.meta?.swapTxn,
+        cleanUp: () => {
+          controller.updateQuoteInterval.stop()
+          controller.updateActiveRoutesInterval.stop()
+        }
+      }
+    }
+
+    test('is not ready to submit until the transaction of the new route is prepared', async () => {
+      const {
+        controller,
+        quotePromise,
+        selectSecondRoute,
+        prepareTransaction,
+        getSwapTxn,
+        cleanUp
+      } = await setup()
+      prepareTransaction('first')
+      await quotePromise
+      expect(controller.formStatus).toBe(SwapAndBridgeFormStatus.ReadyToSubmit)
+
+      // Let the updates emitted on the next tick by the quote update pass
+      await wait(10)
+      const emittedFormStatuses: SwapAndBridgeFormStatus[] = []
+      controller.onUpdate(() => emittedFormStatuses.push(controller.formStatus))
+      const selectPromise = selectSecondRoute()
+      await wait(10)
+      // Emitted before the transaction is prepared, otherwise the screen keeps the buttons enabled
+      expect(emittedFormStatuses).toEqual([SwapAndBridgeFormStatus.ReadyToEstimate])
+
+      prepareTransaction('second')
+      await selectPromise
+      expect(controller.formStatus).toBe(SwapAndBridgeFormStatus.ReadyToSubmit)
+      expect(getSwapTxn()).toMatchObject({
+        activeRouteId: 'second',
+        txData: getTxData('second')
+      })
+      cleanUp()
+    })
+
+    test('drops the transaction of the previous route when it is prepared after the one of the new route', async () => {
+      const {
+        controller,
+        quotePromise,
+        selectSecondRoute,
+        prepareTransaction,
+        getSwapTxn,
+        cleanUp
+      } = await setup()
+
+      const selectPromise = selectSecondRoute()
+      prepareTransaction('second')
+      await selectPromise
+      prepareTransaction('first')
+      await quotePromise
+
+      expect(controller.formStatus).toBe(SwapAndBridgeFormStatus.ReadyToSubmit)
+      expect(getSwapTxn()).toMatchObject({
+        activeRouteId: 'second',
+        txData: getTxData('second')
+      })
+      cleanUp()
+    })
   })
   describe('continuous quote updates', () => {
     beforeEach(() => {
@@ -1638,12 +2178,16 @@ describe('SwapAndBridge Controller', () => {
   }) // end describe('continuous active-route updates')
 
   test('should check for route status', async () => {
+    // The route is a bridge, so a completed status records its receipt in Activity. That has
+    // tests of its own below, and the receipt of this made up hash cannot be found.
+    jest.spyOn(swapAndBridgeController, 'recordIntentActivity').mockResolvedValue()
     await swapAndBridgeController.checkForActiveRoutesStatusUpdate()
     swapAndBridgeController.updateActiveRoute(
       swapAndBridgeController.activeRoutes[0]!.activeRouteId,
       {
         routeStatus: 'in-progress',
         userTxHash: 'test',
+        identifiedBy: { type: 'Transaction', identifier: 'test' },
         userTxIndex: 1
       }
     )
@@ -1666,7 +2210,8 @@ describe('SwapAndBridge Controller', () => {
     activeRoute.route!.providerId = 'cowswap'
     swapAndBridgeController.updateActiveRoute(activeRoute.activeRouteId, {
       routeStatus: 'in-progress',
-      userTxHash
+      userTxHash,
+      identifiedBy: { type: 'Transaction', identifier: userTxHash }
     })
     await activityCtrl.addAccountOp(getSubmittedAccountOp(userTxHash))
 
@@ -1717,16 +2262,221 @@ describe('SwapAndBridge Controller', () => {
 
     swapAndBridgeController.activeRoutes = originalActiveRoutes
   })
+  describe('checking active routes after a portfolio refresh', () => {
+    const DESTINATION_CHAIN_ID = 10
+    let originalActiveRoutes: typeof swapAndBridgeController.activeRoutes
+    // Later than any check of the earlier tests, as it's read after waiting a moment
+    let refreshedAt: number
+
+    /** Makes the portfolio report when it last fetched the destination network's balances */
+    const setDestinationRefreshedAt = (lastSuccessfulUpdate: number | undefined) => {
+      const getAccountPortfolioState = portfolioCtrl.getAccountPortfolioState.bind(portfolioCtrl)
+      jest.spyOn(portfolioCtrl, 'getAccountPortfolioState').mockImplementation((accountAddr) => {
+        const accountState = getAccountPortfolioState(accountAddr)
+        const destinationState = accountState[DESTINATION_CHAIN_ID.toString()]
+
+        if (lastSuccessfulUpdate === undefined) {
+          const { [DESTINATION_CHAIN_ID.toString()]: _, ...otherNetworksState } = accountState
+          return otherNetworksState
+        }
+
+        return {
+          ...accountState,
+          [DESTINATION_CHAIN_ID.toString()]: { ...destinationState!, lastSuccessfulUpdate }
+        }
+      })
+    }
+
+    const getRestartSpy = () => {
+      const restartSpy = jest.spyOn(swapAndBridgeController.updateActiveRoutesInterval, 'restart')
+      restartSpy.mockClear()
+
+      return restartSpy
+    }
+
+    const setActiveRoute = (
+      overrides: {
+        sender?: string
+        fromChainId?: number
+        providerId?: string
+        serviceTime?: number
+      } = {}
+    ) => {
+      const baseActiveRoute = originalActiveRoutes[0]!
+      swapAndBridgeController.activeRoutes = [
+        {
+          ...baseActiveRoute,
+          activeRouteId: 'bridge-on-its-way',
+          routeStatus: 'in-progress',
+          userTxHash: 'bridge-on-its-way-source-transaction',
+          sender: overrides.sender ?? selectedAccountCtrl.account!.addr,
+          route: {
+            ...baseActiveRoute.route!,
+            providerId: overrides.providerId ?? 'lifi',
+            fromChainId: overrides.fromChainId ?? 1,
+            toChainId: DESTINATION_CHAIN_ID,
+            isIntent: false,
+            userTxs: baseActiveRoute.route!.userTxs.map((userTx) => ({
+              ...userTx,
+              serviceTime: overrides.serviceTime ?? userTx.serviceTime
+            }))
+          }
+        }
+      ]
+    }
+
+    beforeEach(async () => {
+      originalActiveRoutes = swapAndBridgeController.activeRoutes
+      await wait(5)
+      refreshedAt = Date.now()
+    })
+
+    afterEach(() => {
+      swapAndBridgeController.activeRoutes = originalActiveRoutes
+    })
+
+    test('checks the routes right away when the destination network was refreshed since the last check', async () => {
+      setActiveRoute()
+      setDestinationRefreshedAt(refreshedAt)
+      const restartSpy = getRestartSpy()
+
+      await selectedAccountCtrl.forceEmitUpdate()
+
+      expect(restartSpy).toHaveBeenCalledTimes(1)
+      // Keeps the current timeout, so the poll's back-off isn't undone
+      expect(restartSpy).toHaveBeenCalledWith({
+        timeout: swapAndBridgeController.updateActiveRoutesInterval.currentTimeout,
+        runImmediately: true
+      })
+    })
+
+    test('checks the routes once per refresh, however many updates follow it', async () => {
+      setActiveRoute()
+      setDestinationRefreshedAt(refreshedAt)
+      const restartSpy = getRestartSpy()
+
+      await selectedAccountCtrl.forceEmitUpdate()
+      await selectedAccountCtrl.forceEmitUpdate()
+      await selectedAccountCtrl.forceEmitUpdate()
+
+      expect(restartSpy).toHaveBeenCalledTimes(1)
+    })
+
+    test('waits for a running check to finish before checking again', async () => {
+      setActiveRoute()
+      setDestinationRefreshedAt(refreshedAt)
+      let finishRunningCheck = () => {}
+      jest.spyOn(swapAndBridgeController, 'checkForActiveRoutesStatusUpdate').mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            finishRunningCheck = resolve
+          })
+      )
+      const runningCheck = swapAndBridgeController.continuouslyUpdateActiveRoutes()
+      const restartSpy = getRestartSpy()
+
+      await selectedAccountCtrl.forceEmitUpdate()
+      expect(restartSpy).not.toHaveBeenCalled()
+
+      finishRunningCheck()
+      await runningCheck
+      // The mocked check doesn't record when it ran, so the refresh still counts as newer
+      await selectedAccountCtrl.forceEmitUpdate()
+
+      expect(restartSpy).toHaveBeenCalledTimes(1)
+    })
+
+    test('backs off a CoW Swap order, and checks it again 10 seconds after a refresh', async () => {
+      // This test needs real interval behavior, so it undoes the outer beforeEach mocks
+      jest.restoreAllMocks()
+      const { restore } = suppressConsole()
+      jest.useFakeTimers()
+      const interval = swapAndBridgeController.updateActiveRoutesInterval
+      const checkSpy = jest
+        .spyOn(swapAndBridgeController, 'checkForActiveRoutesStatusUpdate')
+        .mockResolvedValue()
+      const runChecks = async (count: number) => {
+        const timeouts: number[] = []
+        for (let i = 0; i < count; i++) {
+          await waitForFnToBeCalledAndExecuted(interval)
+          timeouts.push(interval.currentTimeout)
+        }
+        return timeouts
+      }
+
+      try {
+        // The mocked check doesn't record when it ran, so no refresh may count as newer yet
+        setDestinationRefreshedAt(undefined)
+        // Started from scratch, so the poll first waits for the order's service time
+        interval.stop()
+        // CoW Swap orders take 10 seconds, the same as the first back-off step
+        setActiveRoute({
+          providerId: 'cowswap',
+          fromChainId: DESTINATION_CHAIN_ID,
+          serviceTime: 10
+        })
+        expect(await runChecks(4)).toEqual([10000, 20000, 30000, 30000])
+
+        jest.mocked(portfolioCtrl.getAccountPortfolioState).mockRestore()
+        setDestinationRefreshedAt(Date.now())
+        checkSpy.mockClear()
+        const emitUpdatePromise = selectedAccountCtrl.forceEmitUpdate()
+        await jest.advanceTimersByTimeAsync(1)
+        await emitUpdatePromise
+        expect(checkSpy).toHaveBeenCalledTimes(1)
+
+        await jest.advanceTimersByTimeAsync(10000)
+        expect(checkSpy).toHaveBeenCalledTimes(2)
+      } finally {
+        interval.stop()
+        jest.clearAllTimers()
+        jest.useRealTimers()
+        restore()
+      }
+    })
+
+    test('does not check the routes when the destination network has not been refreshed', async () => {
+      setActiveRoute()
+      setDestinationRefreshedAt(undefined)
+      const restartSpy = getRestartSpy()
+
+      await selectedAccountCtrl.forceEmitUpdate()
+
+      expect(restartSpy).not.toHaveBeenCalled()
+    })
+
+    test('does not check the routes of another account', async () => {
+      setActiveRoute({ sender: '0x0000000000000000000000000000000000000abc' })
+      setDestinationRefreshedAt(refreshedAt)
+      const restartSpy = getRestartSpy()
+
+      await selectedAccountCtrl.forceEmitUpdate()
+
+      expect(restartSpy).not.toHaveBeenCalled()
+    })
+
+    test('does not check regular swaps, as they finish with the transaction', async () => {
+      setActiveRoute({ fromChainId: DESTINATION_CHAIN_ID })
+      setDestinationRefreshedAt(refreshedAt)
+      const restartSpy = getRestartSpy()
+
+      await selectedAccountCtrl.forceEmitUpdate()
+
+      expect(restartSpy).not.toHaveBeenCalled()
+    })
+  })
   describe('intent activity recording', () => {
     let originalActiveRoutes: typeof swapAndBridgeController.activeRoutes
 
     const setActiveRouteForStatusCheck = (providerId: string) => {
       const baseActiveRoute = originalActiveRoutes[0]!
+      const userTxHash = `${providerId}-source-transaction`
       const activeRoute = {
         ...baseActiveRoute,
         activeRouteId: `${providerId}-activity-route`,
         routeStatus: 'in-progress' as const,
-        userTxHash: `${providerId}-source-transaction`,
+        userTxHash,
+        identifiedBy: { type: 'Transaction' as const, identifier: userTxHash },
         route: {
           ...baseActiveRoute.route!,
           routeId: `${providerId}-activity-route`,
@@ -1818,6 +2568,266 @@ describe('SwapAndBridge Controller', () => {
       expect(swapAndBridgeController.activeRoutes[0]!.routeStatus).toBe('failed')
     })
   })
+  describe('active route whose transaction was replaced after broadcasting', () => {
+    const userOpIdentifiedBy = {
+      type: 'UserOperation' as const,
+      identifier: 'replaced-transaction-user-op-hash'
+    }
+    const broadcastedTxnId = 'first-bundle-transaction'
+    const minedTxnId = 'replacement-bundle-transaction'
+    let originalActiveRoutes: typeof swapAndBridgeController.activeRoutes
+
+    /** The route's user operation, after the bundler replaced the transaction that included it */
+    const getReplacedUserOp = (status: string, activeRouteId?: string) => ({
+      ...getSubmittedAccountOp(minedTxnId, activeRouteId, status, 1n),
+      identifiedBy: userOpIdentifiedBy
+    })
+
+    const setActiveRouteWithBroadcastedTxnId = () => {
+      const baseActiveRoute = originalActiveRoutes[0]!
+      const activeRoute = {
+        ...baseActiveRoute,
+        activeRouteId: 'replaced-transaction-route',
+        routeStatus: 'in-progress' as const,
+        userTxHash: broadcastedTxnId,
+        identifiedBy: userOpIdentifiedBy,
+        route: {
+          ...baseActiveRoute.route!,
+          routeId: 'replaced-transaction-route',
+          providerId: 'cowswap',
+          fromChainId: 1,
+          toChainId: 1
+        }
+      }
+
+      swapAndBridgeController.activeRoutes = [activeRoute]
+
+      return activeRoute
+    }
+
+    beforeEach(() => {
+      originalActiveRoutes = swapAndBridgeController.activeRoutes
+    })
+
+    afterEach(() => {
+      swapAndBridgeController.activeRoutes = originalActiveRoutes
+    })
+
+    test('checks the route status with the hash of the mined transaction', async () => {
+      setActiveRouteWithBroadcastedTxnId()
+      jest
+        .spyOn(activityCtrl, 'getAccountOpsForAccount')
+        .mockReturnValue([getReplacedUserOp('success')])
+      const getRouteStatusSpy = jest
+        .spyOn(socketAPIMock, 'getRouteStatus')
+        .mockResolvedValue({ status: 'completed', txnId: 'cowswap-settlement-transaction' })
+      jest.spyOn(swapAndBridgeController, 'recordIntentActivity').mockResolvedValue()
+
+      await swapAndBridgeController.continuouslyUpdateActiveRoutes()
+
+      expect(getRouteStatusSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ txHash: minedTxnId })
+      )
+      expect(swapAndBridgeController.activeRoutes[0]!.routeStatus).toBe('completed')
+    })
+
+    test('takes the new transaction hash of its account op', () => {
+      const activeRoute = setActiveRouteWithBroadcastedTxnId()
+
+      swapAndBridgeController.handleUpdateActiveRouteOnSubmittedAccountOpStatusUpdate(
+        getReplacedUserOp('broadcasted-but-not-confirmed', activeRoute.activeRouteId)
+      )
+
+      expect(swapAndBridgeController.activeRoutes[0]!.userTxHash).toBe(minedTxnId)
+    })
+
+    test('keeps its transaction hash when another account op refers to it', () => {
+      const activeRoute = setActiveRouteWithBroadcastedTxnId()
+
+      swapAndBridgeController.handleUpdateActiveRouteOnSubmittedAccountOpStatusUpdate(
+        getSubmittedAccountOp(
+          'other-account-op-transaction',
+          activeRoute.activeRouteId,
+          'broadcasted-but-not-confirmed',
+          1n
+        )
+      )
+
+      expect(swapAndBridgeController.activeRoutes[0]!.userTxHash).toBe(broadcastedTxnId)
+    })
+
+    test('keeps the transaction hash and progress of a finished route', () => {
+      const activeRoute = setActiveRouteWithBroadcastedTxnId()
+      swapAndBridgeController.updateActiveRoute(activeRoute.activeRouteId, {
+        routeStatus: 'completed'
+      })
+      const completedUserTxIndex = activeRoute.route.userTxs.length
+
+      swapAndBridgeController.handleUpdateActiveRouteOnSubmittedAccountOpStatusUpdate(
+        getReplacedUserOp('success', activeRoute.activeRouteId)
+      )
+
+      expect(swapAndBridgeController.activeRoutes[0]!.userTxHash).toBe(broadcastedTxnId)
+      expect(swapAndBridgeController.activeRoutes[0]!.route!.currentUserTxIndex).toBe(
+        completedUserTxIndex
+      )
+    })
+  })
+  describe('active route whose transaction was sped up or canceled', () => {
+    const replacedTxnId = 'replaced-transaction'
+    const replacementTxnId = 'replacement-transaction'
+    const replacedIdentifiedBy = { type: 'Transaction' as const, identifier: replacedTxnId }
+    let originalActiveRoutes: typeof swapAndBridgeController.activeRoutes
+
+    /**
+     * The route's transaction, once replaced: its nonce was taken by another one
+     * (`unknown-but-past-nonce`), or it left the mempool and was declared stuck
+     */
+    const getReplacedOp = (status: string) => ({
+      ...getSubmittedAccountOp(replacedTxnId, undefined, status, 1n),
+      id: 'replaced-account-op'
+    })
+
+    const getReplacementOp = ({
+      isCancel,
+      status = 'success'
+    }: {
+      isCancel: boolean
+      status?: string
+    }) => ({
+      ...getSubmittedAccountOp(replacementTxnId, undefined, status, 1n),
+      id: 'replacement-account-op',
+      meta: { speedUp: { enabled: true, replacedIdentifiedBy, ...(isCancel && { isCancel }) } }
+    })
+
+    const setReplacedActiveRoute = () => {
+      const baseActiveRoute = originalActiveRoutes[0]!
+      const activeRoute = {
+        ...baseActiveRoute,
+        activeRouteId: 'sped-up-route',
+        routeStatus: 'in-progress' as const,
+        userTxHash: replacedTxnId,
+        identifiedBy: replacedIdentifiedBy,
+        route: {
+          ...baseActiveRoute.route!,
+          routeId: 'sped-up-route',
+          providerId: 'cowswap',
+          fromChainId: 1,
+          toChainId: 1
+        }
+      }
+
+      swapAndBridgeController.activeRoutes = [activeRoute]
+    }
+
+    const mockAccountOps = (
+      replacementOp: ReturnType<typeof getReplacementOp>,
+      replacedOpStatus = 'unknown-but-past-nonce'
+    ) => {
+      const replacedOp = getReplacedOp(replacedOpStatus)
+      jest
+        .spyOn(activityCtrl, 'getAccountOpsForAccount')
+        .mockReturnValue([replacedOp, replacementOp])
+      const findReplacementSpy = jest
+        .spyOn(activityCtrl, 'findReplacement')
+        .mockReturnValue(replacementOp)
+
+      return { replacedOp, findReplacementSpy }
+    }
+
+    beforeEach(() => {
+      originalActiveRoutes = swapAndBridgeController.activeRoutes
+    })
+
+    afterEach(() => {
+      swapAndBridgeController.activeRoutes = originalActiveRoutes
+    })
+
+    test.each(['unknown-but-past-nonce', 'broadcast-but-stuck'])(
+      'follows the speed up that was mined instead of its transaction (%s)',
+      async (replacedOpStatus) => {
+        setReplacedActiveRoute()
+        const replacementOp = getReplacementOp({ isCancel: false })
+        const { replacedOp, findReplacementSpy } = mockAccountOps(replacementOp, replacedOpStatus)
+        const getRouteStatusSpy = jest
+          .spyOn(socketAPIMock, 'getRouteStatus')
+          .mockResolvedValue({ status: 'completed', txnId: 'cowswap-settlement-transaction' })
+        jest.spyOn(swapAndBridgeController, 'recordIntentActivity').mockResolvedValue()
+
+        await swapAndBridgeController.continuouslyUpdateActiveRoutes()
+
+        expect(findReplacementSpy).toHaveBeenCalledWith(
+          replacedIdentifiedBy,
+          replacedOp.accountAddr,
+          replacedOp.chainId
+        )
+        expect(getRouteStatusSpy).toHaveBeenCalledWith(
+          expect.objectContaining({ txHash: replacementTxnId })
+        )
+        expect(swapAndBridgeController.activeRoutes[0]).toMatchObject({
+          routeStatus: 'completed',
+          userTxHash: replacementTxnId,
+          identifiedBy: replacementOp.identifiedBy
+        })
+      }
+    )
+
+    test('does not look for a replacement once its own transaction is mined', async () => {
+      setReplacedActiveRoute()
+      const { findReplacementSpy } = mockAccountOps(getReplacementOp({ isCancel: true }), 'success')
+      const getRouteStatusSpy = jest
+        .spyOn(socketAPIMock, 'getRouteStatus')
+        .mockResolvedValue({ status: null })
+
+      await swapAndBridgeController.continuouslyUpdateActiveRoutes()
+
+      expect(findReplacementSpy).not.toHaveBeenCalled()
+      expect(getRouteStatusSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ txHash: replacedTxnId })
+      )
+      expect(swapAndBridgeController.activeRoutes[0]!.routeStatus).toBe('in-progress')
+    })
+
+    test.each(['success', 'failure'])(
+      'fails when a mined cancel (%s) took the place of its transaction',
+      async (status) => {
+        setReplacedActiveRoute()
+        mockAccountOps(getReplacementOp({ isCancel: true, status }))
+        const getRouteStatusSpy = jest.spyOn(socketAPIMock, 'getRouteStatus')
+
+        await swapAndBridgeController.continuouslyUpdateActiveRoutes()
+
+        expect(getRouteStatusSpy).not.toHaveBeenCalled()
+        expect(swapAndBridgeController.activeRoutes[0]).toMatchObject({
+          routeStatus: 'failed',
+          error: 'The transaction was canceled'
+        })
+      }
+    )
+
+    test.each([
+      { isCancel: false, status: 'rejected' },
+      { isCancel: false, status: 'unknown-but-past-nonce' },
+      { isCancel: false, status: 'broadcasted-but-not-confirmed' },
+      { isCancel: true, status: 'broadcasted-but-not-confirmed' }
+    ])(
+      'keeps its transaction while the replacement is not mined (cancel: $isCancel, $status)',
+      async (replacement) => {
+        setReplacedActiveRoute()
+        mockAccountOps(getReplacementOp(replacement))
+        const getRouteStatusSpy = jest.spyOn(socketAPIMock, 'getRouteStatus')
+
+        await swapAndBridgeController.continuouslyUpdateActiveRoutes()
+
+        expect(getRouteStatusSpy).not.toHaveBeenCalled()
+        expect(swapAndBridgeController.activeRoutes[0]).toMatchObject({
+          routeStatus: 'in-progress',
+          userTxHash: replacedTxnId,
+          identifiedBy: replacedIdentifiedBy
+        })
+      }
+    )
+  })
   test('should remove an activeRoute', async () => {
     const activeRouteId = swapAndBridgeController.activeRoutes[0]!.activeRouteId
     swapAndBridgeController.removeActiveRoute(activeRouteId)
@@ -1874,6 +2884,26 @@ describe('SwapAndBridge Controller', () => {
     expect(hideSpy).not.toHaveBeenCalled()
     hideSpy.mockRestore()
   })
+  test('recordIntentActivity does not read the receipt on a disabled destination network, nor report an error', async () => {
+    const baseProvider = providersCtrl.providers['8453']!
+    const receiptSpy = jest.spyOn(baseProvider, 'getTransactionReceipt')
+    const disabledNetworksSpy = jest
+      .spyOn(networksCtrl, 'disabledNetworks', 'get')
+      .mockReturnValue([{ chainId: 8453n } as Network])
+    const emittedErrorsBefore = swapAndBridgeController.emittedErrors.length
+
+    await swapAndBridgeController.recordIntentActivity(
+      '0xbe0a59b6b409f9e61f96f2a18be67d8caf086e59785a24120f0df54693e8a197',
+      { route: { fromChainId: 1, toChainId: 8453 } } as any,
+      'completed'
+    )
+
+    expect(receiptSpy).not.toHaveBeenCalled()
+    expect(swapAndBridgeController.emittedErrors).toHaveLength(emittedErrorsBefore)
+
+    disabledNetworksSpy.mockRestore()
+    receiptSpy.mockRestore()
+  })
   test('should switch fromAmountFieldMode', () => {
     swapAndBridgeController.updateForm({ fromSelectedToken: PORTFOLIO_TOKENS[0] }) // select USDT for easier calcs
     swapAndBridgeController.updateForm({ fromAmountFieldMode: 'fiat' })
@@ -1881,6 +2911,16 @@ describe('SwapAndBridge Controller', () => {
     swapAndBridgeController.updateForm({ fromAmount: '0.99785' }) // USDT price in USD
     expect(swapAndBridgeController.fromAmount).toEqual('1.0')
     expect(swapAndBridgeController.validateFromAmount.severity).toEqual('success')
+  })
+  test('should switch to token mode when the selected token has no price', () => {
+    swapAndBridgeController.updateForm({ fromSelectedToken: PORTFOLIO_TOKENS[0] })
+    swapAndBridgeController.updateForm({ fromAmountFieldMode: 'fiat' })
+    expect(swapAndBridgeController.fromAmountFieldMode).toEqual('fiat')
+
+    swapAndBridgeController.updateForm({
+      fromSelectedToken: { ...PORTFOLIO_TOKENS[1]!, priceIn: [] }
+    })
+    expect(swapAndBridgeController.fromAmountFieldMode).toEqual('token')
   })
   test('should clear the fiat amount when the amount is cleared to zero', () => {
     swapAndBridgeController.updateForm({ fromSelectedToken: PORTFOLIO_TOKENS[0] })
@@ -1933,6 +2973,7 @@ describe('SwapAndBridge Controller: to token market data', () => {
       swapProvider: socketAPIMock as any,
       erc7730: erc7730Ctrl,
       contractInfo: contractInfoCtrl,
+      privacyPools: privacyPoolsCtrl,
       keystore,
       portfolio: portfolioCtrl,
       providers: providersCtrl,
@@ -1941,10 +2982,9 @@ describe('SwapAndBridge Controller: to token market data', () => {
       externalSignerControllers: {},
       relayerUrl,
       getUserRequests: () => [],
-      getVisibleUserRequests: () => [],
       onBroadcastSuccess: () => Promise.resolve(),
       onBroadcastFailed: () => {},
-      ui: uiCtrl
+      ui: new UiController({ uiManager })
     })
 
   const initFormAndTokenList = async () => {
@@ -1964,7 +3004,7 @@ describe('SwapAndBridge Controller: to token market data', () => {
 
     ctrl = buildController(marketDataFetch)
     await selectedAccountCtrl.initialLoadPromise
-    await selectedAccountCtrl.setAccount(accounts[0]!)
+    await selectedAccountCtrl.select({ account: accounts[0]! })
   })
 
   afterEach(() => {

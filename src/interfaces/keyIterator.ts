@@ -21,6 +21,12 @@ export interface KeyIterator {
    * off it. Undefined means every path is available.
    */
   derivableHdPathTemplates?: HD_PATH_TEMPLATE_TYPE[]
+  /**
+   * How many keys the iterator can serve, when that number is limited (e.g. a list of
+   * private keys, or a QR wallet exporting its Ledger Live accounts one by one).
+   * Undefined means keys can be retrieved at any index.
+   */
+  keysCount?: number
   /** Retrieves the the public addresses (accounts) from specific indexes */
   retrieve: (
     fromToArr: { from: number; to: number }[],
@@ -43,6 +49,8 @@ export interface KeyIterator {
   }[]
   /** Checks if the seed matches the key iterator's seed (optional, for hot wallets) */
   isSeedMatching?: (seedToCompareWith: string, passphraseToCompareWith: string | null) => boolean
+  /** Like `isSeedMatching`, for a phrase whose passphrase is known only by its fingerprint */
+  isSeedMatchingFingerprint?: (seedToCompareWith: string, passphraseFingerprint: string) => boolean
   // QR-specific optional fields
   parsedAccount?: ParsedQrAccount
 }

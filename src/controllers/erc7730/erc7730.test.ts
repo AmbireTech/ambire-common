@@ -1,48 +1,30 @@
 import { describe, expect, jest, test } from '@jest/globals'
 
-import { IFeatureFlagsController } from '../../interfaces/featureFlags'
+import { declareSupportedSchema } from '../../../test/mocks/erc7730Registry'
 import { IUiController } from '../../interfaces/ui'
 import { Message } from '../../interfaces/userRequest'
 import { AccountOp } from '../../libs/accountOp/accountOp'
-import {
-  ERC7730_CACHE_TTL_MS,
-  ERC7730_MAX_CACHED_DESCRIPTORS
-} from '../../libs/humanizer/erc7730/consts'
+import { ERC7730_DESCRIPTOR_WAIT_MS } from '../../libs/humanizer/erc7730/consts'
+import { Erc7730Registry } from '../../libs/humanizer/erc7730/types'
 import { Erc7730Controller } from './erc7730'
 import { SAFE_PROXY_V1_4_1_RUNTIME_CODE } from './testDescriptors'
 
 const CONTRACT_ADDRESS = '0x1111111111111111111111111111111111111111'
+const VERIFYING_CONTRACT = '0x3333333333333333333333333333333333333333'
 const REGISTRY_PATH = 'registry/test/controller.json'
+const INCLUDED_PATH = 'registry/test/common.json'
+const EIP712_PATH = 'registry/test/eip712.json'
 
-const makeStorage = (initial?: any) => {
-  const store: Record<string, any> = initial ? { erc7730RegistryCache: initial } : {}
-
-  return {
-    get: jest.fn(async (key: string, defaultValue?: any) =>
-      key in store ? store[key] : defaultValue
-    ),
-    set: jest.fn(async (key: string, value: any) => {
-      store[key] = value
-    }),
-    store
-  } as any
+const CONTRACT_DESCRIPTOR = {
+  display: { formats: { 'test()': { intent: 'Controller test', fields: [] } } }
 }
 
-const makeCallRelayer = () =>
-  jest.fn(async (path: string) => {
-    if (path === '/v2/erc7730/account-op') {
-      return {
-        success: true,
-        data: { [`eip155:1:${CONTRACT_ADDRESS}`]: REGISTRY_PATH },
-        errorState: []
-      }
-    }
-
-    return {
-      success: true,
-      display: { formats: { 'test()': { intent: 'Controller test', fields: [] } } }
-    }
-  })
+const makeRegistry = (overrides: Partial<Erc7730Registry> = {}): Erc7730Registry => ({
+  calldataIndex: { [`eip155:1:${CONTRACT_ADDRESS}`]: REGISTRY_PATH },
+  eip712Index: {},
+  descriptors: { [REGISTRY_PATH]: CONTRACT_DESCRIPTOR },
+  ...overrides
+})
 
 const accountOp = {
   chainId: 1n,
@@ -52,232 +34,392 @@ const accountOp = {
 const makeUi = (sendUiMessage = jest.fn()): IUiController =>
   ({ message: { sendUiMessage } }) as unknown as IUiController
 
-const makeFeatureFlags = (isClearSigningEnabled = true): IFeatureFlagsController =>
-  ({
-    initialLoadPromise: undefined,
-    isFeatureEnabled: jest.fn(() => isClearSigningEnabled)
-  }) as unknown as IFeatureFlagsController
-
-const makeController = (
-  storage: any,
-  callRelayer: any,
-  featureFlags = makeFeatureFlags(),
-  providers?: any
-) => new Erc7730Controller({ storage, callRelayer, featureFlags, providers, ui: makeUi() })
-
-describe('Erc7730Controller', () => {
-  test('does not request account-op descriptors when clear signing is disabled', async () => {
-    const callRelayer = makeCallRelayer()
-    const controller = makeController(makeStorage(), callRelayer, makeFeatureFlags(false))
-
-    await expect(controller.getDescriptorsForAccountOp(accountOp)).resolves.toEqual({})
-    expect(callRelayer).not.toHaveBeenCalled()
+const makeController = (registry: Erc7730Registry, providers?: any) =>
+  new Erc7730Controller({
+    registry: declareSupportedSchema(registry),
+    providers,
+    ui: makeUi()
   })
 
-  test('does not make relayer or provider requests for messages when clear signing is disabled', async () => {
-    const callRelayer = makeCallRelayer()
-    const provider = { getStorage: jest.fn() }
-    const controller = makeController(makeStorage(), callRelayer, makeFeatureFlags(false), {
-      providers: { '1': provider },
-      initialLoadPromise: undefined
+describe('Erc7730Controller', () => {
+  test('describes a call with the descriptor the registry has for its contract', async () => {
+    const controller = makeController(makeRegistry())
+
+    const descriptors = await controller.getDescriptorsForAccountOp(accountOp)
+
+    expect(descriptors[0]?.path).toBe(REGISTRY_PATH)
+    expect(descriptors[0]?.descriptor.display?.formats?.['test()']?.intent).toBe('Controller test')
+    expect(controller.emittedErrors).toEqual([])
+  })
+
+  test('returns no descriptor for a contract the registry does not have', async () => {
+    const controller = makeController(makeRegistry({ calldataIndex: {} }))
+
+    await expect(controller.getDescriptorsForAccountOp(accountOp)).resolves.toEqual({})
+    expect(controller.emittedErrors).toEqual([])
+  })
+
+  test('merges the descriptors a descriptor includes', async () => {
+    const controller = makeController(
+      makeRegistry({
+        descriptors: {
+          [REGISTRY_PATH]: { ...CONTRACT_DESCRIPTOR, includes: INCLUDED_PATH },
+          [INCLUDED_PATH]: { metadata: { owner: 'Included owner' } }
+        }
+      })
+    )
+
+    const descriptors = await controller.getDescriptorsForAccountOp(accountOp)
+
+    expect(descriptors[0]?.descriptor.metadata?.owner).toBe('Included owner')
+    expect(descriptors[0]?.descriptor.display?.formats?.['test()']?.intent).toBe('Controller test')
+  })
+
+  describe('includes', () => {
+    /** A registry whose descriptor includes a chain of `levels` descriptors */
+    const withIncludeChain = (levels: number) => {
+      const descriptors: Erc7730Registry['descriptors'] = {
+        [REGISTRY_PATH]: { ...CONTRACT_DESCRIPTOR, includes: 'registry/test/level-1.json' }
+      }
+      for (let level = 1; level <= levels; level += 1) {
+        descriptors[`registry/test/level-${level}.json`] =
+          level < levels
+            ? { includes: `registry/test/level-${level + 1}.json` }
+            : { metadata: { owner: 'Deepest include' } }
+      }
+      return makeRegistry({ descriptors })
+    }
+
+    test.each([5, 8])('merges a chain of %i includes', async (levels) => {
+      const controller = makeController(withIncludeChain(levels))
+
+      const descriptors = await controller.getDescriptorsForAccountOp(accountOp)
+
+      expect(descriptors[0]?.descriptor.metadata?.owner).toBe('Deepest include')
+      expect(descriptors[0]?.descriptor.display?.formats?.['test()']?.intent).toBe(
+        'Controller test'
+      )
+      expect(controller.emittedErrors).toEqual([])
     })
+
+    test('merges includes that loop, each once', async () => {
+      const controller = makeController(
+        makeRegistry({
+          descriptors: {
+            [REGISTRY_PATH]: { ...CONTRACT_DESCRIPTOR, includes: INCLUDED_PATH },
+            [INCLUDED_PATH]: { includes: REGISTRY_PATH, metadata: { owner: 'Included owner' } }
+          }
+        })
+      )
+
+      const descriptors = await controller.getDescriptorsForAccountOp(accountOp)
+
+      expect(descriptors[0]?.descriptor.metadata?.owner).toBe('Included owner')
+      expect(controller.emittedErrors).toEqual([])
+    })
+  })
+
+  test('describes a typed message with a format of an included descriptor', async () => {
+    const controller = makeController(
+      makeRegistry({
+        eip712Index: { [`eip155:1:${VERIFYING_CONTRACT}`]: [EIP712_PATH] },
+        descriptors: {
+          [EIP712_PATH]: { includes: INCLUDED_PATH },
+          [INCLUDED_PATH]: {
+            display: { formats: { 'Order(uint256 amount)': { intent: 'Place order', fields: [] } } }
+          }
+        }
+      })
+    )
+
+    const descriptor = await controller.getDescriptorForMessage({
+      content: {
+        kind: 'typedMessage',
+        types: { Order: [{ name: 'amount', type: 'uint256' }] },
+        domain: { chainId: 1, verifyingContract: VERIFYING_CONTRACT },
+        message: { amount: '1' },
+        primaryType: 'Order'
+      },
+      chainId: 1n
+    } as unknown as Message)
+
+    expect(descriptor?.path).toBe(EIP712_PATH)
+    expect(descriptor?.descriptor.display?.formats?.['Order(uint256 amount)']?.intent).toBe(
+      'Place order'
+    )
+  })
+
+  describe('versions of ERC-7730', () => {
+    // These build the controller directly, so that no schema is declared for them
+    const describeCall = async (descriptors: Erc7730Registry['descriptors']) => {
+      const controller = new Erc7730Controller({
+        registry: makeRegistry({ descriptors }),
+        ui: makeUi()
+      })
+      const found = await controller.getDescriptorsForAccountOp(accountOp)
+
+      return { found, errors: controller.emittedErrors.map(({ error }) => error.message) }
+    }
+    const declaring = ($schema: unknown) => ({ $schema, ...CONTRACT_DESCRIPTOR })
+
+    test.each([
+      '../../specs/erc7730-v2.schema.json',
+      'https://eips.ethereum.org/assets/eip-7730/erc7730-v2.schema.json'
+    ])('uses a descriptor that declares %s', async ($schema) => {
+      const { found, errors } = await describeCall({ [REGISTRY_PATH]: declaring($schema) })
+
+      expect(found[0]?.path).toBe(REGISTRY_PATH)
+      expect(errors).toEqual([])
+    })
+
+    test.each([
+      ['a newer version', '../../specs/erc7730-v3.schema.json', 'erc7730-v3.schema.json'],
+      ['an older version', '../../specs/erc7730-v1.schema.json', 'erc7730-v1.schema.json'],
+      [
+        'a supported name only as a folder',
+        'https://example.com/erc7730-v2.schema.json/erc7730-v3.schema.json',
+        'erc7730-v3.schema.json'
+      ],
+      ['an empty schema', '', 'none declared'],
+      ['a schema that is not a text', 2, 'none declared'],
+      ['no schema', undefined, 'none declared']
+    ])('does not use a descriptor with %s, and reports it', async (_, $schema, reported) => {
+      const { found, errors } = await describeCall({ [REGISTRY_PATH]: declaring($schema) })
+
+      expect(found).toEqual({})
+      expect(errors).toEqual([`Unsupported ERC-7730 schema: ${reported}`])
+    })
+
+    test('reports a newer version as unsupported even when its shape changed', async () => {
+      const { errors } = await describeCall({
+        [REGISTRY_PATH]: {
+          $schema: '../../specs/erc7730-v3.schema.json',
+          display: { formats: 'a new shape' }
+        }
+      })
+
+      expect(errors).toEqual(['Unsupported ERC-7730 schema: erc7730-v3.schema.json'])
+    })
+
+    test('does not use a descriptor that includes a file of an unsupported version', async () => {
+      const { found, errors } = await describeCall({
+        [REGISTRY_PATH]: {
+          ...declaring('../../specs/erc7730-v2.schema.json'),
+          includes: INCLUDED_PATH
+        },
+        [INCLUDED_PATH]: { $schema: '../../specs/erc7730-v3.schema.json' }
+      })
+
+      expect(found).toEqual({})
+      expect(errors).toEqual(['Unsupported ERC-7730 schema: erc7730-v3.schema.json'])
+    })
+  })
+
+  test('reports and skips an index entry whose descriptor is not in the registry', async () => {
+    const controller = makeController(makeRegistry({ descriptors: {} }))
+
+    await expect(controller.getDescriptorsForAccountOp(accountOp)).resolves.toEqual({})
+    expect(controller.emittedErrors).toHaveLength(1)
+    expect(controller.emittedErrors[0]?.error.message).toBe(
+      'An ERC-7730 descriptor is not in the registry'
+    )
+  })
+
+  test.each([
+    ['is missing', {}],
+    ['is invalid', { [REGISTRY_PATH]: { display: { formats: 'not formats' } } }],
+    ['is not an object', { [REGISTRY_PATH]: 'not a descriptor' }],
+    [
+      'includes a missing file',
+      { [REGISTRY_PATH]: { ...CONTRACT_DESCRIPTOR, includes: INCLUDED_PATH } }
+    ]
+  ])('does not name a descriptor that %s in the errors it reports', async (_, descriptors) => {
+    const controller = makeController(makeRegistry({ descriptors }))
+
+    await controller.getDescriptorsForAccountOp(accountOp)
+
+    expect(controller.emittedErrors.length).toBeGreaterThan(0)
+    controller.emittedErrors.forEach(({ message, error }) => {
+      expect(`${message} ${error.message}`).not.toContain('registry/test')
+    })
+  })
+
+  test('reports and skips an invalid descriptor instead of using it', async () => {
+    const controller = makeController(
+      makeRegistry({ descriptors: { [REGISTRY_PATH]: { display: { formats: 'not formats' } } } })
+    )
+
+    await expect(controller.getDescriptorsForAccountOp(accountOp)).resolves.toEqual({})
+    expect(controller.emittedErrors).toHaveLength(1)
+  })
+
+  // An accountOp is humanized again on every update of it
+  test('reports an invalid descriptor only the first time it is looked up', async () => {
+    const controller = makeController(
+      makeRegistry({ descriptors: { [REGISTRY_PATH]: { display: { formats: 'not formats' } } } })
+    )
+
+    await controller.getDescriptorsForAccountOp(accountOp)
+    await controller.getDescriptorsForAccountOp(accountOp)
+
+    await expect(controller.getDescriptorsForAccountOp(accountOp)).resolves.toEqual({})
+    expect(controller.emittedErrors).toHaveLength(1)
+  })
+
+  test('reports a missing descriptor only the first time it is looked up', async () => {
+    const controller = makeController(makeRegistry({ descriptors: {} }))
+
+    await controller.getDescriptorsForAccountOp(accountOp)
+    await controller.getDescriptorsForAccountOp(accountOp)
+
+    await expect(controller.getDescriptorsForAccountOp(accountOp)).resolves.toEqual({})
+    expect(controller.emittedErrors).toHaveLength(1)
+  })
+
+  test('still follows a Safe proxy whose own descriptor is invalid', async () => {
+    const SAFE_SINGLETON = '0x41675c099f32341bf84bfc5382af534df5c7461a'
+    const SAFE_PATH = 'registry/safe/calldata-Safe-1.4.1.json'
+    const provider = {
+      getCode: jest.fn(async () => SAFE_PROXY_V1_4_1_RUNTIME_CODE),
+      getStorage: jest.fn(async () => `0x000000000000000000000000${SAFE_SINGLETON.slice(2)}`)
+    }
+    const controller = makeController(
+      makeRegistry({
+        calldataIndex: {
+          [`eip155:1:${CONTRACT_ADDRESS}`]: REGISTRY_PATH,
+          [`eip155:1:${SAFE_SINGLETON}`]: SAFE_PATH
+        },
+        descriptors: {
+          [REGISTRY_PATH]: { display: { formats: 'not formats' } },
+          [SAFE_PATH]: CONTRACT_DESCRIPTOR
+        }
+      }),
+      { providers: { '1': provider }, initialLoadPromise: undefined }
+    )
+
+    const descriptors = await controller.getDescriptorsForAccountOp(accountOp)
+
+    expect(descriptors[0]?.path).toBe(SAFE_PATH)
+    expect(controller.emittedErrors).toHaveLength(1)
+  })
+
+  // `constructor` and `toString` exist on every object through its prototype
+  test('does not take what an object inherits for the descriptor of a contract', async () => {
+    const controller = makeController(
+      makeRegistry({ calldataIndex: { [`eip155:1:${CONTRACT_ADDRESS}`]: 'constructor' } })
+    )
+
+    await expect(controller.getDescriptorsForAccountOp(accountOp)).resolves.toEqual({})
+    expect(controller.emittedErrors).toHaveLength(1)
+  })
+
+  test('does not take what an object inherits for an included descriptor', async () => {
+    const controller = makeController(
+      makeRegistry({
+        descriptors: { [REGISTRY_PATH]: { ...CONTRACT_DESCRIPTOR, includes: 'toString' } }
+      })
+    )
+
+    await expect(controller.getDescriptorsForAccountOp(accountOp)).resolves.toEqual({})
+    expect(controller.emittedErrors).toHaveLength(1)
+  })
+
+  test('describes a typed message with the descriptor matching its primary type', async () => {
+    const controller = makeController(
+      makeRegistry({
+        eip712Index: {
+          [`eip155:1:${VERIFYING_CONTRACT}`]: [EIP712_PATH]
+        },
+        descriptors: {
+          [EIP712_PATH]: {
+            display: {
+              formats: {
+                'Order(uint256 amount)': {
+                  intent: 'Place order',
+                  fields: [{ path: 'amount', label: 'Amount', visible: 'always' }]
+                }
+              }
+            }
+          }
+        }
+      })
+    )
     const message = {
       content: {
         kind: 'typedMessage',
-        types: {},
-        domain: { chainId: 1, verifyingContract: CONTRACT_ADDRESS },
-        message: {},
-        primaryType: 'SafeTx'
+        types: { Order: [{ name: 'amount', type: 'uint256' }] },
+        domain: { chainId: 1, verifyingContract: VERIFYING_CONTRACT },
+        message: { amount: '1' },
+        primaryType: 'Order'
       },
       chainId: 1n
-    } as Message
+    } as unknown as Message
+
+    const descriptor = await controller.getDescriptorForMessage(message)
+
+    expect(descriptor?.path).toBe(EIP712_PATH)
+    expect(controller.emittedErrors).toEqual([])
+  })
+
+  test('finds the format of a typed message in an include that loops, after another lookup', async () => {
+    const OTHER_CONTRACT = '0x4444444444444444444444444444444444444444'
+    const LOOP_A = 'registry/test/eip712-LoopA.json'
+    const LOOP_B = 'registry/test/eip712-LoopB.json'
+    const controller = makeController(
+      makeRegistry({
+        eip712Index: {
+          [`eip155:1:${VERIFYING_CONTRACT}`]: [LOOP_A],
+          [`eip155:1:${OTHER_CONTRACT}`]: [LOOP_B]
+        },
+        descriptors: {
+          // A includes B, and B includes A: only A has the format
+          [LOOP_A]: {
+            includes: LOOP_B,
+            display: { formats: { 'Order(uint256 amount)': { intent: 'Place order', fields: [] } } }
+          },
+          [LOOP_B]: { includes: LOOP_A }
+        }
+      })
+    )
+    const makeMessage = (verifyingContract: string) =>
+      ({
+        content: {
+          kind: 'typedMessage',
+          types: { Order: [{ name: 'amount', type: 'uint256' }] },
+          domain: { chainId: 1, verifyingContract },
+          message: { amount: '1' },
+          primaryType: 'Order'
+        },
+        chainId: 1n
+      }) as unknown as Message
+
+    // Reads the formats of B while A is on the chain of includes, which leaves out those of A
+    await controller.getDescriptorForMessage(makeMessage(VERIFYING_CONTRACT))
+    const descriptor = await controller.getDescriptorForMessage(makeMessage(OTHER_CONTRACT))
+
+    expect(descriptor?.path).toBe(LOOP_B)
+  })
+
+  test('returns no descriptor for a typed message the registry does not have', async () => {
+    const controller = makeController(makeRegistry())
+    const message = {
+      content: {
+        kind: 'typedMessage',
+        types: { Order: [{ name: 'amount', type: 'uint256' }] },
+        domain: { chainId: 1, verifyingContract: VERIFYING_CONTRACT },
+        message: { amount: '1' },
+        primaryType: 'Order'
+      },
+      chainId: 1n
+    } as unknown as Message
 
     await expect(controller.getDescriptorForMessage(message)).resolves.toBeNull()
-    expect(callRelayer).not.toHaveBeenCalled()
-    expect(provider.getStorage).not.toHaveBeenCalled()
-  })
-
-  test('waits for the persisted clear signing opt-out before making requests', async () => {
-    let isClearSigningEnabled = true
-    let finishLoading!: () => void
-    const initialLoadPromise = new Promise<void>((resolve) => {
-      finishLoading = resolve
-    })
-    const featureFlags = {
-      initialLoadPromise,
-      isFeatureEnabled: jest.fn(() => isClearSigningEnabled)
-    } as unknown as IFeatureFlagsController
-    const callRelayer = makeCallRelayer()
-    const controller = makeController(makeStorage(), callRelayer, featureFlags)
-
-    const descriptorsPromise = controller.getDescriptorsForAccountOp(accountOp)
-    expect(callRelayer).not.toHaveBeenCalled()
-
-    isClearSigningEnabled = false
-    finishLoading()
-
-    await expect(descriptorsPromise).resolves.toEqual({})
-    expect(callRelayer).not.toHaveBeenCalled()
-  })
-
-  test('returns no cached descriptors after clear signing is disabled', async () => {
-    let isClearSigningEnabled = true
-    const featureFlags = {
-      initialLoadPromise: undefined,
-      isFeatureEnabled: jest.fn(() => isClearSigningEnabled)
-    } as unknown as IFeatureFlagsController
-    const callRelayer = makeCallRelayer()
-    const controller = makeController(makeStorage(), callRelayer, featureFlags)
-
-    await expect(controller.getDescriptorsForAccountOp(accountOp)).resolves.not.toEqual({})
-
-    isClearSigningEnabled = false
-    callRelayer.mockClear()
-
-    await expect(controller.getDescriptorsForAccountOp(accountOp)).resolves.toEqual({})
-    expect(callRelayer).not.toHaveBeenCalled()
-  })
-
-  test('persists the fetched descriptors as a full snapshot', async () => {
-    const storage = makeStorage()
-    const controller = makeController(storage, makeCallRelayer())
-
-    await controller.getDescriptorsForAccountOp(accountOp)
-    // The write is fire-and-forget, so let the queued persist settle
-    await new Promise((resolve) => {
-      setTimeout(resolve, 0)
-    })
-
-    const persisted = storage.store.erc7730RegistryCache
-    expect(persisted.calldataIndex.value).toEqual({
-      [`eip155:1:${CONTRACT_ADDRESS}`]: REGISTRY_PATH
-    })
-    expect(Object.keys(persisted.descriptors)).toEqual([`/${REGISTRY_PATH}`])
-    // A full snapshot write, never a read-modify-write of the stored value, so two concurrent
-    // fetches can't drop each other's entries.
-    expect(storage.set).toHaveBeenCalledWith('erc7730RegistryCache', expect.any(Object))
-  })
-
-  test('serves a persisted descriptor without calling the relayer after a restart', async () => {
-    const storage = makeStorage()
-    await makeController(storage, makeCallRelayer()).getDescriptorsForAccountOp(accountOp)
-    await new Promise((resolve) => {
-      setTimeout(resolve, 0)
-    })
-
-    // Simulate a service worker restart: a new controller starts with an empty in-memory cache,
-    // storage survives.
-    const callRelayer = makeCallRelayer()
-    const descriptors = await makeController(storage, callRelayer).getDescriptorsForAccountOp(
-      accountOp
-    )
-
-    expect(Object.keys(descriptors)).toHaveLength(1)
-    expect(callRelayer).not.toHaveBeenCalled()
-  })
-
-  test('does not rewrite storage when everything was served from cache', async () => {
-    const storage = makeStorage()
-    const controller = makeController(storage, makeCallRelayer())
-
-    await controller.getDescriptorsForAccountOp(accountOp)
-    await new Promise((resolve) => {
-      setTimeout(resolve, 0)
-    })
-    const writesAfterFirstFetch = storage.set.mock.calls.length
-
-    await controller.getDescriptorsForAccountOp(accountOp)
-    await new Promise((resolve) => {
-      setTimeout(resolve, 0)
-    })
-
-    expect(storage.set.mock.calls.length).toBe(writesAfterFirstFetch)
-  })
-
-  test('collapses the concurrent lookups of one accountOp into a single request', async () => {
-    // The guard behind this: nothing may await between finding no in-flight request and storing
-    // one. Every call of an accountOp asks for the same shared index, all at once.
-    const callRelayer = makeCallRelayer()
-    const controller = makeController(makeStorage(), callRelayer)
-    const call = { to: CONTRACT_ADDRESS, value: 0n, data: '0x12345678' }
-
-    await controller.getDescriptorsForAccountOp({
-      chainId: 1n,
-      calls: [call, call, call, call, call, call, call, call, call, call]
-    } as AccountOp)
-
-    expect(
-      callRelayer.mock.calls.filter(([path]) => path === '/v2/erc7730/account-op')
-    ).toHaveLength(1)
-    expect(
-      callRelayer.mock.calls.filter(([path]) => path === '/v2/erc7730/fetch-descriptor')
-    ).toHaveLength(1)
-  })
-
-  test('prunes persisted entries past their TTL the next time it writes', async () => {
-    const storage = makeStorage({
-      calldataIndex: {
-        value: { [`eip155:1:${CONTRACT_ADDRESS}`]: REGISTRY_PATH },
-        fetchedAt: Date.now()
-      },
-      eip712Index: null,
-      descriptors: {
-        '/registry/test/expired.json': {
-          value: { display: { formats: {} } },
-          fetchedAt: Date.now() - ERC7730_CACHE_TTL_MS - 1
-        }
-      }
-    })
-    const callRelayer = makeCallRelayer()
-    const controller = makeController(storage, callRelayer)
-
-    await controller.getDescriptorsForAccountOp(accountOp)
-    await new Promise((resolve) => {
-      setTimeout(resolve, 0)
-    })
-
-    // The index was fresh in storage, so only the descriptor behind it had to be fetched
-    expect(
-      callRelayer.mock.calls.filter(([path]) => path === '/v2/erc7730/account-op')
-    ).toHaveLength(0)
-    // That fetch triggers a write, and the expired entry is not carried into it - which is what
-    // stops the stored blob from growing without bound
-    expect(Object.keys(storage.store.erc7730RegistryCache.descriptors)).toEqual([
-      `/${REGISTRY_PATH}`
-    ])
-  })
-
-  test('drops the least recently used descriptors once the cache is over its cap', async () => {
-    // Without a cap, someone who interacts with many contracts inside one TTL window grows the
-    // stored blob without limit, and the whole blob is rewritten on every newly fetched descriptor
-    const descriptors: Record<string, any> = {}
-    for (let index = 0; index < ERC7730_MAX_CACHED_DESCRIPTORS; index += 1) {
-      descriptors[`/registry/test/${index}.json`] = {
-        value: { display: { formats: {} } },
-        fetchedAt: Date.now()
-      }
-    }
-    const storage = makeStorage({ calldataIndex: null, eip712Index: null, descriptors })
-    const controller = makeController(storage, makeCallRelayer())
-
-    await controller.getDescriptorsForAccountOp(accountOp)
-    await new Promise((resolve) => {
-      setTimeout(resolve, 0)
-    })
-
-    const persisted = storage.store.erc7730RegistryCache.descriptors
-    expect(Object.keys(persisted)).toHaveLength(ERC7730_MAX_CACHED_DESCRIPTORS)
-    // The one just fetched is kept, the least recently used one is the one that goes
-    expect(persisted[`/${REGISTRY_PATH}`]).toBeDefined()
-    expect(persisted['/registry/test/0.json']).toBeUndefined()
   })
 
   test('replies to the UI request with the resolved descriptors', async () => {
     const sendUiMessage = jest.fn()
     const controller = new Erc7730Controller({
-      storage: makeStorage(),
-      callRelayer: makeCallRelayer() as any,
-      featureFlags: makeFeatureFlags(),
+      registry: declareSupportedSchema(makeRegistry()),
       ui: makeUi(sendUiMessage)
     })
 
@@ -286,28 +428,8 @@ describe('Erc7730Controller', () => {
     expect(sendUiMessage).toHaveBeenCalledWith({
       requestId: 'request-1',
       ok: true,
-      res: expect.any(Object)
+      res: expect.objectContaining({ 0: expect.objectContaining({ path: REGISTRY_PATH }) })
     })
-  })
-
-  test('replies to the UI request with an empty result when clear signing is disabled', async () => {
-    const sendUiMessage = jest.fn()
-    const callRelayer = makeCallRelayer()
-    const controller = new Erc7730Controller({
-      storage: makeStorage(),
-      callRelayer,
-      featureFlags: makeFeatureFlags(false),
-      ui: makeUi(sendUiMessage)
-    })
-
-    await controller.resolveDescriptorsForAccountOp(accountOp, 'request-1')
-
-    expect(sendUiMessage).toHaveBeenCalledWith({
-      requestId: 'request-1',
-      ok: true,
-      res: {}
-    })
-    expect(callRelayer).not.toHaveBeenCalled()
   })
 
   describe('Safe singleton lookup', () => {
@@ -319,37 +441,35 @@ describe('Erc7730Controller', () => {
     // Any contract that is not a SafeProxy, e.g. one deployed to impersonate a registered protocol
     const SPOOF_CODE = '0x6080604052600080fdfea164736f6c6343000818000a'
 
-    const resolveProxyCall = async (code: string, singleton: string) => {
-      const callRelayer = jest.fn(async (path: string) => {
-        if (path === '/v2/erc7730/account-op') {
-          return {
-            success: true,
-            data: {
-              [`eip155:1:${LIFI_DIAMOND}`]: LIFI_PATH,
-              [`eip155:1:${SAFE_SINGLETON}`]: SAFE_PATH
-            },
-            errorState: []
-          }
-        }
-
-        return {
-          success: true,
-          display: { formats: { 'test()': { intent: 'Proxy test', fields: [] } } }
-        }
-      })
-      const provider = {
-        getCode: jest.fn(async () => code),
-        getStorage: jest.fn(async () => `0x000000000000000000000000${singleton.slice(2)}`)
+    const proxyRegistry: Erc7730Registry = {
+      calldataIndex: {
+        [`eip155:1:${LIFI_DIAMOND}`]: LIFI_PATH,
+        [`eip155:1:${SAFE_SINGLETON}`]: SAFE_PATH
+      },
+      eip712Index: {},
+      descriptors: {
+        [LIFI_PATH]: { display: { formats: { 'test()': { intent: 'Proxy test', fields: [] } } } },
+        [SAFE_PATH]: { display: { formats: { 'test()': { intent: 'Proxy test', fields: [] } } } }
       }
-      const controller = makeController(makeStorage(), callRelayer, makeFeatureFlags(), {
+    }
+    const proxyAccountOp = {
+      chainId: 1n,
+      calls: [{ to: PROXY_ADDRESS, value: 0n, data: '0x12345678' }]
+    } as AccountOp
+
+    const makeProvider = (code: string, singleton: string) => ({
+      getCode: jest.fn(async () => code),
+      getStorage: jest.fn(async () => `0x000000000000000000000000${singleton.slice(2)}`)
+    })
+
+    const resolveProxyCall = async (code: string, singleton: string) => {
+      const provider = makeProvider(code, singleton)
+      const controller = makeController(proxyRegistry, {
         providers: { '1': provider },
         initialLoadPromise: undefined
       })
 
-      const descriptors = await controller.getDescriptorsForAccountOp({
-        chainId: 1n,
-        calls: [{ to: PROXY_ADDRESS, value: 0n, data: '0x12345678' }]
-      } as AccountOp)
+      const descriptors = await controller.getDescriptorsForAccountOp(proxyAccountOp)
 
       return { descriptors, provider }
     }
@@ -377,6 +497,111 @@ describe('Erc7730Controller', () => {
       const { descriptors } = await resolveProxyCall(SAFE_PROXY_V1_4_1_RUNTIME_CODE, SAFE_SINGLETON)
 
       expect(descriptors[0]?.path).toBe(SAFE_PATH)
+    })
+
+    test('merges every include of the Safe singleton descriptor', async () => {
+      const descriptors: Erc7730Registry['descriptors'] = {
+        ...proxyRegistry.descriptors,
+        [SAFE_PATH]: {
+          display: { formats: { 'test()': { intent: 'Proxy test', fields: [] } } },
+          includes: 'registry/safe/level-1.json'
+        }
+      }
+      for (let level = 1; level <= 6; level += 1) {
+        descriptors[`registry/safe/level-${level}.json`] =
+          level < 6
+            ? { includes: `registry/safe/level-${level + 1}.json` }
+            : { metadata: { owner: 'Deepest include' } }
+      }
+      const controller = makeController(
+        { ...proxyRegistry, descriptors },
+        {
+          providers: { '1': makeProvider(SAFE_PROXY_V1_4_1_RUNTIME_CODE, SAFE_SINGLETON) },
+          initialLoadPromise: undefined
+        }
+      )
+
+      const found = await controller.getDescriptorsForAccountOp(proxyAccountOp)
+
+      expect(found[0]?.path).toBe(SAFE_PATH)
+      expect(found[0]?.descriptor.metadata?.owner).toBe('Deepest include')
+    })
+
+    test('reads a Safe proxy once for concurrent and later lookups', async () => {
+      const provider = makeProvider(SAFE_PROXY_V1_4_1_RUNTIME_CODE, SAFE_SINGLETON)
+      const controller = makeController(proxyRegistry, {
+        providers: { '1': provider },
+        initialLoadPromise: undefined
+      })
+
+      await Promise.all([
+        controller.getDescriptorsForAccountOp(proxyAccountOp),
+        controller.getDescriptorsForAccountOp(proxyAccountOp)
+      ])
+      const descriptors = await controller.getDescriptorsForAccountOp(proxyAccountOp)
+
+      expect(descriptors[0]?.path).toBe(SAFE_PATH)
+      expect(provider.getCode).toHaveBeenCalledTimes(1)
+      expect(provider.getStorage).toHaveBeenCalledTimes(1)
+    })
+
+    test('reports a failed read and describes the call without the proxy', async () => {
+      const provider = {
+        getCode: jest.fn(async () => {
+          throw new Error('RPC unavailable')
+        }),
+        getStorage: jest.fn(async () => '0x')
+      }
+      const controller = makeController(proxyRegistry, {
+        providers: { '1': provider },
+        initialLoadPromise: undefined
+      })
+
+      await expect(controller.getDescriptorsForAccountOp(proxyAccountOp)).resolves.toEqual({})
+      expect(controller.emittedErrors).toHaveLength(1)
+    })
+
+    test.each([
+      [
+        'fails',
+        async () => {
+          throw new Error('RPC unavailable')
+        }
+      ],
+      // Never settles, so the read times out
+      ['times out', () => new Promise<string>(() => {})]
+    ])(
+      'does not name the Safe address in the error it reports when a read %s',
+      async (_, getCode) => {
+        jest.useFakeTimers()
+        try {
+          const provider = { getCode: jest.fn(getCode), getStorage: jest.fn(async () => '0x') }
+          const controller = makeController(proxyRegistry, {
+            providers: { '1': provider },
+            initialLoadPromise: undefined
+          })
+
+          const lookup = controller.getDescriptorsForAccountOp(proxyAccountOp)
+          await jest.advanceTimersByTimeAsync(ERC7730_DESCRIPTOR_WAIT_MS)
+          await lookup
+
+          expect(controller.emittedErrors.length).toBeGreaterThan(0)
+          controller.emittedErrors.forEach(({ message, error }) => {
+            expect(`${message} ${error.message}`.toLowerCase()).not.toContain(
+              PROXY_ADDRESS.slice(2)
+            )
+          })
+        } finally {
+          jest.useRealTimers()
+        }
+      }
+    )
+
+    test('does not read the chain when no provider is available', async () => {
+      const controller = makeController(proxyRegistry)
+
+      await expect(controller.getDescriptorsForAccountOp(proxyAccountOp)).resolves.toEqual({})
+      expect(controller.emittedErrors).toEqual([])
     })
   })
 })

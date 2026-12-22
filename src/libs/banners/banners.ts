@@ -1,11 +1,15 @@
 import { FEE_COLLECTOR } from '@/consts/addresses'
 import { ENS_EXPIRY_WARN_WINDOW_IN_MS } from '@/services/ensDomains/ensDomains'
+import { NameServiceId } from '@/services/nameResolvers/types'
 
 import { Account, AccountId } from '../../interfaces/account'
 import { Banner, BannerType } from '../../interfaces/banner'
 import { Network } from '../../interfaces/network'
+import { ADDRESS_CHECK_BANNER_IDS } from '../../interfaces/phishing'
+import { SignAccountOpBanner } from '../../interfaces/signAccountOp'
 import { SwapAndBridgeActiveRoute } from '../../interfaces/swapAndBridge'
 import { CallsUserRequest, UserRequest } from '../../interfaces/userRequest'
+import isSameAddr from '../../utils/isSameAddr'
 import { PositionCountOnDisabledNetworks } from '../defiPositions/types'
 import { HumanizerVisualization } from '../humanizer/interfaces'
 import { getIsBridgeRoute, getIsIntentRoute } from '../swapAndBridge/swapAndBridge'
@@ -17,108 +21,78 @@ export const getCurrentAccountBanners = (banners: Banner[], selectedAccount?: Ac
     return banner.meta.accountAddr === selectedAccount
   })
 
+/** The route statuses that get a banner, in the order their banners are shown */
+const INTENT_BANNER_STATUSES: SwapAndBridgeActiveRoute['routeStatus'][] = [
+  'in-progress',
+  'failed',
+  'refunded',
+  'completed'
+]
+
+const getIntentBanner = (route: SwapAndBridgeActiveRoute, accountAddr: AccountId): Banner => {
+  const actionWord = route.route && getIsBridgeRoute(route.route) ? 'Bridge' : 'Swap'
+  const fromSymbol = route.fromAsset?.symbol
+  const toSymbol = route.toAsset?.symbol
+  const text = fromSymbol && toSymbol ? `${fromSymbol} to ${toSymbol}` : ''
+
+  let type: BannerType = 'success'
+  let title = `${actionWord} completed`
+  if (route.routeStatus === 'in-progress') {
+    type = 'info'
+    title = `${actionWord} in progress`
+  } else if (route.routeStatus === 'failed') {
+    type = 'error'
+    title = `${actionWord} failed`
+  } else if (route.routeStatus === 'refunded') {
+    type = 'warning'
+    title = `${actionWord} refunded`
+  }
+
+  return {
+    id: `bridge-in-progress-${route.activeRouteId}`,
+    type,
+    category: 'bridge-in-progress',
+    title,
+    text,
+    meta: {
+      accountAddr,
+      activeRouteId: route.activeRouteId
+    },
+    actions: [
+      {
+        actionName: 'view-bridge',
+        label: 'View'
+      }
+    ],
+    dismissAction: {
+      label: 'Dismiss',
+      actionName: 'close-bridge',
+      meta: {
+        activeRouteIds: [route.activeRouteId],
+        isHideStyle: true
+      }
+    }
+  }
+}
+
+/** One banner for each swap or bridge that finishes after the user's transaction */
 export const getIntentBanners = (
   activeRoutes: SwapAndBridgeActiveRoute[],
-  callsUserRequests: CallsUserRequest[],
   accountAddr: AccountId
-): Banner[] => {
-  const isRouteTurnedIntoAccountOp = (route: SwapAndBridgeActiveRoute) => {
-    return callsUserRequests.some((req) => {
-      return req.signAccountOp.accountOp.calls.some(
-        (call) =>
-          call.id === route.activeRouteId ||
-          call.id === `${route.activeRouteId}-revoke-approval` ||
-          call.id === `${route.activeRouteId}-approval`
-      )
-    })
-  }
-
-  const filteredRoutes = activeRoutes.filter((route) => {
-    if (!route.route || !getIsIntentRoute(route.route)) return false
-    if (route.routeStatus !== 'ready' && route.routeStatus !== 'waiting-approval-to-resolve')
-      return true
-    return !isRouteTurnedIntoAccountOp(route)
-  })
-
-  const inProgressRoutes = filteredRoutes.filter((r) => r.routeStatus === 'in-progress')
-  const failedRoutes = filteredRoutes.filter((r) => r.routeStatus === 'failed')
-  const completedRoutes = filteredRoutes.filter((r) => r.routeStatus === 'completed')
-  const refundedRoutes = filteredRoutes.filter((r) => r.routeStatus === 'refunded')
-  const allRoutes = [...inProgressRoutes, ...failedRoutes, ...completedRoutes, ...refundedRoutes]
-  const onlyBridges = filteredRoutes.every((route) => route.route && getIsBridgeRoute(route.route))
-  const onlySwaps = filteredRoutes.every((route) => route.route && !getIsBridgeRoute(route.route))
-  const actionWordUppercase = onlyBridges ? 'Bridge' : onlySwaps ? 'Swap' : 'Transaction'
-  const actionWordLower = actionWordUppercase.toLowerCase()
-
-  let title = ''
-  let text = ''
-  let type: BannerType
-  if (inProgressRoutes.length > 0) {
-    type = 'info'
-    title = `${actionWordUppercase}${inProgressRoutes.length > 1 ? 's' : ''} in progress`
-    text = `You have ${inProgressRoutes.length} pending ${actionWordLower}${
-      inProgressRoutes.length > 1 ? 's' : ''
-    }`
-  } else if (failedRoutes.length > 0) {
-    type = 'error'
-    title = `Failed ${actionWordLower}${failedRoutes.length > 1 ? 's' : ''}`
-    text = `You have ${failedRoutes.length} failed ${actionWordLower}${failedRoutes.length > 1 ? 's' : ''}${
-      completedRoutes.length > 1
-        ? ` and ${completedRoutes.length} completed ${actionWordLower}${completedRoutes.length > 1 ? 's' : ''}`
-        : ''
-    }${
-      refundedRoutes.length > 1
-        ? ` and ${refundedRoutes.length} refunded ${actionWordLower}${refundedRoutes.length > 1 ? 's' : ''}`
-        : ''
-    }`
-  } else if (refundedRoutes.length > 0) {
-    type = 'warning'
-    title = `Refunded ${actionWordLower}${refundedRoutes.length > 1 ? 's' : ''}`
-    text = `You have ${refundedRoutes.length} refunded ${actionWordLower}${
-      refundedRoutes.length > 1 ? 's' : ''
-    }${
-      completedRoutes.length > 1
-        ? ` and ${completedRoutes.length} completed ${actionWordLower}${completedRoutes.length > 1 ? 's' : ''}`
-        : ''
-    }`
-  } else {
-    type = 'success'
-    title = `${actionWordUppercase}${completedRoutes.length > 1 ? 's' : ''} completed`
-    text = `You have ${completedRoutes.length} completed ${actionWordLower}${
-      completedRoutes.length > 1 ? 's' : ''
-    }.`
-  }
-
-  const banners: Banner[] = []
-  if (allRoutes.length > 0) {
-    banners.push({
-      id: 'bridge-in-progress',
-      type,
-      category: 'bridge-in-progress',
-      title,
-      text,
-      meta: {
-        accountAddr
-      },
-      actions: [
-        {
-          actionName: 'view-bridge',
-          label: 'View'
-        }
-      ],
-      dismissAction: {
-        label: 'Dismiss',
-        actionName: 'close-bridge',
-        meta: {
-          activeRouteIds: allRoutes.map((r) => r.activeRouteId),
-          isHideStyle: true
-        }
-      }
-    })
-  }
-
-  return banners
-}
+): Banner[] =>
+  activeRoutes
+    .filter(
+      (route) =>
+        !!route.route &&
+        getIsIntentRoute(route.route) &&
+        INTENT_BANNER_STATUSES.includes(route.routeStatus)
+    )
+    .sort(
+      (a, b) =>
+        INTENT_BANNER_STATUSES.indexOf(a.routeStatus) -
+        INTENT_BANNER_STATUSES.indexOf(b.routeStatus)
+    )
+    .map((route) => getIntentBanner(route, accountAddr))
 
 export const getSafeMessageRequestBanners = (
   account: Account,
@@ -315,18 +289,51 @@ export const getKeySyncBanner = (addr: string, email: string, keys: string[]) =>
 
 export const ensExpiryBannerId = 'ens-expiry-banner'
 
+const WNS_APP_URL = 'https://wei.domains/'
+
+/** Where the user renews an expiring name, per service. A service without one gets no Renew button. */
+const getNameRenewUrl = (serviceId: NameServiceId, name: string): string | null => {
+  if (serviceId === 'ens') return `https://app.ens.domains/${name}?referrer=${FEE_COLLECTOR}`
+  // The app prefills its search with the name in the hash
+  if (serviceId === 'wns') return `${WNS_APP_URL}#${name}`
+  return null
+}
+
+const getNameExpiryText = ({
+  serviceId,
+  hasExpired
+}: {
+  serviceId: NameServiceId
+  hasExpired: boolean
+}): string => {
+  // A .wei name stops working on its expiry date; its grace period only lets the owner renew it
+  if (serviceId === 'wns') {
+    return hasExpired
+      ? 'It no longer works. Renew it now - once released, the name can be taken over and funds others send to it could reach someone else.'
+      : 'Renew it to keep it working. It stops working on its expiry date, and it can then be taken over, so funds others send to the name could reach someone else.'
+  }
+
+  return hasExpired
+    ? 'It is in the grace period. Renew it now - once released, the name can be taken over and funds others send to it could reach someone else.'
+    : 'Renew it to keep ownership. Expired names can be taken over, and funds others send to the name could reach someone else.'
+}
+
 /**
- * Banner warning that the selected account's own ENS name is expiring soon or is in the grace period.
- * Escalates from a warning to an error once the name has expired.
+ * Banner warning that the selected account's own primary name is expiring soon or is in the grace
+ * period. Escalates from a warning to an error once the name has expired. Null outside that window.
  */
-export const getEnsExpiryBanner = ({
+export const getNameExpiryBanner = ({
   accountAddr,
-  ens,
+  name,
+  serviceId,
+  serviceLabel,
   expiresAt,
   gracePeriodEndsAt
 }: {
   accountAddr: string
-  ens: string
+  name: string
+  serviceId: NameServiceId
+  serviceLabel: string
   expiresAt: number
   gracePeriodEndsAt: number
 }): Banner | null => {
@@ -337,25 +344,24 @@ export const getEnsExpiryBanner = ({
 
   const hasExpired = now > expiresAt
   const type: BannerType = hasExpired ? 'error' : 'warning'
+  const renewUrl = getNameRenewUrl(serviceId, name)
 
   return {
     id: ensExpiryBannerId,
     type,
     title: hasExpired
-      ? `Your ENS name ${ens} has expired`
-      : `Your ENS name ${ens} is expiring soon`,
-    text: hasExpired
-      ? 'It is in the grace period. Renew it now - once released, the name can be taken over and funds others send to it could reach someone else.'
-      : 'Renew it to keep ownership. Expired names can be taken over, and funds others send to the name could reach someone else.',
-    actions: [
-      {
-        actionName: 'open-external-url',
-        meta: {
-          url: `https://app.ens.domains/${ens}?referrer=${FEE_COLLECTOR}`
-        },
-        label: 'Renew'
-      }
-    ],
+      ? `Your ${serviceLabel} name ${name} has expired`
+      : `Your ${serviceLabel} name ${name} is expiring soon`,
+    text: getNameExpiryText({ serviceId, hasExpired }),
+    actions: renewUrl
+      ? [
+          {
+            actionName: 'open-external-url',
+            meta: { url: renewUrl, shouldOpenInAppBrowser: true },
+            label: 'Renew'
+          }
+        ]
+      : [],
     dismissAction: {
       actionName: 'dismiss-ens-expiry-banner',
       label: 'Dismiss'
@@ -439,7 +445,13 @@ export const getDefiPositionsOnDisabledNetworksForTheSelectedAccount = ({
   return banners
 }
 
-export function getScamDetectedText(blacklistedItems: HumanizerVisualization[]) {
+/** What the user is asked to sign, as named in the scam check banners */
+type ScamCheckSubject = 'transaction' | 'message'
+
+function getScamDetectedText(
+  blacklistedItems: HumanizerVisualization[],
+  subject: ScamCheckSubject
+) {
   const blacklistedItemsCount = blacklistedItems.length
   const hasScamAddress = blacklistedItems.some((i) => i.type === 'address')
   const hasScamToken = blacklistedItems.some((i) => i.type === 'token')
@@ -456,11 +468,72 @@ export function getScamDetectedText(blacklistedItems: HumanizerVisualization[]) 
     label = isSingle ? 'token' : 'tokens'
   }
 
-  const prefix = isSingle
-    ? `The destination ${label}`
-    : `${blacklistedItemsCount} of the destination ${label}`
+  // A message has no destination, the address can be e.g. the one allowed to spend a token
+  if (subject === 'transaction') label = `destination ${label}`
 
-  return `${prefix} in this transaction ${
+  const prefix = isSingle ? `The ${label}` : `${blacklistedItemsCount} of the ${label}`
+
+  return `${prefix} in this ${subject} ${
     isSingle ? 'was' : 'were'
   } flagged as dangerous. Proceed at your own risk.`
+}
+
+type ScamCheckableVisualization = HumanizerVisualization & { address: string }
+
+const isScamCheckable = (
+  visualization: HumanizerVisualization
+): visualization is ScamCheckableVisualization =>
+  (visualization.type === 'token' || visualization.type === 'address') && !!visualization.address
+
+/**
+ * The addresses and tokens to look for in the scam list. Leaves out only the account that signs.
+ */
+export const getScamCheckableVisualizations = (
+  visualizations: HumanizerVisualization[],
+  signingAccountAddr: AccountId
+): ScamCheckableVisualization[] =>
+  visualizations
+    .filter(isScamCheckable)
+    .filter(({ address }) => !isSameAddr(address, signingAccountAddr))
+
+/**
+ * The banners for the scam check results set on the visualizations. Empty while the check still
+ * runs, and when it finds nothing.
+ */
+export function getScamCheckBanners(
+  visualizations: HumanizerVisualization[],
+  subject: ScamCheckSubject
+): SignAccountOpBanner[] {
+  // Keep only token/address types AND ensure uniqueness by address
+  const addressVisualizations = Array.from(
+    new Map(
+      visualizations.filter(isScamCheckable).map((v) => [v.address.toLowerCase(), v]) // key: address → value: visualization
+    ).values()
+  )
+
+  const blacklistedItems = addressVisualizations.filter((v) => v.verification === 'BLACKLISTED')
+
+  if (blacklistedItems.length) {
+    return [
+      {
+        id: ADDRESS_CHECK_BANNER_IDS.BLACKLISTED,
+        type: 'error',
+        title: `Potentially harmful ${subject}`,
+        text: getScamDetectedText(blacklistedItems, subject)
+      }
+    ]
+  }
+
+  if (addressVisualizations.some((v) => v.verification === 'FAILED_TO_GET')) {
+    return [
+      {
+        id: ADDRESS_CHECK_BANNER_IDS.FAILED_TO_GET,
+        type: 'warning',
+        title: 'Safety check unavailable',
+        text: `We couldn't check the addresses or tokens in this ${subject} for malicious activity. Proceed with caution.`
+      }
+    ]
+  }
+
+  return []
 }

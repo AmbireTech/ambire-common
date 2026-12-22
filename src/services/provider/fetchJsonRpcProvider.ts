@@ -39,7 +39,7 @@ export class FetchJsonRpcProvider extends JsonRpcProvider {
         signal: controller.signal
       })
 
-      if (response.ok) return FetchJsonRpcProvider.#readResult(connection, response)
+      if (response.ok) return await FetchJsonRpcProvider.#readResult(connection, response)
 
       const failed = await FetchJsonRpcProvider.#toFetchResponse(connection, response)
 

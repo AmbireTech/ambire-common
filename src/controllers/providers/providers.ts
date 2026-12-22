@@ -1,18 +1,24 @@
 import { Contract } from 'ethers'
 
 import { IEventEmitterRegistryController, Statuses } from '../../interfaces/eventEmitter'
-import { IFeatureFlagsController } from '../../interfaces/featureFlags'
 import { Network } from '../../interfaces/network'
 import { IProvidersController, RPCProvider, RPCProviders } from '../../interfaces/provider'
 import { IStorageController } from '../../interfaces/storage'
+import { ITokenPricesController } from '../../interfaces/tokenPrices'
 import { getAccountOpBalanceChanges } from '../../libs/accountOp/balanceChanges'
+import { isMevProtectionSupported } from '../../libs/mevProtection/mevProtection'
 import { getProviderBatchMaxCount } from '../../libs/networks/networks'
 import { GetOptions, Portfolio, TokenResult } from '../../libs/portfolio'
 import {
   WALLET_STAKING_CHAIN_ID,
   xWalletShareValueCache
 } from '../../libs/walletStaking/shareValue'
-import { getProviderConnectionUrl, getRpcProvider } from '../../services/provider'
+import {
+  createMevProtectionClient,
+  getProviderConnectionUrl,
+  getRpcProvider,
+  MevProtectionClient
+} from '../../services/provider'
 import { getDebugTraceTransaction } from '../../utils/debugTransaction'
 import EventEmitter from '../eventEmitter/eventEmitter'
 
@@ -27,7 +33,8 @@ const batchMaxSize = 24576
 
 /**
  * The ProvidersController manages RPC providers, enabling the extension to communicate with the blockchain.
- * Each network requires an initialized JsonRpcProvider, and the provider must be reinitialized whenever network.selectedRpcUrl changes.
+ * Each enabled network requires an initialized JsonRpcProvider, and the provider must be reinitialized whenever network.selectedRpcUrl changes.
+ * Disabled networks never get a provider, so nothing that reads `providers` can call their RPC.
  */
 export class ProvidersController extends EventEmitter implements IProvidersController {
   #storage: IStorageController
@@ -36,11 +43,19 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
 
   #sendUiMessage: (params: {}) => void
 
-  #featureFlags?: IFeatureFlagsController
+  #tokenPrices?: ITokenPricesController
 
   #providers: RPCProviders = {}
 
   #providersProxy: RPCProviders
+
+  /**
+   * Send-only clients of the networks that have an MEV protection service set up
+   * (`network.mevProtectionRpcUrl`). Kept private, as their URLs may carry the user's own settings
+   */
+  #mevProtectionClients: {
+    [chainId: string]: { rpcUrl: string; client: MevProtectionClient } | undefined
+  } = {}
 
   #providerInitPromises: {
     [chainId: string]:
@@ -72,23 +87,24 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
     getNetworks,
     sendUiMessage,
     eventEmitterRegistry,
-    featureFlags
+    tokenPrices
   }: {
     storage: IStorageController
     getNetworks: () => Network[]
     sendUiMessage: (params: {}) => void
     eventEmitterRegistry?: IEventEmitterRegistryController
-    featureFlags?: IFeatureFlagsController
+    /** Prices the tokens whose info is looked up; without it they are left unpriced */
+    tokenPrices?: ITokenPricesController
   }) {
     super(eventEmitterRegistry)
     this.#storage = storage
     this.#getNetworks = getNetworks
     this.#sendUiMessage = sendUiMessage
-    this.#featureFlags = featureFlags
+    this.#tokenPrices = tokenPrices
 
     /**
      * Proxy over the providers map that:
-     * - Lazily initializes a provider when a chainId is accessed
+     * - Lazily initializes a provider when the chainId of an enabled network is accessed
      * - Removes and destroys providers for networks no longer in allNetworks
      * - Emits updates only when the providers set actually changes
      */
@@ -107,7 +123,7 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
 
           const chainId = BigInt(prop.toString())
           const network = getNetworks().find((n) => n.chainId === chainId)
-          if (network) void this.#autoInitProvider(chainId)
+          if (network && !network.disabled) void this.#autoInitProvider(chainId)
         } catch (error) {
           console.error(`Failed to auto set provider for chainId: ${prop.toString()}`, error)
         }
@@ -158,7 +174,7 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
   async init({ networks }: { networks: Network[] }) {
     await this.initialLoadPromise
 
-    await Promise.all(networks.map((n) => this.setProvider(n)))
+    await Promise.all(networks.filter((n) => !n.disabled).map((n) => this.syncProvider(n)))
     this.emitUpdate()
   }
 
@@ -166,7 +182,7 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
     const network = this.#getNetworks().find((n) => n.chainId === chainId)
 
     if (network) {
-      await this.setProvider(network)
+      await this.syncProvider(network)
     } else if (rpcUrl) {
       this.#providers[chainId.toString()] = getRpcProvider([rpcUrl], chainId, rpcUrl)
     }
@@ -174,9 +190,21 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
     this.emitUpdate()
   }
 
-  async setProvider(network: Network, opts?: { forceUpdate: boolean }) {
+  /**
+   * Creates the provider of the network, or replaces it if its RPC url changed. A disabled
+   * network gets its provider removed instead, as its RPC must not be called.
+   */
+  async syncProvider(network: Network, opts?: { forceUpdate: boolean }) {
     const { forceUpdate = false } = opts || {}
     const stringChainId = network.chainId.toString()
+
+    if (network.disabled) {
+      // A provider that is still being created would otherwise be added after the removal
+      await this.#providerInitPromises[stringChainId]?.promise.catch(() => {})
+      this.removeProvider(network.chainId)
+      return
+    }
+
     const provider = this.#providers[stringChainId]
     const providerConnectionUrl = getProviderConnectionUrl(network)
     const isRpcUrlChanged = provider?._getConnection().url !== providerConnectionUrl
@@ -261,6 +289,7 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
   }
 
   removeProvider(chainId: bigint) {
+    delete this.#mevProtectionClients[chainId.toString()]
     if (!this.#providers[chainId.toString()]) return
 
     this.#providers[chainId.toString()]?.destroy()
@@ -268,12 +297,39 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
     this.emitUpdate()
   }
 
+  /**
+   * The client to send signed raw transactions through, when the network has a private
+   * sending service set up. Created on first use and replaced when its URL changes.
+   * Only `eth_sendRawTransaction` (and checks around it) should go through it: MEV protection
+   * services may refuse every other request, e.g. `eth_call`.
+   */
+  getMevProtectionClient(chainId: bigint): MevProtectionClient | undefined {
+    const stringChainId = chainId.toString()
+    const network = this.#getNetworks().find((n) => n.chainId === chainId)
+    // Not applied on networks it isn't offered on, as the user can't see or turn it off there
+    const isApplied = !!network && !network.disabled && isMevProtectionSupported(chainId)
+    const mevProtectionRpcUrl = isApplied ? network.mevProtectionRpcUrl : undefined
+
+    if (!mevProtectionRpcUrl) {
+      delete this.#mevProtectionClients[stringChainId]
+      return undefined
+    }
+
+    const existing = this.#mevProtectionClients[stringChainId]
+    if (existing && existing.rpcUrl === mevProtectionRpcUrl) return existing.client
+
+    const client = createMevProtectionClient(mevProtectionRpcUrl)
+    this.#mevProtectionClients[stringChainId] = { rpcUrl: mevProtectionRpcUrl, client }
+
+    return client
+  }
+
   toggleBatching() {
     return this.withStatus('toggleBatching', async () => {
       this.isBatchingEnabled = !this.isBatchingEnabled
       await this.#storage.set('isBatchingEnabled', this.isBatchingEnabled)
 
-      await Promise.all(this.#getNetworks().map((n) => this.setProvider(n, { forceUpdate: true })))
+      await Promise.all(this.#getNetworks().map((n) => this.syncProvider(n, { forceUpdate: true })))
       this.emitUpdate()
     })
   }
@@ -321,6 +377,16 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
     },
     requestId: string
   ) {
+    const network = this.#getNetworks().find((n) => n.chainId === chainId)
+    // Expected, as disabled networks have no provider, so it isn't reported as an error
+    if (network?.disabled) {
+      return this.#sendUiMessage({
+        requestId,
+        ok: false,
+        error: `${network.name} is turned off`
+      })
+    }
+
     const provider = this.providers[chainId.toString()]
     if (!provider) {
       this.emitError({
@@ -400,7 +466,25 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
       })
     }
 
+    // Expected, as disabled networks have no provider, so it isn't reported as an error
+    if (network.disabled) {
+      return this.#sendUiMessage({
+        requestId,
+        ok: false,
+        error: `${network.name} is turned off`
+      })
+    }
+
     const provider = this.providers[network.chainId.toString()]
+    if (!provider) {
+      this.emitError({
+        error: new Error('callContractAndSendResToUi: provider not found'),
+        message: 'Provider not found',
+        level: 'silent'
+      })
+      return this.#sendUiMessage({ requestId, ok: false, error: 'Provider not found' })
+    }
+
     const contract = new Contract(address, [abi], provider)
 
     if (typeof contract[method] !== 'function') {
@@ -508,14 +592,8 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
     }
 
     try {
-      const portfolio = new Portfolio(
-        fetch as any,
-        provider,
-        network,
-        undefined,
-        undefined,
-        () => this.#featureFlags?.isFeatureEnabled('tokenPrices') !== false
-      )
+      // Only the balances are read, so no token is priced
+      const portfolio = new Portfolio(provider, network)
 
       // create a wrapper function so that we could pass it correctly
       // to the required type for getAccountOpBalanceChanges.
@@ -566,18 +644,21 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
           )
         )
       ) || []
-    const portfolio = new Portfolio(
-      fetch as any,
-      this.providers[network.chainId.toString()]!,
-      network,
-      undefined,
-      undefined,
-      () => this.#featureFlags?.isFeatureEnabled('tokenPrices') !== false
-    )
+    // The lookup may be for a network that has no provider yet (e.g. a gas tank fee on Ethereum
+    // for a transaction on another network), and the providers proxy only starts creating one
+    // in the background, so it's created here and waited for. An existing provider is never
+    // replaced, even if the passed network carries another RPC url.
+    const chainKey = network.chainId.toString()
+    if (!this.#providers[chainKey]) await this.syncProvider(network)
+    const provider = this.#providers[chainKey]
+    if (!provider) throw new Error(`No provider for ${network.name} (${network.chainId})`)
+
+    const portfolio = new Portfolio(provider, network, this.#tokenPrices)
     const options: Partial<GetOptions> = {
-      disableAutoDiscovery: true,
       additionalErc20Hints: allAddresses,
-      additionalErc721Hints: Object.fromEntries(allAddresses.map((i) => [i, [1n]]))
+      additionalErc721Hints: Object.fromEntries(allAddresses.map((i) => [i, [1n]])),
+      // Only the looked up tokens are needed
+      fetchPinned: false
     }
     const portfolioResponse = await portfolio.get(RANDOM_ADDRESS, options)
 
@@ -626,18 +707,23 @@ export class ProvidersController extends EventEmitter implements IProvidersContr
     return this.#scheduledResolveAssetInfoActions[network.chainId.toString()]?.promise
   }
 
-  // TODO: Implement on the FE once the refactor is complete and
-  // all controllers from the MainController are shared across Benzin, Legends, Extension, and Mobile
+  /**
+   * `resolveAssetInfo` for the UI, through `dispatchAndWait`. The tokens are priced through the
+   * price controller this controller was given, if any (e.g. Benzin's fee in USD).
+   */
+  // TODO: Use it in TokenOrNft too once all controllers from the MainController are shared
+  // across Benzin, Legends, Extension, and Mobile
   // TODO: remove src/services/assetInfo/assetInfo.ts
-  async resolveAssetInfoAndSendResToUi({
-    requestId,
-    address,
-    network
-  }: {
+  async resolveAssetInfoAndSendResToUi(
+    {
+      address,
+      network
+    }: {
+      address: string
+      network: Network
+    },
     requestId: string
-    address: string
-    network: Network
-  }) {
+  ) {
     this.resolveAssetInfo(address, network, (_assetInfo: any) => {
       this.#sendUiMessage({
         type: 'ResolveAssetInfo',

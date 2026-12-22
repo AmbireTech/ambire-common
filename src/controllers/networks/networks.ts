@@ -4,11 +4,11 @@ import {
   RecurringTimeout
 } from '../../classes/recurringTimeout/recurringTimeout'
 import { NETWORKS_UPDATE_INTERVAL } from '../../consts/intervals'
-import { networks as predefinedNetworks } from '../../consts/networks'
+import { ETHEREUM_CHAIN_ID, networks as predefinedNetworks } from '../../consts/networks'
 import { testnetNetworks as predefinedTestnetNetworks } from '../../consts/testnetNetworks'
 import { IEventEmitterRegistryController, Statuses } from '../../interfaces/eventEmitter'
-import { Fetch } from '../../interfaces/fetch'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
+import { Fetch } from '../../interfaces/fetch'
 import {
   AddNetworkRequestParams,
   ChainId,
@@ -21,20 +21,51 @@ import {
 import { RPCProvider } from '../../interfaces/provider'
 import { IStorageController } from '../../interfaces/storage'
 import {
+  fetchNetworkPriceIds,
   getFeaturesByNetworkProperties,
   getLoadingNetworkInfo,
   getNetworkInfo,
   getNetworksUpdatedWithRelayerNetworks,
   getValidNetworks,
-  isNetworkInfoPending
+  is4337Enabled,
+  isNetworkInfoPending,
+  omitInvalidExplorerUrl
 } from '../../libs/networks/networks'
 import { relayerCall } from '../../libs/relayerCall/relayerCall'
+import { Bundler } from '../../services/bundlers/bundler'
 import EventEmitter from '../eventEmitter/eventEmitter'
+import { onFeatureFlagChange } from '../featureFlags/onFeatureFlagChange'
 
 export const STATUS_WRAPPED_METHODS = {
   addNetwork: 'INITIAL',
   updateNetwork: 'INITIAL'
 } as const
+
+/**
+ * The networks a fresh install starts with: the predefined ones of the mode, the ones the Relayer
+ * config has as `disabledByDefault` turned off.
+ */
+const getInitialNetworks = (mode: 'mainnet' | 'testnet'): Network[] =>
+  (mode === 'mainnet' ? predefinedNetworks : predefinedTestnetNetworks).map(
+    ({ disabledByDefault, ...network }) => ({ ...network, disabled: !!disabledByDefault })
+  )
+
+/**
+ * Thrown when an update targets a chainId that isn't among the networks. Saving it anyway
+ * would store a network without a chainId and features, which breaks every following update.
+ * The chainId type and the updated fields are reported, so the crash report shows the caller.
+ */
+const getUnknownNetworkError = (chainId: ChainId, networkUpdate: Partial<Network>) => {
+  const updatedFields = Object.keys(networkUpdate).join(', ')
+
+  return new EmittableError({
+    message: "We couldn't find this network, so its settings were not saved.",
+    level: 'major',
+    error: new Error(
+      `settings: update of an unknown network, chainId: ${chainId} (${typeof chainId}), fields: ${updatedFields}`
+    )
+  })
+}
 
 /**
  * The NetworksController is responsible for managing networks. It handles both predefined networks and those
@@ -54,6 +85,14 @@ export class NetworksController extends EventEmitter implements INetworksControl
   #callRelayer: Function
 
   #featureFlags?: IFeatureFlagsController
+
+  #featureFlagChangeUnsubscribes: (() => void)[] = []
+
+  // Prevents race conditions in #refetchMissingPriceIds
+  #priceIdsRefetchId = 0
+
+  // Prevents race conditions in #refetchMissingBundlerSupport
+  #bundlerSupportRefetchId = 0
 
   #networks: { [key: string]: Network } = {}
 
@@ -83,6 +122,8 @@ export class NetworksController extends EventEmitter implements INetworksControl
 
   #onReady: () => Promise<void>
 
+  #isRelayerSyncAllowed?: () => Promise<boolean>
+
   // Holds the initial load promise, so that one can wait until it completes
   initialLoadPromise?: Promise<void>
 
@@ -97,6 +138,7 @@ export class NetworksController extends EventEmitter implements INetworksControl
     useTempProvider,
     onAddOrUpdateNetworks,
     onReady,
+    isRelayerSyncAllowed,
     featureFlags
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
@@ -113,6 +155,11 @@ export class NetworksController extends EventEmitter implements INetworksControl
     ) => Promise<void>
     onAddOrUpdateNetworks: (networks: Network[]) => void | Promise<void>
     onReady: () => Promise<void>
+    /**
+     * Whether the networks may be synced with the Relayer now. Lets the `MainController` hold the
+     * sync back during onboarding, where the user may still turn it off. Allowed when left out.
+     */
+    isRelayerSyncAllowed?: () => Promise<boolean>
     featureFlags?: IFeatureFlagsController
   }) {
     super(eventEmitterRegistry)
@@ -123,7 +170,18 @@ export class NetworksController extends EventEmitter implements INetworksControl
     this.#useTempProvider = useTempProvider
     this.#onAddOrUpdateNetworks = onAddOrUpdateNetworks
     this.#onReady = onReady
+    this.#isRelayerSyncAllowed = isRelayerSyncAllowed
     this.#featureFlags = featureFlags
+    if (featureFlags) {
+      this.#featureFlagChangeUnsubscribes = [
+        onFeatureFlagChange(featureFlags, 'tokenPrices', (isEnabled) =>
+          this.#onTokenPricesFlagChange(isEnabled)
+        ),
+        onFeatureFlagChange(featureFlags, 'erc4337', (isEnabled) =>
+          this.#onErc4337FlagChange(isEnabled)
+        )
+      ]
+    }
 
     this.initialLoadPromise = this.#load().finally(() => {
       this.initialLoadPromise = undefined
@@ -146,18 +204,173 @@ export class NetworksController extends EventEmitter implements INetworksControl
     }
   }
 
+  #isTokenPricesEnabled(): boolean {
+    return this.#featureFlags?.isFeatureEnabled('tokenPrices') !== false
+  }
+
+  #isErc4337Enabled(): boolean {
+    return this.#featureFlags?.isFeatureEnabled('erc4337') !== false
+  }
+
+  #onTokenPricesFlagChange(areTokenPricesEnabled: boolean) {
+    // The "Token prices" feature of every network depends on the opt-out
+    this.emitUpdate()
+
+    if (!areTokenPricesEnabled) return
+
+    this.#refetchMissingPriceIds().catch((error) =>
+      this.emitError({
+        level: 'silent',
+        message: 'Failed to fetch the token price details of the custom networks.',
+        error
+      })
+    )
+  }
+
+  #onErc4337FlagChange(isErc4337Enabled: boolean) {
+    if (!isErc4337Enabled) return
+
+    this.#refetchMissingBundlerSupport().catch((error) =>
+      this.emitError({
+        level: 'silent',
+        message: 'Failed to check the bundler support of the custom networks.',
+        error
+      })
+    )
+  }
+
+  /**
+   * Custom networks added (or refreshed) while the user had opted out of ERC-4337 are left
+   * without knowing whether a bundler supports them, as the bundler isn't asked then (see
+   * `getNetworkInfo`). Asks it once the user opts back in, so that smart accounts can pay their
+   * fees by themselves on these networks without having to re-add them.
+   * Custom networks saved before bundler support was stored are asked too.
+   */
+  async #refetchMissingBundlerSupport() {
+    await this.initialLoadPromise
+
+    this.#bundlerSupportRefetchId += 1
+    const refetchId = this.#bundlerSupportRefetchId
+
+    // Predefined networks get it from the network config instead
+    const networksWithoutBundlerSupport = Object.values(this.#networks).filter(
+      (network) => !network.predefined && network.erc4337.hasBundlerSupport === undefined
+    )
+    if (!networksWithoutBundlerSupport.length) return
+
+    const results = await Promise.all(
+      networksWithoutBundlerSupport.map(async ({ chainId }) => ({
+        chainId,
+        hasBundlerSupport: await Bundler.isNetworkSupported(this.#fetch, chainId).catch((error) => {
+          this.emitError({
+            level: 'silent',
+            message: `Failed to check the bundler support of network ${chainId}.`,
+            error
+          })
+          return null
+        })
+      }))
+    )
+
+    // Opted out again or a newer refetch has started in the meantime
+    if (refetchId !== this.#bundlerSupportRefetchId || !this.#isErc4337Enabled()) return
+
+    const updatedNetworks = results.flatMap(({ chainId, hasBundlerSupport }) => {
+      const stringChainId = chainId.toString()
+      const storedNetwork = this.#networks[stringChainId]
+      // The request failed, the network got removed or it got its bundler support meanwhile
+      // (e.g. its RPC was checked)
+      if (
+        hasBundlerSupport === null ||
+        !storedNetwork ||
+        storedNetwork.erc4337.hasBundlerSupport !== undefined
+      )
+        return []
+
+      const updatedNetwork: Network = {
+        ...storedNetwork,
+        erc4337: {
+          ...storedNetwork.erc4337,
+          enabled: is4337Enabled(hasBundlerSupport, storedNetwork),
+          hasBundlerSupport
+        }
+      }
+      this.#networks[stringChainId] = updatedNetwork
+
+      return [updatedNetwork]
+    })
+    if (!updatedNetworks.length) return
+
+    this.emitUpdate()
+    await this.#storage.set('networks', this.#networks)
+  }
+
+  /**
+   * Custom networks added (or refreshed) while the user had opted out of token prices
+   * are left without the ids our price API looks them up by. Fetches them once the
+   * user opts back in, so that the token prices on these networks start showing
+   * without having to re-add the network.
+   */
+  async #refetchMissingPriceIds() {
+    await this.initialLoadPromise
+
+    this.#priceIdsRefetchId += 1
+    const refetchId = this.#priceIdsRefetchId
+
+    // Predefined networks get their ids from the network config instead
+    const networksWithoutPriceIds = Object.values(this.#networks).filter(
+      (network) => !network.predefined && (!network.platformId || !network.nativeAssetId)
+    )
+    if (!networksWithoutPriceIds.length) return
+
+    const results = await Promise.all(
+      networksWithoutPriceIds.map(async ({ chainId }) => ({
+        chainId,
+        priceIds: await fetchNetworkPriceIds(this.#fetch, chainId)
+      }))
+    )
+
+    // Opted out again or a newer refetch has started in the meantime
+    if (refetchId !== this.#priceIdsRefetchId || !this.#isTokenPricesEnabled()) return
+
+    const updatedNetworks = results.flatMap(({ chainId, priceIds }) => {
+      const stringChainId = chainId.toString()
+      const storedNetwork = this.#networks[stringChainId]
+      // Not supported by the price API, the request failed or the network got removed
+      if (!priceIds || !storedNetwork) return []
+
+      const updatedNetwork = { ...storedNetwork, ...priceIds }
+      this.#networks[stringChainId] = updatedNetwork
+
+      return [updatedNetwork]
+    })
+    if (!updatedNetworks.length) return
+
+    this.emitUpdate()
+    await this.#storage.set('networks', this.#networks)
+
+    // Reloads the portfolio on these networks, so that their token prices show up
+    // right away. Disabled networks are left out, because for them this callback
+    // removes the network data instead.
+    const enabledUpdatedNetworks = updatedNetworks.filter((network) => !network.disabled)
+    if (enabledUpdatedNetworks.length) await this.#onAddOrUpdateNetworks(enabledUpdatedNetworks)
+  }
+
   get isInitialized(): boolean {
     return !!Object.keys(this.#networks).length
   }
 
   get allNetworks(): Network[] {
     if (!Object.keys(this.#networks).length) {
-      return this.defaultNetworksMode === 'mainnet' ? predefinedNetworks : predefinedTestnetNetworks
+      return getInitialNetworks(this.defaultNetworksMode)
     }
 
     const uniqueNetworksByChainId = Object.values(this.#networks)
       .sort((a, b) => +b.predefined - +a.predefined) // first predefined
       .filter((item, index, self) => self.findIndex((i) => i.chainId === item.chainId) === index) // unique by chainId (predefined with priority)
+
+    // Read after the flags are loaded from storage, as `#load` awaits them before any network is set
+    const areTokenPricesEnabled = this.#isTokenPricesEnabled()
 
     return uniqueNetworksByChainId.map((network) => {
       network.features = getFeaturesByNetworkProperties(
@@ -174,7 +387,8 @@ export class NetworksController extends EventEmitter implements INetworksControl
           chainId: network.chainId,
           hasSingleton: network.hasSingleton
         },
-        network
+        network,
+        areTokenPricesEnabled
       )
       return network
     })
@@ -224,9 +438,7 @@ export class NetworksController extends EventEmitter implements INetworksControl
     // path of controllers that await `initialLoadPromise` (accounts →
     // selectedAccount), which on mobile gate the splash hide.
     if (!Object.keys(networksInStorage).length) {
-      const defaultNetworks =
-        this.defaultNetworksMode === 'mainnet' ? predefinedNetworks : predefinedTestnetNetworks
-      this.#networks = defaultNetworks.reduce(
+      this.#networks = getInitialNetworks(this.defaultNetworksMode).reduce(
         (acc, network) => {
           acc[network.chainId.toString()] = network
           return acc
@@ -236,8 +448,12 @@ export class NetworksController extends EventEmitter implements INetworksControl
       // Instantiate the RPC providers from the seeded networks before resolving.
       await this.#onReady()
     } else {
+      // Only https explorer URLs are kept, as links are built from them
       this.#networks = Object.fromEntries(
-        Object.values(networksInStorage).map((network) => [network.chainId.toString(), network])
+        Object.values(networksInStorage).map((network) => [
+          network.chainId.toString(),
+          omitInvalidExplorerUrl(network)
+        ])
       )
     }
 
@@ -264,7 +480,8 @@ export class NetworksController extends EventEmitter implements INetworksControl
 
   /**
    * Processes network updates, finalizes changes, and updates network features asynchronously.
-   * Used for periodically network synchronization.
+   * Used for periodically network synchronization. Skipped while `isRelayerSyncAllowed` says no,
+   * e.g. during onboarding, which keeps the predefined networks until then.
    */
   async synchronizeNetworks() {
     if (this.defaultNetworksMode === 'testnet') return
@@ -274,6 +491,9 @@ export class NetworksController extends EventEmitter implements INetworksControl
     this.emitUpdate()
 
     try {
+      // Checked after the flag is set, as the UI holds the balance back from the start of a sync
+      if (this.#isRelayerSyncAllowed && !(await this.#isRelayerSyncAllowed())) return
+
       // Process updates (merge Relayer data and apply rules)
       const { mergedNetworks, updatedNetworkChainIds } = await this.mergeRelayerNetworks(
         this.#networks
@@ -358,6 +578,9 @@ export class NetworksController extends EventEmitter implements INetworksControl
    */
   async #updateNetworkFeatures(finalNetworks: { [key: string]: Network }) {
     const updatePromises = Object.values(finalNetworks).map(async (network) => {
+      // The RPC of a network the user turned off must not be called. Once it's enabled
+      // again, its info is refreshed on the next run (on load or after the Relayer sync)
+      if (network.disabled) return
       if (network.isSAEnabled) return
 
       if (
@@ -395,7 +618,9 @@ export class NetworksController extends EventEmitter implements INetworksControl
 
               this.emitUpdate()
             },
-            network
+            network,
+            this.#isTokenPricesEnabled(),
+            this.#isErc4337Enabled()
           )
         }
       )
@@ -443,7 +668,9 @@ export class NetworksController extends EventEmitter implements INetworksControl
             this.networkToAddOrUpdate = { ...this.networkToAddOrUpdate, info }
             this.emitUpdate()
           },
-          this.#networks[networkToAddOrUpdate.chainId.toString()]
+          this.#networks[networkToAddOrUpdate.chainId.toString()],
+          this.#isTokenPricesEnabled(),
+          this.#isErc4337Enabled()
         )
       }
     )
@@ -473,17 +700,16 @@ export class NetworksController extends EventEmitter implements INetworksControl
     const info = { ...(this.networkToAddOrUpdate.info as NetworkInfo) }
     const { feeOptions } = info
 
-    // @ts-expect-error
+    // @ts-expect-error delete is ok
     delete info.feeOptions
-    this.#networks[network.chainId.toString()] = {
+    this.#networks[network.chainId.toString()] = omitInvalidExplorerUrl({
       ...network,
       ...info,
       feeOptions,
-      features: getFeaturesByNetworkProperties(info, undefined),
-      hasRelayer: false,
+      features: getFeaturesByNetworkProperties(info, undefined, this.#isTokenPricesEnabled()),
       predefined: false,
       has7702: false
-    }
+    })
 
     void this.#onAddOrUpdateNetworks([this.#networks[network.chainId.toString()]!])
 
@@ -496,26 +722,42 @@ export class NetworksController extends EventEmitter implements INetworksControl
     await this.withStatus('addNetwork', () => this.#addNetwork(network))
   }
 
+  /**
+   * Rejects an update of a network that doesn't exist. Like a finished update, it clears
+   * `networkToAddOrUpdate`, so the info fetched for this update isn't left for a later one.
+   */
+  #rejectUnknownNetwork(chainId: ChainId, networkUpdate: Partial<Network>): never {
+    this.networkToAddOrUpdate = null
+    throw getUnknownNetworkError(chainId, networkUpdate)
+  }
+
   async #updateNetwork(network: Partial<Network>, chainId: ChainId, skipUpdate?: boolean) {
     await this.initialLoadPromise
 
     if (!Object.keys(network).length) return
 
     const networkData = this.allNetworks.find((n) => n.chainId === chainId)
-    const changedNetwork: Network = Object.keys(network).reduce((acc, key) => {
-      if (!networkData) return acc
+    if (!networkData) this.#rejectUnknownNetwork(chainId, network)
 
+    const changedNetwork: Network = Object.keys(network).reduce((acc, key) => {
       // No need to save unchanged networks. Here we filter the networks that are the same as the ones in the storage.
       if (network[key as keyof Network] === networkData[key as keyof Network]) return acc
 
       return { ...acc, [key]: network[key as keyof Network] }
     }, {} as Network)
 
-    // Update the networks with the incoming new values
-    this.#networks[chainId.toString()] = {
-      ...networkData,
-      ...changedNetwork
+    // Update the networks with the incoming new values. An empty explorer URL removes the explorer.
+    const updatedNetwork = omitInvalidExplorerUrl({ ...networkData, ...changedNetwork })
+    // The RPCs the user removed are no longer theirs to show. Anything but a list (e.g. from
+    // another device's data) would break every later update of the network, so it's dropped
+    if (!Array.isArray(updatedNetwork.userRpcUrls)) {
+      delete updatedNetwork.userRpcUrls
+    } else {
+      updatedNetwork.userRpcUrls = updatedNetwork.userRpcUrls.filter((rpcUrl) =>
+        updatedNetwork.rpcUrls.includes(rpcUrl)
+      )
     }
+    this.#networks[chainId.toString()] = updatedNetwork
 
     await this.#storage.set('networks', this.#networks)
 
@@ -532,8 +774,13 @@ export class NetworksController extends EventEmitter implements INetworksControl
         const stringChainId = chainId.toString()
         if (!this.#networks[stringChainId]) return
 
+        // The info may be left over from another network's update, or from another RPC of this
+        // network (e.g. one entered in the network settings and not saved), so it's applied
+        // only when it was fetched through the RPC being selected
         if (
-          networkToAddOrUpdate?.info &&
+          networkToAddOrUpdate?.chainId === chainId &&
+          networkToAddOrUpdate.rpcUrl === changedNetwork.selectedRpcUrl &&
+          networkToAddOrUpdate.info &&
           Object.values(networkToAddOrUpdate.info).every((prop) => prop !== 'LOADING')
         ) {
           const info = { ...(networkToAddOrUpdate.info as NetworkInfo) }
@@ -579,7 +826,9 @@ export class NetworksController extends EventEmitter implements INetworksControl
 
                 this.emitUpdate()
               },
-              this.#networks[stringChainId]
+              this.#networks[stringChainId],
+              this.#isTokenPricesEnabled(),
+              this.#isErc4337Enabled()
             )
           }
         )
@@ -599,6 +848,15 @@ export class NetworksController extends EventEmitter implements INetworksControl
   }
 
   async #updateNetworks(network: Partial<Network>, chainIds: ChainId[]) {
+    // `allNetworks` falls back to the predefined networks until the stored ones are loaded
+    await this.initialLoadPromise
+
+    // Validated upfront, as the networks below are updated in parallel and an unknown
+    // chainId would leave the others saved, but without RPC providers and a UI update
+    const knownChainIds = new Set(this.allNetworks.map((n) => n.chainId))
+    const unknownChainId = chainIds.find((chainId) => !knownChainIds.has(chainId))
+    if (unknownChainId !== undefined) this.#rejectUnknownNetwork(unknownChainId, network)
+
     await Promise.all(chainIds.map((chainId) => this.#updateNetwork(network, chainId, true)))
     void this.#onAddOrUpdateNetworks(this.allNetworks.filter((n) => chainIds.includes(n.chainId)))
     this.emitUpdate()
@@ -609,8 +867,32 @@ export class NetworksController extends EventEmitter implements INetworksControl
   }
 
   /**
+   * Turns off every network but Ethereum, and turns Ethereum on if it's off (for max privacy).
+   * Does nothing when there is no Ethereum (in testnet mode), as the wallet can't work without
+   * any network.
+   *
+   * Not wrapped in `withStatus`: it's a step of `MainController.setMaxPrivacy`, which tracks its
+   * own status, and `withStatus` would skip it while another change of the networks is running,
+   * leaving max privacy on with the other networks still on.
+   */
+  async disableAllNetworksExceptEthereum() {
+    await this.initialLoadPromise
+
+    const ethereum = this.allNetworks.find(({ chainId }) => chainId === ETHEREUM_CHAIN_ID)
+    if (!ethereum) return
+
+    if (ethereum.disabled) await this.#updateNetwork({ disabled: false }, ETHEREUM_CHAIN_ID)
+
+    const chainIdsToDisable = this.networks
+      .filter(({ chainId }) => chainId !== ETHEREUM_CHAIN_ID)
+      .map(({ chainId }) => chainId)
+    if (chainIdsToDisable.length) await this.#updateNetworks({ disabled: true }, chainIdsToDisable)
+  }
+
+  /**
    * Bulk-adds networks coming from another device. A network whose chainId is already
-   * here gets overridden, the rest of the networks stay untouched.
+   * here gets overridden, the rest of the networks stay untouched. The Colibri
+   * setting is not synced, each device keeps its own.
    */
   async mergeNetworks(networks: Network[]) {
     await this.initialLoadPromise
@@ -618,7 +900,11 @@ export class NetworksController extends EventEmitter implements INetworksControl
     if (!networks.length) return
 
     networks.forEach((network) => {
-      this.#networks[network.chainId.toString()] = network
+      const chainId = network.chainId.toString()
+      this.#networks[chainId] = omitInvalidExplorerUrl({
+        ...network,
+        isColibriEnabled: this.#networks[chainId]?.isColibriEnabled
+      })
     })
 
     await this.#storage.set('networks', this.#networks)
@@ -640,6 +926,12 @@ export class NetworksController extends EventEmitter implements INetworksControl
     delete this.#networks[chainId.toString()]
     await this.#storage.set('networks', this.#networks)
     this.emitUpdate()
+  }
+
+  destroy() {
+    super.destroy()
+    this.#featureFlagChangeUnsubscribes.forEach((unsubscribe) => unsubscribe())
+    this.#featureFlagChangeUnsubscribes = []
   }
 
   toJSON() {

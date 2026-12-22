@@ -1,11 +1,13 @@
 import { getBytes } from 'ethers'
 
 import EmittableError from '@/classes/EmittableError'
-import { USER_FEATURE_FLAGS } from '@/consts/featureFlags'
+import { FEATURE_FLAG_NAMES, FeatureFlags, maxPrivacyFeatureFlags } from '@/consts/featureFlags'
 import EventEmitter from '@/controllers/eventEmitter/eventEmitter'
 import { Account, IAccountsController } from '@/interfaces/account'
+import { IAccountPickerController } from '@/interfaces/accountPicker'
 import { IAddressBookController } from '@/interfaces/addressBook'
 import { IAppDataSyncController } from '@/interfaces/appDataSync'
+import { IDomainsController } from '@/interfaces/domains'
 import { IEventEmitterRegistryController, Statuses } from '@/interfaces/eventEmitter'
 import { IFeatureFlagsController } from '@/interfaces/featureFlags'
 import { IKeystoreController } from '@/interfaces/keystore'
@@ -13,11 +15,11 @@ import { INetworksController } from '@/interfaces/network'
 import { ISwapAndBridgeController } from '@/interfaces/swapAndBridge'
 import { IUiController } from '@/interfaces/ui'
 import {
-  APP_DATA_SYNC_PAYLOAD_VERSION,
   AppDataSyncNewerVersionError,
   AppDataSyncExportOptions,
   AppDataSyncPayload,
   getAppDataSyncKeyAddrs,
+  getAppDataSyncPayloadVersion,
   parseAppDataSyncPayload,
   serializeAppDataSyncPayload
 } from '@/libs/appDataSync/appDataSync'
@@ -38,6 +40,8 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
 
   #accounts: IAccountsController
 
+  #accountPicker: IAccountPickerController
+
   #networks: INetworksController
 
   #addressBook: IAddressBookController
@@ -45,6 +49,8 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
   #featureFlags: IFeatureFlagsController
 
   #swapAndBridge: ISwapAndBridgeController
+
+  #domains: IDomainsController
 
   #ui: IUiController
 
@@ -54,29 +60,35 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
     eventEmitterRegistry,
     keystore,
     accounts,
+    accountPicker,
     networks,
     addressBook,
     featureFlags,
     swapAndBridge,
+    domains,
     ui
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
     keystore: IKeystoreController
     accounts: IAccountsController
+    accountPicker: IAccountPickerController
     networks: INetworksController
     addressBook: IAddressBookController
     featureFlags: IFeatureFlagsController
     swapAndBridge: ISwapAndBridgeController
+    domains: IDomainsController
     ui: IUiController
   }) {
     super(eventEmitterRegistry)
 
     this.#keystore = keystore
     this.#accounts = accounts
+    this.#accountPicker = accountPicker
     this.#networks = networks
     this.#addressBook = addressBook
     this.#featureFlags = featureFlags
     this.#swapAndBridge = swapAndBridge
+    this.#domains = domains
     this.#ui = ui
   }
 
@@ -139,7 +151,7 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
       )
 
       return serializeAppDataSyncPayload({
-        v: APP_DATA_SYNC_PAYLOAD_VERSION,
+        v: getAppDataSyncPayloadVersion(seeds),
         secret,
         accounts,
         keys,
@@ -147,9 +159,11 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
         ...(appSettings && {
           settings: {
             featureFlags: Object.fromEntries(
-              USER_FEATURE_FLAGS.map((flag) => [flag, this.#featureFlags.isFeatureEnabled(flag)])
+              FEATURE_FLAG_NAMES.map((flag) => [flag, this.#featureFlags.isFeatureEnabled(flag)])
             ),
+            maxPrivacy: this.#featureFlags.maxPrivacy,
             disabledSwapProviderIds: this.#swapAndBridge.getDisabledSwapProviderIds(),
+            disabledNameServiceIds: [...this.#domains.disabledNameServiceIds],
             app: appSettings
           }
         }),
@@ -169,6 +183,10 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
    * `payload` is the hex encoded data assembled from the scanned codes and `password`
    * is the device password of the product that exported them, required whatever was
    * synced, so that nothing is taken over without the user confirming it.
+   *
+   * The accounts, their keys and the contacts are only prepared: like in every other
+   * account adding flow, they are added on the personalize step (see `prepareAccounts`).
+   * The settings and networks are merged right away.
    */
   async importData(
     { payload, password }: { payload: string; password: string },
@@ -189,30 +207,69 @@ export class AppDataSyncController extends EventEmitter implements IAppDataSyncC
         })
       }
 
-      // The accounts are added only if the keys made it in, so that the user doesn't
-      // end up with accounts they cannot sign with
-      await this.#keystore.importFromSync(parsedPayload, password)
+      // The accounts are prepared only if the keys could be decrypted, so that the user
+      // doesn't end up with accounts they cannot sign with
+      const { keys, seeds } = await this.#keystore.decryptSyncPayload(parsedPayload, password)
 
-      const { networks, contacts, settings } = parsedPayload
+      const { accounts, networks, contacts, settings } = parsedPayload
       // Before the accounts, so their first update already runs on the synced networks
       if (networks) await this.#networks.mergeNetworks(networks)
 
-      if (parsedPayload.accounts.length) await this.#accounts.addAccounts(parsedPayload.accounts)
-
       // After the accounts, so the ones that are contacts here already are skipped
-      if (contacts) await this.#addressBook.mergeContacts(contacts)
+      const mergeContacts = async () => {
+        if (contacts) await this.#addressBook.mergeContacts(contacts)
+      }
+      // Runs once the accounts are added, so a failure here must not read as if adding them failed
+      const mergeContactsAfterAccounts = async () => {
+        try {
+          await mergeContacts()
+        } catch (error) {
+          this.emitError({
+            level: 'major',
+            message:
+              'Your accounts were added, but the contacts from your other device could not be saved. Please sync again to add them.',
+            error:
+              error instanceof Error
+                ? error
+                : new Error('appDataSync: failed to merge the contacts')
+          })
+        }
+      }
+      if (accounts.length) {
+        // What comes from the other product overrides what is here, the names included
+        await this.#accountPicker.prepareAccounts({
+          accounts,
+          keys,
+          seeds,
+          onAdded: mergeContactsAfterAccounts,
+          shouldOverridePreferences: true
+        })
+      } else {
+        await mergeContacts()
+      }
 
       // The app settings (like the theme) are kept by the app, so it applies them itself
       if (settings) {
-        const featureFlags = USER_FEATURE_FLAGS.reduce(
+        // Under max privacy, a flag the other device's version doesn't know (so it isn't in the
+        // payload) starts off here, like a flag that isn't saved yet
+        const baseFlags: Partial<FeatureFlags> =
+          settings.maxPrivacy === true ? { ...maxPrivacyFeatureFlags } : {}
+        const featureFlags = FEATURE_FLAG_NAMES.reduce<Partial<FeatureFlags>>(
           (flags, flag) =>
             typeof settings.featureFlags[flag] === 'boolean'
               ? { ...flags, [flag]: settings.featureFlags[flag] }
               : flags,
-          {}
+          baseFlags
         )
         await this.#featureFlags.setFeatureFlags(featureFlags)
+        // After the flags, so the ones synced are the ones kept. A payload of an older version
+        // has none, and leaves it as it is
+        if (typeof settings.maxPrivacy === 'boolean')
+          await this.#featureFlags.setNewFeaturesOff(settings.maxPrivacy)
         await this.#swapAndBridge.setDisabledSwapProviderIds(settings.disabledSwapProviderIds)
+        // A payload of an older version has none, and leaves it as it is
+        if (settings.disabledNameServiceIds)
+          await this.#domains.setDisabledNameServiceIds(settings.disabledNameServiceIds)
       }
     })
   }

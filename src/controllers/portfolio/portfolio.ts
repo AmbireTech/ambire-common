@@ -35,6 +35,7 @@ import { Platform } from '../../interfaces/platform'
 import { IPortfolioController } from '../../interfaces/portfolio'
 import { IProvidersController, RPCProviders } from '../../interfaces/provider'
 import { IStorageController } from '../../interfaces/storage'
+import { ITokenPricesController } from '../../interfaces/tokenPrices'
 import { IUiController } from '../../interfaces/ui'
 import { IVerificationController } from '../../interfaces/verification'
 import { isBasicAccount } from '../../libs/account/account'
@@ -46,15 +47,21 @@ import {
   DefiUpdateMode,
   enhancePortfolioTokensWithDefiPositions,
   getAccountNetworksWithPositions,
-  getCustomProviderPositions,
   getDefiUpdateMode,
   getFormattedApiPositions,
   getHasNonceChangedSinceLastUpdate,
-  getIsExternalApiDefiPositionsCallSuccessful,
   getNewDefiState,
   getUniqueMergedPositions,
   mergeDefiUpdateModes
 } from '../../libs/defiPositions/defiPositions'
+import {
+  getHeldCollectibles,
+  getHeldTokenAddresses,
+  getReusableRpcDefiRead,
+  getRpcDefiPositions
+} from '../../libs/defiPositions/rpc'
+import { getUniswapV2PairsFromApiPositions } from '../../libs/defiPositions/rpc/uniswapV2/uniswapV2'
+import { getUniswapV4NftsFromApiPositions } from '../../libs/defiPositions/rpc/uniswapV4/uniswapV4'
 import {
   NetworksWithPositions,
   NetworksWithPositionsByAccounts,
@@ -69,11 +76,11 @@ import {
   convertApiTokenDataToTokenDataCache,
   formatExternalHintsAPIResponse,
   getAccountPortfolioTotal,
-  getHintsError,
-  getTokenDataCacheKey,
-  getTotal,
   getAssetCacheKey,
   getCollectibleCacheKey,
+  getHintsError,
+  getTotal,
+  getUsdPriceIn,
   validateCollectibleOwnership,
   validateERC20Token,
   validateERC721Token
@@ -81,6 +88,7 @@ import {
 import {
   AccountAssetsState,
   AccountState,
+  AssetValidations,
   ExchangeInfo,
   ExchangeInfoMap,
   ExtendedError,
@@ -97,10 +105,8 @@ import {
   ScheduledUpdates,
   TemporaryTokens,
   TokenBlacklist,
-  TokenDataCache,
   TokenDataCacheValue,
   TokenError,
-  AssetValidations,
   TokenResult,
   TokenValidationResult
 } from '../../libs/portfolio/interfaces'
@@ -117,7 +123,6 @@ const EXTERNAL_API_HINTS_TTL = {
   dynamic: 15 * 60 * 1000,
   static: 60 * 60 * 1000
 }
-const TOKEN_PRICE_CACHE_TTL = 5 * 60 * 1000
 export const EXCHANGE_LIST_URL = 'https://cena.ambire.com/api/v3/exchanges'
 const EXCHANGE_LIST_MAX_RETRIES = 5
 const EXCHANGE_LIST_RETRY_DELAY = 10 * 60 * 1000
@@ -196,7 +201,8 @@ export class PortfolioController
   /**
    * The account's invite key for the Ambire Mobile app, returned by the relayer's
    * `portfolio-additional` endpoint. Present only for accounts the relayer has generated
-   * one for; used to let the user activate the same account in the mobile app.
+   * one for. It used to let the user activate the same account in the mobile app, which no
+   * longer needs an invite code, so the app doesn't read it anymore.
    */
   #mobileInviteKeys: { [accountAddr: string]: string } = {}
 
@@ -220,7 +226,8 @@ export class PortfolioController
 
   #networksWithPositionsByAccounts: NetworksWithPositionsByAccounts = {}
 
-  protected tokenDataCache: { [chainId: string]: TokenDataCache } = {}
+  /** The only source of token prices and their cache, shared with the other controllers */
+  #tokenPrices: ITokenPricesController
 
   #providers: IProvidersController
 
@@ -298,6 +305,8 @@ export class PortfolioController
     banner: IBannerController,
     featureFlags: IFeatureFlagsController,
     ui: IUiController,
+    /** The only source of token prices, shared with the other controllers that price tokens */
+    tokenPrices: ITokenPricesController,
     eventEmitterRegistry?: IEventEmitterRegistryController,
     verification?: IVerificationController,
     platform: Platform = 'default'
@@ -309,6 +318,7 @@ export class PortfolioController
     this.#portfolioLibs = new Map()
     this.#storage = storage
     this.#fetch = fetch
+    this.#tokenPrices = tokenPrices
     this.#callRelayer = relayerCall.bind({ url: relayerUrl, fetch })
     this.#velcroUrl = velcroUrl
     this.#providers = providers
@@ -371,7 +381,8 @@ export class PortfolioController
           const accountKeysCount = getAccountKeysCount({
             accountAddr,
             keys: this.#keystore.keys,
-            accounts: this.#accounts.accounts
+            accounts: this.#accounts.accounts,
+            accountStates: this.#accounts.accountStates
           })
           const totalBalance = Math.round(getAccountPortfolioTotal(this.#state[accountAddr]))
 
@@ -418,7 +429,10 @@ export class PortfolioController
   }
 
   async updateExchangeList() {
+    await this.#featureFlags.initialLoadPromise
+
     if (
+      !this.#isListDownloadAllowed ||
       !this.#featureFlags.isFeatureEnabled('tokenPrices') ||
       this.#exchangeState.isLoading ||
       this.#exchangeState.retryCount >= EXCHANGE_LIST_MAX_RETRIES
@@ -498,7 +512,33 @@ export class PortfolioController
     return this.#defiPositionsCountOnDisabledNetworks[accountAddr] || {}
   }
 
+  /**
+   * Whether the token scam list and the exchange list may be downloaded: once the user has an
+   * account. Before that the user is in onboarding, whose privacy setup may turn them off (e.g. by
+   * picking max privacy), so they aren't requested until the choice is made.
+   */
+  get #isListDownloadAllowed() {
+    return !!this.#accounts.accounts.length
+  }
+
+  /**
+   * Downloads the token scam list and the exchange list if they are missing or the scam list is
+   * stale. The `MainController` calls it when the first account is added, as both are held back
+   * during onboarding, see `#isListDownloadAllowed`.
+   */
+  async downloadListsIfNeeded() {
+    const isBlacklistStale =
+      !this.#blacklist.updatedAt ||
+      Date.now() - this.#blacklist.updatedAt > BLACKLIST_UPDATE_INTERVAL
+    await Promise.all([
+      isBlacklistStale ? this.fetchBlacklist() : undefined,
+      this.#exchangeState.exchanges ? undefined : this.updateExchangeList()
+    ])
+  }
+
   private async fetchBlacklist(): Promise<void> {
+    // Not during onboarding, see `#isListDownloadAllowed`
+    if (!this.#isListDownloadAllowed) return
     if (!this.#featureFlags.isFeatureEnabled('scamAndPhishingChecker')) return
 
     try {
@@ -1202,12 +1242,7 @@ export class PortfolioController
       try {
         const provider = providers[network.chainId.toString()]
         if (!provider) return null
-        this.#portfolioLibs.set(
-          key,
-          new Portfolio(this.#fetch, provider, network, this.#velcroUrl, undefined, () =>
-            this.#featureFlags.isFeatureEnabled('tokenPrices')
-          )
-        )
+        this.#portfolioLibs.set(key, new Portfolio(provider, network, this.#tokenPrices))
       } catch (e: any) {
         this.emitError({
           level: 'silent',
@@ -1272,9 +1307,7 @@ export class PortfolioController
       }
 
       const result = await portfolioLib.get(accountId, {
-        tokenDataRecency: 60000 * 5,
-        additionalErc20Hints: [additionalHint, ...temporaryTokensToFetch.map((x) => x.address)],
-        disableAutoDiscovery: true
+        additionalErc20Hints: [additionalHint, ...temporaryTokensToFetch.map((x) => x.address)]
       })
       this.temporaryTokens[network.chainId.toString()] = {
         isLoading: false,
@@ -1301,21 +1334,23 @@ export class PortfolioController
     }
   }
 
-  async getTokenPrice(accountId: AccountId, chainId: bigint, address: string) {
+  /**
+   * The price of a single token that isn't necessarily held, e.g. the token being swapped to.
+   * Read from the cache when it was answered recently, requested otherwise (see
+   * `TokenPricesController.getTokenData`). Throws if the request fails and there's no cached price.
+   */
+  async getTokenPrice(chainId: bigint, address: string): Promise<number | undefined> {
     const network = this.#networks.networks.find((x) => x.chainId === chainId)
 
     if (!network) throw new Error(`Network with chainId ${chainId} not found`)
 
-    const portfolioLib = this.initializePortfolioLibIfNeeded(accountId, chainId, network)
-    if (!portfolioLib) return undefined
-
-    const networkTokenDataCache = this.tokenDataCache[chainId.toString()] || new Map()
-    const price = await portfolioLib.getTokenPrice(address, {
-      tokenDataCache: networkTokenDataCache,
-      tokenDataRecency: TOKEN_PRICE_CACHE_TTL
+    const { tokenData, error } = await this.#tokenPrices.getTokenData({
+      network,
+      tokenAddresses: [address]
     })
+    const price = getUsdPriceIn(tokenData, address)?.price
 
-    this.tokenDataCache[chainId.toString()] = networkTokenDataCache
+    if (error && price === undefined) throw error
 
     return price
   }
@@ -1345,7 +1380,8 @@ export class PortfolioController
       const accountKeysCount = getAccountKeysCount({
         accountAddr: accountId,
         keys: this.#keystore.keys,
-        accounts: this.#accounts.accounts
+        accounts: this.#accounts.accounts,
+        accountStates: this.#accounts.accountStates
       })
       const sigsParam = accountKeysCount > 0 ? `?sigs=${accountKeysCount}` : ''
       try {
@@ -1411,6 +1447,8 @@ export class PortfolioController
 
       this.#banner.addBanner(formattedBanner)
     }
+
+    if (Array.isArray(res.data.hiddenBanners)) this.#banner.setHidden(res.data.hiddenBanners)
 
     if (!res) throw new Error('portfolio controller: no res, should never happen')
 
@@ -1534,6 +1572,26 @@ export class PortfolioController
     })
   }
 
+  /**
+   * Returns the network result with only the DeFi positions read from the chain,
+   * without the ones found through the API (`debank` and `mixed`)
+   */
+  static #withoutApiDefiPositions(
+    result: PortfolioNetworkResult | undefined
+  ): PortfolioNetworkResult | undefined {
+    if (!result) return undefined
+
+    return {
+      ...result,
+      defiPositions: {
+        ...result.defiPositions,
+        positionsByProvider: result.defiPositions.positionsByProvider.filter(
+          (p) => p.source === 'custom'
+        )
+      }
+    }
+  }
+
   static #getCanSkipUpdate(networkState?: NetworkState, maxDataAgeMs?: number) {
     const hasImportantErrors = networkState?.errors.some((e) => e.level === 'critical')
 
@@ -1552,6 +1610,7 @@ export class PortfolioController
   /**
    * Fetches portfolio asset hints and defi positions from the external API (Velcro)
    * and formats the response. If both hints and defi positions can be skipped, returns null data.
+   * Also returns null if the user turned auto discovery off.
    * If the defi position update can be skipped, but hints have to be refetched it makes a request
    * to Velcro but passes a flag to signal to the server that it can returned cached defi data.
    */
@@ -1687,19 +1746,16 @@ export class PortfolioController
 
     // Update the price cache so the lib can use the latest prices from velcro
     if (response.prices) {
-      const networkTokenDataCache: TokenDataCache =
-        this.tokenDataCache[chainId.toString()] || new Map<string, [number, TokenDataCacheValue]>()
-
-      for (const [key, priceData] of Object.entries(response.prices)) {
-        if (!priceData || !('price' in priceData) || !('baseCurrency' in priceData)) continue
-
-        networkTokenDataCache.set(getTokenDataCacheKey(key), [
-          Date.now(),
+      const velcroTokenData = Object.entries(response.prices)
+        .filter(
+          ([, priceData]) => !!priceData && 'price' in priceData && 'baseCurrency' in priceData
+        )
+        .map(([address, priceData]): [string, TokenDataCacheValue] => [
+          address,
           convertApiTokenDataToTokenDataCache(priceData as ExternalAPITokenMarketDataResponse)
         ])
-      }
 
-      this.tokenDataCache[chainId.toString()] = networkTokenDataCache
+      this.#tokenPrices.setTokenData(chainId, velcroTokenData)
     }
 
     response.lastUpdate = Date.now()
@@ -1710,7 +1766,10 @@ export class PortfolioController
           response.defi && !('errorState' in response.defi)
             ? {
                 updatedAt: response.defi.updatedAt,
-                positions: getFormattedApiPositions(response.defi.positions),
+                positions: getFormattedApiPositions(
+                  response.defi.positions,
+                  this.emitError.bind(this)
+                ),
                 isForceUpdate: defiUpdateMode === DefiUpdateMode.Force
               }
             : null,
@@ -1783,10 +1842,20 @@ export class PortfolioController
           `a portfolio library is not initialized for ${network.name} (${network.chainId})`
         )
 
-      const networkTokenDataCache = this.tokenDataCache[network.chainId.toString()] || new Map()
-
       const hintsResponse =
         this.#state[account.addr]?.[network.chainId.toString()]?.result?.lastExternalApiUpdateData
+      // If the user turned auto discovery off, the API is no longer called, so the positions found
+      // through it would be kept forever as the "previous" positions (and their assets used as
+      // token hints). Only the positions read from the chain are passed on. The stored state isn't
+      // changed here, so if this update fails, the positions and the total balance shown stay in
+      // sync. Read before the discovery call, so both use the same value of the setting (and so
+      // does the read of the positions from the chain).
+      const isAutoDiscoveryEnabled = this.#featureFlags.isFeatureEnabled(
+        'tokenAndDefiAutoDiscovery'
+      )
+      const previousResult = isAutoDiscoveryEnabled
+        ? state.result
+        : PortfolioController.#withoutApiDefiPositions(state.result)
       const discoveryData = await this.getPortfolioFromApiDiscovery({
         chainId: network.chainId,
         account,
@@ -1797,11 +1866,35 @@ export class PortfolioController
         defiMaxDataAgeMs,
         hasKeys: portfolioProps.hasKeys
       })
+      const apiDefiPositions = discoveryData?.data?.defi?.positions
+      // The API leaves the NFTs of the Uniswap v4 positions out of its NFT hints, so they are
+      // learned from its positions. This update's hints include them, and they are learned once
+      // the portfolio finds them in the account, so the positions can still be read from the chain
+      // after auto discovery is turned off
+      if (apiDefiPositions) {
+        this.hints.addErc721sToBeLearned(
+          getUniswapV4NftsFromApiPositions(apiDefiPositions, network.chainId),
+          account.addr,
+          network.chainId
+        )
+        // The same goes for the liquidity tokens of the Uniswap V2 positions. Only those not in the
+        // portfolio yet are added, as the tokens to be learned are shown to every account of the
+        // network until they are learned, even without a balance
+        const portfolioTokenAddresses = new Set(
+          (previousResult?.tokens || []).map(({ address }) => address.toLowerCase())
+        )
+        this.hints.addTokensToBeLearned(
+          getUniswapV2PairsFromApiPositions(apiDefiPositions, network.chainId).filter(
+            (pairAddress) => !portfolioTokenAddresses.has(pairAddress)
+          ),
+          network.chainId
+        )
+      }
       await yieldToMain()
       const allHints = this.hints.getAllHints(
         account.addr,
         network.chainId,
-        this.#state[account.addr]?.[network.chainId.toString()]?.result?.defiPositions,
+        previousResult?.defiPositions,
         isManualUpdate,
         discoveryData?.data?.hints
       )
@@ -1820,31 +1913,70 @@ export class PortfolioController
         delete state.verification
       }
 
-      // Fetch the portfolio and custom defi positions in parallel
-      const [portfolioResult, customPositionsResult] = await Promise.all([
+      const previousDefiState = previousResult?.defiPositions
+      const reusableRpcDefiRead = getReusableRpcDefiRead({
+        previousState: previousDefiState,
+        isManualUpdate: !!isManualUpdate,
+        bypassServerSideCache: !!bypassServerSideCache,
+        hasNonceChangedSinceLastUpdate: getHasNonceChangedSinceLastUpdate(
+          previousDefiState,
+          this.#getNonceId(account, network.chainId)
+        ),
+        maxDataAgeMs: defiMaxDataAgeMs
+      })
+
+      if (reusableRpcDefiRead) {
+        this.debugLog(
+          'defi',
+          `${network.chainId.toString()}: Reusing the DeFi positions read from the chain for ${account.addr}`,
+          () => ({ readAt: reusableRpcDefiRead.readAt, defiMaxDataAgeMs })
+        )
+      }
+
+      const getPortfolio = () =>
         portfolioLib.get(account.addr, {
-          tokenDataRecency: 60000 * 5,
-          tokenDataCache: networkTokenDataCache,
           knownTokenMetadata: this.hints.getKnownTokenMetadata(network.chainId),
           knownCollectionMetadata: this.hints.getKnownCollectionMetadata(network.chainId),
           fetchPinned: !hasNonZeroTokens,
           ...allHints,
           ...portfolioProps,
           blockTag: 'both',
-          disableAutoDiscovery: true,
           blacklist: this.#blacklist
-        }),
-        getCustomProviderPositions(
-          account.addr,
-          portfolioLib.provider,
+        })
+      // Some positions are found from the tokens and NFTs the account holds (e.g. Morpho vaults
+      // and Uniswap pairs), which are taken from `heldAssets`
+      const readRpcDefiPositions = (
+        heldAssets: Pick<PortfolioNetworkResult, 'tokens' | 'collections'> | undefined
+      ) =>
+        getRpcDefiPositions(this.#tokenPrices, {
+          accountAddr: account.addr,
+          provider: portfolioLib.provider,
           network,
-          this.#fetch,
-          state.result?.defiPositions.positionsByProvider || [],
-          discoveryData?.data?.defi?.positions,
-          getIsExternalApiDefiPositionsCallSuccessful(discoveryData),
-          this.#featureFlags.isFeatureEnabled('tokenPrices')
-        )
-      ])
+          heldTokenAddresses: getHeldTokenAddresses(heldAssets?.tokens),
+          heldCollectibles: getHeldCollectibles(heldAssets?.collections),
+          previousPositions: previousDefiState?.positionsByProvider || [],
+          apiPositions: discoveryData?.data?.defi?.positions,
+          isAutoDiscoveryEnabled,
+          reusableRead: reusableRpcDefiRead
+        })
+
+      // Without a previous update to take the tokens from (e.g. right after the extension starts,
+      // as the portfolio isn't stored), the positions are read after the portfolio. Otherwise the
+      // positions found from the tokens would be missing, and the read without them would be
+      // reused by the next updates. Only with auto discovery off, as the protocols read with it on
+      // don't need the tokens
+      const getPortfolioThenRpcDefiPositions = async () => {
+        const portfolio = await getPortfolio()
+
+        return [portfolio, await readRpcDefiPositions(portfolio)] as const
+      }
+      const canReadInParallel = !!previousResult || isAutoDiscoveryEnabled
+
+      // Fetch the portfolio and custom defi positions in parallel when possible. The tokens of
+      // this update aren't fetched yet, so those of the previous one are used
+      const [portfolioResult, customPositionsResult] = canReadInParallel
+        ? await Promise.all([getPortfolio(), readRpcDefiPositions(previousResult)])
+        : await getPortfolioThenRpcDefiPositions()
 
       const stkWalletToken =
         portfolioResult.tokens.find(
@@ -1857,11 +1989,9 @@ export class PortfolioController
       await yieldToMain()
 
       const newDefiState = getNewDefiState(
-        state.result,
+        previousResult,
         discoveryData,
-        customPositionsResult.positionsByProvider,
-        customPositionsResult.error || null,
-        customPositionsResult.providerErrors,
+        customPositionsResult,
         stkWalletToken,
         this.#getNonceId(account, network.chainId)
       )
@@ -1872,8 +2002,6 @@ export class PortfolioController
       )
 
       const combinedErrors = [...portfolioResult.errors, ...(discoveryData?.errors || [])]
-
-      this.tokenDataCache[network.chainId.toString()] = portfolioResult.tokenDataCache
 
       const rpcUrl = network.selectedRpcUrl
 
@@ -1983,13 +2111,11 @@ export class PortfolioController
             network,
             rpcResult: portfolioResult,
             getOptions: {
-              tokenDataRecency: 60000 * 5,
               fetchPinned: !hasNonZeroTokens,
               ...allHints,
               ...portfolioProps,
               blacklist: this.#blacklist
-            },
-            tokenDataCache: portfolioResult.tokenDataCache
+            }
           })
           .then((verificationResult) => {
             if (this.#state[account.addr]?.[network.chainId.toString()] !== verifiedState) return
@@ -2065,6 +2191,9 @@ export class PortfolioController
    * network and have a slightly different structure (no addresses for assets).
    *
    * @example - Fetches Polymarket and Hyperliquid positions (among other)
+   *
+   * If the user turned auto discovery off, the previously fetched app positions are removed,
+   * as they come from the external API only.
    */
   protected async updateDefiAppsState(
     account: Account,
@@ -2076,7 +2205,10 @@ export class PortfolioController
       bypassServerSideCache?: boolean
     }
   ) {
-    if (!this.#featureFlags.isFeatureEnabled('tokenAndDefiAutoDiscovery')) return
+    if (!this.#featureFlags.isFeatureEnabled('tokenAndDefiAutoDiscovery')) {
+      this.#removeDefiApps(account.addr)
+      return
+    }
 
     const defiMaxDataAgeMs = portfolioProps.isManualUpdate ? 0 : portfolioProps.defiMaxDataAgeMs
     const accountState = this.#state[account.addr] ?? (this.#state[account.addr] = {})
@@ -2109,6 +2241,12 @@ export class PortfolioController
         // The only thing we have to keep in mind is that the update MUST not be skipped if we wish to batch them
       })
 
+      // The setting may have been turned off while the request was running
+      if (!this.#featureFlags.isFeatureEnabled('tokenAndDefiAutoDiscovery')) {
+        this.#removeDefiApps(account.addr)
+        return
+      }
+
       const defi = response.defi
       // Throw the error after assigning the response so we can still use the returned hints
       if (!defi || 'errorState' in defi)
@@ -2125,7 +2263,7 @@ export class PortfolioController
 
       // Used only to sort assets and positions
       const positionsByProvider = getUniqueMergedPositions(
-        getFormattedApiPositions(positions),
+        getFormattedApiPositions(positions, this.emitError.bind(this)),
         [],
         null
       )
@@ -2156,8 +2294,46 @@ export class PortfolioController
         error: e
       })
 
+      // No error is shown for a setting that was turned off while the request was running
+      if (!this.#featureFlags.isFeatureEnabled('tokenAndDefiAutoDiscovery')) {
+        this.#removeDefiApps(account.addr)
+        return
+      }
+
       this.#setNetworkLoading(account.addr, 'defiApps', false, e)
     }
+  }
+
+  /**
+   * Removes the DeFi apps positions of an account. They come from the API only,
+   * so they aren't shown while auto discovery is off.
+   */
+  #removeDefiApps(accountAddr: AccountId) {
+    const accountState = this.#state[accountAddr]
+    if (!accountState?.defiApps) return
+
+    delete accountState.defiApps
+    this.emitUpdate()
+  }
+
+  /**
+   * Makes the portfolio of every account look outdated, so the next update of each account
+   * fetches everything again instead of skipping it as fresh, including its DeFi positions.
+   * Used when a setting changes what the portfolio shows (e.g. auto discovery).
+   */
+  markAllAccountsAsOutdated() {
+    Object.values(this.#state).forEach((accountState) => {
+      Object.values(accountState).forEach((networkState) => {
+        const result = networkState?.result
+        if (!result) return
+
+        if ('updateStarted' in result) result.updateStarted = 0
+        if (!('defiPositions' in result)) return
+
+        delete result.defiPositions.lastSuccessfulUpdate
+        delete result.defiPositions.rpcRead
+      })
+    })
   }
 
   #getNonceId(acc: Account, chainId: bigint | string) {
@@ -2361,7 +2537,6 @@ export class PortfolioController
                     state
                   }
                 }),
-              disableAutoDiscovery: true,
               hasKeys: this.#keystore.getAccountKeys(selectedAccount).length > 0
             }
           )
@@ -2403,8 +2578,11 @@ export class PortfolioController
             }
 
             // Only update this if all networks where updated so we know for sure that the user
-            // has disabled the ones in otherNetworksDefiCounts
-            if (!networks && discoveryResponse?.data) {
+            // has disabled the ones in otherNetworksDefiCounts. The counts come from the external
+            // API, so they are dropped if the user turned auto discovery off.
+            if (!networks && !this.#featureFlags.isFeatureEnabled('tokenAndDefiAutoDiscovery')) {
+              delete this.#defiPositionsCountOnDisabledNetworks[accountId]
+            } else if (!networks && discoveryResponse?.data) {
               this.#defiPositionsCountOnDisabledNetworks[accountId] =
                 discoveryResponse.data.otherNetworksDefiCounts || {}
             }
@@ -2646,9 +2824,8 @@ export class PortfolioController
       tokenPreferences: this.tokenPreferences,
       scheduledUpdateChainIds: this.scheduledUpdateChainIds,
       // Left out of the UI state. The hints already reach it through customTokens and
-      // tokenPreferences, and the UI never reads the token data cache
-      hints: undefined,
-      tokenDataCache: undefined
+      // tokenPreferences
+      hints: undefined
     }
   }
 }

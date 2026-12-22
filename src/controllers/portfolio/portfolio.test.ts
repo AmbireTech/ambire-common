@@ -11,18 +11,28 @@ import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
 import { BALANCE_GETTER, NFT_GETTER } from '../../consts/deploy'
 import { BLACKLIST_UPDATE_INTERVAL } from '../../consts/intervals'
 import { networks } from '../../consts/networks'
+import { testNetworks } from '@test/helpers/networks'
 import { PINNED_TOKENS } from '../../consts/pinnedTokens'
+import * as portfolioConsts from '../../consts/portfolio'
 import { Account, AccountOnchainState, AccountStates } from '../../interfaces/account'
+import { ErrorRef } from '../../interfaces/eventEmitter'
 import { StoredKey } from '../../interfaces/keystore'
 import { Network } from '../../interfaces/network'
 import { RPCProviders } from '../../interfaces/provider'
 import { AccountOp, areAccountOpsEqual } from '../../libs/accountOp/accountOp'
 import { getAccountState } from '../../libs/accountState/accountState'
 import * as defiPositionsLib from '../../libs/defiPositions/defiPositions'
-import * as defiPricesLib from '../../libs/defiPositions/defiPrices'
 import { getProviderId } from '../../libs/defiPositions/helpers'
-import * as defiProviders from '../../libs/defiPositions/providers'
-import { AssetType, DeFiPositionsError } from '../../libs/defiPositions/types'
+import * as rpcDefiPositionsLib from '../../libs/defiPositions/rpc'
+import { aaveV2DefiProvider } from '../../libs/defiPositions/rpc/aaveV2/aaveV2'
+import { aaveV3DefiProvider } from '../../libs/defiPositions/rpc/aaveV3/aaveV3'
+import { aaveV4DefiProvider } from '../../libs/defiPositions/rpc/aaveV4/aaveV4'
+import { morphoDefiProvider } from '../../libs/defiPositions/rpc/morpho/morpho'
+import * as rpcDefiPricesLib from '../../libs/defiPositions/rpc/prices'
+import { uniswapV2DefiProvider } from '../../libs/defiPositions/rpc/uniswapV2/uniswapV2'
+import { uniswapV3DefiProvider } from '../../libs/defiPositions/rpc/uniswapV3/uniswapV3'
+import { uniswapV4DefiProvider } from '../../libs/defiPositions/rpc/uniswapV4/uniswapV4'
+import { AssetType, DeFiPositionsError, PositionsByProvider } from '../../libs/defiPositions/types'
 import { DeploylessMode } from '../../libs/deployless/deployless'
 import {
   erc721CollectionToLearnedAssetKeys,
@@ -31,7 +41,6 @@ import {
 import {
   CollectionResult,
   GetOptions,
-  Hints,
   LearnedAssets,
   PortfolioGasTankResult,
   PortfolioLibGetResult,
@@ -45,6 +54,7 @@ import { getRpcProvider } from '../../services/provider'
 import { generateUuid } from '../../utils/uuid'
 import wait from '../../utils/wait'
 import { StorageController } from '../storage/storage'
+import { TokenPricesController } from '../tokenPrices/tokenPrices'
 import { COLIBRI_CATCH_UP_RETRY_INTERVAL } from '../verification/verification'
 import { EXCHANGE_LIST_URL, PortfolioController } from './portfolio'
 
@@ -55,7 +65,11 @@ const EMPTY_ACCOUNT_ADDR = '0xA098B9BccaDd9BAEc311c07433e94C9d260CbC07'
 const providers: RPCProviders = {}
 
 networks.forEach((network) => {
-  providers[network.chainId.toString()] = getRpcProvider(network.rpcUrls, network.chainId)
+  providers[network.chainId.toString()] = getRpcProvider(
+    network.rpcUrls,
+    network.chainId,
+    network.selectedRpcUrl
+  )
   providers[network.chainId.toString()]!.isWorking = true
 })
 
@@ -104,7 +118,7 @@ const getAccountOnchainState = (
 
 const getAccountsInfo = async (accounts: Account[]): Promise<AccountStates> => {
   const result = await Promise.all(
-    networks.map((network) =>
+    testNetworks.map((network) =>
       getAccountState(providers[network.chainId.toString()]!, network, accounts, [])
     )
   )
@@ -112,7 +126,7 @@ const getAccountsInfo = async (accounts: Account[]): Promise<AccountStates> => {
     return [
       acc.addr,
       Object.fromEntries(
-        networks.map((network: Network, netIndex: number) => {
+        testNetworks.map((network: Network, netIndex: number) => {
           return [network.chainId, result[netIndex]![accIndex]]
         })
       )
@@ -237,6 +251,7 @@ const accountWithManyAssets = {
     pfp: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045'
   }
 }
+const SLOW_DISCOVERY_TIMEOUT = 10000
 
 // If the account ever has to be replaced:
 // 1. Go to https://debank.com/protocols
@@ -404,7 +419,9 @@ const prepareTest = async (opts?: {
     accountsCtrl: mainCtrl.accounts,
     providersCtrl: mainCtrl.providers,
     verificationCtrl: mainCtrl.verification,
-    uiCtrl: mainCtrl.ui
+    featureFlagsCtrl: mainCtrl.featureFlags,
+    uiCtrl: mainCtrl.ui,
+    bannerCtrl: mainCtrl.banner
   }
 }
 
@@ -489,7 +506,6 @@ describe('Portfolio Controller ', () => {
       discoveryTime: 0,
       oracleCallTime: 0,
       priceUpdateTime: 0,
-      tokenDataCache: new Map(),
       tokens: [makeToken(amount, chainId)],
       feeTokens: [],
       toBeLearned: { erc20s: [], erc721s: {} },
@@ -538,7 +554,7 @@ describe('Portfolio Controller ', () => {
       errors: []
     })
     jest
-      .spyOn(defiPositionsLib, 'getCustomProviderPositions')
+      .spyOn(rpcDefiPositionsLib, 'getRpcDefiPositions')
       .mockResolvedValue({ positionsByProvider: [], error: null, providerErrors: [] } as any)
     const portfolioGetCalls: {
       isColibri: boolean
@@ -669,7 +685,7 @@ describe('Portfolio Controller ', () => {
 
     // 6) Gnosis is also Colibri-supported: changed balances warn.
     const colibriGnosis = { ...gnosis, isColibriEnabled: true }
-    await providersCtrl.setProvider(colibriGnosis)
+    await providersCtrl.syncProvider(colibriGnosis)
     verifiedProvider.getBlockNumber.mockResolvedValue(222)
     rpcResultBlockNumber = 222
     verifiedAmount = 99n
@@ -736,8 +752,10 @@ describe('Portfolio Controller ', () => {
     verifyPortfolioSpy.mockRejectedValueOnce(new Error('Colibri verification crashed'))
     portfolioGetCalls.length = 0
 
+    const { restore } = suppressConsole()
     await controller.updateSelectedAccount(account.addr, [colibriEthereum])
     const rejectedVerification = await waitForVerification()
+    restore()
 
     expect(rejectedVerification?.status).toBe('warning')
     expect(rejectedVerification?.error).toBe('Colibri could not verify portfolio balances')
@@ -1311,7 +1329,6 @@ describe('Portfolio Controller ', () => {
       discoveryTime: 0,
       oracleCallTime: 0,
       priceUpdateTime: 0,
-      tokenDataCache: new Map(),
       tokens: [],
       feeTokens: [],
       toBeLearned: { erc20s: [], erc721s: {} },
@@ -1334,7 +1351,7 @@ describe('Portfolio Controller ', () => {
       discoverySpy.mockResolvedValue(null)
       jest.spyOn(Portfolio.prototype, 'get').mockResolvedValue(makePortfolioLibResult())
       jest
-        .spyOn(defiPositionsLib, 'getCustomProviderPositions')
+        .spyOn(rpcDefiPositionsLib, 'getRpcDefiPositions')
         .mockResolvedValue({ positionsByProvider: [], error: null, providerErrors: [] } as any)
 
       return { discoverySpy }
@@ -1922,6 +1939,84 @@ describe('Portfolio Controller ', () => {
     })
   })
 
+  describe('Relayer banners', () => {
+    const bannerId = '674d8f0c1a2b3c4d5e6f7a8b'
+
+    const prepareRelayerBannersTest = async (getData: () => object) => {
+      const fetchOverride = jest.fn(() =>
+        Promise.resolve({
+          status: 200,
+          text: () =>
+            Promise.resolve(
+              JSON.stringify({
+                success: true,
+                data: {
+                  rewards: { stkWalletClaimableBalance: [], walletClaimableBalance: [] },
+                  gasTank: { balance: [] },
+                  ...getData()
+                }
+              })
+            )
+        })
+      ) as unknown as typeof fetch
+      const { controller, bannerCtrl } = await prepareTest({
+        fetchOverride,
+        featureFlags: { tokenAndDefiAutoDiscovery: false }
+      })
+      const addBannerSpy = jest.spyOn(bannerCtrl, 'addBanner')
+      const setHiddenSpy = jest.spyOn(bannerCtrl, 'setHidden')
+
+      return { controller, addBannerSpy, setHiddenSpy }
+    }
+
+    test('passes the hidden banner ids from the relayer to the banner controller', async () => {
+      const { controller, addBannerSpy, setHiddenSpy } = await prepareRelayerBannersTest(() => ({
+        banner: {
+          _id: 'another-banner',
+          title: 'Another banner',
+          type: 'updates',
+          startTime: Date.now() - 1000,
+          endTime: Date.now() + 60000
+        },
+        hiddenBanners: [bannerId]
+      }))
+
+      await controller.updateSelectedAccount(account.addr, [])
+
+      expect(addBannerSpy).toHaveBeenCalledWith(expect.objectContaining({ id: 'another-banner' }))
+      expect(setHiddenSpy).toHaveBeenCalledWith([bannerId])
+      // Hide after adding, so a banner from the same response can be hidden too
+      expect(setHiddenSpy.mock.invocationCallOrder[0]).toBeGreaterThan(
+        addBannerSpy.mock.invocationCallOrder[0]!
+      )
+    })
+
+    test('hides banners even when the relayer returns no banner', async () => {
+      const { controller, addBannerSpy, setHiddenSpy } = await prepareRelayerBannersTest(() => ({
+        banner: undefined,
+        hiddenBanners: [bannerId]
+      }))
+
+      await controller.updateSelectedAccount(account.addr, [])
+
+      expect(addBannerSpy).not.toHaveBeenCalled()
+      expect(setHiddenSpy).toHaveBeenCalledWith([bannerId])
+    })
+
+    test('ignores a missing or malformed hiddenBanners field (older relayer)', async () => {
+      let data: object = {}
+      const { controller, setHiddenSpy } = await prepareRelayerBannersTest(() => data)
+
+      await controller.updateSelectedAccount(account.addr, [])
+      data = { hiddenBanners: bannerId }
+      await controller.updateSelectedAccount(account.addr, [])
+      data = { hiddenBanners: null }
+      await controller.updateSelectedAccount(account.addr, [])
+
+      expect(setHiddenSpy).not.toHaveBeenCalled()
+    })
+  })
+
   describe('Hints- token/nft learning, external api hints and temporary tokens', () => {
     afterEach(() => {
       jest.restoreAllMocks()
@@ -2317,11 +2412,6 @@ describe('Portfolio Controller ', () => {
       // 3. check if the token is persisted in learnedTokens with timestamp.
       // in learnedTokens as a new token, when found with balance from toBeLearned list.
 
-      // This will work on networks without relayer support so we mock one,
-      // otherwise the token will be fetched from the relayer and won't be available for learnedTokens,
-      // but will be stored in fromExternalAPI.
-      clonedEthereum.hasRelayer = false
-
       await controller.addTokensToBeLearned(['0xA0b73E1Ff0B80914AB6fe0444E65848C4C34450b'], 1n)
 
       await controller.updateSelectedAccount(
@@ -2357,24 +2447,6 @@ describe('Portfolio Controller ', () => {
       // 2. retrieve the token from portfolio and check if it is found.
       // 3. check if the token is persisted in learnedAssets with timestamp.
       // in learnedAssets as a new token, when found with balance from toBeLearned list.
-
-      const hints: Hints = {
-        erc20s: [ZeroAddress],
-        erc721s: {},
-        externalApi: {
-          hasHints: true,
-          lastUpdate: Date.now(),
-          prices: {}
-        }
-      }
-
-      // @ts-expect-error test
-      jest.spyOn(Portfolio.prototype, 'externalHintsAPIDiscovery').mockImplementationOnce(() =>
-        // @ts-expect-error test
-        Promise.resolve({
-          hints
-        })
-      )
 
       controller.addTokensToBeLearned(['0xc2132D05D31c914a87C6611C10748AEb04B58e8F'], 137n)
 
@@ -2641,6 +2713,9 @@ describe('Portfolio Controller ', () => {
       expect(latestHintsUpdate2).toBe(latestHintsUpdate)
     })
     test('All external API hints with balance are learned', async () => {
+      // Velcro often needs more than the extension's budget to discover an account with this
+      // many assets, and a timed out discovery returns no hints to learn from
+      jest.spyOn(portfolioConsts, 'getDiscoveryTimeout').mockReturnValue(SLOW_DISCOVERY_TIMEOUT)
       const { controller, storageCtrl } = await prepareTest()
       const ethereum = networks.find(({ chainId }) => chainId === 1n)!
 
@@ -2661,12 +2736,8 @@ describe('Portfolio Controller ', () => {
         ?.filter(({ amount }) => amount > 0)
         .forEach(({ address, flags }) => {
           if (address === ZeroAddress) return
-          if (flags.defiTokenType) {
-            console.warn(`Skipping defi token ${address} from learned assets check`)
-            // Defi tokens are learned in a different way. Warning just in case someone debugs
-            // this test in the future if the behaviour changes
-            return
-          }
+          // Defi tokens are learned in a different way
+          if (flags.defiTokenType) return
           expect(learnedAssets.erc20s[key]).toHaveProperty(address)
           // Has a timestamp
           expect(learnedAssets.erc20s[key]![address]).toBeDefined()
@@ -2810,6 +2881,116 @@ describe('Portfolio Controller ', () => {
   describe('Defi positions', () => {
     const ethereum = networks.find((n) => n.chainId === 1n)!
 
+    // A formatted discovery response carrying a Debank Uniswap V3 entry. It's mocked rather than
+    // relying on the live API, since Debank's coverage of a given account varies over time.
+    const getDiscoveryWithDebankUniV3 = () => ({
+      data: {
+        defi: {
+          updatedAt: Date.now(),
+          isForceUpdate: false,
+          positions: [
+            {
+              providerName: 'Uniswap V3',
+              chainId: 1n,
+              source: 'debank' as const,
+              iconUrl: '',
+              siteUrl: 'https://app.uniswap.org',
+              type: 'common' as const,
+              positions: [
+                {
+                  id: 'debank-uni-v3-eth',
+                  assets: [
+                    {
+                      address: '0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2',
+                      symbol: 'WETH',
+                      name: 'Wrapped Ether',
+                      decimals: 18,
+                      amount: 1000000000000000000n,
+                      priceIn: { price: 3000, baseCurrency: 'usd' },
+                      value: 3000,
+                      type: AssetType.Liquidity,
+                      iconUrl: ''
+                    }
+                  ],
+                  additionalData: { positionIndex: 'debank-uni-v3-eth', name: 'Liquidity Pool' }
+                }
+              ],
+              positionInUSD: 3000
+            }
+          ]
+        },
+        hints: null,
+        otherNetworksDefiCounts: {}
+      },
+      discoveryTime: 1,
+      errors: []
+    })
+
+    // A minimal portfolio lib result, so a network update completes without real requests
+    const getEmptyPortfolioLibResult = (): any => ({
+      updateStarted: Date.now(),
+      discoveryTime: 0,
+      oracleCallTime: 0,
+      priceUpdateTime: 0,
+      tokens: [],
+      feeTokens: [],
+      toBeLearned: { erc20s: [], erc721s: {} },
+      fetchedTokenMetadata: [],
+      fetchedCollectionMetadata: [],
+      tokenErrors: [],
+      collectionErrors: [],
+      collections: [],
+      errors: [],
+      blockNumber: 0,
+      beforeNonce: 0n,
+      afterNonce: 0n
+    })
+
+    // An API response of a network (Ethereum) with one DeFi position, which only the API knows about
+    const getEthereumDiscoveryResponse = () => ({
+      networkId: 'ethereum',
+      chainId: 1,
+      accountAddr: account.addr,
+      erc20s: [],
+      erc721s: {},
+      hasHints: true,
+      prices: {},
+      lastUpdate: Date.now(),
+      defi: {
+        positions: [
+          {
+            providerName: 'Lido',
+            chainId: 1,
+            iconUrl: '',
+            siteUrl: 'https://lido.fi',
+            type: 'common',
+            positions: [
+              {
+                id: 'lido-steth',
+                assets: [
+                  {
+                    address: '0xae7ab96520DE3A18E5e111B5EaAb095312D7fE84',
+                    symbol: 'stETH',
+                    name: 'Lido Staked ETH',
+                    decimals: 18,
+                    amount: '1000000000000000000',
+                    priceIn: { price: 3000, baseCurrency: 'usd' },
+                    value: 3000,
+                    type: AssetType.Collateral,
+                    iconUrl: ''
+                  }
+                ],
+                additionalData: { positionIndex: 'lido-steth', name: 'Staked' }
+              }
+            ],
+            positionInUSD: 3000
+          }
+        ],
+        updatedAt: Date.now()
+      },
+      otherNetworksDefiCounts: {}
+    })
+
     const getDefiAppsResponse = () => ({
       networkId: 'customAppChain',
       chainId: 'customAppChain',
@@ -2880,13 +3061,13 @@ describe('Portfolio Controller ', () => {
 
     it('should handle errors in update positions', async () => {
       const consoleSuppressor = suppressConsole()
-      jest.spyOn(defiProviders, 'getAAVEPositions').mockImplementation(
+      jest.spyOn(aaveV3DefiProvider, 'fetchPositions').mockImplementation(
         () =>
           new Promise((_, reject) => {
             reject(new Error('AAVE error'))
           })
       )
-      jest.spyOn(defiProviders, 'getDebankEnhancedUniV3Positions').mockImplementation(
+      jest.spyOn(uniswapV3DefiProvider, 'fetchPositions').mockImplementation(
         () =>
           new Promise((_, reject) => {
             reject(new Error('Uniswap error'))
@@ -2933,7 +3114,7 @@ describe('Portfolio Controller ', () => {
     it('should handle provider error and empty state for networksWithPositionsByAccounts', async () => {
       const consoleSuppressor = suppressConsole()
 
-      jest.spyOn(defiProviders, 'getAAVEPositions').mockImplementation(
+      jest.spyOn(aaveV3DefiProvider, 'fetchPositions').mockImplementation(
         () =>
           new Promise((_, reject) => {
             reject(new Error('AAVE error'))
@@ -3025,10 +3206,11 @@ describe('Portfolio Controller ', () => {
       const { restore } = suppressConsole()
 
       jest
-        .spyOn(defiPricesLib, 'updatePositionsByProviderAssetPrices')
-        .mockImplementationOnce(async () => {
-          throw new Error('Asset price error')
-        })
+        .spyOn(rpcDefiPricesLib, 'updatePositionsByProviderAssetPrices')
+        .mockImplementationOnce(async (_tokenPrices, { positionsByProvider }) => ({
+          positionsByProvider,
+          error: new Error('Asset price error')
+        }))
 
       const { controller } = await prepareTest()
 
@@ -3055,7 +3237,7 @@ describe('Portfolio Controller ', () => {
 
     it('custom positions are persisted after a failure', async () => {
       const { restore } = suppressConsole()
-      const spy = jest.spyOn(defiProviders, 'getAAVEPositions')
+      const spy = jest.spyOn(aaveV3DefiProvider, 'fetchPositions')
 
       const { controller } = await prepareTest()
 
@@ -3069,7 +3251,7 @@ describe('Portfolio Controller ', () => {
 
       expect(hasPosition).toBe(true)
 
-      // Mock getAAVEPositions to throw
+      // Mock the AAVE positions read from the chain to throw
       spy.mockImplementation(
         () =>
           new Promise((_, reject) => {
@@ -3136,50 +3318,7 @@ describe('Portfolio Controller ', () => {
     it("Uniswap V3 shouldn't lose its API enhancement (e.g. rewards) when the discovery call is skipped", async () => {
       const { controller } = await prepareTest()
 
-      // A formatted discovery response carrying a Debank Uniswap V3 entry. It's mocked rather than
-      // relying on the live API, since Debank's coverage of a given account varies over time.
-      const discoveryWithDebankUniV3 = {
-        data: {
-          defi: {
-            updatedAt: Date.now(),
-            isForceUpdate: false,
-            positions: [
-              {
-                providerName: 'Uniswap V3',
-                chainId: 1n,
-                source: 'debank' as const,
-                iconUrl: '',
-                siteUrl: 'https://app.uniswap.org',
-                type: 'common' as const,
-                positions: [
-                  {
-                    id: 'debank-uni-v3-eth',
-                    assets: [
-                      {
-                        address: '0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2',
-                        symbol: 'WETH',
-                        name: 'Wrapped Ether',
-                        decimals: 18,
-                        amount: 1000000000000000000n,
-                        priceIn: { price: 3000, baseCurrency: 'usd' },
-                        value: 3000,
-                        type: AssetType.Liquidity,
-                        iconUrl: ''
-                      }
-                    ],
-                    additionalData: { positionIndex: 'debank-uni-v3-eth', name: 'Liquidity Pool' }
-                  }
-                ],
-                positionInUSD: 3000
-              }
-            ]
-          },
-          hints: null,
-          otherNetworksDefiCounts: {}
-        },
-        discoveryTime: 1,
-        errors: []
-      }
+      const discoveryWithDebankUniV3 = getDiscoveryWithDebankUniV3()
 
       // @ts-expect-error - getPortfolioFromApiDiscovery is private, spied on at runtime
       const discoverySpy: any = jest.spyOn(controller, 'getPortfolioFromApiDiscovery')
@@ -3210,6 +3349,575 @@ describe('Portfolio Controller ', () => {
 
       // MUST BE MIXED!!!!!
       expect(uniAfterSkip?.source).toBe('mixed')
+    })
+
+    it('drops the API positions after the user turns auto discovery off and gets them back when it is turned on again', async () => {
+      const { controller, featureFlagsCtrl } = await prepareTest()
+      const discoveryWithDebankPositions = getDiscoveryWithDebankUniV3()
+      const [debankUniV3] = discoveryWithDebankPositions.data.defi.positions
+      // A provider that only the API knows about (no custom/on-chain counterpart)
+      discoveryWithDebankPositions.data.defi.positions.push({
+        ...debankUniV3!,
+        providerName: 'Lido'
+      })
+
+      // @ts-expect-error - getPortfolioFromApiDiscovery is private, spied on at runtime
+      const discoverySpy: any = jest.spyOn(controller, 'getPortfolioFromApiDiscovery')
+      discoverySpy.mockResolvedValueOnce(discoveryWithDebankPositions)
+
+      const getDefiState = () =>
+        controller.getAccountPortfolioState(DEFI_TEST_ACCOUNT.addr)['1']!.result!.defiPositions
+      const getProvidersWithSource = () =>
+        getDefiState().positionsByProvider.map(
+          (p) => `${getProviderId(p.providerName)}:${p.source}`
+        )
+
+      await controller.updateSelectedAccount(DEFI_TEST_ACCOUNT.addr, [ethereum])
+
+      expect(getProvidersWithSource()).toEqual(
+        expect.arrayContaining(['lido:debank', 'uniswap v3:mixed'])
+      )
+
+      await featureFlagsCtrl.setFeatureFlag('tokenAndDefiAutoDiscovery', false)
+      // No more mocked responses, so the real method runs and skips the API as the flag is off
+      await controller.updateSelectedAccount(DEFI_TEST_ACCOUNT.addr, [ethereum], undefined, {
+        defiMaxDataAgeMs: 0,
+        isManualUpdate: true
+      })
+
+      expect(getDefiState().positionsByProvider.length).toBeGreaterThan(0)
+      expect(getDefiState().positionsByProvider.every((p) => p.source === 'custom')).toBe(true)
+      expect(getProvidersWithSource()).toContain('uniswap v3:custom')
+      expect(getDefiState().error).not.toBe(DeFiPositionsError.CriticalError)
+
+      await featureFlagsCtrl.setFeatureFlag('tokenAndDefiAutoDiscovery', true)
+      discoverySpy.mockResolvedValueOnce(getDiscoveryWithDebankUniV3())
+      await controller.updateSelectedAccount(DEFI_TEST_ACCOUNT.addr, [ethereum], undefined, {
+        defiMaxDataAgeMs: 0,
+        isManualUpdate: true
+      })
+
+      expect(getProvidersWithSource()).toContain('uniswap v3:mixed')
+    })
+
+    it('drops the count of positions on disabled networks after the user turns auto discovery off', async () => {
+      const { controller, featureFlagsCtrl } = await prepareTest()
+
+      // @ts-expect-error - getPortfolioFromApiDiscovery is private, spied on at runtime
+      const discoverySpy: any = jest.spyOn(controller, 'getPortfolioFromApiDiscovery')
+      // Not `Once`, as it's called for every network and each response overwrites the counts
+      discoverySpy.mockResolvedValue({
+        data: { defi: null, hints: null, otherNetworksDefiCounts: { '10': 2 } },
+        discoveryTime: 1,
+        errors: []
+      })
+      // @ts-expect-error test
+      const batchedDiscoverySpy: any = jest.spyOn(controller, 'batchedPortfolioDiscovery')
+      batchedDiscoverySpy.mockResolvedValue(getDefiAppsResponse())
+      jest.spyOn(Portfolio.prototype, 'get').mockResolvedValue(getEmptyPortfolioLibResult())
+      jest
+        .spyOn(rpcDefiPositionsLib, 'getRpcDefiPositions')
+        .mockResolvedValue({ positionsByProvider: [], error: null, providerErrors: [] })
+
+      // Only an update of all networks sets the counts
+      await controller.updateSelectedAccount(DEFI_TEST_ACCOUNT.addr)
+
+      expect(controller.getDefiPositionsCountOnDisabledNetworks(DEFI_TEST_ACCOUNT.addr)).toEqual({
+        '10': 2
+      })
+
+      await featureFlagsCtrl.setFeatureFlag('tokenAndDefiAutoDiscovery', false)
+      await controller.updateSelectedAccount(DEFI_TEST_ACCOUNT.addr, undefined, undefined, {
+        isManualUpdate: true
+      })
+
+      expect(controller.getDefiPositionsCountOnDisabledNetworks(DEFI_TEST_ACCOUNT.addr)).toEqual({})
+    })
+
+    it('keeps the shown positions and the total in sync if an update fails after the user turns auto discovery off', async () => {
+      const { restore } = suppressConsole()
+      const { controller, featureFlagsCtrl } = await prepareTest()
+
+      // @ts-expect-error - getPortfolioFromApiDiscovery is private, spied on at runtime
+      const discoverySpy: any = jest.spyOn(controller, 'getPortfolioFromApiDiscovery')
+      discoverySpy.mockResolvedValueOnce(getDiscoveryWithDebankUniV3())
+      // @ts-expect-error test
+      const batchedDiscoverySpy: any = jest.spyOn(controller, 'batchedPortfolioDiscovery')
+      batchedDiscoverySpy.mockResolvedValue(getDefiAppsResponse())
+      const portfolioGetSpy = jest
+        .spyOn(Portfolio.prototype, 'get')
+        .mockResolvedValue(getEmptyPortfolioLibResult())
+      jest
+        .spyOn(rpcDefiPositionsLib, 'getRpcDefiPositions')
+        .mockResolvedValue({ positionsByProvider: [], error: null, providerErrors: [] })
+
+      const getResult = () => controller.getAccountPortfolioState(account.addr)['1']!.result!
+
+      await controller.updateSelectedAccount(account.addr, [ethereum])
+      // Copied, as the stored result must not be changed in place
+      const providersBefore = getResult().defiPositions.positionsByProvider.map(
+        (p) => `${p.providerName}:${p.source}`
+      )
+      const totalBefore = structuredClone(getResult().total)
+
+      expect(providersBefore).toEqual(['Uniswap V3:debank'])
+
+      await featureFlagsCtrl.setFeatureFlag('tokenAndDefiAutoDiscovery', false)
+      portfolioGetSpy.mockRejectedValueOnce(new Error('The network request failed'))
+      await controller.updateSelectedAccount(account.addr, [ethereum], undefined, {
+        isManualUpdate: true
+      })
+
+      expect(
+        getResult().defiPositions.positionsByProvider.map((p) => `${p.providerName}:${p.source}`)
+      ).toEqual(providersBefore)
+      expect(getResult().total).toEqual(totalBefore)
+
+      // The next successful update drops them
+      await controller.updateSelectedAccount(account.addr, [ethereum], undefined, {
+        isManualUpdate: true
+      })
+
+      expect(getResult().defiPositions.positionsByProvider).toEqual([])
+      restore()
+    })
+
+    it('marks the data of every account as outdated, so their next update is not skipped', async () => {
+      const { controller } = await prepareTest()
+
+      // @ts-expect-error - getPortfolioFromApiDiscovery is private, spied on at runtime
+      const discoverySpy: any = jest.spyOn(controller, 'getPortfolioFromApiDiscovery')
+      discoverySpy.mockResolvedValue(getDiscoveryWithDebankUniV3())
+      // @ts-expect-error test
+      const batchedDiscoverySpy: any = jest.spyOn(controller, 'batchedPortfolioDiscovery')
+      batchedDiscoverySpy.mockResolvedValue(getDefiAppsResponse())
+      const portfolioGetSpy = jest
+        .spyOn(Portfolio.prototype, 'get')
+        .mockResolvedValue(getEmptyPortfolioLibResult())
+      jest
+        .spyOn(rpcDefiPositionsLib, 'getRpcDefiPositions')
+        .mockResolvedValue({ positionsByProvider: [], error: null, providerErrors: [] })
+      const freshUpdateProps = { maxDataAgeMs: 60 * 1000, defiMaxDataAgeMs: 60 * 1000 }
+
+      await controller.updateSelectedAccount(account.addr, [ethereum], undefined, freshUpdateProps)
+      await controller.updateSelectedAccount(account.addr, [ethereum], undefined, freshUpdateProps)
+
+      // The second update was skipped, as the data is fresh
+      expect(portfolioGetSpy).toHaveBeenCalledTimes(1)
+      expect(batchedDiscoverySpy).toHaveBeenCalledTimes(1)
+
+      controller.markAllAccountsAsOutdated()
+
+      const accountState = controller.getAccountPortfolioState(account.addr)
+      expect(accountState['1']!.result!.updateStarted).toBe(0)
+      expect(accountState['1']!.result!.defiPositions.lastSuccessfulUpdate).toBeUndefined()
+      expect(accountState.defiApps!.result!.updateStarted).toBe(0)
+
+      await controller.updateSelectedAccount(account.addr, [ethereum], undefined, freshUpdateProps)
+
+      expect(portfolioGetSpy).toHaveBeenCalledTimes(2)
+      expect(batchedDiscoverySpy).toHaveBeenCalledTimes(2)
+    })
+
+    describe('reading the positions from the chain', () => {
+      const rpcMorpho: PositionsByProvider = {
+        providerName: 'Morpho',
+        chainId: 1n,
+        source: 'custom',
+        iconUrl: '',
+        siteUrl: 'https://app.morpho.org',
+        type: 'common',
+        positions: []
+      }
+      // Mocks what each protocol reads from the chain. Morpho, Aave v2 and v4, and Uniswap v2 and v4
+      // are read only with auto discovery off
+      const mockProviderReads = (uniswap: PositionsByProvider | null = null) => ({
+        aaveSpy: jest.spyOn(aaveV3DefiProvider, 'fetchPositions').mockResolvedValue(null),
+        uniswapSpy: jest.spyOn(uniswapV3DefiProvider, 'fetchPositions').mockResolvedValue(uniswap),
+        morphoSpy: jest.spyOn(morphoDefiProvider, 'fetchPositions').mockResolvedValue(rpcMorpho),
+        aaveV4Spy: jest.spyOn(aaveV4DefiProvider, 'fetchPositions').mockResolvedValue(null),
+        uniswapV4Spy: jest.spyOn(uniswapV4DefiProvider, 'fetchPositions').mockResolvedValue(null),
+        uniswapV2Spy: jest.spyOn(uniswapV2DefiProvider, 'fetchPositions').mockResolvedValue(null),
+        aaveV2Spy: jest.spyOn(aaveV2DefiProvider, 'fetchPositions').mockResolvedValue(null)
+      })
+      const getDefiState = (controller: PortfolioController) =>
+        controller.getAccountPortfolioState(account.addr)['1']!.result!.defiPositions
+      const getProviderNames = (controller: PortfolioController) =>
+        getDefiState(controller).positionsByProvider.map((p) => p.providerName)
+
+      it('reads them again only when fresh positions are needed while auto discovery is off', async () => {
+        const { controller } = await prepareTest({
+          featureFlags: { tokenAndDefiAutoDiscovery: false }
+        })
+        jest.spyOn(Portfolio.prototype, 'get').mockResolvedValue(getEmptyPortfolioLibResult())
+        const { aaveSpy, morphoSpy } = mockProviderReads()
+
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+
+        expect(aaveSpy).toHaveBeenCalledTimes(1)
+        expect(morphoSpy).toHaveBeenCalledTimes(1)
+
+        // The periodic updates (and those that simulate a transaction) don't need fresh positions
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+
+        expect(aaveSpy).toHaveBeenCalledTimes(1)
+        expect(morphoSpy).toHaveBeenCalledTimes(1)
+        expect(getProviderNames(controller)).toEqual(['Morpho'])
+
+        // Selecting the account needs positions younger than defiMaxDataAgeMs
+        await controller.updateSelectedAccount(account.addr, [ethereum], undefined, {
+          defiMaxDataAgeMs: 60 * 1000
+        })
+
+        expect(aaveSpy).toHaveBeenCalledTimes(1)
+
+        await controller.updateSelectedAccount(account.addr, [ethereum], undefined, {
+          isManualUpdate: true
+        })
+
+        expect(aaveSpy).toHaveBeenCalledTimes(2)
+
+        // The update scheduled after a transaction or a signed message
+        await controller.updateSelectedAccount(account.addr, [ethereum], undefined, {
+          bypassServerSideCache: true
+        })
+
+        expect(aaveSpy).toHaveBeenCalledTimes(3)
+        expect(morphoSpy).toHaveBeenCalledTimes(3)
+        expect(getProviderNames(controller)).toEqual(['Morpho'])
+      })
+
+      it('reuses them while auto discovery is on and merges them with the new API positions', async () => {
+        const { controller } = await prepareTest()
+        // @ts-expect-error - getPortfolioFromApiDiscovery is private, spied on at runtime
+        const discoverySpy: any = jest.spyOn(controller, 'getPortfolioFromApiDiscovery')
+        // New API positions on every update
+        discoverySpy.mockImplementation(async () => getDiscoveryWithDebankUniV3())
+        // @ts-expect-error test
+        const batchedDiscoverySpy: any = jest.spyOn(controller, 'batchedPortfolioDiscovery')
+        batchedDiscoverySpy.mockResolvedValue(getDefiAppsResponse())
+        jest.spyOn(Portfolio.prototype, 'get').mockResolvedValue(getEmptyPortfolioLibResult())
+        const { aaveSpy, uniswapSpy, morphoSpy } = mockProviderReads({
+          providerName: 'Uniswap V3',
+          chainId: 1n,
+          source: 'custom',
+          iconUrl: '',
+          siteUrl: 'https://app.uniswap.org/swap',
+          type: 'common',
+          positions: [
+            {
+              id: 'debank-uni-v3-eth',
+              assets: [],
+              additionalData: {
+                positionIndex: 'debank-uni-v3-eth',
+                name: 'Liquidity Pool',
+                inRange: true,
+                liquidity: 1n
+              }
+            }
+          ]
+        })
+        const getUniswapV3 = () =>
+          getDefiState(controller).positionsByProvider.find(
+            (p) => getProviderId(p.providerName) === 'uniswap v3'
+          )
+
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+
+        expect(uniswapSpy).toHaveBeenCalledTimes(1)
+        expect(getUniswapV3()?.source).toBe('mixed')
+
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+
+        expect(aaveSpy).toHaveBeenCalledTimes(1)
+        expect(uniswapSpy).toHaveBeenCalledTimes(1)
+        expect(morphoSpy).not.toHaveBeenCalled()
+        // What only the chain has (whether the position is in range) isn't lost
+        expect(getUniswapV3()?.source).toBe('mixed')
+        expect(getUniswapV3()?.positions[0]!.additionalData.inRange).toBe(true)
+      })
+
+      it('reads them with the tokens of the first update, which has no previous one to take them from', async () => {
+        const UNI_V2_USDC_WETH = '0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc'
+        const { controller } = await prepareTest({
+          featureFlags: { tokenAndDefiAutoDiscovery: false }
+        })
+        jest.spyOn(Portfolio.prototype, 'get').mockResolvedValue({
+          ...getEmptyPortfolioLibResult(),
+          tokens: [
+            {
+              address: UNI_V2_USDC_WETH,
+              symbol: 'UNI-V2',
+              name: 'Uniswap V2',
+              decimals: 18,
+              amount: 1n,
+              chainId: 1n,
+              priceIn: [],
+              marketDataIn: [],
+              flags: {
+                onGasTank: false,
+                rewardsType: null,
+                canTopUpGasTank: false,
+                isFeeToken: false
+              }
+            }
+          ]
+        })
+        const rpcSpy = jest
+          .spyOn(rpcDefiPositionsLib, 'getRpcDefiPositions')
+          .mockResolvedValue({ positionsByProvider: [], error: null, providerErrors: [] })
+
+        // E.g. right after the extension starts, as the portfolio isn't stored
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+
+        expect(rpcSpy).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({ heldTokenAddresses: [UNI_V2_USDC_WETH] })
+        )
+      })
+
+      it('retries a failed read on the next update', async () => {
+        const { restore } = suppressConsole()
+        const { controller } = await prepareTest({
+          featureFlags: { tokenAndDefiAutoDiscovery: false }
+        })
+        jest.spyOn(Portfolio.prototype, 'get').mockResolvedValue(getEmptyPortfolioLibResult())
+        const { aaveSpy, morphoSpy } = mockProviderReads()
+        morphoSpy.mockRejectedValueOnce(new Error('Morpho error'))
+
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+
+        expect(getDefiState(controller).rpcRead).toBeUndefined()
+
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+
+        expect(aaveSpy).toHaveBeenCalledTimes(2)
+        expect(getProviderNames(controller)).toEqual(['Morpho'])
+
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+
+        expect(aaveSpy).toHaveBeenCalledTimes(2)
+        restore()
+      })
+
+      it('reads them again after the data of every account is marked as outdated', async () => {
+        const { controller } = await prepareTest({
+          featureFlags: { tokenAndDefiAutoDiscovery: false }
+        })
+        jest.spyOn(Portfolio.prototype, 'get').mockResolvedValue(getEmptyPortfolioLibResult())
+        const { aaveSpy } = mockProviderReads()
+
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+        controller.markAllAccountsAsOutdated()
+
+        expect(getDefiState(controller).rpcRead).toBeUndefined()
+
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+
+        expect(aaveSpy).toHaveBeenCalledTimes(2)
+      })
+
+      it('learns the NFTs of the Uniswap v4 positions the API returns, as its NFT hints leave them out', async () => {
+        const { controller } = await prepareTest()
+        const discoveryWithUniswapV4 = getDiscoveryWithDebankUniV3()
+        const [apiUniswap] = discoveryWithUniswapV4.data.defi.positions
+        discoveryWithUniswapV4.data.defi.positions = [
+          {
+            ...apiUniswap!,
+            providerName: 'Uniswap V4',
+            positions: [
+              {
+                ...apiUniswap!.positions[0]!,
+                additionalData: { positionIndex: '504481', name: 'Liquidity Pool' }
+              }
+            ]
+          }
+        ]
+        // @ts-expect-error - getPortfolioFromApiDiscovery is private, spied on at runtime
+        const discoverySpy: any = jest.spyOn(controller, 'getPortfolioFromApiDiscovery')
+        discoverySpy.mockResolvedValue(discoveryWithUniswapV4)
+        // @ts-expect-error test
+        const batchedDiscoverySpy: any = jest.spyOn(controller, 'batchedPortfolioDiscovery')
+        batchedDiscoverySpy.mockResolvedValue(getDefiAppsResponse())
+        jest.spyOn(Portfolio.prototype, 'get').mockResolvedValue(getEmptyPortfolioLibResult())
+        mockProviderReads()
+        // @ts-expect-error - hints is protected, spied on at runtime
+        const learnSpy = jest.spyOn(controller.hints, 'addErc721sToBeLearned')
+
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+
+        expect(learnSpy).toHaveBeenCalledWith(
+          [['0xbd216513d74c8cf14cf4747e6aaa6420ff64ee9e', [504481n]]],
+          account.addr,
+          1n
+        )
+      })
+
+      it('learns the liquidity tokens of the Uniswap V2 positions the API returns, unless they are in the portfolio', async () => {
+        const UNI_V2_USDC_WETH = '0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc'
+        const { controller } = await prepareTest()
+        const discoveryWithUniswapV2 = getDiscoveryWithDebankUniV3()
+        const [apiUniswap] = discoveryWithUniswapV2.data.defi.positions
+        discoveryWithUniswapV2.data.defi.positions = [
+          {
+            ...apiUniswap!,
+            providerName: 'Uniswap V2',
+            positions: [
+              {
+                ...apiUniswap!.positions[0]!,
+                assets: [
+                  {
+                    ...apiUniswap!.positions[0]!.assets[0]!,
+                    symbol: 'UNI-V2',
+                    address: UNI_V2_USDC_WETH
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+        // @ts-expect-error - getPortfolioFromApiDiscovery is private, spied on at runtime
+        const discoverySpy: any = jest.spyOn(controller, 'getPortfolioFromApiDiscovery')
+        discoverySpy.mockResolvedValue(discoveryWithUniswapV2)
+        // @ts-expect-error test
+        const batchedDiscoverySpy: any = jest.spyOn(controller, 'batchedPortfolioDiscovery')
+        batchedDiscoverySpy.mockResolvedValue(getDefiAppsResponse())
+        const portfolioGetSpy = jest
+          .spyOn(Portfolio.prototype, 'get')
+          .mockResolvedValue(getEmptyPortfolioLibResult())
+        mockProviderReads()
+        // @ts-expect-error - hints is protected, spied on at runtime
+        const learnSpy = jest.spyOn(controller.hints, 'addTokensToBeLearned')
+
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+
+        expect(learnSpy).toHaveBeenLastCalledWith([UNI_V2_USDC_WETH], 1n)
+
+        // Once the portfolio has the token, it's not added again
+        portfolioGetSpy.mockResolvedValue({
+          ...getEmptyPortfolioLibResult(),
+          tokens: [
+            {
+              address: '0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc',
+              symbol: 'UNI-V2',
+              name: 'Uniswap V2',
+              decimals: 18,
+              amount: 1n,
+              chainId: 1n,
+              priceIn: [],
+              marketDataIn: [],
+              flags: {
+                onGasTank: false,
+                rewardsType: null,
+                canTopUpGasTank: false,
+                isFeeToken: false
+              }
+            }
+          ]
+        })
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+
+        expect(learnSpy).toHaveBeenLastCalledWith([], 1n)
+      })
+    })
+
+    describe('with the real API discovery logic (only the request is mocked)', () => {
+      const mockUpdateRequests = (controller: PortfolioController) => {
+        // @ts-expect-error test
+        const batchedDiscoverySpy: any = jest.spyOn(controller, 'batchedPortfolioDiscovery')
+        batchedDiscoverySpy.mockImplementation(async ({ chainId }: { chainId: unknown }) =>
+          chainId === 'customAppChain' ? getDefiAppsResponse() : getEthereumDiscoveryResponse()
+        )
+        const portfolioGetSpy = jest
+          .spyOn(Portfolio.prototype, 'get')
+          .mockResolvedValue(getEmptyPortfolioLibResult())
+        jest
+          .spyOn(rpcDefiPositionsLib, 'getRpcDefiPositions')
+          .mockResolvedValue({ positionsByProvider: [], error: null, providerErrors: [] })
+
+        const getNetworkDiscoveryCallsCount = () =>
+          batchedDiscoverySpy.mock.calls.filter(
+            ([opts]: [{ chainId: unknown }]) => opts.chainId !== 'customAppChain'
+          ).length
+
+        return { portfolioGetSpy, getNetworkDiscoveryCallsCount }
+      }
+
+      it('brings the API positions back if auto discovery is turned on while an update that started with it off is running', async () => {
+        const { controller, featureFlagsCtrl } = await prepareTest()
+        const { portfolioGetSpy, getNetworkDiscoveryCallsCount } = mockUpdateRequests(controller)
+        const getProviderNames = () =>
+          controller
+            .getAccountPortfolioState(account.addr)
+            ['1']!.result!.defiPositions.positionsByProvider.map((p) => p.providerName)
+
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+
+        expect(getNetworkDiscoveryCallsCount()).toBe(1)
+        expect(getProviderNames()).toEqual(['Lido'])
+
+        await featureFlagsCtrl.setFeatureFlag('tokenAndDefiAutoDiscovery', false)
+        // The setting is turned back on while this update (which started with it off) is running.
+        // It finishes after the data was marked as outdated and saves its data as fresh again.
+        portfolioGetSpy.mockImplementationOnce(async () => {
+          await featureFlagsCtrl.setFeatureFlag('tokenAndDefiAutoDiscovery', true)
+          return getEmptyPortfolioLibResult()
+        })
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+
+        expect(getNetworkDiscoveryCallsCount()).toBe(1)
+        expect(getProviderNames()).toEqual([])
+
+        // Without `defiMaxDataAgeMs: 0` the API call is skipped, as the data looks fresh
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+
+        expect(getNetworkDiscoveryCallsCount()).toBe(1)
+        expect(getProviderNames()).toEqual([])
+
+        // The update MainController runs after the setting changes
+        await controller.updateSelectedAccount(account.addr, [ethereum], undefined, {
+          defiMaxDataAgeMs: 0
+        })
+
+        expect(getNetworkDiscoveryCallsCount()).toBe(2)
+        expect(getProviderNames()).toEqual(['Lido'])
+      })
+
+      it('does not use the assets of the API positions as token hints after the user turns auto discovery off', async () => {
+        const { controller, featureFlagsCtrl } = await prepareTest()
+        mockUpdateRequests(controller)
+
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+        await featureFlagsCtrl.setFeatureFlag('tokenAndDefiAutoDiscovery', false)
+
+        // @ts-expect-error - hints is protected, spied on at runtime
+        const getAllHintsSpy = jest.spyOn(controller.hints, 'getAllHints')
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+
+        const ethereumHintsCall = getAllHintsSpy.mock.calls.find(([, chainId]) => chainId === 1n)
+        expect(ethereumHintsCall).toBeDefined()
+        const [, , defiStateUsedForHints] = ethereumHintsCall!
+        expect(defiStateUsedForHints?.positionsByProvider).toEqual([])
+      })
+
+      it('still uses the assets of the API positions as token hints while auto discovery is on', async () => {
+        const { controller } = await prepareTest()
+        mockUpdateRequests(controller)
+
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+
+        // @ts-expect-error - hints is protected, spied on at runtime
+        const getAllHintsSpy = jest.spyOn(controller.hints, 'getAllHints')
+        await controller.updateSelectedAccount(account.addr, [ethereum])
+
+        const ethereumHintsCall = getAllHintsSpy.mock.calls.find(([, chainId]) => chainId === 1n)
+        expect(ethereumHintsCall).toBeDefined()
+        const [, , defiStateUsedForHints] = ethereumHintsCall!
+        expect(defiStateUsedForHints?.positionsByProvider.map((p) => p.providerName)).toEqual([
+          'Lido'
+        ])
+      })
     })
 
     describe('Defi apps', () => {
@@ -3294,6 +4002,40 @@ describe('Portfolio Controller ', () => {
         expect(firstAsset?.address).toBe(undefined)
       })
 
+      it('should report an unreadable app position and hide it', async () => {
+        const { restore } = suppressConsole()
+        const { controller } = await prepareTest()
+        const brokenResponse = getDefiAppsResponse()
+        // @ts-expect-error test
+        brokenResponse.defi.positions[0]!.positions[0]!.assets[0]!.amount = 'not an amount'
+
+        // @ts-expect-error test
+        const discoverySpy: any = jest.spyOn(controller, 'batchedPortfolioDiscovery')
+        discoverySpy.mockResolvedValue(brokenResponse)
+        const emittedErrors: ErrorRef[] = []
+        const unsubscribe = controller.onError((error) => emittedErrors.push(error))
+
+        // @ts-expect-error test
+        await controller.updateDefiAppsState(account, {
+          defiMaxDataAgeMs: 0,
+          hasKeys: true,
+          isManualUpdate: true
+        })
+        unsubscribe()
+
+        const positionErrors = emittedErrors.filter((e) => e.message.includes('Polymarket'))
+        expect(positionErrors).toHaveLength(1)
+        expect(positionErrors[0]!.level).toBe('silent')
+        expect(positionErrors[0]!.message).not.toContain(account.addr)
+        expect(positionErrors[0]!.error.cause).toBeInstanceOf(Error)
+        expect(
+          controller.getAccountPortfolioState(account.addr).defiApps?.result?.defiPositions
+            .positionsByProvider[0]?.positions
+        ).toHaveLength(0)
+
+        restore()
+      })
+
       it('should set criticalError on discovery failure', async () => {
         const { restore } = suppressConsole()
         const { controller } = await prepareTest()
@@ -3371,6 +4113,106 @@ describe('Portfolio Controller ', () => {
         expect(discoverySpy).toHaveBeenCalledTimes(2)
         expect(state?.criticalError).toBeUndefined()
         expect(state?.isReady).toBe(true)
+        restore()
+      })
+
+      it('should remove the previous app positions when the user turns auto discovery off', async () => {
+        const { controller, featureFlagsCtrl } = await prepareTest()
+        // @ts-expect-error test
+        const discoverySpy: any = jest.spyOn(controller, 'batchedPortfolioDiscovery')
+        discoverySpy.mockResolvedValue(getDefiAppsResponse())
+        const updateProps = { defiMaxDataAgeMs: 0, hasKeys: true, isManualUpdate: true }
+
+        // @ts-expect-error test
+        await controller.updateDefiAppsState(account, updateProps)
+        expect(
+          controller.getAccountPortfolioState(account.addr).defiApps?.result?.defiPositions
+            .positionsByProvider.length
+        ).toBeGreaterThan(0)
+
+        await featureFlagsCtrl.setFeatureFlag('tokenAndDefiAutoDiscovery', false)
+        // @ts-expect-error test
+        await controller.updateDefiAppsState(account, updateProps)
+
+        expect(controller.getAccountPortfolioState(account.addr).defiApps).toBeUndefined()
+        expect('defiApps' in controller.getAccountPortfolioState(account.addr)).toBe(false)
+        expect(discoverySpy).toHaveBeenCalledTimes(1)
+
+        // Turned back on - the app positions are fetched again
+        await featureFlagsCtrl.setFeatureFlag('tokenAndDefiAutoDiscovery', true)
+        // @ts-expect-error test
+        await controller.updateDefiAppsState(account, updateProps)
+
+        expect(discoverySpy).toHaveBeenCalledTimes(2)
+        expect(
+          controller.getAccountPortfolioState(account.addr).defiApps?.result?.defiPositions
+            .positionsByProvider.length
+        ).toBeGreaterThan(0)
+      })
+
+      it('should keep the previous app positions when the update fails while auto discovery is on', async () => {
+        const { restore } = suppressConsole()
+        const { controller } = await prepareTest()
+        // @ts-expect-error test
+        const discoverySpy: any = jest.spyOn(controller, 'batchedPortfolioDiscovery')
+        discoverySpy.mockResolvedValueOnce(getDefiAppsResponse())
+        discoverySpy.mockRejectedValueOnce(new Error('Defi apps failure'))
+        const updateProps = { defiMaxDataAgeMs: 0, hasKeys: true, isManualUpdate: true }
+
+        // @ts-expect-error test
+        await controller.updateDefiAppsState(account, updateProps)
+        const positionsBeforeFailure = controller.getAccountPortfolioState(account.addr).defiApps
+          ?.result?.defiPositions.positionsByProvider
+
+        // @ts-expect-error test
+        await controller.updateDefiAppsState(account, updateProps)
+        const state = controller.getAccountPortfolioState(account.addr).defiApps
+
+        expect(positionsBeforeFailure?.length).toBeGreaterThan(0)
+        expect(state?.criticalError?.message).toContain('Defi apps failure')
+        expect(state?.result?.defiPositions.positionsByProvider).toEqual(positionsBeforeFailure)
+        restore()
+      })
+
+      it('should not put the app positions back if the user turns auto discovery off while they are fetched', async () => {
+        const { controller, featureFlagsCtrl } = await prepareTest()
+        // @ts-expect-error test
+        const discoverySpy: any = jest.spyOn(controller, 'batchedPortfolioDiscovery')
+        discoverySpy.mockImplementation(async () => {
+          await featureFlagsCtrl.setFeatureFlag('tokenAndDefiAutoDiscovery', false)
+          return getDefiAppsResponse()
+        })
+
+        // @ts-expect-error test
+        await controller.updateDefiAppsState(account, {
+          defiMaxDataAgeMs: 0,
+          hasKeys: true,
+          isManualUpdate: true
+        })
+
+        expect(discoverySpy).toHaveBeenCalledTimes(1)
+        expect('defiApps' in controller.getAccountPortfolioState(account.addr)).toBe(false)
+      })
+
+      it('should not show an error if the user turns auto discovery off while the app positions are fetched and the request fails', async () => {
+        const { restore } = suppressConsole()
+        const { controller, featureFlagsCtrl } = await prepareTest()
+        // @ts-expect-error test
+        const discoverySpy: any = jest.spyOn(controller, 'batchedPortfolioDiscovery')
+        discoverySpy.mockImplementation(async () => {
+          await featureFlagsCtrl.setFeatureFlag('tokenAndDefiAutoDiscovery', false)
+          throw new Error('Defi apps failure')
+        })
+
+        // @ts-expect-error test
+        await controller.updateDefiAppsState(account, {
+          defiMaxDataAgeMs: 0,
+          hasKeys: true,
+          isManualUpdate: true
+        })
+
+        expect(discoverySpy).toHaveBeenCalledTimes(1)
+        expect('defiApps' in controller.getAccountPortfolioState(account.addr)).toBe(false)
         restore()
       })
     })
@@ -3587,8 +4429,8 @@ describe('Portfolio Controller ', () => {
       otherNetworksDefiCounts: {}
     })
 
-    // @ts-expect-error test
-    expect(controller.tokenDataCache['137']).toBe(undefined)
+    const setTokenDataSpy = jest.spyOn(TokenPricesController.prototype, 'setTokenData')
+    expect(setTokenDataSpy).not.toHaveBeenCalled()
 
     jest
       // @ts-expect-error test
@@ -3623,10 +4465,10 @@ describe('Portfolio Controller ', () => {
       externalApiHintsResponse: null
     })
 
-    // @ts-expect-error test
-    expect(controller.tokenDataCache['137']).toBeDefined()
-    // @ts-expect-error test
-    expect(controller.tokenDataCache['137'].size).toBeGreaterThan(0)
+    expect(setTokenDataSpy).toHaveBeenCalledWith(137n, [
+      [ZeroAddress, expect.objectContaining({ priceIn: [{ baseCurrency: 'usd', price: 1 }] })]
+    ])
+    setTokenDataSpy.mockRestore()
   })
   it('A defi error is not returned if canSkipDefiUpdate=true', async () => {
     const { restore } = suppressConsole()
@@ -3846,6 +4688,23 @@ describe('Portfolio Controller ', () => {
       })
     })
 
+    const exchangeListFetches = () =>
+      jest
+        .mocked(exchangeListFetchOverride)
+        .mock.calls.filter(([input]) => String(input) === EXCHANGE_LIST_URL)
+
+    test('does not call the price API when the user opted out of token prices', async () => {
+      const { controller } = await prepareTest({
+        fetchOverride: exchangeListFetchOverride,
+        featureFlags: { tokenPrices: false }
+      })
+
+      await loadExchangeList(controller)
+
+      expect(exchangeListFetches()).toHaveLength(0)
+      expect(controller.exchangeListUpdatedAt).toBeNull()
+    })
+
     test('the serialized state leaves out what the UI never reads', async () => {
       const { controller } = await prepareTest({ fetchOverride: exchangeListFetchOverride })
       await loadExchangeList(controller)
@@ -3858,8 +4717,7 @@ describe('Portfolio Controller ', () => {
         'hints',
         'mobileInviteKeys',
         'defiSessionIds',
-        'defiPositionsCountOnDisabledNetworks',
-        'tokenDataCache'
+        'defiPositionsCountOnDisabledNetworks'
       ].forEach((hiddenKey) => expect(serializedKeys).not.toContain(hiddenKey))
       ;[
         'customTokens',
@@ -4285,6 +5143,7 @@ describe('Portfolio Controller ', () => {
     })
 
     test('Malformed array length mismatch should trigger mismatch rejection', async () => {
+      const { restore } = suppressConsole()
       const fetchOverride = createDiscoveryFetchOverride(async () => createJsonResponse([{}]))
 
       const { controller } = await prepareTest({
@@ -4324,6 +5183,7 @@ describe('Portfolio Controller ', () => {
           'internal error: queue length and response length mismatch'
         )
       }
+      restore()
     })
 
     test('customAppChain discovery is batched with network discovery for the same account/baseCurrency', async () => {

@@ -1,12 +1,13 @@
 import { parseUnits, ZeroAddress } from 'ethers'
 import { getAddress, isHex } from 'viem'
 
-import { getSanitizedAmount } from '@/libs/transfer/amount'
-
 import { AccountId } from '../../interfaces/account'
-import { Network } from '../../interfaces/network'
-import { RPCProvider, RPCProviders } from '../../interfaces/provider'
-import { safeTokenAmountAndNumberMultiplication } from '../../utils/numbers/formatters'
+import { ErrorRef } from '../../interfaces/eventEmitter'
+import { RPCProviders } from '../../interfaces/provider'
+import {
+  numberToDecimalString,
+  safeTokenAmountAndNumberMultiplication
+} from '../../utils/numbers/formatters'
 import shortenAddress from '../../utils/shortenAddress'
 import { TokenResult } from '../portfolio'
 import {
@@ -14,13 +15,15 @@ import {
   FormattedPortfolioDiscoveryResponse,
   PortfolioNetworkResult
 } from '../portfolio/interfaces'
-import { updatePositionsByProviderAssetPrices } from './defiPrices'
-import { getAssetValue, getProviderId, isTokenPriceWithinHalfPercent } from './helpers'
+import { getSanitizedAmount } from '../transfer/amount'
 import {
-  getAAVEPositions,
-  getDebankEnhancedUniV3Positions,
-  getStakedWalletPositions
-} from './providers'
+  getAssetValue,
+  getProviderId,
+  isTokenPriceWithinHalfPercent,
+  withCollateralValues
+} from './helpers'
+import { RpcDefiPositionsResult } from './rpc/types'
+import { getStakedWalletPositions } from './stkWallet'
 import {
   AssetType,
   DeFiPositionsError,
@@ -29,8 +32,7 @@ import {
   NetworksWithPositionsByAccounts,
   Position,
   PositionAsset,
-  PositionsByProvider,
-  ProviderError
+  PositionsByProvider
 } from './types'
 
 export const getIsExternalApiDefiPositionsCallSuccessful = (
@@ -40,106 +42,6 @@ export const getIsExternalApiDefiPositionsCallSuccessful = (
   if (!discoveryResponse) return true
 
   return !!discoveryResponse.data?.defi
-}
-
-/**
- * Fetches the defi positions of certain protocols using RPC calls and custom logic.
- * Cena is used for most of the positions, but some protocols require additional data
- * that is not available in Cena. This function fetches those positions on ENABLED
- * networks only.
- *
- * Returns the old positions if the call fails. Some positions, like that of Uniswap V3,
- * are merged with the data from Cena/Debank.
- */
-const getCustomProviderPositions = async (
-  addr: string,
-  provider: RPCProvider,
-  network: Network,
-  fetch: Function,
-  previousPositions: PositionsByProvider[],
-  debankNetworkPositionsByProvider: PositionsByProvider[] | undefined,
-  isDebankCallSuccessful: boolean,
-  shouldFetchTokenPrices: boolean = true
-): Promise<{
-  positionsByProvider: PositionsByProvider[]
-  providerErrors: ProviderError[]
-  error?: DeFiPositionsError | null
-}> => {
-  if (network.disabled)
-    return {
-      positionsByProvider: [],
-      providerErrors: []
-    }
-
-  try {
-    const providerErrors: ProviderError[] = []
-    let error: any
-
-    let newPositions = (
-      await Promise.all([
-        getAAVEPositions(addr, provider, network).catch((e: any) => {
-          providerErrors.push({
-            providerName: 'AAVE v3',
-            error: e?.message || 'Unknown error'
-          })
-
-          return null
-        }),
-        // Uniswap is a bit of an odd case. We return the positions merged with Debank data
-        getDebankEnhancedUniV3Positions(
-          addr,
-          provider,
-          network,
-          previousPositions,
-          debankNetworkPositionsByProvider ||
-            previousPositions.filter((p) => p.source !== 'custom'),
-          isDebankCallSuccessful
-        ).catch((e: any) => {
-          providerErrors.push({
-            providerName: 'Uniswap V3',
-            error: e?.message || 'Unknown error'
-          })
-
-          return null
-        })
-      ])
-    ).filter(Boolean) as PositionsByProvider[]
-
-    if (newPositions.length && shouldFetchTokenPrices) {
-      try {
-        newPositions =
-          (await updatePositionsByProviderAssetPrices(fetch, newPositions, network.platformId)) ||
-          newPositions
-      } catch (e) {
-        console.error(`#setAssetPrices error for ${addr} on ${network.name}:`, e)
-        error = DeFiPositionsError.AssetPriceError
-      }
-    }
-
-    // Get the previous custom positions that were not updated in this call
-    // This is done so the user doesn't lose their custom positions when the
-    // new update fails
-    const filteredPrevious = previousPositions.filter(
-      (prev) =>
-        prev.source === 'custom' &&
-        !newPositions.some(
-          (n) => getProviderId(n.providerName) === getProviderId(prev.providerName)
-        )
-    )
-
-    return {
-      positionsByProvider: [...filteredPrevious, ...newPositions],
-      providerErrors,
-      error
-    }
-  } catch (e: any) {
-    console.error('Critical error fetching custom defi positions:', e)
-    return {
-      positionsByProvider: previousPositions.filter((p) => p.source === 'custom'),
-      providerErrors: [],
-      error: DeFiPositionsError.CriticalError
-    }
-  }
 }
 
 /**
@@ -168,15 +70,19 @@ const getUniqueMergedPositions = (
   let positionsArray = Array.from(debankPositionMap.values())
 
   // Sort the assets, positions by provider and provider positions by their value in USD descending
-  positionsArray = positionsArray.map((providerPositions) => ({
-    ...providerPositions,
-    positions: providerPositions.positions
-      .map((position) => ({
-        ...position,
-        assets: position.assets.sort((a, b) => (b.value || 0) - (a.value || 0))
-      }))
-      .sort((a, b) => (b.additionalData.positionInUSD || 0) - (a.additionalData.positionInUSD || 0))
-  }))
+  positionsArray = positionsArray.map((providerPositions) =>
+    withCollateralValues({
+      ...providerPositions,
+      positions: providerPositions.positions
+        .map((position) => ({
+          ...position,
+          assets: position.assets.sort((a, b) => (b.value || 0) - (a.value || 0))
+        }))
+        .sort(
+          (a, b) => (b.additionalData.positionInUSD || 0) - (a.additionalData.positionInUSD || 0)
+        )
+    })
+  )
 
   positionsArray = positionsArray.sort((a, b) => (b.positionInUSD || 0) - (a.positionInUSD || 0))
 
@@ -219,12 +125,17 @@ const getAllAssetsAsHints = (
 const getNewDefiState = (
   pastPortfolioState: PortfolioNetworkResult | undefined,
   discoveryResponse: FormattedPortfolioDiscoveryResponse | null,
-  customPositionsByProvider: PositionsByProvider[],
-  customPositionsError: DeFiPositionsError | null,
-  customProvidersErrors: ProviderError[],
+  /** The positions read from the chain in this update, or reused from the previous one */
+  rpcPositions: RpcDefiPositionsResult,
   stkWalletToken: TokenResult | null,
   nonceId: string | undefined
 ): NetworkState => {
+  const {
+    positionsByProvider: customPositionsByProvider,
+    providerErrors: customProvidersErrors,
+    rpcRead
+  } = rpcPositions
+  const customPositionsError = rpcPositions.error || null
   const isForceApiUpdate = !!discoveryResponse?.data?.defi?.isForceUpdate
   const isDebankCallSuccessful = getIsExternalApiDefiPositionsCallSuccessful(discoveryResponse)
   const previousPositionsByProvider = pastPortfolioState?.defiPositions?.positionsByProvider || []
@@ -248,6 +159,7 @@ const getNewDefiState = (
     error: !isDebankCallSuccessful ? DeFiPositionsError.CriticalError : customPositionsError,
     lastSuccessfulUpdate:
       isDebankCallSuccessful && !customPositionsError ? Date.now() : lastSuccessfulUpdate,
+    rpcRead,
     lastForceApiUpdate: isForceApiUpdate ? Date.now() : lastForceApiUpdate,
     providerErrors: customProvidersErrors,
     positionsByProvider: uniqueAndMerged || previousPositionsByProvider
@@ -256,10 +168,24 @@ const getNewDefiState = (
 
 /**
  * Formats the response from Debank in a format that is expected by the extension.
- * Invalid positions are excluded from the formatted response.
+ * Invalid positions and apps without a name are excluded from the formatted response
+ * and reported as silent errors through `emitError`.
  */
-const getFormattedApiPositions = (result: Omit<PositionsByProvider, 'source'>[]) => {
-  return result.map((p) => ({
+const getFormattedApiPositions = (
+  result: Omit<PositionsByProvider, 'source'>[],
+  emitError?: (error: ErrorRef) => void
+) => {
+  const namedResult = result.filter((provider) => {
+    if (provider.providerName) return true
+
+    const message = `A DeFi app on chain ${provider.chainId}${
+      provider.siteUrl ? ` (${provider.siteUrl})` : ''
+    } came without a name and is hidden.`
+    emitError?.({ level: 'silent', message, error: new Error(message) })
+    return false
+  })
+
+  return namedResult.map((p) => ({
     ...p,
     source: 'debank' as const,
     chainId: !p.chainId ? undefined : BigInt(p.chainId),
@@ -288,7 +214,7 @@ const getFormattedApiPositions = (result: Omit<PositionsByProvider, 'source'>[])
                 if (isCustomAppChain) {
                   // Amount should be formatted with decimals and turned to bigint after that
                   amount = parseUnits(
-                    String(getSanitizedAmount(String(amount), asset.decimals)),
+                    getSanitizedAmount(numberToDecimalString(amount), asset.decimals),
                     asset.decimals
                   )
                   // In else because app assets don't have addresses and we don't want to set them as zero addresses
@@ -315,6 +241,11 @@ const getFormattedApiPositions = (result: Omit<PositionsByProvider, 'source'>[])
           }
         } catch (error) {
           console.error('DeFi error when mapping positions: ', error, 'position', pos)
+          const positionName = pos.additionalData?.name
+          const message = `A DeFi position from ${p.providerName}${
+            positionName ? ` (${positionName})` : ''
+          } could not be read and is hidden.`
+          emitError?.({ level: 'silent', message, error: new Error(message, { cause: error }) })
           return null
         }
       })
@@ -459,9 +390,24 @@ const enhancePortfolioTokensWithDefiPositions = (
           pos.assets.forEach((asset) => {
             const protocolAsset = asset.protocolAsset || null
 
-            const tokenCorrespondingToProtocolAsset = protocolAsset?.address
-              ? findTokenByProtocolAssetAddress(tokensByAddress, protocolAsset.address)
-              : findTokenBySimilarSymbolAndValue(portfolioTokens, asset)
+            // Positions read on-chain set the token that represents an asset, if any (as
+            // `protocolAsset` or `pool.controller`), so a token is never guessed for them: e.g.
+            // 10k USDC.e in the wallet would match a 10k USDC Morpho borrow (a similar symbol
+            // with a similar value), which would then remove the price of the USDC.e
+            const canGuessToken = posByProvider.source !== 'custom'
+            let tokenCorrespondingToProtocolAsset: TokenResult | undefined
+
+            if (protocolAsset?.address) {
+              tokenCorrespondingToProtocolAsset = findTokenByProtocolAssetAddress(
+                tokensByAddress,
+                protocolAsset.address
+              )
+            } else if (canGuessToken) {
+              tokenCorrespondingToProtocolAsset = findTokenBySimilarSymbolAndValue(
+                portfolioTokens,
+                asset
+              )
+            }
 
             if (tokenCorrespondingToProtocolAsset) {
               defiAssetsMap.set(tokenCorrespondingToProtocolAsset.address.toLowerCase(), {
@@ -695,12 +641,10 @@ export {
   getAccountNetworksWithPositions,
   getAllAssetsAsHints,
   getAssetValue,
-  getCustomProviderPositions,
   getDefiUpdateMode,
   getFormattedApiPositions,
   getHasNonceChangedSinceLastUpdate,
   getNewDefiState,
   getUniqueMergedPositions,
-  mergeDefiUpdateModes,
-  updatePositionsByProviderAssetPrices
+  mergeDefiUpdateModes
 }

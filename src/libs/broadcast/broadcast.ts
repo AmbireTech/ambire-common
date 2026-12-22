@@ -18,11 +18,12 @@ import { getErrorCodeStringFromReason } from '../errorDecoder/helpers'
 
 const erc20interface = new Interface(ERC20.abi)
 
+const MAX_BROADCAST_ATTEMPTS = 3
+
 export const BROADCAST_OPTIONS = {
   bySelf: 'self', // standard txn
   bySelf7702: 'self7702', // executeBySender
   byBundler: 'bundler', // userOp
-  byRelayer: 'relayer', // execute
   byOtherEOA: 'otherEOA', // execute + standard
   delegation: 'delegation' // txn type 4
 }
@@ -294,18 +295,31 @@ export async function buildRawTransaction(
   return rawTxn
 }
 
+/**
+ * Whether the node refused a raw txn because it already has the exact same txn, so it was sent
+ * before. A wrong match would report a txn as sent when it never went out, so only the exact
+ * answer of Geth and its forks counts.
+ */
+export const isTxnAlreadyKnown = (error: unknown): boolean =>
+  error instanceof Error && error.message.includes('already known')
+
+/**
+ * Sends a signed txn and tries again when the node refuses it. Throws the last error of the
+ * node as it is, so the caller can tell why the txn was refused.
+ */
 export async function broadcastTransaction(
   provider: RPCProvider,
   signedTx: string,
   chainId: bigint,
-  counter: number = 0
+  attempt: number = 1
 ): Promise<TransactionResponse> {
-  if (counter > 2) throw new Error('broadcast failed')
   try {
-    return provider.broadcastTransaction(signedTx)
+    return await provider.broadcastTransaction(signedTx)
   } catch (e) {
     console.log('broadcast failed: ', e)
+    if (isTxnAlreadyKnown(e) || attempt >= MAX_BROADCAST_ATTEMPTS) throw e
+
     await waitBeforeRetry(chainId)
-    return broadcastTransaction(provider, signedTx, chainId, counter + 1)
+    return broadcastTransaction(provider, signedTx, chainId, attempt + 1)
   }
 }

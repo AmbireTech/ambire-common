@@ -9,7 +9,7 @@ import {
 } from 'ethers'
 import { gzip, Inflate } from 'pako'
 
-import { FeatureFlags, UserFeatureFlag } from '../../consts/featureFlags'
+import { FeatureFlags } from '../../consts/featureFlags'
 import { Account } from '../../interfaces/account'
 import { Contacts } from '../../interfaces/addressBook'
 import {
@@ -29,10 +29,16 @@ import { parse, stringify } from '../richJson/richJson'
 export const APP_DATA_SYNC_UR_TYPE = 'ambire-account-sync'
 
 /**
+ * 3 may carry a recovery phrase whose passphrase is not saved, known by its fingerprint, which an
+ * older app would take for a phrase without a passphrase. Used only when such a phrase is synced,
+ * so an older app keeps syncing everything else - see `getAppDataSyncPayloadVersion`.
+ */
+export const APP_DATA_SYNC_PAYLOAD_VERSION = 3
+/**
  * 2 added the settings, networks and contacts and allowed syncing no accounts at all. An older
  * app rejects it rather than taking the accounts and silently dropping the rest.
  */
-export const APP_DATA_SYNC_PAYLOAD_VERSION = 2
+const SAVED_PASSPHRASES_ONLY_PAYLOAD_VERSION = 2
 /** Accounts and their keys only, which every version of the payload still holds the same way */
 const ACCOUNTS_ONLY_PAYLOAD_VERSION = 1
 
@@ -49,9 +55,15 @@ export class AppDataSyncNewerVersionError extends Error {
  * ones each app keeps on its own (like the theme), which the app applies itself.
  */
 export type AppDataSyncSettings = {
-  /** Only the flags the user controls, the rest are internal to each product */
-  featureFlags: Partial<Pick<FeatureFlags, UserFeatureFlag>>
+  featureFlags: Partial<FeatureFlags>
+  /**
+   * Whether the features added in later versions start off (`FeatureFlagsController.maxPrivacy`).
+   * Missing in the payloads of the versions before it was synced
+   */
+  maxPrivacy?: boolean
   disabledSwapProviderIds: string[]
+  /** Name services turned off (`DomainsController.disabledNameServiceIds`). Missing in older payloads */
+  disabledNameServiceIds?: string[]
   app: { [key: string]: string | boolean }
 }
 
@@ -73,7 +85,10 @@ export type AppDataSyncExportOptions = {
  * re-encrypts everything with its own main key.
  */
 export type AppDataSyncPayload = {
-  v: typeof APP_DATA_SYNC_PAYLOAD_VERSION | typeof ACCOUNTS_ONLY_PAYLOAD_VERSION
+  v:
+    | typeof APP_DATA_SYNC_PAYLOAD_VERSION
+    | typeof SAVED_PASSPHRASES_ONLY_PAYLOAD_VERSION
+    | typeof ACCOUNTS_ONLY_PAYLOAD_VERSION
   /**
    * Always present, even with nothing encrypted to sync, because unlocking it is how the
    * importing device confirms the user knows the exporting device's password
@@ -192,6 +207,11 @@ const validateSeeds = (seeds: any) => {
     if (!seed?.id) throw new Error('appDataSync: invalid seed id')
     requireGcmPayload(seed.seed, `seed ${seed.id}`)
     if (seed.seedPassphrase) requireGcmPayload(seed.seedPassphrase, `seed passphrase ${seed.id}`)
+
+    if (seed.passphraseFingerprint === undefined) return
+    // A BIP32 fingerprint is 4 bytes
+    if (!isHexString(seed.passphraseFingerprint, 4))
+      throw new Error(`appDataSync: invalid passphrase fingerprint of seed ${seed.id}`)
   })
 }
 
@@ -201,17 +221,26 @@ const validateSettings = (settings: any) => {
   if (settings === undefined) return
   if (!isPlainObject(settings)) throw new Error('appDataSync: invalid settings')
 
-  const { featureFlags, disabledSwapProviderIds, app } = settings
+  const { featureFlags, maxPrivacy, disabledSwapProviderIds, disabledNameServiceIds, app } =
+    settings
   if (
     !isPlainObject(featureFlags) ||
     !Object.values(featureFlags).every((v) => typeof v === 'boolean')
   )
     throw new Error('appDataSync: invalid feature flags')
+  if (maxPrivacy !== undefined && typeof maxPrivacy !== 'boolean')
+    throw new Error('appDataSync: invalid max privacy')
   if (
     !Array.isArray(disabledSwapProviderIds) ||
     !disabledSwapProviderIds.every((id) => typeof id === 'string')
   )
     throw new Error('appDataSync: invalid disabled swap providers')
+  if (
+    disabledNameServiceIds !== undefined &&
+    (!Array.isArray(disabledNameServiceIds) ||
+      !disabledNameServiceIds.every((id) => typeof id === 'string'))
+  )
+    throw new Error('appDataSync: invalid disabled name services')
   if (
     !isPlainObject(app) ||
     !Object.values(app).every((v) => typeof v === 'string' || typeof v === 'boolean')
@@ -276,14 +305,29 @@ const decompress = (bytes: Uint8Array): Uint8Array => {
   return decompressed
 }
 
+/** The lowest version that holds the synced seeds, so that older apps can still read the rest */
+export const getAppDataSyncPayloadVersion = (
+  seeds: Pick<StoredKeystoreSeed, 'seedPassphrase' | 'passphraseFingerprint'>[]
+): AppDataSyncPayload['v'] =>
+  seeds.some((seed) => !!seed.passphraseFingerprint && !seed.seedPassphrase)
+    ? APP_DATA_SYNC_PAYLOAD_VERSION
+    : SAVED_PASSPHRASES_ONLY_PAYLOAD_VERSION
+
 /**
  * Serializes the payload to the hex encoded bytes carried by the animated QR codes.
  * Gzipped first, because JSON full of hex strings compresses 3x or better, and every
  * byte saved is one less QR frame the other device has to catch. Rich JSON, because
  * the networks hold bigints.
  */
-export const serializeAppDataSyncPayload = (payload: AppDataSyncPayload): string =>
-  hexlify(gzip(toUtf8Bytes(stringify(payload))))
+export const serializeAppDataSyncPayload = (payload: AppDataSyncPayload): string => {
+  // Older app versions reject the whole payload if a network has no explorer URL string
+  const networks = payload.networks?.map((network) => ({
+    ...network,
+    explorerUrl: network.explorerUrl ?? ''
+  }))
+
+  return hexlify(gzip(toUtf8Bytes(stringify({ ...payload, ...(networks && { networks }) }))))
+}
 
 /**
  * Parses and validates the bytes assembled from the scanned animated QR codes.
@@ -304,7 +348,11 @@ export const parseAppDataSyncPayload = (bytes: Uint8Array): AppDataSyncPayload =
 
   if (Number.isInteger(payload?.v) && payload.v > APP_DATA_SYNC_PAYLOAD_VERSION)
     throw new AppDataSyncNewerVersionError(payload.v)
-  if (payload?.v !== APP_DATA_SYNC_PAYLOAD_VERSION && payload?.v !== ACCOUNTS_ONLY_PAYLOAD_VERSION)
+  if (
+    payload?.v !== APP_DATA_SYNC_PAYLOAD_VERSION &&
+    payload?.v !== SAVED_PASSPHRASES_ONLY_PAYLOAD_VERSION &&
+    payload?.v !== ACCOUNTS_ONLY_PAYLOAD_VERSION
+  )
     throw new Error(`appDataSync: unsupported payload version ${payload?.v}`)
 
   validateAccounts(payload.accounts)

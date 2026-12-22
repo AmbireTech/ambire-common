@@ -1,4 +1,4 @@
-import { getAddress, toBeHex, TransactionReceipt, ZeroAddress } from 'ethers'
+import { getAddress, isHexString, toBeHex, TransactionReceipt, ZeroAddress } from 'ethers'
 import { decodeFunctionData, parseAbi, toFunctionSelector } from 'viem'
 
 import { BUNDLER } from '../../consts/bundlers'
@@ -84,6 +84,12 @@ export interface SubmittedAccountOp extends AccountOp {
   blockNumber?: number
   blockHash?: string
   gasUsed?: string
+  /**
+   * When Activity got the receipt of the op, in ms. Unset while the op is pending. Its nonces stay
+   * taken for `CONFIRMED_NONCE_SETTLE_MS` from this time. The send time is not used, because a txn
+   * can wait in the mempool for minutes before it is mined.
+   */
+  confirmedAt?: number
   balanceChanges?: BalanceChange[]
   nftBalanceChanges?: NftBalanceChange[]
   balanceChangesFetchRetryCount?: number
@@ -128,6 +134,32 @@ export interface SubmittedAccountOpLike
     >,
     Partial<SubmittedAccountOpActionFields> {
   activitySource?: 'internal' | 'external'
+}
+
+/**
+ * Adds to each call of a batch broadcast as one txn per call (`MultipleTxns`) the hash
+ * of its txn. Calls without a txn were not sent (e.g. rejected on the hardware wallet
+ * midway through the batch), so they are marked as rejected.
+ */
+export function getCallsWithTxnIds(
+  submittedAccountOp: SubmittedAccountOp
+): SubmittedAccountOp['calls'] {
+  const txnIds = submittedAccountOp.identifiedBy.identifier.split('-')
+
+  return submittedAccountOp.calls.map((oneCall, i) => {
+    const localCall = { ...oneCall }
+
+    // if there's no tx id, we set it to Rejected and continue.
+    // it means broadcast has failed
+    if (!(i in txnIds)) {
+      localCall.status = AccountOpStatus.Rejected
+      return localCall
+    }
+
+    localCall.txnId = txnIds[i] as Hex
+    localCall.status = AccountOpStatus.BroadcastedButNotConfirmed
+    return localCall
+  })
 }
 
 /**
@@ -177,6 +209,25 @@ export function getSubmittedAccountOpNonce(
   if (isSafeAccount && accountOpNonce !== null) return accountOpNonce
 
   return BigInt(broadcastNonce)
+}
+
+/**
+ * Whether the stored `nonce` of a Safe op is the nonce of the bundler operation it was sent
+ * with, instead of the Safe nonce. Before `getSubmittedAccountOpNonce`, a bundler broadcast
+ * stored `BigInt(Number(userOperation.nonce))`, so the stored value is the bundler nonce rounded
+ * to a float, not the exact one. Both are matched. A Safe op stored with its own nonce never
+ * matches, as the bundler nonce of a Safe starts with a random 24-byte key. Only meaningful for
+ * Safe accounts: other smart accounts store the bundler nonce on purpose.
+ */
+export function hasBundlerNonceAsSafeNonce(
+  op: Pick<SubmittedAccountOpLike, 'nonce' | 'identifiedBy' | 'asUserOperation'>
+): boolean {
+  const bundlerNonce = op.asUserOperation?.nonce
+  if (op.identifiedBy?.type !== 'UserOperation' || !bundlerNonce) return false
+  // Malformed values are not a match, so they can't make the parsing below throw
+  if (typeof op.nonce !== 'bigint' || !isHexString(bundlerNonce)) return false
+
+  return op.nonce === BigInt(bundlerNonce) || op.nonce === BigInt(Number(bundlerNonce))
 }
 
 export function isIdentifiedByTxn(identifiedBy: AccountOpIdentifiedBy): boolean {
@@ -397,6 +448,8 @@ export async function fetchTxnId(
   }
 }
 
+const isSameTxnHash = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+
 export function updateOpStatus(
   // IMPORTANT: pass a reference to this.#accountsOps[accAddr][chainId][index]
   // so we could mutate it from inside this method
@@ -405,7 +458,21 @@ export function updateOpStatus(
   receipt?: TransactionReceipt
 ): SubmittedAccountOp | null {
   if (opReference.identifiedBy.type === 'MultipleTxns') {
-    const callIndex = getMultipleBroadcastUnconfirmedCallOrLast(opReference).callIndex
+    // A receipt goes to the call of its own txn. Activity looks the receipts of all the calls up
+    // on each check, the confirmed ones included, so putting a receipt on the first unconfirmed
+    // call would mark a call whose txn is still pending as done (e.g. a swap still waiting while
+    // its approval is confirmed). Without a matching receipt (e.g. a status with no receipt, or a
+    // replaced txn), the first unconfirmed call is updated, as before
+    const receiptHash = receipt?.hash
+    const receiptCallIndex = receiptHash
+      ? opReference.calls.findIndex(
+          (call) => !!call.txnId && isSameTxnHash(call.txnId, receiptHash)
+        )
+      : -1
+    const callIndex =
+      receiptCallIndex !== -1
+        ? receiptCallIndex
+        : getMultipleBroadcastUnconfirmedCallOrLast(opReference).callIndex
 
     opReference.calls[callIndex]!.status = status
 

@@ -1,20 +1,24 @@
-import { getDomain } from 'tldts'
 import { zeroAddress } from 'viem'
 
 import { RecurringTimeout } from '../../classes/recurringTimeout/recurringTimeout'
 import {
   PHISHING_ACTIVE_UPDATE_INTERVAL,
   PHISHING_FAILED_TO_GET_UPDATE_INTERVAL,
-  PHISHING_INACTIVE_UPDATE_INTERVAL
+  PHISHING_INACTIVE_UPDATE_INTERVAL,
+  PHISHING_LIST_WAIT_TIMEOUT
 } from '../../consts/intervals'
-import { IAddressBookController } from '../../interfaces/addressBook'
+import { IAccountsController } from '../../interfaces/account'
 import { IEventEmitterRegistryController } from '../../interfaces/eventEmitter'
 import { IFeatureFlagsController } from '../../interfaces/featureFlags'
 import { Fetch } from '../../interfaces/fetch'
 import { BlacklistedStatus, IPhishingController } from '../../interfaces/phishing'
 import { IStorageController } from '../../interfaces/storage'
 import { IUiController } from '../../interfaces/ui'
-import { getDappIdFromUrl, getNormalizedHostnameFromUrl } from '../../libs/dapps/helpers'
+import {
+  getCachedDomain,
+  getDappIdFromUrl,
+  getNormalizedHostnameFromUrl
+} from '../../libs/dapps/helpers'
 import {
   applySortedDelta,
   isSortedUnique,
@@ -22,6 +26,7 @@ import {
   toSortedUnique
 } from '../../libs/sortedList/sortedList'
 import { fetchWithTimeout } from '../../utils/fetch'
+import { forEachInSlices } from '../../utils/scheduler'
 import EventEmitter from '../eventEmitter/eventEmitter'
 import { SUSPICIOUS_HOSTING_DOMAINS } from './suspiciousHostingDomains'
 
@@ -95,7 +100,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
   #storage: IStorageController
 
-  #addressBook: IAddressBookController
+  #accounts: IAccountsController
 
   #ui: IUiController
 
@@ -124,6 +129,9 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
   #continuouslyUpdatePhishingPromise?: Promise<void>
 
+  // Domain checks that arrived while the local list was empty, waiting for it to be downloaded
+  #listSettledListeners = new Set<() => void>()
+
   get updatePhishingInterval() {
     return this.#updatePhishingInterval
   }
@@ -145,14 +153,14 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     eventEmitterRegistry,
     fetch,
     storage,
-    addressBook,
+    accounts,
     ui,
     featureFlags
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
     fetch: Fetch
     storage: IStorageController
-    addressBook: IAddressBookController
+    accounts: IAccountsController
     ui: IUiController
     featureFlags: IFeatureFlagsController
   }) {
@@ -160,7 +168,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
     this.#fetch = fetch
     this.#storage = storage
-    this.#addressBook = addressBook
+    this.#accounts = accounts
     this.#ui = ui
     this.#featureFlags = featureFlags
     this.#isScamAndPhishingCheckerEnabled =
@@ -242,6 +250,16 @@ export class PhishingController extends EventEmitter implements IPhishingControl
   }
 
   /**
+   * Whether the list may be downloaded: once the user has an account. Before that the user is in
+   * onboarding, whose privacy setup may turn the scam checker off (e.g. by picking max privacy), so
+   * the list isn't requested until the choice is made. The checks still run, with the stored list.
+   * The `MainController` asks for an update when the first account is added, which starts it.
+   */
+  get #isListDownloadAllowed() {
+    return !!this.#accounts.accounts.length
+  }
+
+  /**
    * Not called immediately on construction because the data in storage is huge and overwhelming
    * for the mobile app.
    */
@@ -256,6 +274,8 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
   async #load() {
     await this.#featureFlags.initialLoadPromise
+    // Decides whether the list may be downloaded, see `#isListDownloadAllowed`
+    await this.#accounts.initialLoadPromise
 
     const phishing = await this.#storage.get('phishing', {
       version: 0,
@@ -282,7 +302,46 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     }
 
     this.isReady = true
+    // A list read from storage answers the checks that were waiting for it right away. An empty
+    // one is waited for until the update that init() started has downloaded it.
+    if (this.#isListLoaded) this.#notifyListSettled()
     this.emitUpdate()
+  }
+
+  /** The local list is loaded when it has at least one domain or one address. */
+  get #isListLoaded(): boolean {
+    return !!(this.#domains.length || this.#addresses.length)
+  }
+
+  /**
+   * Resolves once the local list can answer a domain or address check: it was read from storage, or
+   * the update that downloads it has finished (or failed). Also resolves after
+   * PHISHING_LIST_WAIT_TIMEOUT, so a check never stays LOADING if no update ever runs.
+   */
+  #waitForListToSettle(): Promise<void> {
+    if (this.#isListLoaded) return Promise.resolve()
+
+    return new Promise((resolve) => {
+      const settle = () => {
+        clearTimeout(timeoutId)
+        this.#listSettledListeners.delete(settle)
+        resolve()
+      }
+      const timeoutId = setTimeout(settle, PHISHING_LIST_WAIT_TIMEOUT)
+      this.#listSettledListeners.add(settle)
+    })
+  }
+
+  #getNormalUpdateInterval() {
+    const hasActiveViewOpen = this.#ui.views.some((view) =>
+      PHISHING_ACTIVE_VIEW_TYPES.has(view.type)
+    )
+
+    return hasActiveViewOpen ? PHISHING_ACTIVE_UPDATE_INTERVAL : PHISHING_INACTIVE_UPDATE_INTERVAL
+  }
+
+  #notifyListSettled() {
+    Array.from(this.#listSettledListeners).forEach((settle) => settle())
   }
 
   /**
@@ -296,6 +355,8 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     // The update decides between a full snapshot and a delta based on the version, so it must not
     // run before the version is read from storage. init() starts the interval once it is.
     if (!this.isReady) return
+    // Not during onboarding, see `#isListDownloadAllowed`
+    if (!this.#isListDownloadAllowed) return
 
     if (this.#continuouslyUpdatePhishingPromise) {
       await this.#continuouslyUpdatePhishingPromise
@@ -312,6 +373,8 @@ export class PhishingController extends EventEmitter implements IPhishingControl
       })
       .finally(() => {
         this.#continuouslyUpdatePhishingPromise = undefined
+        // Whether the download succeeded or failed, the checks waiting for it have their answer
+        this.#notifyListSettled()
       })
 
     await this.#continuouslyUpdatePhishingPromise
@@ -405,6 +468,9 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
     this.#shouldSyncDapps = true
     this.emitUpdate()
+    // Not after the storage write below, which can be slow with a big list: the checks only need
+    // the lists in memory
+    this.#notifyListSettled()
 
     const updatedAt = Date.now()
     this.#updatedAt = updatedAt
@@ -418,7 +484,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     })
 
     if (this.updatePhishingInterval.currentTimeout === PHISHING_FAILED_TO_GET_UPDATE_INTERVAL) {
-      this.updatePhishingInterval.updateTimeout({ timeout: PHISHING_INACTIVE_UPDATE_INTERVAL })
+      this.updatePhishingInterval.updateTimeout({ timeout: this.#getNormalUpdateInterval() })
     }
 
     // NOTE: used for debugging only
@@ -428,7 +494,9 @@ export class PhishingController extends EventEmitter implements IPhishingControl
   }
 
   /**
-   * Takes a list of dapp domains and returns each with blacklist status.
+   * Takes a list of dapp domains and returns each with blacklist status. The domains are checked
+   * against the local phishing list only - they are never sent to a server, as they reveal which
+   * apps the user visits.
    */
   async #fetchAndSetDomainsBlacklistedStatus(
     urls: string[],
@@ -436,32 +504,13 @@ export class PhishingController extends EventEmitter implements IPhishingControl
   ) {
     if (!urls.length) return
 
-    const dappsData = urls.map((url) => ({ dappId: getDappIdFromUrl(url), url }))
-
-    if (process.env.IS_TESTING === 'true') {
-      dappsData.forEach(({ url, dappId }) => {
-        // Suspicious hosting check runs before the VERIFIED fallback so the status is set correctly.
-        if (isSuspiciousHostingDomain(url)) {
-          this.#domainsBlacklistedStatus.set(dappId, 'SUSPICIOUS_HOSTING')
-          return
-        }
-        this.#domainsBlacklistedStatus.set(
-          dappId,
-          this.#domainsBlacklistedStatus.get(dappId) || 'VERIFIED'
-        )
-      })
-
-      !!callback &&
-        callback(
-          Object.fromEntries(
-            dappsData.map(({ dappId }) => [dappId, this.#domainsBlacklistedStatus.get(dappId)])
-          ) as Record<string, BlacklistedStatus>
-        )
-      return
-    }
+    // In slices, as the app catalog checks thousands of urls at once and the thread is shared with
+    // the UI on mobile
+    const dappsData: { dappId: string; url: string }[] = []
+    await forEachInSlices(urls, (url) => dappsData.push({ dappId: getDappIdFromUrl(url), url }))
 
     // Priority: BLACKLISTED (phishing DB) > SUSPICIOUS_HOSTING > VERIFIED.
-    dappsData.forEach(({ url, dappId }) => {
+    await forEachInSlices(dappsData, ({ url, dappId }) => {
       if (this.#domains.length && this.#isDomainListed(dappId)) {
         this.#domainsBlacklistedStatus.set(dappId, 'BLACKLISTED')
         return
@@ -473,8 +522,9 @@ export class PhishingController extends EventEmitter implements IPhishingControl
       if (this.#domains.length) this.#domainsBlacklistedStatus.set(dappId, 'VERIFIED')
     })
 
-    // Filter: we only fetch for ones that are missing or stale
-    const dappsToFetch = dappsData.filter(({ dappId }) => {
+    // The visited domains are never sent to a server. Without the local list a domain can only be
+    // resolved once the list is downloaded, so it stays LOADING until then.
+    const dappsAwaitingList = dappsData.filter(({ dappId }) => {
       const status = this.#domainsBlacklistedStatus.get(dappId)
       if (!status) return true
       if (['FAILED_TO_GET', 'LOADING'].includes(status)) return true
@@ -482,8 +532,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
       return false
     })
 
-    // Mark only the ones we will fetch as LOADING
-    dappsToFetch.forEach(({ dappId }) => {
+    dappsAwaitingList.forEach(({ dappId }) => {
       this.#domainsBlacklistedStatus.set(dappId, 'LOADING')
     })
 
@@ -495,38 +544,32 @@ export class PhishingController extends EventEmitter implements IPhishingControl
       )
     this.emitUpdate()
 
-    if (!dappsToFetch.length) return // there will be dappsToFetch only if this.#domains is still empty
+    if (!dappsAwaitingList.length) return // there will be dappsAwaitingList only if this.#domains is still empty
 
-    const res = await fetchWithTimeout(
-      this.#fetch,
-      `${SCAMCHECKER_BASE_URL}/domains`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ domains: dappsToFetch.map(({ dappId }) => dappId) })
-      },
-      dappsToFetch.length === 1 ? 5000 : 30000
-    )
-
-    if (!res.ok || res.status !== 200) {
-      dappsData.forEach(({ dappId }) => {
-        this.#domainsBlacklistedStatus.set(dappId, 'FAILED_TO_GET')
+    // Not awaited: callers like the app catalog update and the connect prompt must not be held up
+    // by the download of the whole list. The callback delivers the final status once it is here.
+    this.#resolveDomainsOnceListSettles(dappsAwaitingList, dappsData, callback).catch((error) =>
+      this.emitError({
+        message: 'Failed to resolve the domains blacklisted status after the list was loaded',
+        error,
+        level: 'silent'
       })
-      throw new Error(
-        `Failed to fetch domains blacklisted data (status: ${res.status}, url: ${res.url})`
-      )
-    }
+    )
+  }
 
-    const domainsBlacklistedStatus: Record<string, boolean> = await res.json()
+  async #resolveDomainsOnceListSettles(
+    dappsAwaitingList: { dappId: string; url: string }[],
+    dappsData: { dappId: string; url: string }[],
+    callback?: (res: { [dappId: string]: BlacklistedStatus }) => void
+  ) {
+    await this.#waitForListToSettle()
 
-    dappsToFetch.forEach(({ dappId }) => {
+    // A list that still is not here (the download failed or timed out) leaves the domain
+    // unchecked, which is reported as FAILED_TO_GET rather than left LOADING forever.
+    dappsAwaitingList.forEach(({ dappId, url }) => {
       this.#domainsBlacklistedStatus.set(
         dappId,
-        !domainsBlacklistedStatus || domainsBlacklistedStatus[dappId] === undefined
-          ? 'FAILED_TO_GET'
-          : domainsBlacklistedStatus[dappId]
-            ? 'BLACKLISTED'
-            : 'VERIFIED'
+        this.getDomainBlacklistedStatus(url) || 'FAILED_TO_GET'
       )
     })
 
@@ -550,22 +593,9 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
     if (!addresses.length) return
 
-    const addressesInAccounts = addresses.filter((addr) => {
-      if (this.#addressBook.contacts.find((c) => c.isWalletAccount && c.address === addr)) {
-        return true
-      }
-
-      return false
-    })
-
     addresses.forEach((addr) => {
       const status = this.getAddressBlacklistedStatus(addr)
       if (status) this.#addressesBlacklistedStatus.set(addr, status)
-    })
-
-    // always return verified for the added accounts
-    addressesInAccounts.forEach((addr) => {
-      this.#addressesBlacklistedStatus.set(addr, 'VERIFIED')
     })
 
     // always return verified for the zero address
@@ -573,34 +603,16 @@ export class PhishingController extends EventEmitter implements IPhishingControl
       this.#addressesBlacklistedStatus.set(zeroAddress, 'VERIFIED')
     }
 
-    if (process.env.IS_TESTING === 'true') {
-      addresses.forEach((addr) => {
-        this.#addressesBlacklistedStatus.set(
-          addr,
-          this.#addressesBlacklistedStatus.get(addr) || 'VERIFIED'
-        )
-      })
-
-      !!callback &&
-        callback(
-          Object.fromEntries(
-            addresses.map((addr) => [addr, this.#addressesBlacklistedStatus.get(addr)])
-          ) as Record<string, BlacklistedStatus>
-        )
-      this.emitUpdate()
-      return
-    }
-
-    // Filter: we only fetch for ones that are missing or stale
-    const addressesToFetch = addresses.filter((addr) => {
+    // The addresses are never sent to a server. Without the local list an address can only be
+    // resolved once the list is downloaded, so it stays LOADING until then.
+    const addressesAwaitingList = addresses.filter((addr) => {
       const status = this.#addressesBlacklistedStatus.get(addr)
       if (!status) return true
       if (['FAILED_TO_GET', 'LOADING'].includes(status)) return true
       return false
     })
 
-    // Mark only the ones we will fetch as LOADING
-    addressesToFetch.forEach((addr) => {
+    addressesAwaitingList.forEach((addr) => {
       this.#addressesBlacklistedStatus.set(addr, 'LOADING')
     })
 
@@ -612,39 +624,16 @@ export class PhishingController extends EventEmitter implements IPhishingControl
       )
     this.emitUpdate()
 
-    if (!addressesToFetch.length) return // there will be addressesToFetch only if this.#addresses is still empty
+    if (!addressesAwaitingList.length) return // there will be addressesAwaitingList only if this.#addresses is still empty
 
-    const res = await fetchWithTimeout(
-      this.#fetch,
-      `${SCAMCHECKER_BASE_URL}/addresses`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ addresses: addressesToFetch })
-      },
-      5000
-    )
+    await this.#waitForListToSettle()
 
-    if (!res.ok || res.status !== 200) {
-      addressesToFetch.forEach((addr) => {
-        this.#addressesBlacklistedStatus.set(addr, 'FAILED_TO_GET')
-      })
-      throw new Error(
-        `Failed to fetch addresses blacklisted data (status: ${res.status}, url: ${res.url})`
-      )
-    }
-
-    const addressesBlacklistedStatus: Record<string, boolean> = await res.json()
-
-    addressesToFetch.forEach((addr) => {
+    // A list that still is not here (the download failed or timed out) leaves the address
+    // unchecked, which is reported as FAILED_TO_GET rather than left LOADING forever.
+    addressesAwaitingList.forEach((addr) => {
       this.#addressesBlacklistedStatus.set(
         addr,
-
-        !addressesBlacklistedStatus || addressesBlacklistedStatus[addr] === undefined
-          ? 'FAILED_TO_GET'
-          : addressesBlacklistedStatus[addr]
-            ? 'BLACKLISTED'
-            : 'VERIFIED'
+        this.getAddressBlacklistedStatus(addr) || 'FAILED_TO_GET'
       )
     })
 
@@ -722,7 +711,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
    * "not blacklisted" apart from "not checked yet".
    */
   getAddressBlacklistedStatus(address: string): BlacklistedStatus | undefined {
-    if (!this.#addresses.length) return undefined
+    if (!this.#isListLoaded) return undefined
 
     return sortedIncludes(this.#addresses, address.toLowerCase()) ? 'BLACKLISTED' : 'VERIFIED'
   }
@@ -731,7 +720,7 @@ export class PhishingController extends EventEmitter implements IPhishingControl
   #isDomainListed(dappId: string): boolean {
     if (sortedIncludes(this.#domains, dappId)) return true
 
-    const registrableDomain = getDomain(dappId)
+    const registrableDomain = getCachedDomain(dappId)
     return !!registrableDomain && sortedIncludes(this.#domains, registrableDomain)
   }
 

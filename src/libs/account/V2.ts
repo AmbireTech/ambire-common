@@ -23,6 +23,8 @@ import { UserOperation } from '../userOperation/types'
 import { getSpoof } from './account'
 import { BaseAccount } from './BaseAccount'
 import { isTransferredTokenFeeOption } from './feeOptions'
+import { UserOpSigningData, UserOpSigningDataParams } from './types'
+import { getStandardUserOpSigningData } from './userOpSigning'
 
 // this class describes a plain EOA that cannot transition
 // to 7702 either because the network or the hardware wallet doesnt' support it
@@ -53,6 +55,14 @@ export class V2 extends BaseAccount {
     feePaymentOptions: FeePaymentOption[],
     op: AccountOp
   ): FeePaymentOption[] {
+    // until the account is switched over to ERC-4337, it cannot pay
+    // the fee by itself so it can be paid only by another wallet of the user
+    if (this.#isTransitioningTo4337()) {
+      return feePaymentOptions.filter(
+        (opt) => opt.paidBy !== this.account.addr && opt.availableAmount > 0n
+      )
+    }
+
     if (!this.isErc4337Enabled) {
       return feePaymentOptions.filter(
         (opt) =>
@@ -69,8 +79,7 @@ export class V2 extends BaseAccount {
         (isNative(opt.token) && opt.paidBy === this.account.addr) ||
         // show EOA native only if it has amount to pay the fee
         (isNative(opt.token) && opt.availableAmount > 0n) ||
-        ((opt.availableAmount > 0n || isTransferredTokenFeeOption(opt, op)) &&
-          (this.network.hasRelayer || hasPaymaster))
+        ((opt.availableAmount > 0n || isTransferredTokenFeeOption(opt, op)) && hasPaymaster)
     )
   }
 
@@ -110,12 +119,10 @@ export class V2 extends BaseAccount {
       op: AccountOp
     }
   ): string {
+    // the transition transaction (when the account is deployed but it
+    // doesn't have the entry point as a signer) is always paid by another
+    // wallet (see getAvailableFeeOptions)
     if (feeOption.paidBy !== this.getAccount().addr) return BROADCAST_OPTIONS.byOtherEOA
-
-    // keep the relayer only for the transition transaction
-    // when the account is deployed but it doesn't have the entry point
-    // as a signer
-    if (this.#isTransitioningTo4337()) return BROADCAST_OPTIONS.byRelayer
 
     return BROADCAST_OPTIONS.byBundler
   }
@@ -131,6 +138,11 @@ export class V2 extends BaseAccount {
       return true
 
     return this.#isTransitioningTo4337()
+  }
+
+  /** Signs the userOp hash as the standard AmbireOperation of the account */
+  getUserOpSigningData(params: UserOpSigningDataParams): UserOpSigningData {
+    return getStandardUserOpSigningData(this.network.chainId, params)
   }
 
   canUseReceivingNativeForFee(): boolean {

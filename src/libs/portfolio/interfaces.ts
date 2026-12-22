@@ -1,5 +1,3 @@
-import { IRecurringTimeout } from '@/classes/recurringTimeout/recurringTimeout'
-
 import { AccountId, AccountOnchainState } from '../../interfaces/account'
 import { Price, TokenMarketDataByCurrency } from '../../interfaces/assets'
 import { BaseAccount } from '../account/BaseAccount'
@@ -51,6 +49,13 @@ export type TokenResult = {
   pendingAmount?: bigint
   simulationAmount?: bigint
   amountPostSimulation?: bigint
+  /**
+   * The amount that the selected account's in-progress swaps and bridges will still move in
+   * (positive) or out (negative) of the token, set only on the selected account's portfolio
+   * tokens. It's part of what the user can spend (see `getTokenAmount`), so they can prepare
+   * transactions with tokens that are on their way. See `getPendingDeliveries`.
+   */
+  pendingDeliveryAmount?: bigint
   priceIn: Price[]
   marketDataIn: TokenMarketDataByCurrency[]
   meta?: {
@@ -232,43 +237,36 @@ export type ExternalAPITokenMarketDataResponse = {
 export interface Hints {
   erc20s: string[]
   erc721s: ERC721s
-  /**
-   * Metadata and prices from the Velcro API call
-   */
-  externalApi?: {
-    /**
-     * When hasHints is false and the list is generated from a top X list,
-     * the prices are coming together with the hints as the response contains
-     * prices for all tokens in the hints. In this case the extension should
-     * not make separate requests for prices.
-     */
-    prices: {
-      [addr: string]: ExternalAPITokenMarketDataResponse
-    }
-    /**
-     * When true, either the account is empty and static hints are returned,
-     * or the hints are coming from a top X list of tokens, sorted by market cap.
-     * Used to determine how often to refetch the hints.
-     */
-    hasHints: boolean
-    /**
-     * Attached by the application after the request response or, if there is an
-     * error or the request is skipped, we get it from the last call.
-     */
-    lastUpdate: number
-  }
 }
 
 /**
- * The raw response, returned by the Velcro API.
- * Currently only called by the portfolio lib to fetch hints only.
+ * The hints part of the raw response, returned by the Velcro API.
  */
 export type ExternalHintsAPIResponse = {
   erc20s: Hints['erc20s']
   erc721s: VelcroERC721Hints
-} & (Required<Hints['externalApi']> & {
+  /**
+   * When hasHints is false and the list is generated from a top X list,
+   * the prices are coming together with the hints as the response contains
+   * prices for all tokens in the hints. In this case the extension should
+   * not make separate requests for prices.
+   */
+  prices: {
+    [addr: string]: ExternalAPITokenMarketDataResponse
+  }
+  /**
+   * When false, either the account is empty and static hints are returned,
+   * or the hints are coming from a top X list of tokens, sorted by market cap.
+   * Used to determine how often to refetch the hints.
+   */
+  hasHints: boolean
+  /**
+   * Attached by the application after the request response or, if there is an
+   * error or the request is skipped, we get it from the last call.
+   */
+  lastUpdate: number
   error?: string
-})
+}
 
 /**
  * The raw response, returned by Velcro for portfolio discovery.
@@ -348,7 +346,6 @@ export interface PortfolioLibGetResult {
   discoveryTime: number
   oracleCallTime: number
   priceUpdateTime: number
-  tokenDataCache: TokenDataCache
   tokens: TokenResult[]
   feeTokens: TokenResult[]
   /**
@@ -421,7 +418,6 @@ export type PortfolioNetworkResult = CommonResultProps &
     | 'tokenErrors'
     | 'collectionErrors'
     | 'blockNumber'
-    | 'tokenDataCache'
     | 'toBeLearned'
     | 'fetchedTokenMetadata'
     | 'fetchedCollectionMetadata'
@@ -663,7 +659,6 @@ export interface GetOptions {
    */
   blockTag: 'latest' | 'pending' | 'both' | number
   simulation?: GetOptionsSimulation
-  tokenDataCache?: TokenDataCache
   /**
    * Token metadata the caller already has for this network. Tokens found here are
    * fetched with their balance only, which makes the response much cheaper to decode.
@@ -674,8 +669,6 @@ export interface GetOptions {
    * The collection counterpart of `knownTokenMetadata`.
    */
   knownCollectionMetadata?: KnownCollectionMetadata
-  tokenDataRecency: number
-  tokenDataRecencyOnFailure?: number
   fetchPinned: boolean
   /**
    * Hints for ERC20 tokens with a type
@@ -704,7 +697,6 @@ export interface GetOptions {
     erc20?: DeploylessContractOptions
     erc721?: DeploylessContractOptions
   }
-  disableAutoDiscovery?: boolean
   /**
    * Dynamic token blacklist fetched from the API, merged with the static
    * blacklist defined in the portfolio library.
@@ -790,6 +782,11 @@ export type PendingAmounts = {
   pendingBalance: bigint
   pendingToBeSigned?: bigint
   pendingToBeConfirmed?: bigint
+  /**
+   * The amount that in-progress swaps and bridges will still move in (positive) or out
+   * (negative) of the account after its transaction was mined. See `getPendingDeliveries`.
+   */
+  pendingDelivery?: bigint
 }
 
 export type FormattedPendingAmounts = Omit<PendingAmounts, 'pendingBalance'> & {
@@ -798,6 +795,7 @@ export type FormattedPendingAmounts = Omit<PendingAmounts, 'pendingBalance'> & {
   pendingBalanceUSDFormatted?: string
   pendingToBeSignedFormatted?: string
   pendingToBeConfirmedFormatted?: string
+  pendingDeliveryFormatted?: string
 }
 
 export type KnownTokenInfo = {

@@ -110,7 +110,7 @@ export function decodeCall(
       const result = {
         diffInBytes,
         signature,
-        selector: data.slice(0, CALLDATA_SELECTOR_HEX_LENGTH),
+        selector: data.slice(0, CALLDATA_SELECTOR_HEX_LENGTH).toLowerCase(),
         args: argsToReturn
       }
       if (!diffInBytes) return result
@@ -121,9 +121,9 @@ export function decodeCall(
         }
       }
     } catch (e: any) {
-      // we will not be able to decode the function if it is malformed
+      // The data does not fit this signature. That is expected, as other signatures can share
+      // the selector and the data may not be a function call at all (e.g. a contract deployment)
       console.warn(`decodeCall: ${e.message}`)
-      // TODO should we ignore it?
     }
   }
   // this is just a false positive MITIGATION
@@ -166,7 +166,9 @@ function decodeCallDataWithNesting(
 ): DecodedCall | null {
   if (!isHex(data) || data.length < CALLDATA_SELECTOR_HEX_LENGTH) return null
 
-  const selector = data.slice(0, CALLDATA_SELECTOR_HEX_LENGTH)
+  // Selectors are saved and looked up in lower case, so upper or mixed-case calldata (the same
+  // bytes onchain) finds the same signatures
+  const selector = data.slice(0, CALLDATA_SELECTOR_HEX_LENGTH).toLowerCase()
   lookedUpSelectors.add(selector)
 
   const signatures = getSignatures(selector)

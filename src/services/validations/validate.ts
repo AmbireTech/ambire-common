@@ -3,8 +3,9 @@ import isEmail from 'validator/lib/isEmail'
 
 import { Account, AccountStates } from '@/interfaces/account'
 import { Network } from '@/interfaces/network'
-import { AddressPoisoningMatch } from '@/interfaces/transfer'
+import { AddressPoisoningMatch, DomainTypoMatch } from '@/interfaces/transfer'
 import { getSupportedNetworks } from '@/libs/networks/networks'
+import { isNearIdenticalAddressMatch } from '@/libs/transfer/address-poisoning'
 
 import { TokenResult } from '../../libs/portfolio'
 import { getTokenAmount } from '../../libs/portfolio/helpers'
@@ -21,7 +22,11 @@ export type Validation = {
    * - 'success' - Green confirmation message
    **/
   severity: 'info' | 'warning' | 'error' | 'success'
-  id?: 'insufficient_amount' | 'resolving_domain'
+  id?:
+    | 'insufficient_amount'
+    | 'resolving_domain'
+    | 'name_service_turned_off'
+    | 'name_stored_offchain'
 }
 
 export const validateAddress = (address: string): Validation => {
@@ -65,10 +70,10 @@ const validateAddAuthSignerAddress = (address: string, selectedAcc: any): Valida
   return { severity: 'success', message: '' }
 }
 
-const NOT_IN_ADDRESS_BOOK_MESSAGE =
-  "This address isn't in your Address Book. Double-check the details before confirming."
 const FIRST_TIME_SEND_MESSAGE = 'First time sending to this address.'
 const FIRST_TIME_SEND_IN_ADDRESS_BOOK_MESSAGE = FIRST_TIME_SEND_MESSAGE // same same as above, but keep it separate just in case
+const VIEW_ONLY_RECIPIENT_MESSAGE =
+  "This account is view-only in Ambire, so you can't move funds out of it from here. Make sure you can access it before you send."
 
 // Keep poisoning warnings readable with compact address previews.
 // We size the preview based on the strongest symmetric part of the match:
@@ -76,8 +81,24 @@ const FIRST_TIME_SEND_IN_ADDRESS_BOOK_MESSAGE = FIRST_TIME_SEND_MESSAGE // same 
 // 6-left/5-right or 6-left/6-right use 0x + 8...8 for more clarity.
 const ADDRESS_POISONING_MESSAGE_VISIBLE_CHARS_DEFAULT = 6
 const ADDRESS_POISONING_MESSAGE_VISIBLE_CHARS_EXTENDED = 8
-const getAddressPoisoningWarningMessage = (matchedAddress: string) =>
-  `Possible address poisoning: this new address looks similar to ${matchedAddress} that you have interacted with before. Proceed with caution.`
+const getAddressPoisoningWarningMessage = (
+  matchedAddress: string,
+  matchedOwnAccountLabel?: string
+) =>
+  matchedOwnAccountLabel
+    ? `Possible address poisoning: this new address looks similar to your account "${matchedOwnAccountLabel}" (${matchedAddress}). Proceed with caution.`
+    : `Possible address poisoning: this new address looks similar to ${matchedAddress} that you have interacted with before. Proceed with caution.`
+// Kept short because the UI shows a "Use <address>" button next to it
+const getNearIdenticalAddressWarningMessage = (
+  differingCharsCount: number,
+  matchedOwnAccountLabel?: string
+) => {
+  const differingChars = `${differingCharsCount} ${differingCharsCount === 1 ? 'character differs' : 'characters differ'}`
+
+  return matchedOwnAccountLabel
+    ? `Looks like a typo: only ${differingChars} from your account "${matchedOwnAccountLabel}".`
+    : `Looks like a typo: only ${differingChars} from an address you have sent to before.`
+}
 
 const formatAddressPoisoningMatchForMessage = ({
   matchedAddress,
@@ -125,13 +146,25 @@ function getTimeAgo(date: Date): string {
   return `${diffYears} ${diffYears === 1 ? 'year' : 'years'} ago`
 }
 
+/**
+ * The validation of the recipient of a transfer.
+ * `shouldHold` (hold-to-proceed) is possible only for a warning: an error already disables the
+ * buttons of the form, and a success message needs no confirmation from the user.
+ * When `shouldHold` is true, the user must hold the button to proceed (a risk the user can accept).
+ */
+export type RecipientValidation =
+  | { severity: 'success' | 'error'; message: string; shouldHold?: never }
+  | { severity: 'warning'; message: string; shouldHold?: boolean }
+
+/** Returns `undefined` when the check doesn't apply to the recipient */
+type RecipientCheck = () => RecipientValidation | undefined
+
 const validateSendTransferAddress = (
   address: string,
   selectedAccAddr: string,
-  addressConfirmed: any,
+  addressConfirmed: boolean,
   isRecipientAddressUnknown: boolean,
   isRecipientHumanizerKnownTokenOrSmartContract: boolean,
-  isDomain: boolean,
   isRecipientDomainResolving: boolean,
   networks: Network[],
   accountStates: AccountStates,
@@ -141,8 +174,10 @@ const validateSendTransferAddress = (
   lastRecipientTransactionDate?: Date | null,
   addressPoisoningMatch?: AddressPoisoningMatch | null,
   recipientDomainAddressChange?: { previousAddress: string } | null,
-  isRecipientAddressBlacklisted?: boolean
-): Validation => {
+  isRecipientAddressBlacklisted?: boolean,
+  isRecipientAddressViewOnly?: boolean,
+  recipientDomainTypoMatch?: DomainTypoMatch | null
+): RecipientValidation => {
   // Basic validation is handled in the AddressInput component and we don't want to overwrite it.
   if (!isValidAddress(address) || isRecipientDomainResolving) {
     return {
@@ -151,108 +186,144 @@ const validateSendTransferAddress = (
     }
   }
 
-  // A known scam address is the most severe problem, so it takes priority over every other message.
-  // The severity is 'error' so that the buttons of the form stay disabled - sending to a known scam
-  // address is never something we let the user proceed with.
-  if (isRecipientAddressBlacklisted) {
-    return {
-      message: 'This address is known for stealing funds. Anything you send to it will be lost.',
-      severity: 'error'
-    }
-  }
+  // The single source of truth for both the message under the input and the hold-to-proceed state
+  // of the buttons, so a check can't require a hold without also explaining why.
+  // All the checks run and the most important result that applies decides everything:
+  // 1. an error - it disables the buttons of the form
+  // 2. a warning that requires a hold - the user must hold the button to proceed
+  // 3. a warning that doesn't require a hold
+  // 4. a success message
+  // So a plain warning can't hide a hold. The order of the checks below only decides between
+  // results of the same importance (the first one wins).
+  const checks: RecipientCheck[] = [
+    // A known scam address is the most severe problem, so it takes priority over every other message.
+    // The severity is 'error' so that the buttons of the form stay disabled - sending to a known scam
+    // address is never something we let the user proceed with.
+    () => {
+      if (!isRecipientAddressBlacklisted) return undefined
 
-  // A domain the user sent to before now resolves to a different address - it may have expired and
-  // been re-pointed.
-  if (recipientDomainAddressChange) {
-    return {
-      message:
-        'This name now resolves to a different address than the last time you sent to it. Verify the new recipient before proceeding.',
-      severity: 'warning'
-    }
-  }
+      return {
+        message: 'This address is known for stealing funds. Anything you send to it will be lost.',
+        severity: 'error'
+      }
+    },
+    () => {
+      if (!isRecipientHumanizerKnownTokenOrSmartContract) return undefined
 
-  if (address.toLowerCase() === selectedAccAddr.toLowerCase()) {
-    return {
-      message: "You're about to send funds back to yourself.",
-      severity: 'warning'
-    }
-  }
+      return {
+        message: 'You are trying to send tokens to a smart contract. Doing so would burn them.',
+        severity: 'error'
+      }
+    },
+    // A domain the user sent to before now resolves to a different address - it may have expired and
+    // been re-pointed.
+    () => {
+      if (!recipientDomainAddressChange) return undefined
 
-  // check if the account is supported on the receiving network
-  if (chainId) {
-    const accountNetworks = getSupportedNetworks(networks, accountStates, recepientAccount)
-    const foundNetwork = accountNetworks.find((n) => n.chainId === chainId)
-    if (foundNetwork && foundNetwork.isNotSupported && foundNetwork.notSupportedReason) {
+      return {
+        message:
+          'This name now resolves to a different address than the last time you sent to it. Verify the new recipient before proceeding.',
+        severity: 'warning',
+        shouldHold: true
+      }
+    },
+    // A new domain that is most likely a typo of one the user has sent to before. Kept short
+    // because the UI shows a "Use <domain>" button next to it.
+    () => {
+      if (!recipientDomainTypoMatch) return undefined
+
+      return {
+        message: `Looks like a typo of ${recipientDomainTypoMatch.matchedDomain}, which you have sent to before.`,
+        severity: 'warning',
+        shouldHold: true
+      }
+    },
+    // poisoning or a likely typo detected - require hold-to-proceed as an additional safety step
+    () => {
+      if (!addressPoisoningMatch) return undefined
+
+      return {
+        message: isNearIdenticalAddressMatch(addressPoisoningMatch)
+          ? getNearIdenticalAddressWarningMessage(
+              addressPoisoningMatch.differingCharsCount,
+              addressPoisoningMatch.matchedOwnAccountLabel
+            )
+          : getAddressPoisoningWarningMessage(
+              formatAddressPoisoningMatchForMessage(addressPoisoningMatch),
+              addressPoisoningMatch.matchedOwnAccountLabel
+            ),
+        severity: 'warning',
+        shouldHold: true
+      }
+    },
+    () => {
+      if (!isRecipientAddressViewOnly) return undefined
+
+      return {
+        message: VIEW_ONLY_RECIPIENT_MESSAGE,
+        severity: 'warning',
+        shouldHold: true
+      }
+    },
+    () => {
+      if (address.toLowerCase() !== selectedAccAddr.toLowerCase()) return undefined
+
+      return {
+        message: "You're about to send funds back to yourself.",
+        severity: 'warning'
+      }
+    },
+    // check if the account is supported on the receiving network
+    () => {
+      if (!chainId) return undefined
+
+      const accountNetworks = getSupportedNetworks(networks, accountStates, recepientAccount)
+      const foundNetwork = accountNetworks.find((n) => n.chainId === chainId)
+      if (!foundNetwork || !foundNetwork.isNotSupported || !foundNetwork.notSupportedReason) {
+        return undefined
+      }
+
       return {
         message: foundNetwork.notSupportedReason,
         severity: 'warning'
       }
-    }
-  }
+    },
+    // The first time sending to an unknown address requires a hold until the user agrees. The
+    // message stays the same after that, only the hold is released.
+    () => {
+      if (!isRecipientAddressFirstTimeSend) return undefined
 
-  if (isRecipientHumanizerKnownTokenOrSmartContract) {
-    return {
-      message: 'You are trying to send tokens to a smart contract. Doing so would burn them.',
-      severity: 'error'
-    }
-  }
+      return {
+        message: isRecipientAddressUnknown
+          ? FIRST_TIME_SEND_MESSAGE
+          : FIRST_TIME_SEND_IN_ADDRESS_BOOK_MESSAGE,
+        severity: 'warning',
+        shouldHold: isRecipientAddressUnknown && !addressConfirmed
+      }
+    },
+    () => {
+      if (!lastRecipientTransactionDate) return undefined
 
-  if (addressPoisoningMatch) {
-    return {
-      message: getAddressPoisoningWarningMessage(
-        formatAddressPoisoningMatchForMessage(addressPoisoningMatch)
-      ),
-      severity: 'warning'
+      return {
+        message: `Last transaction to this address was ${getTimeAgo(lastRecipientTransactionDate)}.`,
+        severity: 'success'
+      }
     }
-  }
+  ]
 
-  if (isRecipientAddressFirstTimeSend) {
-    let message = isRecipientAddressUnknown
-      ? FIRST_TIME_SEND_MESSAGE
-      : FIRST_TIME_SEND_IN_ADDRESS_BOOK_MESSAGE
-    if (lastRecipientTransactionDate) {
-      message = `Last transaction to this address was ${getTimeAgo(lastRecipientTransactionDate)}.`
-    }
-    return {
-      message,
-      severity: lastRecipientTransactionDate ? 'success' : 'warning'
-    }
-  }
+  const relevantChecks = checks
+    .map((check) => check())
+    .filter((result): result is RecipientValidation => !!result)
 
-  if (
-    isRecipientAddressUnknown &&
-    isRecipientAddressFirstTimeSend &&
-    !addressConfirmed &&
-    !isDomain &&
-    !isRecipientDomainResolving
-  ) {
-    return {
-      message: NOT_IN_ADDRESS_BOOK_MESSAGE,
-      severity: 'error'
+  return (
+    relevantChecks.find((result) => result.severity === 'error') ||
+    relevantChecks.find((result) => result.severity === 'warning' && result.shouldHold) ||
+    relevantChecks.find((result) => result.severity === 'warning') ||
+    relevantChecks.find((result) => result.severity === 'success') || {
+      severity: 'success',
+      message: ''
     }
-  }
-
-  if (
-    isRecipientAddressUnknown &&
-    isRecipientAddressFirstTimeSend &&
-    !addressConfirmed &&
-    isDomain &&
-    !isRecipientDomainResolving
-  ) {
-    return {
-      message: NOT_IN_ADDRESS_BOOK_MESSAGE,
-      severity: 'error'
-    }
-  }
-
-  if (lastRecipientTransactionDate) {
-    return {
-      message: `Last transaction to this address was ${getTimeAgo(lastRecipientTransactionDate)}.`,
-      severity: 'success'
-    }
-  }
-
-  return { severity: 'success', message: '' }
+  )
 }
 
 const validateSendTransferAmount = (amount: string, selectedAsset: TokenResult): Validation => {

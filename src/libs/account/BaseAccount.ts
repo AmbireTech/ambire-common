@@ -15,6 +15,7 @@ import {
 } from '../estimate/interfaces'
 import { TokenResult } from '../portfolio'
 import { UserOperation } from '../userOperation/types'
+import { UserOpSigningData, UserOpSigningDataParams } from './types'
 
 /**
  * Which gas prices the gasPrice controller should fetch for an account:
@@ -95,7 +96,7 @@ export abstract class BaseAccount {
   abstract canUseReceivingNativeForFee(amount: bigint): boolean
 
   // when using the ambire estimation, the broadcast gas is not included
-  // so smart accounts that broadacast with EOAs/relayer do not have the
+  // so smart accounts that broadacast with EOAs do not have the
   // additional broadcast gas included
   //
   // Additionally, 7702 EOAs that use the ambire estimation suffer from
@@ -121,6 +122,13 @@ export abstract class BaseAccount {
   abstract canSetCustomGasPrices(feeOption: FeePaymentOption): boolean
 
   abstract canSetCustomGas(feeOption: FeePaymentOption, accountOp?: AccountOp): boolean
+
+  /**
+   * The typed data the account's key signs for a userOp, and how the signature is
+   * wrapped so the account contract accepts it. Accounts that never sign a userOp
+   * throw USER_OP_SIGNING_NOT_SUPPORTED_MESSAGE
+   */
+  abstract getUserOpSigningData(params: UserOpSigningDataParams): UserOpSigningData
 
   // this is specific for v2 accounts, hardcoding a false for all else
   shouldIncludeActivatorCall(paidBy?: string) {
@@ -178,7 +186,7 @@ export abstract class BaseAccount {
    * When the account uses the `rpcWithBundlerFallback` strategy (see getGasPriceFetchStrategy),
    * a bundler broadcast (the account itself paying in a token or native via userOp)
    * should use the bundler gas prices and every other broadcast (by self,
-   * by another EOA, by the relayer) - the RPC ones
+   * by another EOA) - the RPC ones
    */
   shouldUseRpcGasPrices(broadcastOption: string): boolean {
     return broadcastOption !== BROADCAST_OPTIONS.byBundler

@@ -11,9 +11,17 @@ export interface DappAccountPreferences {
   /**
    * The last selected account in the extension when the dapp session was active. It is used
    * when the currently selected account in the extension is not a part of the `accounts` list.
-   * If the currently selected account in the extension is a prat of the list, this field is ignored and the current account is used instead.
+   * If the currently selected account in the extension is a prat of the list, this field is ignored and the current account is used instead,
+   * unless `isSelectedAccountPinned` is set.
    */
   selectedAccount: string
+  /**
+   * Set when the user picks the app's account without switching the wallet's. The app then keeps
+   * `selectedAccount` until the wallet switches to another account the app may see, after which it
+   * follows the wallet again.
+   * Absent on older preferences.
+   */
+  isSelectedAccountPinned?: boolean
   accounts: string[]
 }
 
@@ -25,7 +33,11 @@ export interface PredefinedDapp {
   icon: string | null
 }
 
-export type ConnectionSource = 'injected' | 'wc'
+/**
+ * The channel an app is connected through, each with its own permission entry. `'wc-in-app'` is
+ * WalletConnect paired by an app in the mobile in-app browser, `'wc'` one paired elsewhere.
+ */
+export type ConnectionSource = 'injected' | 'wc' | 'wc-in-app'
 
 export interface ExtraDappInfo {
   /**
@@ -45,7 +57,8 @@ export interface ExtraDappInfo {
   isConnected: boolean
   /**
    * Active connection channels for this dapp. On web/extension this is always either
-   * `[]` or `['injected']`. On mobile it may contain `'injected'`, `'wc'`, or both.
+   * `[]` or `['injected']`. On mobile it may contain any combination of `'injected'`, `'wc'`
+   * and `'wc-in-app'`.
    */
   connectedSources: ConnectionSource[]
   isFeatured: boolean
@@ -74,6 +87,20 @@ export interface ExtraDappInfo {
 }
 
 export type Dapp = PredefinedDapp & Partial<ExtraDappInfo>
+
+/**
+ * When the website of an app served from an ENS name over IPFS (e.g. `tornadocash.eth.limo`)
+ * was last replaced. The ENS name owner can swap the whole website at any time, so a recent
+ * change on an app the user trusts is a warning sign.
+ */
+export type DappWebsiteContentUpdate =
+  | { status: 'LOADING' }
+  | {
+      status: 'LOADED'
+      /** When the website started serving its current content, in ms. */
+      updatedAt: number
+    }
+  | { status: 'FAILED' }
 
 export interface RecentDappEntry {
   id: string

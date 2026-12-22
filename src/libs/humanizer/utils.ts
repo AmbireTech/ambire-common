@@ -1,8 +1,11 @@
+import type { TypedDataDomain } from 'ethers'
 import { getAddress, Hex, isAddress, isHex, zeroAddress } from 'viem'
 
+import { CALLDATA_SELECTOR_HEX_LENGTH } from '../decodeCall'
 import {
-  HumanizerErc7730Row,
   HumanizerMeta,
+  HumanizerRow,
+  HumanizerStructuredVisualization,
   HumanizerVisualization,
   HumanizerWarning,
   IrCall
@@ -14,6 +17,190 @@ export type HexIrCall = IrCall & { data: Hex }
 export function isHexCall(call: IrCall): call is HexIrCall {
   return isHex(call.data)
 }
+
+/** An EIP-712 field: its name and its type */
+export type TypedDataField = { name: string; type: string }
+
+/** EIP-712 type definitions of a typed message, keyed by type name */
+type TypedDataTypes = Record<string, TypedDataField[]> | undefined
+
+/**
+ * A field type in an expected definition that the app chooses (e.g. the Permit2
+ * witness). Any struct type declared in the message `types` is accepted for it. The
+ * message must still have exactly the fields that this struct declares.
+ */
+export const APP_DEFINED_STRUCT_TYPE = '<app-defined struct>'
+
+/**
+ * The signed EIP-712 definition that a humanizer expects: the primary type and
+ * every struct type that it uses, with the fields in the signed order.
+ */
+export type ExpectedTypedData = {
+  primaryType: string
+  types: Record<string, TypedDataField[]>
+}
+
+/** The type of the items of an array type (`T[]` or `T[N]` gives `T`) and the fixed length, if any */
+const splitArrayType = (type: string): { itemType: string; fixedLength?: number } | null => {
+  if (!type.endsWith(']')) return null
+
+  const openBracketIndex = type.lastIndexOf('[')
+  const lengthText = type.slice(openBracketIndex + 1, -1)
+  return {
+    itemType: type.slice(0, openBracketIndex),
+    fixedLength: lengthText === '' ? undefined : Number(lengthText)
+  }
+}
+
+/** The struct or atomic type without array dimensions (`T[2][]` gives `T`) */
+const getBaseType = (type: string): string => {
+  const openBracketIndex = type.indexOf('[')
+  return openBracketIndex === -1 ? type : type.slice(0, openBracketIndex)
+}
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const isStructType = (types: Record<string, TypedDataField[]>, type: string): boolean =>
+  Object.hasOwn(types, getBaseType(type))
+
+/**
+ * Tells if the signed types of a typed message are exactly the expected ones.
+ * Starting from the primary type, every struct type that is used (also nested
+ * and in arrays) must have the same field names and types, in the same order.
+ */
+const hasExactTypes = (
+  types: Record<string, TypedDataField[]>,
+  expected: ExpectedTypedData
+): boolean => {
+  const checkedStructNames = new Set<string>()
+
+  const isExactStruct = (structName: string): boolean => {
+    if (checkedStructNames.has(structName)) return true
+    checkedStructNames.add(structName)
+
+    const fields = types[structName]
+    const expectedFields = expected.types[structName]
+    if (!fields || !expectedFields || fields.length !== expectedFields.length) return false
+
+    return expectedFields.every((expectedField, index) => {
+      const field = fields[index]!
+      if (field.name !== expectedField.name) return false
+      // The app defines this struct, so only check that it is a declared struct
+      if (expectedField.type === APP_DEFINED_STRUCT_TYPE)
+        return !splitArrayType(field.type) && isStructType(types, field.type)
+      if (field.type !== expectedField.type) return false
+
+      return !isStructType(types, field.type) || isExactStruct(getBaseType(field.type))
+    })
+  }
+
+  return isExactStruct(expected.primaryType)
+}
+
+/**
+ * Tells if the message has every declared field, also in nested structs and in
+ * each array item. Arrays of a fixed length must have that length. Extra keys are
+ * allowed: they are not signed, and humanizers read only declared fields. Atomic
+ * values are not checked here.
+ */
+const hasAllDeclaredMessageFields = (
+  types: Record<string, TypedDataField[]>,
+  type: string,
+  value: unknown
+): boolean => {
+  const arrayType = splitArrayType(type)
+  if (arrayType) {
+    if (!Array.isArray(value)) return false
+    if (arrayType.fixedLength !== undefined && value.length !== arrayType.fixedLength) return false
+    return value.every((item) => hasAllDeclaredMessageFields(types, arrayType.itemType, item))
+  }
+  if (!isStructType(types, type)) return true
+
+  if (!isPlainObject(value)) return false
+
+  return types[type]!.every(
+    (field) =>
+      Object.hasOwn(value, field.name) &&
+      hasAllDeclaredMessageFields(types, field.type, value[field.name])
+  )
+}
+
+/**
+ * Tells if a typed message is exactly the expected EIP-712 definition: the same
+ * primary type, the same signed types (recursively) and a message that has every
+ * declared field (recursively). A type that differs is a different signed
+ * message, so a humanizer must not show it as this one. Extra keys in the message
+ * are allowed: they are not signed, so a humanizer must read only declared fields.
+ */
+export function isExactTypedData(
+  typedData: { primaryType: string; types: Record<string, TypedDataField[]>; message: unknown },
+  expected: ExpectedTypedData
+): boolean {
+  const { primaryType, types, message } = typedData
+  if (primaryType !== expected.primaryType || !hasExactTypes(types, expected)) return false
+
+  return hasAllDeclaredMessageFields(types, primaryType, message)
+}
+
+/** The standard EIP-712 domain fields, with the type each one must be declared with */
+const EIP712_DOMAIN_FIELD_TYPES: Record<keyof TypedDataDomain, string> = {
+  name: 'string',
+  version: 'string',
+  chainId: 'uint256',
+  verifyingContract: 'address',
+  salt: 'bytes32'
+}
+
+const isStandardDomainField = (
+  field: TypedDataField
+): field is TypedDataField & {
+  name: keyof TypedDataDomain
+} =>
+  Object.entries(EIP712_DOMAIN_FIELD_TYPES).some(
+    ([name, type]) => name === field.name && type === field.type
+  )
+
+/**
+ * Returns only the domain fields that `types.EIP712Domain` declares with their standard
+ * type. The signature includes only these, so humanizers must not read other domain
+ * fields. Without `EIP712Domain`, no field is declared (the wallet does not sign such
+ * a typed message).
+ */
+export function getDeclaredDomain(typedData: {
+  types: Record<string, TypedDataField[]>
+  domain: TypedDataDomain
+}): TypedDataDomain {
+  const { types, domain } = typedData
+  const declaredFields = Object.hasOwn(types, 'EIP712Domain') ? types.EIP712Domain : undefined
+  if (!Array.isArray(declaredFields) || !isPlainObject(domain)) return {}
+
+  const declaredDomain: TypedDataDomain = {}
+  declaredFields.filter(isStandardDomainField).forEach(({ name }) => {
+    if (Object.hasOwn(domain, name)) Object.assign(declaredDomain, { [name]: domain[name] })
+  })
+  return declaredDomain
+}
+
+/** Returns the declared EIP-712 type of a field, or undefined when the field is not declared (not signed) */
+export function getDeclaredFieldType(
+  types: TypedDataTypes,
+  typeName: string,
+  fieldName: string
+): string | undefined {
+  return types?.[typeName]?.find((field) => field.name === fieldName)?.type
+}
+/**
+ * Lower-cases a hex string. Hex is case-insensitive onchain, but function selectors are compared
+ * as plain strings across the humanizer (and viem's `decodeFunctionData` matches its ABI the same
+ * way), so upper or mixed-case calldata would otherwise skip every selector check, including the
+ * ones that raise security warnings.
+ */
+export const toLowerCaseHex = (value: Hex): Hex => value.toLowerCase() as Hex
+
+/** Returns the call with its calldata lower-cased (see `toLowerCaseHex`), or as is if it isn't hex */
+export const withLowerCaseCallData = (call: IrCall): IrCall =>
+  isHexCall(call) ? { ...call, data: toLowerCaseHex(call.data) } : call
 
 export function getWarning(
   content: string,
@@ -63,17 +250,7 @@ export const mergeWarnings = (
  */
 export const UNLIMITED_APPROVAL_WARNING_CODE = 'UNLIMITED_APPROVAL'
 
-const MAX_AMOUNT_BY_BITS: { [bits: number]: bigint } = {
-  256: 2n ** 256n - 1n,
-  160: 2n ** 160n - 1n
-}
-
-/**
- * True when the amount is the largest value its type can hold. Contracts use this value to mean
- * "no limit". Only the exact maximum counts, so a large but finite approval is not reported.
- */
-export const isUnlimitedAmount = (amount: bigint, bits: 256 | 160 = 256): boolean =>
-  amount === MAX_AMOUNT_BY_BITS[bits]
+export { isUnlimitedAmount } from '../../utils/numbers/isUnlimitedAmount'
 
 /**
  * Warns that an approval lets the spender take any amount of the token, with no limit. The address
@@ -86,6 +263,23 @@ export const getUnlimitedApprovalWarning = (spender: string): HumanizerWarning =
     false,
     spender.toLowerCase()
   )
+
+/**
+ * Reads a whole number written as a bigint, a number, or a decimal or hex string. Null for any other
+ * value, e.g. a fraction or text that is not a number.
+ */
+export const toBigIntOrNull = (value: unknown): bigint | null => {
+  if (typeof value === 'bigint') return value
+  if (typeof value === 'number' || typeof value === 'string') {
+    try {
+      return BigInt(value)
+    } catch {
+      return null
+    }
+  }
+
+  return null
+}
 
 export const randomId = (): number => Math.floor(Math.random() * Number.MAX_SAFE_INTEGER)
 
@@ -116,7 +310,8 @@ export function getAddressVisualization(_address: string): HumanizerVisualizatio
 export function getToken(
   _address: string,
   amount: bigint,
-  chainId?: bigint
+  chainId?: bigint,
+  { isTickerOnly, amountLabel }: { isTickerOnly?: boolean; amountLabel?: string } = {}
 ): HumanizerVisualization {
   const address = _address.toLowerCase()
   return {
@@ -124,7 +319,9 @@ export function getToken(
     address,
     value: BigInt(amount),
     id: randomId(),
-    chainId
+    chainId,
+    ...(isTickerOnly && { isTickerOnly }),
+    ...(amountLabel && { amountLabel })
   }
 }
 export function getTokenWithChain(
@@ -143,28 +340,51 @@ export function getText(text: string, mlMi?: boolean): HumanizerVisualization {
   return { type: 'text', content: text, id: randomId(), mlMi }
 }
 
-/** The visualizations a row renders - a `call` row keeps its parts flat, every other row has one. */
-export function getErc7730RowValues(row: HumanizerErc7730Row): HumanizerVisualization[] {
-  return row.type === 'call' ? row.value : [row.value]
+/**
+ * The parts a row shows on one line: the intent of the call a `call` row holds, or the one value of
+ * any other row.
+ */
+export function getRowValues(row: HumanizerRow): HumanizerVisualization[] {
+  return row.content.type === 'call' ? row.content.call.intent : [row.content.value]
+}
+
+/** The visualization of the embedded call a `call` row holds, `undefined` for any other row. */
+export function getRowCall(row: HumanizerRow): HumanizerStructuredVisualization | undefined {
+  return row.content.type === 'call' ? row.content.call : undefined
 }
 
 /** A `call` row renders an embedded call inline and has no label of its own. */
-export function getErc7730RowLabel(row: HumanizerErc7730Row): string {
-  return row.type === 'call' ? '' : row.label
+export function getRowLabel(row: HumanizerRow): string {
+  return row.content.type === 'call' ? '' : row.content.label
 }
 
+/**
+ * Wraps the parts a humanizer module built into the one structure every humanized call and message
+ * has. The parts become the `intent`, and `fields` holds the labelled rows when the module has any.
+ */
+export function getStructuredVisualization(
+  intent: HumanizerVisualization[],
+  fields: HumanizerRow[] = [],
+  dapp?: IrCall['dapp']
+): HumanizerStructuredVisualization {
+  return { intent, excludedFieldPaths: [], fields, dapp, id: randomId() }
+}
+
+/**
+ * Builds the visualization of a call or a message from an ERC-7730 display format: the title and one
+ * row per field.
+ */
 export function getErc7730Visualization(
   intent: string | undefined,
-  rows: HumanizerErc7730Row[],
+  rows: HumanizerRow[],
   dapp?: IrCall['dapp'],
   // Present only when the format used an `interpolatedIntent` that fully
   // resolved: `parts` is the structured breakdown to render, `usedFieldPaths`
-  // is which fields (by `HumanizerErc7730Row.path`) it already rendered inline
-  // - see `excludedFieldPaths` on `HumanizerErc7730Visualization`.
+  // is which fields (by `HumanizerRow.path`) it already rendered inline
+  // - see `excludedFieldPaths` on `HumanizerStructuredVisualization`.
   interpolated?: { parts: HumanizerVisualization[]; usedFieldPaths: string[] }
-): HumanizerVisualization {
+): HumanizerStructuredVisualization {
   return {
-    type: 'erc7730',
     // When interpolation succeeded, show the rich breakdown and exclude
     // whatever fields it already rendered inline (that can legitimately be
     // every field, e.g. when the whole template referenced them all).
@@ -178,28 +398,24 @@ export function getErc7730Visualization(
   }
 }
 
+/**
+ * Every part of a visualization: its `intent` and the values of all its rows, including the rows of
+ * the calls nested in it. Uses `fields` (every field, not just the ones displayed as rows) so nested
+ * values that only show up inline in `intent` (e.g. a token amount) are still discovered here.
+ */
 export function flattenHumanizerVisualizations(
-  visualizations: HumanizerVisualization[] = []
+  visualization?: HumanizerStructuredVisualization
 ): HumanizerVisualization[] {
-  return visualizations.flatMap((visualization) => {
-    if (visualization.type !== 'erc7730') return [visualization]
+  if (!visualization) return []
 
-    return [
-      visualization,
-      // `fields` (every field, not just the ones displayed as rows) so nested
-      // values that only show up inline in `intent` (e.g. a token amount) are
-      // still discovered here.
-      ...flattenHumanizerVisualizations(visualization.fields.flatMap(getErc7730RowValues))
-    ]
-  })
-}
-
-export function hasErc7730Humanization(humanization?: IrCall[]): boolean {
-  return !!humanization?.some((call) =>
-    flattenHumanizerVisualizations(call.fullVisualization).some(
-      (visualization) => visualization.type === 'erc7730'
+  return [
+    ...visualization.intent,
+    ...visualization.fields.flatMap((row) =>
+      row.content.type === 'call'
+        ? flattenHumanizerVisualizations(row.content.call)
+        : [row.content.value]
     )
-  )
+  ]
 }
 
 export function getOnBehalfOf(onBehalfOf: string, sender: string): HumanizerVisualization[] {
@@ -209,11 +425,21 @@ export function getOnBehalfOf(onBehalfOf: string, sender: string): HumanizerVisu
 }
 
 // @TODO on some humanization of uniswap there is recipient 0x000...000
+/**
+ * The label that `getRecipientText` puts right before the recipient address.
+ * Code that merges or removes visualizations (e.g. `uniReduce`) uses it to find the recipient
+ * of an action, so it must stay in sync with `getRecipientText`.
+ */
+export const RECIPIENT_LABEL = 'and send it to'
+
 export function getRecipientText(from: string, recipient: string): HumanizerVisualization[] {
   return from.toLowerCase() === recipient.toLowerCase()
     ? []
-    : [getLabel('and send it to'), getAddressVisualization(recipient)]
+    : [getLabel(RECIPIENT_LABEL), getAddressVisualization(recipient)]
 }
+
+/** The largest `uint48`. Permit2 uses it for an approval that never expires */
+const MAX_UINT48 = 2n ** 48n - 1n
 
 export function getDeadlineText(deadline: bigint): string {
   const minute = 60000n
@@ -225,6 +451,7 @@ export function getDeadlineText(deadline: bigint): string {
   if (diff < 30n * minute) return `expires in ${Math.floor(Number(diff / minute))} minutes`
   if ((deadline / 1000n).toString(16) === 'f'.repeat(64)) return 'No expiration date'
   if (deadline.toString(16) === 'f'.repeat(64)) return 'No expiration date'
+  if (deadline / 1000n === MAX_UINT48) return 'No expiration date'
   const deadlineDate = new Date(Number(deadline))
   if (isNaN(deadlineDate.getTime())) return 'Invalid expiration date'
 
@@ -296,4 +523,45 @@ export const eToNative = (address: string): string =>
 export const padCallData = (data: Hex, staticArgsCount: number): Hex => {
   const expectedCallLength = 2 + 8 + staticArgsCount * 64
   return data.padEnd(expectedCallLength, '0') as Hex
+}
+
+/** Hex length of one 32-byte ABI word, without the 0x prefix */
+export const ABI_WORD_HEX_LENGTH = 64
+const ADDRESS_HEX_LENGTH = 40
+
+/**
+ * One 32-byte word of the arguments in calldata, as hex without the 0x prefix. `wordIndex` counts
+ * the words after the function selector, from 0. Null if the calldata is too short to hold it
+ */
+export const getAbiWord = (callData: string, wordIndex: number): string | null => {
+  const wordStart = CALLDATA_SELECTOR_HEX_LENGTH + wordIndex * ABI_WORD_HEX_LENGTH
+  const wordEnd = wordStart + ABI_WORD_HEX_LENGTH
+  if (callData.length < wordEnd) return null
+
+  return callData.slice(wordStart, wordEnd)
+}
+
+/** One word of the arguments in calldata (see getAbiWord) as a number. Null if it can't be read */
+export const getAbiWordAsBigInt = (callData: string, wordIndex: number): bigint | null => {
+  const word = getAbiWord(callData, wordIndex)
+  if (word === null) return null
+
+  try {
+    return BigInt(`0x${word}`)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The last 20 bytes of one word of the arguments in calldata (see getAbiWord), as 0x prefixed hex.
+ * This is the address that a contract compiled with ABI coder v1 (e.g. Safe) reads from the word:
+ * it ignores the 12 bytes in front of it. Not checked or checksummed. Null if the calldata is too
+ * short to hold the word
+ */
+export const getAbiWordAsAddressHex = (callData: string, wordIndex: number): string | null => {
+  const word = getAbiWord(callData, wordIndex)
+  if (word === null) return null
+
+  return `0x${word.slice(-ADDRESS_HEX_LENGTH)}`
 }

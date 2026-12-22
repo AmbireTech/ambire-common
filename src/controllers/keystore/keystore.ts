@@ -5,7 +5,18 @@ import {
   encryptWithPublicKey,
   publicKeyByPrivateKey
 } from 'eth-crypto'
-import { computeAddress, concat, getBytes, hexlify, keccak256, Mnemonic, Wallet } from 'ethers'
+import {
+  computeAddress,
+  concat,
+  getBytes,
+  HDNodeWallet,
+  hexlify,
+  keccak256,
+  Mnemonic,
+  toUtf8Bytes,
+  toUtf8String,
+  Wallet
+} from 'ethers'
 
 import {
   CIPHER,
@@ -19,8 +30,11 @@ import {
   encryptWithKey,
   extractEntropyFromSeed,
   getBytesForSecret,
+  getNextPassphraseLabel,
+  getSeedMasterNode,
   migrateStoredPayloadsToGCM,
   SCRYPT_PARAMS,
+  tryParseGcmPayload,
   WrongSecretError
 } from '@/libs/keystore/keystore'
 
@@ -30,8 +44,9 @@ import {
   DERIVATION_OPTIONS,
   HD_PATH_TEMPLATE_TYPE
 } from '../../consts/derivation'
-import { Account } from '../../interfaces/account'
+import { Account, AccountStates } from '../../interfaces/account'
 import { IEventEmitterRegistryController, Statuses } from '../../interfaces/eventEmitter'
+import { Hex } from '../../interfaces/hex'
 import { KeyIterator } from '../../interfaces/keyIterator'
 import {
   AESGCMEncrypted,
@@ -51,22 +66,106 @@ import {
   ReadyToAddKeys,
   SigningAuthResult,
   StoredKey,
-  StoredKeystoreSeed
+  StoredKeystoreSeed,
+  StoredLatticeSession,
+  SyncedSeed
 } from '../../interfaces/keystore'
 import { Platform } from '../../interfaces/platform'
+import { PrivacyProviderId } from '../../interfaces/privateAccount'
 import { IStorageController } from '../../interfaces/storage'
 import { IUiController } from '../../interfaces/ui'
 import { AppDataSyncPayload } from '../../libs/appDataSync/appDataSync'
 import { EntropyGenerator } from '../../libs/entropyGenerator/entropyGenerator'
-import { getDefaultKeyLabel } from '../../libs/keys/keys'
+import { getDefaultKeyLabel, getKeySeedId } from '../../libs/keys/keys'
+import {
+  decodePrivacyKeyNode,
+  encodePrivacyKeyMaterial,
+  getPathBelow,
+  getPrivacyKeyScope,
+  isPrivacyProviderId,
+  PrivacyKeyScope
+} from '../../libs/privateAccount/privacyKeys'
 import { ScryptAdapter } from '../../libs/scrypt/scryptAdapter'
+import { getSigningKeyAddrs } from '../../utils/accounts'
 import shortenAddress from '../../utils/shortenAddress'
 import { generateUuid } from '../../utils/uuid'
 import wait from '../../utils/wait'
 import EventEmitter from '../eventEmitter/eventEmitter'
 
+/**
+ * A seed to store. One synced from another device without its passphrase brings the passphrase's
+ * fingerprint instead.
+ */
+type SeedToAdd = KeystoreTempSeed & {
+  id?: StoredKeystoreSeed['id']
+  passphraseFingerprint?: string
+  /** The passphrase's name on the device it is synced from, kept unless taken on this one */
+  passphraseLabel?: StoredKeystoreSeed['passphraseLabel']
+  /** Synced from another device, so a phrase this device already has keeps its saved state */
+  isSynced?: boolean
+}
+
+/**
+ * The fields of a stored phrase another device gets. Picked rather than spread, so a field added
+ * later stays on this device unless it is listed here. Leaves out `privacyKeys`: private accounts
+ * don't sync, and the other device stores their keys itself once the user adds them there.
+ */
+const getSyncedSeedFields = ({
+  id,
+  label,
+  seed,
+  seedPassphrase,
+  passphraseFingerprint,
+  passphraseLabel,
+  hdPathTemplate,
+  notBackedUp
+}: StoredKeystoreSeed): StoredKeystoreSeed => ({
+  id,
+  label,
+  seed,
+  seedPassphrase,
+  passphraseFingerprint,
+  passphraseLabel,
+  hdPathTemplate,
+  notBackedUp
+})
+
+/** Tells apart the keystore's privacy key requests of each phrase and provider */
+const getPrivacyRequestKey = (seedId: KeystoreSeed['id'], providerId: PrivacyProviderId) =>
+  `${seedId}:${providerId}`
+
+/** The `version` of a saved Lattice1 session (see `StoredLatticeSession`) this app writes and reads */
+const LATTICE_SESSION_VERSION = 1
+
+/**
+ * The encrypted part of a saved Lattice1 session, or null when this app can't read the entry
+ * (another version, or not a session at all). Throws when it looks encrypted but is malformed.
+ */
+const getLatticeSessionPayload = (stored: StoredLatticeSession): AESGCMEncrypted | null => {
+  if (stored?.version !== LATTICE_SESSION_VERSION) return null
+
+  return tryParseGcmPayload(stored.encrypted)
+}
+
 const KEYSTORE_UNEXPECTED_ERROR_MESSAGE =
   'Keystore unexpected error. If the problem persists, please contact support.'
+
+/** The device model hardware wallet controllers report before they know the real one */
+const UNKNOWN_DEVICE_MODEL = 'unknown'
+
+/**
+ * The stored form of an external key. Picks its fields one by one, as the caller can hand over
+ * more (e.g. `isExternallyStored`). The two branches are the same on purpose: narrowing on
+ * `type` is what lets TypeScript check that each `meta` matches its `type`.
+ */
+const toStoredExternalKey = (key: ExternalKey): StoredKey => {
+  const { addr, label, dedicatedToOneSA } = key
+  if (key.type === 'pq1') {
+    return { addr, type: key.type, label, dedicatedToOneSA, meta: key.meta, privKey: null }
+  }
+
+  return { addr, type: key.type, label, dedicatedToOneSA, meta: key.meta, privKey: null }
+}
 
 export const STATUS_WRAPPED_METHODS = {
   unlockWithSecret: 'INITIAL',
@@ -75,6 +174,7 @@ export const STATUS_WRAPPED_METHODS = {
   addSeed: 'INITIAL',
   updateSeed: 'INITIAL',
   deleteSeed: 'INITIAL',
+  deleteKey: 'INITIAL',
   removeSecret: 'INITIAL',
   addKeys: 'INITIAL',
   addKeysExternallyStored: 'INITIAL',
@@ -117,9 +217,43 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
   #keystoreSeeds: StoredKeystoreSeed[] = []
 
+  /** The saved GridPlus Lattice1 session, still encrypted. Read through `getLatticeSession` */
+  #latticeSession: StoredLatticeSession | null = null
+
+  /**
+   * Saving and removing the Lattice1 session, chained so they apply in the order they were
+   * called: the SDK saves on every change without waiting, and a slower save finishing last
+   * would otherwise bring back an older session
+   */
+  #latticeSessionChanges: Promise<void> = Promise.resolve()
+
+  /**
+   * Whether the stored recovery phrases have been read. False if reading failed, when `seeds` may
+   * be wrongly empty, so nothing may be dropped for a phrase missing from it.
+   */
+  areSeedsLoaded = false
+
   #tempSeed: KeystoreTempSeed | null = null
 
+  /**
+   * The providers' nodes being read or stored, by `getPrivacyRequestKey`, so the SDK's concurrent
+   * first requests of a phrase derive and store its node once. Dropped once settled.
+   */
+  #privacyNodeRequests = new Map<string, Promise<HDNodeWallet>>()
+
+  /**
+   * The stored privacy keys that failed to be read, by `getPrivacyRequestKey`. Kept in storage
+   * rather than dropped, but no longer counted as available - see `isPrivacyKeyAvailable`.
+   */
+  #unreadablePrivacyKeys = new Set<string>()
+
   #keystoreSigners: Partial<{ [key in Key['type']]: KeystoreSignerType }>
+
+  /**
+   * The key types this device can sign with: the ones it registered a signer for. Keys of other
+   * types (synced from a device that supports them) are kept, but left out of `keys`.
+   */
+  supportedKeyTypes: Key['type'][]
 
   #keystoreKeys: StoredKey[] = []
 
@@ -127,7 +261,7 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
   #externalKeysToAddOnKeystoreReady: ReadyToAddKeys['external'] = []
 
-  #seedsToAddOnKeystoreReady: (KeystoreTempSeed & { id?: StoredKeystoreSeed['id'] })[] = []
+  #seedsToAddOnKeystoreReady: SeedToAdd[] = []
 
   keyStoreUid: string | null
 
@@ -169,6 +303,7 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     super(eventEmitterRegistry)
     this.#storage = _storage
     this.#keystoreSigners = _keystoreSigners
+    this.supportedKeyTypes = Object.keys(_keystoreSigners) as Key['type'][]
     this.#mainKey = null
     this.keyStoreUid = null
     this.#ui = ui
@@ -180,10 +315,11 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
   async #load() {
     try {
-      const [keystoreSeeds, keyStoreUid, keystoreKeys] = await Promise.all([
+      const [keystoreSeeds, keyStoreUid, keystoreKeys, latticeSession] = await Promise.all([
         this.#storage.get('keystoreSeeds', []),
         this.#storage.get('keyStoreUid', null),
-        this.#storage.get('keystoreKeys', [])
+        this.#storage.get('keystoreKeys', []),
+        this.#storage.get('keystoreLatticeSession', null)
       ])
       this.keyStoreUid = keyStoreUid
       this.#keystoreSeeds = keystoreSeeds.map((s) => {
@@ -193,7 +329,9 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
         // of the extension supported only one saved seed which lacked id and label props.
         return { ...s, id: 'legacy-saved-seed', label: 'Recovery Phrase 1' }
       })
+      this.areSeedsLoaded = true
       this.#keystoreKeys = keystoreKeys
+      this.#latticeSession = latticeSession
     } catch (e: any) {
       this.emitError({
         message:
@@ -233,6 +371,11 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
   get hasTempSeed() {
     return !!this.#tempSeed
+  }
+
+  /** Whether the temp seed is a phrase the wallet generated (not one the user entered) */
+  get isTempSeedNew() {
+    return !!this.#tempSeed?.notBackedUp
   }
 
   get isReadyToStoreKeys() {
@@ -351,6 +494,17 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
         })
       }
     }
+
+    // Unnamed passphrases are still listed, just without a number, so a failure doesn't block unlocking
+    try {
+      await this.#nameUnnamedPassphrases()
+    } catch (e) {
+      this.emitError({
+        message: 'Naming the saved passphrases failed.',
+        level: 'silent',
+        error: e instanceof Error ? e : new Error('keystore: naming passphrases failed')
+      })
+    }
   }
 
   /**
@@ -460,19 +614,83 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     }
   }
 
-  async #findStoredSeed(seed: string, seedPassphrase?: string | null) {
-    const normalizedSeed = Mnemonic.fromPhrase(seed).phrase
-    const normalizedPassphrase = seedPassphrase || ''
+  /**
+   * Finds the entry of the seed with its passphrase. When there is none, also returns the entries
+   * of the same phrase with other passphrases (or none), whose name a new entry follows.
+   * `getMasterNode` runs a PBKDF2, so it is called only when a fingerprint has to be compared.
+   */
+  async #findStoredSeed(
+    seedToAdd: SeedToAdd,
+    getMasterNode: () => HDNodeWallet
+  ): Promise<{
+    existingEntry: StoredKeystoreSeed | null
+    entriesOfSamePhrase: StoredKeystoreSeed[]
+  }> {
+    const normalizedSeed = Mnemonic.fromPhrase(seedToAdd.seed).phrase
+    const hasPassphrase = !!seedToAdd.seedPassphrase || !!seedToAdd.passphraseFingerprint
+    const entriesOfSamePhrase: StoredKeystoreSeed[] = []
 
     for (const storedSeed of this.#keystoreSeeds) {
       const decryptedStoredSeed = await this.getSavedSeed(storedSeed.id)
       if (decryptedStoredSeed.seed !== normalizedSeed) continue
-      if ((decryptedStoredSeed.seedPassphrase || '') !== normalizedPassphrase) continue
 
-      return storedSeed
+      entriesOfSamePhrase.push(storedSeed)
+
+      const storedHasPassphrase =
+        !!decryptedStoredSeed.seedPassphrase || !!storedSeed.passphraseFingerprint
+      if (!hasPassphrase || !storedHasPassphrase) {
+        if (hasPassphrase === storedHasPassphrase)
+          return { existingEntry: storedSeed, entriesOfSamePhrase }
+        continue
+      }
+
+      // Both passphrases at hand, so no fingerprint is needed
+      if (seedToAdd.seedPassphrase && decryptedStoredSeed.seedPassphrase) {
+        if (seedToAdd.seedPassphrase === decryptedStoredSeed.seedPassphrase)
+          return { existingEntry: storedSeed, entriesOfSamePhrase }
+        continue
+      }
+
+      const storedFingerprint =
+        storedSeed.passphraseFingerprint ??
+        getSeedMasterNode(normalizedSeed, decryptedStoredSeed.seedPassphrase).fingerprint
+      const fingerprint = seedToAdd.passphraseFingerprint ?? getMasterNode().fingerprint
+      if (storedFingerprint === fingerprint)
+        return { existingEntry: storedSeed, entriesOfSamePhrase }
     }
 
-    return null
+    return { existingEntry: null, entriesOfSamePhrase }
+  }
+
+  /**
+   * Names the passphrases saved before passphrases had names, numbering them per phrase. Safe to
+   * re-run, as only the unnamed ones are touched.
+   */
+  async #nameUnnamedPassphrases() {
+    if (!this.#keystoreSeeds.some((s) => !!s.seedPassphrase && !s.passphraseLabel)) return
+
+    const phraseById: { [seedId: string]: string } = {}
+    for (const storedSeed of this.#keystoreSeeds) {
+      phraseById[storedSeed.id] = (await this.getSavedSeed(storedSeed.id)).seed
+    }
+
+    const namedSeeds = [...this.#keystoreSeeds]
+    namedSeeds.forEach((storedSeed, index) => {
+      if (!storedSeed.seedPassphrase || storedSeed.passphraseLabel) return
+
+      const entriesOfSamePhrase = namedSeeds.filter(
+        (other) => phraseById[other.id] === phraseById[storedSeed.id]
+      )
+      namedSeeds[index] = {
+        ...storedSeed,
+        passphraseLabel: getNextPassphraseLabel(entriesOfSamePhrase)
+      }
+    })
+
+    // In memory first, with no await since the seeds were read, so a write made meanwhile isn't lost
+    this.#keystoreSeeds = namedSeeds
+    this.emitUpdate()
+    await this.#storage.set('keystoreSeeds', namedSeeds)
   }
 
   /**
@@ -705,28 +923,57 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     await this.withStatus('removeSecret', () => this.#removeSecret(secretId))
   }
 
+  /**
+   * The keys this device can sign with. Keys of a type it has no signer for are in
+   * `unsupportedKeys`, so everything that signs or tells whether an account is view-only skips them.
+   */
   get keys(): Key[] {
-    return this.#keystoreKeys.map(({ addr, type, label, dedicatedToOneSA, meta }) => {
-      // Written with this 'internal' type guard (if) on purpose, because this
-      // way TypeScript will be able to narrow down the types properly and infer
-      // the return type of the map function correctly.
-      if (type === 'internal') {
+    return this.#allKeys.filter((key) => this.supportedKeyTypes.includes(key.type))
+  }
+
+  /**
+   * Keys of a type this device can't sign with, e.g. a GridPlus key synced from the extension
+   * to mobile. They are stored (and synced back) like any other key, only never used to sign.
+   */
+  get unsupportedKeys(): Key[] {
+    return this.#allKeys.filter((key) => !this.supportedKeyTypes.includes(key.type))
+  }
+
+  get #allKeys(): Key[] {
+    return this.#keystoreKeys.map((key) => {
+      const { addr, label, dedicatedToOneSA } = key
+      // Written with these type guards (if) on purpose, because this way
+      // TypeScript will be able to narrow down the types properly (each `meta`
+      // matching its `type`) and infer the return type of the map function
+      // correctly. The fields are picked one by one so `privKey` never leaves.
+      if (key.type === 'internal') {
         return {
           addr,
-          type,
+          type: key.type,
           label,
           dedicatedToOneSA,
-          meta,
+          meta: key.meta,
           isExternallyStored: false
+        }
+      }
+
+      if (key.type === 'pq1') {
+        return {
+          addr,
+          type: key.type,
+          label,
+          dedicatedToOneSA,
+          meta: key.meta,
+          isExternallyStored: true
         }
       }
 
       return {
         addr,
-        type,
+        type: key.type,
         label,
         dedicatedToOneSA,
-        meta: meta as ExternalKey['meta'],
+        meta: key.meta,
         isExternallyStored: true
       }
     })
@@ -734,17 +981,34 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
   get seeds() {
     return this.#keystoreSeeds.map(
-      ({ id, label, hdPathTemplate, seedPassphrase, notBackedUp }) => ({
+      ({
+        id,
+        label,
+        hdPathTemplate,
+        seedPassphrase,
+        passphraseFingerprint,
+        passphraseLabel,
+        notBackedUp
+      }) => ({
         id,
         label: label || 'Unnamed Recovery Seed',
         hdPathTemplate,
-        withPassphrase: !!seedPassphrase,
+        withPassphrase: !!seedPassphrase || !!passphraseFingerprint,
+        // Added with a passphrase that isn't saved, so the user has to enter it to use the phrase
+        isPassphraseNeeded: !seedPassphrase && !!passphraseFingerprint,
+        passphraseLabel,
         notBackedUp
       })
     )
   }
 
-  async addTempSeed({ seed, seedPassphrase, hdPathTemplate, notBackedUp }: KeystoreTempSeed) {
+  async addTempSeed({
+    seed,
+    seedPassphrase,
+    shouldSavePassphrase,
+    hdPathTemplate,
+    notBackedUp
+  }: KeystoreTempSeed) {
     const validHdPath = DERIVATION_OPTIONS.some((o) => o.value === hdPathTemplate)
     if (!validHdPath)
       throw new EmittableError({
@@ -754,7 +1018,7 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
         error: new Error('keystore: hd path to temp seed incorrect')
       })
 
-    this.#tempSeed = { seed, seedPassphrase, hdPathTemplate, notBackedUp }
+    this.#tempSeed = { seed, seedPassphrase, shouldSavePassphrase, hdPathTemplate, notBackedUp }
 
     this.emitUpdate()
   }
@@ -766,18 +1030,21 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
    * without the phrase ever reaching the UI.
    */
   async generateTempSeed({ extraEntropy }: { extraEntropy?: string }): Promise<KeystoreTempSeed> {
-    const entropyGenerator = new EntropyGenerator()
-    const seed = entropyGenerator.generateRandomMnemonic(12, extraEntropy || '').phrase
-
-    this.#tempSeed = {
-      seed,
-      hdPathTemplate: BIP44_STANDARD_DERIVATION_TEMPLATE,
-      notBackedUp: true
-    }
+    this.#tempSeed = this.#generateNotBackedUpSeed(extraEntropy)
 
     this.emitUpdate()
 
     return this.#tempSeed
+  }
+
+  /**
+   * Generates a new 12-word phrase on the standard derivation path, flagged as not backed up
+   * since the user has not seen it yet.
+   */
+  #generateNotBackedUpSeed(extraEntropy?: string): KeystoreTempSeed {
+    const seed = new EntropyGenerator().generateRandomMnemonic(12, extraEntropy || '').phrase
+
+    return { seed, hdPathTemplate: BIP44_STANDARD_DERIVATION_TEMPLATE, notBackedUp: true }
   }
 
   deleteTempSeed(shouldUpdate = true) {
@@ -785,12 +1052,15 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     if (shouldUpdate) this.emitUpdate()
   }
 
-  async persistTempSeed() {
+  /** Stores the temp seed and returns its id, or nothing when there is no temp seed. */
+  async persistTempSeed(): Promise<StoredKeystoreSeed['id'] | undefined> {
     if (!this.#tempSeed) return
 
-    await this.#addSeeds([this.#tempSeed])
+    const [seedId] = await this.#addSeeds([this.#tempSeed])
     this.#tempSeed = null
     this.emitUpdate()
+
+    return seedId
   }
 
   /**
@@ -800,7 +1070,7 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
    * synced keys' `meta.fromSeedId` keeps pointing to it.
    */
   async #addSeeds(
-    seedsToAdd: (KeystoreTempSeed & { id?: StoredKeystoreSeed['id'] })[],
+    seedsToAdd: SeedToAdd[],
     shouldEmitUpdate: boolean = true
   ): Promise<StoredKeystoreSeed['id'][]> {
     await this.initialLoadPromise
@@ -823,28 +1093,67 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
       })
     }
 
+    const mainKey = this.#mainKey
     const seedsBeforeAdd = [...this.#keystoreSeeds]
     const ids: StoredKeystoreSeed['id'][] = []
 
     try {
       // Entries are pushed as they are built, so that duplicates and labels are
       // resolved against the seeds added earlier in the same batch as well
-      for (const { seed, seedPassphrase, hdPathTemplate, notBackedUp, id } of seedsToAdd) {
-        const existingEntry = await this.#findStoredSeed(seed, seedPassphrase)
+      for (const seedToAdd of seedsToAdd) {
+        const { seed, seedPassphrase, shouldSavePassphrase, hdPathTemplate, notBackedUp, id } =
+          seedToAdd
+        let masterNode: HDNodeWallet | undefined
+        const getMasterNode = () => {
+          // Without it, the phrase alone would derive keys of other accounts
+          if (!seedPassphrase) throw new Error('keystore: no passphrase to derive with')
+
+          masterNode ??= getSeedMasterNode(seed, seedPassphrase)
+          return masterNode
+        }
+        const passphraseToSave = shouldSavePassphrase && seedPassphrase ? seedPassphrase : null
+        const encryptPassphrase = (passphrase: string) =>
+          encryptWithKey(mainKey, new TextEncoder().encode(passphrase))
+
+        const { existingEntry, entriesOfSamePhrase } = await this.#findStoredSeed(
+          seedToAdd,
+          getMasterNode
+        )
         if (existingEntry) {
+          // The user entered a passphrase that isn't saved yet and chose to save it this time.
+          // Not on sync: the other device's choice doesn't override this one's
+          if (passphraseToSave && !existingEntry.seedPassphrase && !seedToAdd.isSynced) {
+            const savedPassphrase = await encryptPassphrase(passphraseToSave)
+            this.#keystoreSeeds = this.#keystoreSeeds.map((s) =>
+              s.id === existingEntry.id ? { ...s, seedPassphrase: savedPassphrase } : s
+            )
+          }
           ids.push(existingEntry.id)
           continue
         }
 
         const newEntry: StoredKeystoreSeed = {
           id: id || generateUuid(),
-          label: `Recovery Phrase ${this.#keystoreSeeds.length + 1}`,
-          seed: await encryptWithKey(this.#mainKey, extractEntropyFromSeed(seed)),
-          seedPassphrase: seedPassphrase
-            ? await encryptWithKey(this.#mainKey, new TextEncoder().encode(seedPassphrase))
-            : null,
+          // The same phrase with another passphrase keeps the name the user knows the phrase by
+          label:
+            entriesOfSamePhrase[0]?.label ?? `Recovery Phrase ${this.#keystoreSeeds.length + 1}`,
+          seed: await encryptWithKey(mainKey, extractEntropyFromSeed(seed)),
+          seedPassphrase: passphraseToSave ? await encryptPassphrase(passphraseToSave) : null,
           hdPathTemplate,
           notBackedUp
+        }
+
+        if (seedPassphrase || seedToAdd.passphraseFingerprint) {
+          newEntry.passphraseFingerprint =
+            seedToAdd.passphraseFingerprint ?? getMasterNode().fingerprint
+          // A synced name is numbered again only if another passphrase of the phrase has it here
+          const isSyncedLabelTaken = entriesOfSamePhrase.some(
+            (entry) => entry.passphraseLabel === seedToAdd.passphraseLabel
+          )
+          newEntry.passphraseLabel =
+            seedToAdd.passphraseLabel && !isSyncedLabelTaken
+              ? seedToAdd.passphraseLabel
+              : getNextPassphraseLabel(entriesOfSamePhrase)
         }
 
         this.#keystoreSeeds.push(newEntry)
@@ -911,20 +1220,26 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
   async #updateSeed({
     id,
     label,
+    passphraseLabel,
     hdPathTemplate,
     notBackedUp
   }: {
     id: KeystoreSeed['id']
     label?: KeystoreSeed['label']
+    passphraseLabel?: KeystoreSeed['passphraseLabel']
     hdPathTemplate?: KeystoreSeed['hdPathTemplate']
     notBackedUp?: KeystoreSeed['notBackedUp']
   }) {
-    if (!label && !hdPathTemplate && notBackedUp === undefined) return
+    if (!label && !passphraseLabel && !hdPathTemplate && notBackedUp === undefined) return
 
     const keystoreSeed = this.#keystoreSeeds.find((s) => s.id === id)
     if (!keystoreSeed) return
 
     if (label) keystoreSeed.label = label
+
+    // Only a phrase added with a passphrase has one to name
+    if (passphraseLabel && (keystoreSeed.seedPassphrase || keystoreSeed.passphraseFingerprint))
+      keystoreSeed.passphraseLabel = passphraseLabel
 
     if (hdPathTemplate) keystoreSeed.hdPathTemplate = hdPathTemplate
 
@@ -940,22 +1255,169 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     this.emitUpdate()
   }
 
-  async updateSeed({
-    id,
-    label,
-    hdPathTemplate,
-    notBackedUp
-  }: {
-    id: KeystoreSeed['id']
-    label?: KeystoreSeed['label']
-    hdPathTemplate?: KeystoreSeed['hdPathTemplate']
-    notBackedUp?: KeystoreSeed['notBackedUp']
-  }) {
-    await this.withStatus(
-      'updateSeed',
-      () => this.#updateSeed({ id, label, hdPathTemplate, notBackedUp }),
-      true
+  /**
+   * With a `requestId`, replies once the change is stored, for a UI that waits for it and tells
+   * the user about a failure itself.
+   */
+  async updateSeed(
+    {
+      id,
+      label,
+      passphraseLabel,
+      hdPathTemplate,
+      notBackedUp
+    }: {
+      id: KeystoreSeed['id']
+      label?: KeystoreSeed['label']
+      passphraseLabel?: KeystoreSeed['passphraseLabel']
+      hdPathTemplate?: KeystoreSeed['hdPathTemplate']
+      notBackedUp?: KeystoreSeed['notBackedUp']
+    },
+    requestId?: string
+  ) {
+    const update = () =>
+      this.#updateSeed({ id, label, passphraseLabel, hdPathTemplate, notBackedUp })
+    if (!requestId) {
+      await this.withStatus('updateSeed', update, true)
+      return
+    }
+
+    try {
+      await update()
+      this.#ui.message.sendUiMessage({ requestId, ok: true })
+    } catch (error: any) {
+      this.emitError({
+        message: "Couldn't save the recovery phrase changes. Please try again.",
+        level: 'silent',
+        error: error instanceof Error ? error : new Error('keystore: updating the seed failed')
+      })
+      this.#ui.message.sendUiMessage({
+        requestId,
+        ok: false,
+        error: error?.message || 'updateSeed failed'
+      })
+    }
+  }
+
+  /**
+   * Whether it is the passphrase the phrase was added with (none for a phrase added without one).
+   * Lets the user be told on the spot when they mistype a passphrase that isn't saved.
+   */
+  async isSeedPassphraseCorrect(id: KeystoreSeed['id'], seedPassphrase: string | null) {
+    const savedSeed = await this.getSavedSeed(id)
+
+    if (savedSeed.seedPassphrase) return savedSeed.seedPassphrase === seedPassphrase
+    if (!savedSeed.passphraseFingerprint) return !seedPassphrase
+    if (!seedPassphrase) return false
+
+    return (
+      getSeedMasterNode(savedSeed.seed, seedPassphrase).fingerprint ===
+      savedSeed.passphraseFingerprint
     )
+  }
+
+  /**
+   * Saves the passphrase of a phrase added without saving it, once the user chooses to. Returns
+   * false, saving nothing, when it isn't the passphrase the phrase was added with.
+   */
+  async saveSeedPassphrase(id: KeystoreSeed['id'], seedPassphrase: string) {
+    if (!(await this.isSeedPassphraseCorrect(id, seedPassphrase))) return false
+    if (!this.#mainKey) throw new Error('keystore: not unlocked')
+
+    const savedPassphrase = await encryptWithKey(
+      this.#mainKey,
+      new TextEncoder().encode(seedPassphrase)
+    )
+    this.#keystoreSeeds = this.#keystoreSeeds.map((s) =>
+      s.id === id ? { ...s, seedPassphrase: savedPassphrase } : s
+    )
+    this.emitUpdate()
+
+    await this.#storage.set('keystoreSeeds', this.#keystoreSeeds)
+    return true
+  }
+
+  /**
+   * Keeps a provider's key of a phrase whose passphrase isn't saved, derived with the one the user
+   * entered, as the phrase alone can't derive it again. Called on adding its private account.
+   * Any other phrase has it stored on first use instead - see `derivePrivacyKey`. Returns false,
+   * storing nothing, when it isn't the passphrase the phrase was added with.
+   */
+  async storePrivacyKey(
+    id: KeystoreSeed['id'],
+    providerId: PrivacyProviderId,
+    seedPassphrase: string
+  ) {
+    getPrivacyKeyScope(providerId)
+    const { seed, passphraseFingerprint } = await this.getSavedSeed(id)
+    // Derived once, as it is slow: its fingerprint checks the passphrase and the key comes from it
+    const masterNode = getSeedMasterNode(seed, seedPassphrase)
+    if (!passphraseFingerprint || masterNode.fingerprint !== passphraseFingerprint) return false
+
+    await this.#storePrivacyNode(id, providerId, masterNode)
+    return true
+  }
+
+  /**
+   * Stores the provider's node (see `PrivacyKeyMaterial`), never the phrase's master node, which
+   * would reach the user's EVM keys.
+   */
+  async #storePrivacyNode(
+    id: KeystoreSeed['id'],
+    providerId: PrivacyProviderId,
+    masterNode: HDNodeWallet
+  ) {
+    if (!this.#mainKey) throw new Error('keystore: not unlocked')
+
+    const material = encodePrivacyKeyMaterial(masterNode, getPrivacyKeyScope(providerId))
+    const privacyKey = await encryptWithKey(this.#mainKey, material)
+    material.fill(0)
+    // In memory first, with no await since the seeds were read, so a write made meanwhile isn't lost
+    this.#keystoreSeeds = this.#keystoreSeeds.map((s) =>
+      s.id === id ? { ...s, privacyKeys: { ...s.privacyKeys, [providerId]: privacyKey } } : s
+    )
+    this.#unreadablePrivacyKeys.delete(getPrivacyRequestKey(id, providerId))
+
+    await this.#storage.set('keystoreSeeds', this.#keystoreSeeds)
+  }
+
+  /**
+   * Whether `derivePrivacyKey` can give the provider's keys of a phrase without asking the user:
+   * its node is stored and readable, or the phrase derives it alone (no passphrase, or a saved
+   * one). Otherwise the user has to add the account again with the passphrase. Reads no secret.
+   */
+  isPrivacyKeyAvailable(id: KeystoreSeed['id'], providerId: PrivacyProviderId): boolean {
+    if (!isPrivacyProviderId(providerId)) return false
+
+    const storedSeed = this.#keystoreSeeds.find((s) => s.id === id)
+    if (!storedSeed) return false
+    if (storedSeed.privacyKeys?.[providerId])
+      return !this.#unreadablePrivacyKeys.has(getPrivacyRequestKey(id, providerId))
+
+    return !storedSeed.passphraseFingerprint || !!storedSeed.seedPassphrase
+  }
+
+  /**
+   * Drops a provider's stored key, once its account is removed - like a removed account's own
+   * key. Re-adding the account asks for the passphrase again if it isn't saved.
+   */
+  async removePrivacyKey(id: KeystoreSeed['id'], providerId: PrivacyProviderId) {
+    await this.initialLoadPromise
+    getPrivacyKeyScope(providerId)
+    this.#unreadablePrivacyKeys.delete(getPrivacyRequestKey(id, providerId))
+
+    const hasStoredKey = (s: StoredKeystoreSeed) => s.id === id && !!s.privacyKeys?.[providerId]
+    if (!this.#keystoreSeeds.some(hasStoredKey)) return
+
+    this.#keystoreSeeds = this.#keystoreSeeds.map((s) => {
+      if (!hasStoredKey(s)) return s
+
+      const privacyKeys = { ...s.privacyKeys }
+      delete privacyKeys[providerId]
+      return { ...s, privacyKeys: Object.keys(privacyKeys).length ? privacyKeys : undefined }
+    })
+
+    await this.#storage.set('keystoreSeeds', this.#keystoreSeeds)
   }
 
   /**
@@ -1025,14 +1487,7 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     const keys = this.#keystoreKeys
 
     const newKeys = uniqueKeysToAdd
-      .map(({ addr, type, label, dedicatedToOneSA, meta }) => ({
-        addr,
-        type,
-        label,
-        dedicatedToOneSA,
-        meta,
-        privKey: null
-      }))
+      .map(toStoredExternalKey)
       // No need to re-add keys that are already added (with the same type / device)
       .filter(({ addr, type }) => !keys.some((x) => x.addr === addr && x.type === type))
 
@@ -1118,6 +1573,11 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
   async removeKey(addr: Key['addr'], type: Key['type']) {
     await this.initialLoadPromise
+    this.#removeKeyFromMemory(addr, type)
+    await this.#storage.set('keystoreKeys', this.#keystoreKeys)
+  }
+
+  #removeKeyFromMemory(addr: Key['addr'], type: Key['type']) {
     if (!this.isUnlocked)
       throw new EmittableError({
         message:
@@ -1140,7 +1600,19 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
       return !isMatching
     })
-    await this.#storage.set('keystoreKeys', this.#keystoreKeys)
+  }
+
+  /**
+   * Removes a key on the user's request. The key is stored once for every account it signs
+   * for, so they all lose it.
+   */
+  async deleteKey(addr: Key['addr'], type: Key['type']) {
+    await this.withStatus('deleteKey', async () => {
+      await this.initialLoadPromise
+      this.#removeKeyFromMemory(addr, type)
+      this.emitUpdate()
+      await this.#storage.set('keystoreKeys', this.#keystoreKeys)
+    })
   }
 
   async exportKeyWithPasscode(keyAddress: Key['addr'], keyType: Key['type'], passphrase: string) {
@@ -1335,8 +1807,10 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
       })
 
     const keys = this.#keystoreKeys.filter((key) => keyAddrs.includes(key.addr))
-    const seedIds = new Set(keys.map((key) => key.meta?.fromSeedId).filter(Boolean))
-    const seeds = includeSeeds ? this.#keystoreSeeds.filter((seed) => seedIds.has(seed.id)) : []
+    const seedIds = new Set(keys.map(getKeySeedId).filter(Boolean))
+    const seeds = includeSeeds
+      ? this.#keystoreSeeds.filter((seed) => seedIds.has(seed.id)).map(getSyncedSeedFields)
+      : []
 
     // Keys and seeds are migrated to GCM on unlock, so this should never happen. If it
     // does, fail here rather than on the other device, which would reject the payload
@@ -1361,19 +1835,24 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
   }
 
   /**
-   * Takes over the keys and seeds exported by another Ambire product. The password of
-   * that other device unwraps its main key, which is used only to decrypt the synced
-   * data in memory - everything is then re-encrypted with this device's main key.
+   * Decrypts the keys and seeds exported by another Ambire product. The password of that
+   * other device unwraps its main key, which is used only to decrypt the synced data in
+   * memory. Nothing is stored here: the account picker holds what this returns until the
+   * user adds the synced accounts, which stores it with this device's main key (see
+   * `addSyncedSeeds`). The synced keys' `fromSeedId` point to the returned seeds' ids.
    *
    * Intentionally not wrapped in `withStatus` and lets errors propagate, because the
-   * MainController orchestrates the whole migration (and must not add the accounts if
+   * AppDataSyncController orchestrates the whole sync (and must not prepare the accounts if
    * this fails).
    *
    * The password is required even without anything encrypted in the payload (hardware
    * wallet keys only, or no keys at all), as unwrapping the main key is how the user
    * confirms the sync came from their other device.
    */
-  async importFromSync(payload: AppDataSyncPayload, password: string) {
+  async decryptSyncPayload(
+    payload: AppDataSyncPayload,
+    password: string
+  ): Promise<{ keys: ReadyToAddKeys; seeds: SyncedSeed[] }> {
     await this.initialLoadPromise
 
     const { secret, keys, seeds } = payload
@@ -1386,23 +1865,28 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     const exportedMainKey = await this.#unwrapSyncedMainKey(secretKey, secret.aesEncrypted)
 
     try {
-      // Seeds first, so the keys below can be linked to the seed they were derived from
-      const syncedSeedIds: { [exportedSeedId: string]: StoredKeystoreSeed['id'] } = {}
+      const syncedSeeds: SyncedSeed[] = []
       for (const seed of seeds) {
         const { seed: decryptedSeed, seedPassphrase } = await decryptStoredSeed(
           exportedMainKey,
           seed
         )
 
-        syncedSeedIds[seed.id] = await this.#storeSyncedSeed({
+        syncedSeeds.push({
           id: seed.id,
           seed: decryptedSeed,
           seedPassphrase,
+          // Saved on the other device, so it stays saved
+          shouldSavePassphrase: !!seedPassphrase,
+          // A passphrase that isn't saved doesn't travel, so its fingerprint comes instead
+          passphraseFingerprint: seed.passphraseFingerprint,
+          passphraseLabel: seed.passphraseLabel,
           hdPathTemplate: seed.hdPathTemplate,
           notBackedUp: seed.notBackedUp
         })
       }
 
+      const syncedSeedIds = new Set(seeds.map(({ id }) => id))
       const internalKeys: ReadyToAddKeys['internal'] = []
       const externalKeys: ReadyToAddKeys['external'] = []
 
@@ -1413,8 +1897,6 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
         }
 
         const { fromSeedId, ...restMeta } = key.meta
-        // Drop the reference if the seed didn't come along, so it doesn't dangle
-        const syncedFromSeedId = fromSeedId ? syncedSeedIds[fromSeedId] : undefined
 
         internalKeys.push({
           addr: key.addr,
@@ -1422,22 +1904,43 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
           label: key.label,
           dedicatedToOneSA: key.dedicatedToOneSA,
           privateKey: hexlify(await decryptWithKey(exportedMainKey, key.privKey)),
-          meta: syncedFromSeedId ? { ...restMeta, fromSeedId: syncedFromSeedId } : restMeta
+          // Drop the reference if the seed didn't come along, so it doesn't dangle
+          meta: fromSeedId && syncedSeedIds.has(fromSeedId) ? { ...restMeta, fromSeedId } : restMeta
         })
       }
 
-      // Both queue themselves until the keystore is ready to store keys, which is what
-      // makes syncing before the device password is set (onboarding) work
-      await this.#addKeys(internalKeys)
-      await this.#addKeysExternallyStored(externalKeys)
+      return { keys: { internal: internalKeys, external: externalKeys }, seeds: syncedSeeds }
     } finally {
-      // Everything is re-encrypted with this device's main key by now, so the key derived
-      // from the other device's password is of no further use and gets wiped. Its main key
-      // itself is a non-extractable handle that goes out of scope with this method, so
-      // there are no bytes of it left to wipe
+      // Everything is decrypted by now, so the key derived from the other device's password
+      // is of no further use and gets wiped. Its main key itself is a non-extractable handle
+      // that goes out of scope with this method, so there are no bytes of it left to wipe
       secretKey.fill(0)
-      this.emitUpdate()
     }
+  }
+
+  /**
+   * Stores the seeds a sync brought (see `decryptSyncPayload`) and returns the synced keys
+   * linked to the ids the seeds are stored with, which differ from the other device's ones
+   * when this device has a phrase already. Called before the keys are added, so the keys
+   * can be linked to the seed they were derived from.
+   */
+  async addSyncedSeeds(
+    seeds: SyncedSeed[],
+    internalKeys: ReadyToAddKeys['internal']
+  ): Promise<ReadyToAddKeys['internal']> {
+    await this.initialLoadPromise
+
+    const storedSeedIds: { [syncedSeedId: string]: StoredKeystoreSeed['id'] } = {}
+    for (const seed of seeds) {
+      storedSeedIds[seed.id] = await this.#storeSyncedSeed({ ...seed, isSynced: true })
+    }
+    this.emitUpdate()
+
+    return internalKeys.map((key) => {
+      const storedSeedId = key.meta.fromSeedId ? storedSeedIds[key.meta.fromSeedId] : undefined
+
+      return storedSeedId ? { ...key, meta: { ...key.meta, fromSeedId: storedSeedId } } : key
+    })
   }
 
   /**
@@ -1446,7 +1949,7 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
    * guaranteed to be the one the seed ends up stored with.
    */
   async #storeSyncedSeed(
-    seed: KeystoreTempSeed & { id: StoredKeystoreSeed['id'] }
+    seed: SeedToAdd & { id: StoredKeystoreSeed['id'] }
   ): Promise<StoredKeystoreSeed['id']> {
     if (!this.isReadyToStoreKeys || !this.#mainKey) {
       this.#seedsToAddOnKeystoreReady.push(seed)
@@ -1495,6 +1998,95 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     return new SignerInitializer(key)
   }
 
+  /**
+   * Encrypts and saves the session of a paired GridPlus Lattice1 (the gridplus-sdk client
+   * data), replacing the one saved before. It holds the key the Lattice was paired with, so it
+   * stays encrypted and on this device - it is not part of the app data sync. Throws when
+   * locked, for the Lattice controller to handle.
+   */
+  async saveLatticeSession(session: string) {
+    await this.initialLoadPromise
+    if (!session) throw new Error('keystore: no Lattice session to save')
+
+    return this.#queueLatticeSessionChange(async () => {
+      if (!this.isUnlocked || !this.#mainKey) throw new Error('keystore: not unlocked')
+
+      const encrypted = await encryptWithKey(this.#mainKey, toUtf8Bytes(session))
+      await this.#setLatticeSession({ version: LATTICE_SESSION_VERSION, encrypted })
+    })
+  }
+
+  /**
+   * The saved GridPlus Lattice1 session, decrypted, or null when there is none. A saved session
+   * this app can't read (damaged, or saved by another version) is removed and reported, and
+   * null is returned, so the user connects the Lattice again. Throws when locked.
+   */
+  async getLatticeSession(): Promise<string | null> {
+    await this.initialLoadPromise
+    // So a session that is being replaced or removed is never returned
+    await this.#latticeSessionChanges
+    if (!this.isUnlocked || !this.#mainKey) throw new Error('keystore: not unlocked')
+
+    const storedSession = this.#latticeSession
+    if (!storedSession) return null
+
+    let failedStep = 'read the format of'
+    try {
+      const payload = getLatticeSessionPayload(storedSession)
+      if (!payload) throw new Error('keystore: unsupported Lattice session format')
+
+      failedStep = 'decrypt'
+      const decrypted = await decryptWithKey(this.#mainKey, payload)
+      failedStep = 'decode'
+      return toUtf8String(decrypted)
+    } catch {
+      // The original error isn't reported, as the decoding ones can include the decrypted bytes
+      this.emitError({
+        level: 'silent',
+        message: 'The saved Lattice1 connection could not be read, so it was removed.',
+        error: new Error(`keystore: could not ${failedStep} the saved Lattice session`)
+      })
+      await this.#queueLatticeSessionChange(async () => {
+        // A session saved meanwhile is a new one, not the one that couldn't be read
+        if (this.#latticeSession !== storedSession) return
+
+        await this.#setLatticeSession(null)
+      })
+      return null
+    }
+  }
+
+  /**
+   * Removes the saved GridPlus Lattice1 session, e.g. when the user connects another Lattice or
+   * the pairing was removed on the device. Works when locked, as nothing gets decrypted.
+   */
+  async removeLatticeSession() {
+    await this.initialLoadPromise
+
+    return this.#queueLatticeSessionChange(() => this.#setLatticeSession(null))
+  }
+
+  /** Runs a change of the saved Lattice1 session after the ones called before it */
+  #queueLatticeSessionChange(change: () => Promise<void>): Promise<void> {
+    const result = this.#latticeSessionChanges.then(change)
+    // The caller gets a failed change's error through `result`, while the queue moves on
+    this.#latticeSessionChanges = result.catch(() => undefined)
+
+    return result
+  }
+
+  async #setLatticeSession(session: StoredLatticeSession | null) {
+    // In memory first, so a read made meanwhile already sees it
+    this.#latticeSession = session
+
+    if (!session) {
+      await this.#storage.remove('keystoreLatticeSession')
+      return
+    }
+
+    await this.#storage.set('keystoreLatticeSession', session)
+  }
+
   async getSavedSeed(id: string): Promise<KeystoreSeed> {
     await this.initialLoadPromise
 
@@ -1506,8 +2098,121 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     if (!keystoreSeed) throw new Error(`keystore seed with id:${id} not found`)
 
     const { seed, seedPassphrase } = await decryptStoredSeed(this.#mainKey, keystoreSeed)
+    const { label, passphraseFingerprint, passphraseLabel, hdPathTemplate, notBackedUp } =
+      keystoreSeed
 
-    return { ...keystoreSeed, seed, seedPassphrase }
+    // Picked rather than spread, so nothing else stored with the phrase (like `privacyKeys`)
+    // travels further with it
+    return {
+      id,
+      label,
+      seed,
+      seedPassphrase,
+      passphraseFingerprint,
+      passphraseLabel,
+      hdPathTemplate,
+      notBackedUp
+    }
+  }
+
+  /**
+   * Derives a recovery phrase's key for a privacy provider, so the phrase never reaches the
+   * provider's SDK (e.g. `@kohaku-eth/privacy-pools`), whose bundled keystore would keep it.
+   *
+   * The path check is the security boundary: the SDK chooses the paths, so without it a bug or a
+   * malicious bump could get the user's EVM keys. Only the provider's `isAllowedPath` passes.
+   *
+   * The keys always come from the provider's stored node, which a phrase that can derive it alone
+   * (no passphrase, or a saved one) stores on first use - see `#getPrivacyNode`. A phrase whose
+   * passphrase isn't saved has it stored on adding its account (see `storePrivacyKey`), as the
+   * phrase alone can't derive it. Not cached here, so callers keep the key while unlocked - see
+   * `createKohakuKeystore`.
+   */
+  async derivePrivacyKey(
+    seedId: KeystoreSeed['id'],
+    providerId: PrivacyProviderId,
+    path: string
+  ): Promise<Hex> {
+    await this.initialLoadPromise
+
+    if (!this.isUnlocked || !this.#mainKey) throw new Error('keystore: not unlocked')
+
+    const scope = getPrivacyKeyScope(providerId)
+    if (!scope.isAllowedPath(path))
+      throw new Error(
+        `keystore: refusing to derive a key outside the paths of ${providerId} (${path})`
+      )
+
+    const node = await this.#getPrivacyNode(seedId, providerId)
+    return node.derivePath(getPathBelow(scope.rootPath, path)).privateKey as Hex
+  }
+
+  /** `#readOrStorePrivacyNode`, run once at a time per phrase and provider. */
+  #getPrivacyNode(seedId: KeystoreSeed['id'], providerId: PrivacyProviderId) {
+    const requestKey = getPrivacyRequestKey(seedId, providerId)
+    const pending = this.#privacyNodeRequests.get(requestKey)
+    if (pending) return pending
+
+    const request = this.#readOrStorePrivacyNode(seedId, providerId).finally(() => {
+      this.#privacyNodeRequests.delete(requestKey)
+    })
+    this.#privacyNodeRequests.set(requestKey, request)
+
+    return request
+  }
+
+  /**
+   * The provider's stored node of a phrase. Stored now when missing, for accounts added before
+   * every phrase kept it, or when it can't be read - but only if the phrase derives it alone.
+   * Otherwise the user adds the account again with the passphrase - see `isPrivacyKeyAvailable`.
+   */
+  async #readOrStorePrivacyNode(
+    seedId: KeystoreSeed['id'],
+    providerId: PrivacyProviderId
+  ): Promise<HDNodeWallet> {
+    const scope = getPrivacyKeyScope(providerId)
+    const requestKey = getPrivacyRequestKey(seedId, providerId)
+    const storedKey = this.#keystoreSeeds.find((s) => s.id === seedId)?.privacyKeys?.[providerId]
+    if (storedKey && !this.#unreadablePrivacyKeys.has(requestKey)) {
+      try {
+        return await this.#readPrivacyNode(storedKey, scope)
+      } catch (error: any) {
+        // Fails the same however often it is read, so it isn't read again and the phrase stores
+        // it again below, if it can
+        this.#unreadablePrivacyKeys.add(requestKey)
+        this.emitError({
+          level: 'silent',
+          message: 'Could not read the key of a private account.',
+          error:
+            error instanceof Error ? error : new Error('keystore: reading a privacy key failed')
+        })
+      }
+    }
+
+    const { seed, seedPassphrase, passphraseFingerprint } = await this.getSavedSeed(seedId)
+    if (passphraseFingerprint && !seedPassphrase)
+      throw new Error(
+        `keystore: the passphrase is not saved and no readable ${providerId} key is stored`
+      )
+
+    const masterNode = getSeedMasterNode(seed, seedPassphrase)
+    await this.#storePrivacyNode(seedId, providerId, masterNode)
+
+    return masterNode.derivePath(scope.rootPath)
+  }
+
+  async #readPrivacyNode(storedKey: AESGCMEncrypted, scope: PrivacyKeyScope) {
+    if (!this.#mainKey) throw new Error('keystore: not unlocked')
+    // Never the legacy AES-CTR, which isn't authenticated: no privacy key was ever stored with it
+    if (!tryParseGcmPayload(storedKey))
+      throw new Error('keystore: the stored privacy key is not AES-GCM encrypted')
+
+    const material = await decryptWithKey(this.#mainKey, storedKey)
+    try {
+      return decodePrivacyKeyNode(material, scope)
+    } finally {
+      material.fill(0)
+    }
   }
 
   async #changeKeystorePassword(newSecret: string, oldSecret?: string, extraEntropy?: string) {
@@ -1569,6 +2274,44 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     this.emitUpdate()
   }
 
+  /**
+   * Records the model of the hardware wallet a key is on, once the device confirmed it holds
+   * the key. Only fills in a model that is missing or 'unknown' (e.g. Ledger keys imported on
+   * mobile before it stored the model): a known one is kept, as the same seed can be on two devices.
+   */
+  async updateUnknownKeyDeviceModel({
+    addr,
+    type,
+    deviceModel
+  }: {
+    addr: Key['addr']
+    type: ExternalKey['type']
+    deviceModel: string
+  }) {
+    try {
+      await this.initialLoadPromise
+      if (!deviceModel || deviceModel === UNKNOWN_DEVICE_MODEL) return
+
+      const storedKey = this.#keystoreKeys.find((k) => k.addr === addr && k.type === type)
+      if (!storedKey || storedKey.privKey !== null) return
+      // A PQ1 key always stores its model ('pq1')
+      if (storedKey.type === 'pq1') return
+      if (storedKey.meta.deviceModel && storedKey.meta.deviceModel !== UNKNOWN_DEVICE_MODEL) return
+
+      this.#keystoreKeys = this.#keystoreKeys.map((k) =>
+        k === storedKey ? { ...storedKey, meta: { ...storedKey.meta, deviceModel } } : k
+      )
+      this.emitUpdate()
+      await this.#storage.set('keystoreKeys', this.#keystoreKeys)
+    } catch (error: any) {
+      this.emitError({
+        level: 'silent',
+        message: 'Failed to update the device model of a hardware wallet key',
+        error
+      })
+    }
+  }
+
   resetErrorState() {
     this.errorMessage = ''
     this.emitUpdate()
@@ -1600,8 +2343,14 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     return !!this.#tempSeed
   }
 
-  getAccountKeys(acc: Account): Key[] {
-    return this.keys.filter((key) => acc.associatedKeys.includes(key.addr))
+  /**
+   * The imported keys that sign for the account. Pass the account's states by network for a
+   * Safe, as its owners can change after it's created, see `getSigningKeyAddrs`
+   */
+  getAccountKeys(acc: Account, accountNetworkStates?: AccountStates[string]): Key[] {
+    const signingKeyAddrs = getSigningKeyAddrs(acc, accountNetworkStates)
+
+    return this.keys.filter((key) => signingKeyAddrs.includes(key.addr))
   }
 
   getFeePayerKey(
@@ -1642,14 +2391,20 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
     for (const storedSeed of this.#keystoreSeeds) {
       const decryptedStoredSeed = await this.getSavedSeed(storedSeed.id)
+      const { passphraseFingerprint } = storedSeed
 
-      if (
-        !keyIterator.isSeedMatching(
-          decryptedStoredSeed.seed,
-          decryptedStoredSeed.seedPassphrase ?? null
-        )
-      )
-        continue
+      // A passphrase that isn't saved is known only by its fingerprint
+      const isMatching =
+        passphraseFingerprint && !decryptedStoredSeed.seedPassphrase
+          ? !!keyIterator.isSeedMatchingFingerprint?.(
+              decryptedStoredSeed.seed,
+              passphraseFingerprint
+            )
+          : keyIterator.isSeedMatching(
+              decryptedStoredSeed.seed,
+              decryptedStoredSeed.seedPassphrase ?? null
+            )
+      if (!isMatching) continue
 
       return storedSeed
     }
@@ -1712,6 +2467,7 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
       // includes the getters in the stringified instance
       isUnlocked: this.isUnlocked,
       keys: this.keys,
+      unsupportedKeys: this.unsupportedKeys,
       seeds: this.seeds,
       hasPasswordSecret: this.hasPasswordSecret,
       hasBiometricsSecret: this.hasBiometricsSecret,

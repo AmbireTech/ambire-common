@@ -41,6 +41,8 @@ export interface Banner {
   // Force a single action on purpose
   actions: [Action] | []
   dismissAction?: Action
+  /** Set by `BannerController.setHidden` for marketing banners hidden from the relayer. A hidden banner is never shown. */
+  isHidden?: boolean
   meta?: {
     accountAddr?: string
     startTime?: number
@@ -78,7 +80,11 @@ export type Action = (
     }
   | {
       actionName: 'open-external-url'
-      meta: { url: string }
+      meta: {
+        url: string
+        /** Set for dapp pages that need the wallet connected, so mobile opens them in the in-app browser */
+        shouldOpenInAppBrowser?: boolean
+      }
     }
   | {
       actionName: 'backup-keystore-secret'

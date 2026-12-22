@@ -28,11 +28,13 @@ import { dedicatedToOneSAPriv, IKeystoreController } from '../../interfaces/keys
 import { INetworksController, Network } from '../../interfaces/network'
 import { IProvidersController } from '../../interfaces/provider'
 import { IStorageController } from '../../interfaces/storage'
+import { UiManager } from '../../interfaces/ui'
 import { getUniqueAccountsArray, isAmbireV2Account } from '../../libs/account/account'
 import { normalizeIdentityResponse } from '../../libs/accountPicker/accountPicker'
 import { getAccountState } from '../../libs/accountState/accountState'
 import { relayerCall } from '../../libs/relayerCall/relayerCall'
 import { getPendingBlockTagIfSupported } from '../../utils/getBlockTag'
+import isSameAddr from '../../utils/isSameAddr'
 import EventEmitter from '../eventEmitter/eventEmitter'
 
 export const STATUS_WRAPPED_METHODS = {
@@ -90,6 +92,9 @@ export class AccountsController extends EventEmitter implements IAccountsControl
 
   #featureFlags?: IFeatureFlagsController
 
+  /** Replies to a UI request, so the UI can await the outcome of a method */
+  #sendUiMessage?: UiManager['message']['sendUiMessage']
+
   /**
    * Creating Ambire smart account identity is needed but not critical, user
    * is still able to interact and transfer funds with a smart account one.
@@ -141,7 +146,8 @@ export class AccountsController extends EventEmitter implements IAccountsControl
     relayerUrl: string,
     fetch: Fetch,
     eventEmitterRegistry?: IEventEmitterRegistryController,
-    featureFlags?: IFeatureFlagsController
+    featureFlags?: IFeatureFlagsController,
+    sendUiMessage?: UiManager['message']['sendUiMessage']
   ) {
     super(eventEmitterRegistry)
     this.#storage = storage
@@ -153,6 +159,7 @@ export class AccountsController extends EventEmitter implements IAccountsControl
     this.#onAccountStateUpdate = onAccountStateUpdate
     this.#callRelayer = relayerCall.bind({ url: relayerUrl, fetch })
     this.#featureFlags = featureFlags
+    this.#sendUiMessage = sendUiMessage
 
     this.#viewOnlyAccountGetIdentityInterval = new RecurringTimeout(
       this.setViewOnlyAccountIdentitiesIfNeeded.bind(this),
@@ -227,18 +234,70 @@ export class AccountsController extends EventEmitter implements IAccountsControl
    * `getPendingBlockTagIfSupported`.
    * - Pass `force` when a transaction or a nonce error changed the
    * state, so a fetch that started before the call is not enough.
+   * - Pass `maxDataAgeMs` to skip the networks whose state is newer than it. The saved state
+   * doesn't keep its block tag, so when the result must count pending transactions pass 0, which
+   * always fetches.
    */
   async updateAccountState(
     accountAddr: Account['addr'],
     blockTag: AccountStateBlockTag = 'latest',
     networks: bigint[] = [],
-    force = false
+    { force = false, maxDataAgeMs }: { force?: boolean; maxDataAgeMs?: number } = {}
   ) {
     await this.initialLoadPromise
 
     const accountData = this.accounts.find((account) => account.addr === accountAddr)
     if (!accountData) return
-    await this.updateAccountStates([accountData], blockTag, networks, force)
+
+    if (maxDataAgeMs === undefined) {
+      await this.updateAccountStates([accountData], blockTag, networks, force)
+      return
+    }
+
+    const now = Date.now()
+    const requestedChainIds = networks.length
+      ? networks
+      : this.#networks.networks.map(({ chainId }) => chainId)
+    const outdatedChainIds = requestedChainIds.filter((chainId) => {
+      const updatedAt = this.accountStates[accountAddr]?.[chainId.toString()]?.updatedAt
+      return !updatedAt || now - updatedAt >= maxDataAgeMs
+    })
+    // An empty list would fetch every network
+    if (!outdatedChainIds.length) return
+
+    await this.updateAccountStates([accountData], blockTag, outdatedChainIds, force)
+  }
+
+  /**
+   * The account nonce (an Ambire account or a Safe) on the latest block, read from the chain now
+   * and not from the saved states, as these may come from the pending block. Null if it can't be
+   * read, e.g. when the RPC is down.
+   */
+  async getLatestAccountNonce(accountAddr: string, chainId: bigint): Promise<bigint | null> {
+    await this.initialLoadPromise
+
+    const account = this.accounts.find(({ addr }) => isSameAddr(addr, accountAddr))
+    const network = this.#networks.networks.find((net) => net.chainId === chainId)
+    const provider = this.#providers.providers[chainId.toString()]
+    if (!account || !network || !provider) return null
+
+    try {
+      const [accountState] = await getAccountState(
+        provider,
+        network,
+        [account],
+        this.#keystore.keys,
+        'latest'
+      )
+      return accountState?.nonce ?? null
+    } catch (error: any) {
+      this.emitError({
+        level: 'silent',
+        message: `Failed to read the account nonce on ${network.name}.`,
+        error
+      })
+      return null
+    }
   }
 
   private async updateAccountStates(
@@ -451,6 +510,13 @@ export class AccountsController extends EventEmitter implements IAccountsControl
       })),
       ...newAccountsNotAddedYet.map((a) => ({ ...a, newlyAdded: true }))
     ]
+    // Their states hold the keys they had when they were fetched, and the keys that sign for an
+    // account are read from its states, so they're fetched again with the new keys
+    const accountsWithNewKeys = nextAccounts.filter((nextAccount) => {
+      const prevAccount = this.accounts.find(({ addr }) => addr === nextAccount.addr)
+
+      return !!prevAccount && nextAccount.associatedKeys.length > prevAccount.associatedKeys.length
+    })
 
     this.accounts = getUniqueAccountsArray(nextAccounts)
     await this.#storage.set('accounts', this.accounts)
@@ -462,6 +528,9 @@ export class AccountsController extends EventEmitter implements IAccountsControl
     // update the state of new accounts. Otherwise, the user needs to restart his extension
     // eslint-disable-next-line @typescript-eslint/no-floating-promises
     this.updateAccountStates(newAccountsNotAddedYet)
+    // Forced, as their states may be fresh, but with the keys they had before
+    // eslint-disable-next-line @typescript-eslint/no-floating-promises
+    this.updateAccountStates(accountsWithNewKeys, 'latest', [], true)
 
     this.emitUpdate()
   }
@@ -480,18 +549,60 @@ export class AccountsController extends EventEmitter implements IAccountsControl
     this.emitUpdate()
   }
 
-  async updateAccountPreferences(accounts: { addr: string; preferences: AccountPreferences }[]) {
-    this.accounts = this.accounts.map((acc) => {
-      const account = accounts.find((a) => a.addr === acc.addr)
-      if (!account) return acc
-      if (isAddress(account.preferences.pfp)) {
-        account.preferences.pfp = getAddress(account.preferences.pfp)
-      }
-      return { ...acc, preferences: account.preferences }
-    })
+  /**
+   * Updates the preferences (label, pfp) of the given accounts and saves them.
+   * If saving fails, the previous preferences are restored and the error is emitted.
+   * When called with a `requestId` (via `dispatchAndWait` in the UI), it also replies
+   * once they are saved or failed to save, and the error is emitted silently, as the
+   * UI that asked tells the user instead.
+   */
+  async updateAccountPreferences(
+    accounts: { addr: string; preferences: AccountPreferences }[],
+    requestId?: string
+  ) {
+    const previousPreferences = new Map(
+      this.accounts.map((acc) => [acc.addr, acc.preferences] as const)
+    )
 
-    this.emitUpdate()
-    await this.#storage.set('accounts', this.accounts)
+    try {
+      this.accounts = this.accounts.map((acc) => {
+        const account = accounts.find((a) => a.addr === acc.addr)
+        if (!account) return acc
+        if (isAddress(account.preferences.pfp)) {
+          account.preferences.pfp = getAddress(account.preferences.pfp)
+        }
+        return { ...acc, preferences: account.preferences }
+      })
+
+      this.emitUpdate()
+      await this.#storage.set('accounts', this.accounts)
+
+      if (requestId) this.#sendUiMessage?.({ requestId, ok: true })
+    } catch (error: any) {
+      // Restores only the accounts this call changed, so the wallet doesn't show names
+      // that were never saved, without undoing other changes made in the meantime
+      this.accounts = this.accounts.map((acc) => {
+        const previous = previousPreferences.get(acc.addr)
+        const wasChanged = accounts.some((a) => a.addr === acc.addr)
+        return wasChanged && previous ? { ...acc, preferences: previous } : acc
+      })
+      this.emitUpdate()
+
+      const canReply = !!requestId && !!this.#sendUiMessage
+      this.emitError({
+        level: canReply ? 'silent' : 'major',
+        message: "Couldn't save the account changes. Please try again.",
+        error: error instanceof Error ? error : new Error(String(error))
+      })
+
+      if (canReply) {
+        this.#sendUiMessage?.({
+          requestId,
+          ok: false,
+          error: error?.message || 'updateAccountPreferences failed'
+        })
+      }
+    }
   }
 
   /** Saves recovered Safe creation data on an imported account. */
@@ -507,12 +618,8 @@ export class AccountsController extends EventEmitter implements IAccountsControl
   }
 
   async reorderAccounts({ fromIndex, toIndex }: { fromIndex: number; toIndex: number }) {
-    if (
-      fromIndex < 0 ||
-      toIndex < 0 ||
-      fromIndex >= this.accounts.length ||
-      toIndex >= this.accounts.length
-    ) {
+    const movedAccount = this.accounts[fromIndex]
+    if (!movedAccount || toIndex < 0 || toIndex >= this.accounts.length) {
       return this.emitError({
         level: 'major',
         message: 'Failed to reorder accounts. Please reload the page and try again.',
@@ -523,7 +630,7 @@ export class AccountsController extends EventEmitter implements IAccountsControl
     if (fromIndex === toIndex) return
 
     const updatedAccounts = [...this.accounts]
-    const [movedAccount] = updatedAccounts.splice(fromIndex, 1)
+    updatedAccounts.splice(fromIndex, 1)
     updatedAccounts.splice(toIndex, 0, movedAccount)
 
     this.accounts = getUniqueAccountsArray(updatedAccounts)
@@ -542,26 +649,55 @@ export class AccountsController extends EventEmitter implements IAccountsControl
   // the account state to be fetched only for it to haven't been.
   // This ensures production doesn't blow up and it 99.9% of cases it
   // should not call the promise
-  async getOrFetchAccountStates(addr: string): Promise<{ [chainId: string]: AccountOnchainState }> {
+  async getOrFetchAccountStates(
+    addr: string
+  ): Promise<{ [chainId: string]: AccountOnchainState } | undefined> {
     if (!this.accountStates[addr]) await this.updateAccountState(addr, 'latest')
     return this.accountStates[addr]
   }
 
-  // Get the account state or in the rare case of it being undefined,
-  // fetch it.
-  // This is a precaution method as we had bugs in the past where we assumed
-  // the account state to be fetched only for it to haven't been.
-  // This ensures production doesn't blow up and it 99.9% of cases it
-  // should not call the promise
+  /**
+   * Returns the saved account state of a network, fetching it in the rare case it is missing.
+   * A precaution, as code has assumed in the past that the state was fetched when it wasn't. With
+   * `maxDataAgeMs` it also fetches a saved state older than that, joining a fetch that is already
+   * running, and returns a younger one at once. With `fallbackAfterMs` too, a fetch slower than
+   * that returns the saved state instead, if there is one. A failed fetch returns the saved
+   * state, or undefined when there is none.
+   */
   async getOrFetchAccountOnChainState(
     addr: string,
-    chainId: bigint
+    chainId: bigint,
+    {
+      blockTag = 'latest',
+      maxDataAgeMs,
+      fallbackAfterMs
+    }: { blockTag?: AccountStateBlockTag; maxDataAgeMs?: number; fallbackAfterMs?: number } = {}
   ): Promise<AccountOnchainState | undefined> {
-    if (!this.accountStates[addr]?.[chainId.toString()]) {
-      await this.updateAccountState(addr, 'latest', [chainId])
+    const savedState = this.accountStates[addr]?.[chainId.toString()]
+
+    if (maxDataAgeMs === undefined) {
+      if (!savedState) await this.updateAccountState(addr, blockTag, [chainId])
+
+      return this.accountStates[addr]?.[chainId.toString()]
     }
 
-    return this.accountStates[addr]?.[chainId.toString()]
+    const update = this.updateAccountState(addr, blockTag, [chainId], { maxDataAgeMs })
+    if (!savedState || fallbackAfterMs === undefined) {
+      await update
+
+      return this.accountStates[addr]?.[chainId.toString()]
+    }
+
+    let fallbackTimeoutId: ReturnType<typeof setTimeout> | undefined
+    const isUpdated = await Promise.race([
+      update.then(() => true),
+      new Promise<false>((resolve) => {
+        fallbackTimeoutId = setTimeout(() => resolve(false), fallbackAfterMs)
+      })
+    ])
+    clearTimeout(fallbackTimeoutId)
+
+    return isUpdated ? this.accountStates[addr]?.[chainId.toString()] : savedState
   }
 
   resetAccountsNewlyAddedState() {
@@ -614,11 +750,26 @@ export class AccountsController extends EventEmitter implements IAccountsControl
       .filter((r) => r.status === 'fulfilled' && r.value)
       .map((r) => (r as PromiseFulfilledResult<Account>).value)
 
+    // The keys that sign for an account are read from its states, which hold the keys it had
+    // when they were fetched, so the accounts whose keys the identity changed are fetched again
+    const accountsWithNewKeys = fulfilledAccountsWithIdentities.filter((updated) => {
+      const prevAccount = this.accounts.find(({ addr }) => addr === updated.addr)
+      const prevKeyAddrs = prevAccount?.associatedKeys || []
+
+      return (
+        updated.associatedKeys.length !== prevKeyAddrs.length ||
+        updated.associatedKeys.some((keyAddr) => !prevKeyAddrs.includes(keyAddr))
+      )
+    })
+
     // Update only accounts whose identity fetch succeeded
     this.accounts = this.accounts.map((a) => {
       const updated = fulfilledAccountsWithIdentities.find((f) => f.addr === a.addr)
       return updated || a
     })
+    // Forced, as their states may be fresh, but with the keys they had before
+    // eslint-disable-next-line @typescript-eslint/no-floating-promises
+    this.updateAccountStates(accountsWithNewKeys, 'latest', [], true)
 
     // Stop the interval immediately if all promises were fulfilled (otherwise,
     // it would make one more circle and then stop because of the guard upfront)
@@ -656,7 +807,9 @@ export class AccountsController extends EventEmitter implements IAccountsControl
           ? account.initialPrivileges
           : // default initialPrivileges, Ambire v2 accounts always have these
             // privileges, because key management for them got never implemented.
-            [[account.associatedKeys[0], dedicatedToOneSAPriv]],
+            account.associatedKeys
+              .slice(0, 1)
+              .map((key): [string, string] => [key, dedicatedToOneSAPriv]),
         creation: {
           factoryAddr: account.creation!.factoryAddr,
           salt: account.creation!.salt,

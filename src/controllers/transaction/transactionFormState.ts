@@ -1,4 +1,4 @@
-import { formatUnits, isAddress } from 'ethers'
+import { formatUnits, getAddress, isAddress } from 'ethers'
 
 import { FEE_COLLECTOR } from '../../consts/addresses'
 import { testnetNetworks } from '../../consts/testnetNetworks'
@@ -752,8 +752,10 @@ export class TransactionFormState extends EventEmitter {
 
     if (this.#humanizerInfo) {
       // @TODO: could fetch address code
+      // The known addresses are keyed by their checksummed form, and a pasted address can be in
+      // any letter case
       this.isRecipientHumanizerKnownTokenOrSmartContract =
-        !!this.#humanizerInfo.knownAddresses[this.recipientAddress]?.isSC
+        !!this.#humanizerInfo.knownAddresses[getAddress(this.recipientAddress)]?.isSC
     }
 
     this.checkIsRecipientAddressUnknown()
@@ -849,7 +851,6 @@ export class TransactionFormState extends EventEmitter {
         this.isRecipientAddressUnknownAgreed,
         this.isRecipientAddressUnknown,
         this.isRecipientHumanizerKnownTokenOrSmartContract,
-        !!this.addressState.resolvedAddress,
         this.addressState.isDomainResolving,
         this.dependencies.networks.networks,
         this.dependencies.accounts.accountStates,

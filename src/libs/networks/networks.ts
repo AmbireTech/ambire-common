@@ -17,32 +17,18 @@ import {
 } from '../../interfaces/network'
 import { RPCProvider, RPCProviders } from '../../interfaces/provider'
 import { Bundler } from '../../services/bundlers/bundler'
+import { fetchRpcChainId } from '../../services/provider/getRpcProvider'
+import { fetchWithTimeout } from '../../utils/fetch'
 import { mapRelayerNetworkConfigToAmbireNetwork } from '../../utils/networks'
 import { getSASupport } from '../deployless/simulateDeployCall'
+import { isBundlerAvailable } from './bundlerAvailability'
 
 const STATE_OVERRIDE_TEST_ADDRESS = '0x0000000000000000000000000000000000696969'
 const STATE_OVERRIDE_TEST_CODE_RETURNING_ONE = '0x600160005260206000f3'
 const STATE_OVERRIDE_TEST_RESULT = toBeHex(1, 32)
 
-// bnb, gnosis, fantom, metis
-export const relayerAdditionalNetworks = [
-  {
-    chainId: 56n,
-    name: 'binance-smart-chain'
-  },
-  {
-    chainId: 100n,
-    name: 'gnosis'
-  },
-  {
-    chainId: 250n,
-    name: 'fantom'
-  },
-  {
-    chainId: 1088n,
-    name: 'andromeda'
-  }
-]
+/** How long to wait for our price API to return the price ids of a network. */
+export const NETWORK_PRICE_IDS_TIMEOUT_MS = 10000
 
 // 4337 network support
 // if it is supported on the network (hasBundlerSupport),
@@ -149,8 +135,56 @@ export function isNetworkInfoPending(info?: NetworkInfoLoading<NetworkInfo>): bo
 }
 
 /**
+ * Looks up the ids our price API (CoinGecko under the hood) knows a network by - its
+ * platform id (for token prices) and native asset id (for the native token price).
+ *
+ * Call it only when the user hasn't opted out of token prices, because the requests
+ * to our price API carry analytics data.
+ *
+ * The request is aborted after `timeoutMs`, so that a price API that never responds
+ * can't leave the caller waiting forever.
+ *
+ * @returns the ids, or null if the network isn't supported by the price API or the
+ * request failed or timed out
+ */
+export async function fetchNetworkPriceIds(
+  fetch: Fetch,
+  chainId: bigint,
+  timeoutMs: number = NETWORK_PRICE_IDS_TIMEOUT_MS
+): Promise<Pick<NetworkInfo, 'platformId' | 'nativeAssetId'> | null> {
+  try {
+    const coingeckoRequest = await fetchWithTimeout(
+      fetch,
+      `https://cena.ambire.com/api/v3/platform/${Number(chainId)}`,
+      {},
+      timeoutMs
+    )
+    const coingeckoInfo = await coingeckoRequest.json()
+
+    // Coingecko info not found
+    if (coingeckoInfo.error) return null
+
+    return { platformId: coingeckoInfo.platformId, nativeAssetId: coingeckoInfo.nativeAssetId }
+  } catch (e) {
+    console.error('Error fetching coingecko info', e)
+
+    return null
+  }
+}
+
+/**
  * Fetches a network's capabilities from an RPC provider - smart account support, ERC-4337,
  * fee options and price metadata.
+ *
+ * The price metadata is fetched only if `isTokenPricesEnabled` - otherwise the network's
+ * current values are kept (empty for a network that is being added).
+ *
+ * The bundler is asked whether it supports the network only if `isErc4337Enabled`, as it isn't
+ * used otherwise. The network's current bundler support is kept then, so that opting out
+ * doesn't turn into "no smart account support" (unknown for a network that is being added).
+ *
+ * The info is `flagged` when the RPC doesn't answer, or when it serves another chain than
+ * `chainId`.
  *
  * Streams progress through `callback`.
  */
@@ -159,7 +193,9 @@ export async function getNetworkInfo(
   chainId: bigint,
   provider: RPCProvider,
   callback: (networkInfo: NetworkInfoLoading<NetworkInfo>) => void,
-  network: Network | undefined
+  network: Network | undefined,
+  isTokenPricesEnabled: boolean = true,
+  isErc4337Enabled: boolean = true
 ) {
   let networkInfo: NetworkInfoLoading<NetworkInfo> = getLoadingNetworkInfo(chainId)
   callback(networkInfo)
@@ -186,12 +222,22 @@ export async function getNetworkInfo(
     info = await Promise.race([
       Promise.all([
         (async () => {
+          // An RPC of another chain would answer the checks below for that chain, so it's
+          // flagged. Asked explicitly, as the provider has a fixed chain id and never asks itself
+          const rpcChainId = await retryRequest(() => fetchRpcChainId(provider)).catch((e: Error) =>
+            raiseFlagged(e, null)
+          )
+          if (rpcChainId !== null && rpcChainId !== chainId) flagged = true
+        })(),
+        (async () => {
           const responses = await Promise.all([
             retryRequest(() => provider.getCode(SINGLETON)),
             retryRequest(() => provider.getCode(AMBIRE_ACCOUNT_FACTORY)),
             retryRequest(() => getSASupport(provider)),
             retryRequest(() => getStateOverrideSupport(provider)),
-            Bundler.isNetworkSupported(fetch, chainId).catch(() => false)
+            isErc4337Enabled
+              ? Bundler.isNetworkSupported(fetch, chainId).catch(() => false)
+              : network?.erc4337.hasBundlerSupport
             // retryRequest(() => provider.getCode(ERC_4337_ENTRYPOINT)),
           ]).catch((e: Error) =>
             raiseFlagged(e, ['0x', '0x', { addressMatches: false }, false, false])
@@ -199,6 +245,9 @@ export async function getNetworkInfo(
           const [singletonCode, factoryCode, saSupport, supportsStateOverride, hasBundlerSupport] =
             responses
           const areContractsDeployed = factoryCode !== '0x'
+          // Without an answer from the bundler, the network's current settings decide,
+          // as in `isBundlerAvailable`
+          const isBundlerAvailableOnNetwork = hasBundlerSupport ?? network?.erc4337.enabled ?? false
           // const has4337 = entryPointCode !== '0x' && hasBundler
 
           // Ambire support is as follows:
@@ -214,7 +263,7 @@ export async function getNetworkInfo(
             areContractsDeployed,
             rpcNoStateOverride: !supportsStateOverride,
             erc4337: {
-              enabled: is4337Enabled(hasBundlerSupport, network),
+              enabled: is4337Enabled(isBundlerAvailableOnNetwork, network),
               hasPaymaster: network ? network.erc4337.hasPaymaster : false,
               hasBundlerSupport
             }
@@ -239,29 +288,14 @@ export async function getNetworkInfo(
           networkInfo = { ...networkInfo, feeOptions }
         })(),
         (async () => {
-          // Keep the old value if the request fails
-          let platformId = network?.platformId || ''
-          let nativeAssetId = network?.nativeAssetId || ''
-
-          try {
-            const coingeckoRequest = await fetch(
-              `https://cena.ambire.com/api/v3/platform/${Number(chainId)}`
-            )
-            const coingeckoInfo = await coingeckoRequest.json()
-
-            if (!coingeckoInfo.error) {
-              // Coingecko info found
-              platformId = coingeckoInfo.platformId
-              nativeAssetId = coingeckoInfo.nativeAssetId
-            }
-          } catch (e) {
-            console.error('Error fetching coingecko info', e)
-          }
+          // Keep the old value if the request fails or the user has opted out of token
+          // prices. Resolved to a value either way, so that the info stops being pending.
+          const priceIds = isTokenPricesEnabled ? await fetchNetworkPriceIds(fetch, chainId) : null
 
           networkInfo = {
             ...networkInfo,
-            platformId,
-            nativeAssetId
+            platformId: priceIds?.platformId ?? (network?.platformId || ''),
+            nativeAssetId: priceIds?.nativeAssetId ?? (network?.nativeAssetId || '')
           }
 
           callback(networkInfo)
@@ -281,11 +315,14 @@ export async function getNetworkInfo(
  * Determines supported features for a network based on its properties.
  *
  * Smart Accounts, ERC-4337, transaction simulation, and price tracking are supported.
+ * Price tracking is reported as turned off if the user has opted out of token prices
+ * (`isTokenPricesEnabled` is false), regardless of whether the network supports it.
  */
 // call this if you have the network props already calculated
 export function getFeaturesByNetworkProperties(
   networkInfo: NetworkInfo | NetworkInfoLoading<NetworkInfo> | undefined,
-  network?: Network
+  network?: Network,
+  isTokenPricesEnabled: boolean = true
 ): NetworkFeature[] {
   const features: NetworkFeature[] = [
     {
@@ -343,9 +380,13 @@ export function getFeaturesByNetworkProperties(
   }
 
   if ([isSAEnabled, areContractsDeployed, erc4337, hasSingleton].every((p) => p !== 'LOADING')) {
-    const canBroadcast = (erc4337 as Erc4337settings).enabled || network?.hasRelayer
+    // Smart Accounts can be used without a bundler too, only another account pays the fee then
+    const hasBundler = isBundlerAvailable({
+      erc4337: erc4337 as Erc4337settings,
+      customBundlerUrl: network?.customBundlerUrl
+    })
 
-    if (!isSAEnabled || !canBroadcast) {
+    if (!isSAEnabled) {
       updateFeature('saSupport', {
         level: 'danger',
         title: 'Smart contract wallets are not supported',
@@ -356,7 +397,7 @@ export function getFeaturesByNetworkProperties(
     }
 
     const erc4337Settings = {
-      enabled: is4337Enabled((erc4337 as Erc4337settings).enabled, network),
+      enabled: is4337Enabled(hasBundler, network),
       hasPaymaster: network
         ? network.erc4337.hasPaymaster
         : (erc4337 as Erc4337settings).hasPaymaster
@@ -366,13 +407,13 @@ export function getFeaturesByNetworkProperties(
       ? 'Ambire Smart Accounts via ERC-4337 (Account Abstraction)'
       : 'Ambire Smart Accounts'
 
-    if (canBroadcast && isSAEnabled && areContractsDeployed) {
+    if (isSAEnabled && areContractsDeployed) {
       updateFeature('saSupport', {
         title,
         level: 'success',
         msg: "This network supports Smart Accounts, and Ambire Wallet's smart contracts are deployed."
       })
-    } else if (canBroadcast && isSAEnabled && !areContractsDeployed) {
+    } else if (isSAEnabled && !areContractsDeployed) {
       updateFeature('saSupport', {
         title,
         level: 'warning',
@@ -404,7 +445,12 @@ export function getFeaturesByNetworkProperties(
     }
   }
 
-  if (nativeAssetId !== 'LOADING') {
+  if (!isTokenPricesEnabled) {
+    updateFeature('prices', {
+      level: 'warning',
+      msg: 'Token prices are turned off in your privacy settings. Turn them back on to see them.'
+    })
+  } else if (nativeAssetId !== 'LOADING') {
     const hasNativeAssetId = nativeAssetId && nativeAssetId !== ''
     updateFeature('prices', {
       level: hasNativeAssetId ? 'success' : 'danger',
@@ -429,15 +475,10 @@ export function getLoadingFeatures(): NetworkFeature[] {
 // this method makes an RPC request, calculates the network info and returns the features
 export function getFeatures(
   networkInfo: NetworkInfoLoading<NetworkInfo> | undefined,
-  network: Network | undefined
+  network: Network | undefined,
+  isTokenPricesEnabled: boolean = true
 ): NetworkFeature[] {
-  return getFeaturesByNetworkProperties(networkInfo, network)
-}
-
-export function hasRelayerSupport(network: Network) {
-  return (
-    network.hasRelayer || !!relayerAdditionalNetworks.find((net) => net.chainId === network.chainId)
-  )
+  return getFeaturesByNetworkProperties(networkInfo, network, isTokenPricesEnabled)
 }
 
 /**
@@ -450,13 +491,36 @@ export function sanityCheckImportantNetworkProperties(network: Network) {
   if (typeof network.name !== 'string') return false
   if (typeof network.nativeAssetSymbol !== 'string') return false
   if (typeof network.nativeAssetName !== 'string') return false
-  if (typeof network.explorerUrl !== 'string') return false
+  // A network that a dApp added without a block explorer may be stored without the key
+  if (network.explorerUrl !== undefined && typeof network.explorerUrl !== 'string') return false
   if (typeof network.selectedRpcUrl !== 'string') return false
 
   if (!Array.isArray(network.rpcUrls)) return false
   if (network.rpcUrls.some((url) => typeof url !== 'string')) return false
 
   return true
+}
+
+/** Returns true for a block explorer URL that links can be built from, a valid https URL. */
+export function isValidExplorerUrl(url: unknown): url is string {
+  if (typeof url !== 'string') return false
+
+  try {
+    return new URL(url).protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Returns the network without the `explorerUrl` key when its explorer URL is missing,
+ * empty or not a valid https URL, as a network with no block explorer is stored without it.
+ */
+export function omitInvalidExplorerUrl(network: Network): Network {
+  const { explorerUrl, ...networkWithoutExplorerUrl } = network
+  if (isValidExplorerUrl(explorerUrl)) return network
+
+  return networkWithoutExplorerUrl
 }
 
 /**
@@ -490,10 +554,40 @@ export function getValidNetworks(networksInStorage: { [key: string]: Network }):
 }
 
 /**
+ * Whether the user has picked an RPC for this network that differs from the one Ambire suggested.
+ * Networks with no Ambire suggestion (custom networks) always count as user-picked.
+ */
+const hasUserSelectedRpcUrl = (network: Network): boolean => {
+  const ambireSuggestedRpcUrl =
+    network.suggestedRpcUrl ??
+    predefinedNetworks.find((n) => n.chainId === network.chainId)?.selectedRpcUrl
+
+  return network.selectedRpcUrl !== ambireSuggestedRpcUrl
+}
+
+/**
+ * The properties that describe the network's selected RPC rather than the chain. The relayer
+ * sets them only together with its own RPC, so they stay as they are while the user's RPC is in use.
+ */
+const getSelectedRpcProperties = (
+  network: Network
+): Pick<
+  Network,
+  'selectedRpcUrl' | 'suggestedRpcUrl' | 'suggestedRpcBatchCount' | 'rpcNoStateOverride'
+> => ({
+  selectedRpcUrl: network.selectedRpcUrl,
+  suggestedRpcUrl: network.suggestedRpcUrl,
+  suggestedRpcBatchCount: network.suggestedRpcBatchCount,
+  rpcNoStateOverride: network.rpcNoStateOverride
+})
+
+/**
  * Updates the currently stored networks with the networks coming from the relayer.
  * To determine which networks to update, it compares the predefinedConfigVersion of the stored network
  * with the relayer network. If no network is found in the storage, it adds the relayer network as a new one.
  * Even if the predefinedConfigVersion is the same or lower, some properties of the stored network should be updated.
+ * The relayer never replaces an RPC the user picked (see `hasUserSelectedRpcUrl`), as a compromised or buggy relayer
+ * would otherwise control what the wallet reads from the chain (balances, simulations, ENS, token decimals).
  */
 export const getNetworksUpdatedWithRelayerNetworks = (
   currentNetworks: { [key: string]: Network },
@@ -528,26 +622,27 @@ export const getNetworksUpdatedWithRelayerNetworks = (
       relayerNetwork.predefinedConfigVersion > 0 &&
       relayerNetwork.predefinedConfigVersion > currentNetwork.predefinedConfigVersion
 
+    const isUserSelectedRpc = hasUserSelectedRpcUrl(currentNetwork)
+
     if (shouldOverrideStoredNetwork) {
       updatedNetworkChainIds.push(relayerNetwork.chainId)
       networks[chainId.toString()] = {
         ...currentNetwork,
         ...relayerNetwork,
-        rpcUrls: [...new Set([...relayerNetwork.rpcUrls, ...currentNetwork.rpcUrls])]
+        rpcUrls: [...new Set([...relayerNetwork.rpcUrls, ...currentNetwork.rpcUrls])],
+        // The relayer switches the RPC and its settings (including on disabledByDefault networks, where it can
+        // determine better which RPC is the best) only if the user hasn't picked their own
+        ...(isUserSelectedRpc ? getSelectedRpcProperties(currentNetwork) : {})
       }
-      // update the selectedRpcUrl on disabledByDefault networks as we can
-      // determine better which RPC is the best for our custom networks
-      if (relayerNetwork.disabledByDefault)
-        networks[chainId.toString()]!.selectedRpcUrl = relayerNetwork.selectedRpcUrl
     } else {
       // No need to add this network to the updated list
       // as the selectedRpcUrl is not changed and the network is
-      // already in the extension
+      // already in the extension.
+      // The suggested RPC changes only with a predefinedConfigVersion bump, so a sync
+      // can't make the user's RPC look like the one Ambire suggested
       networks[chainId.toString()] = {
         ...currentNetwork,
         rpcUrls: [...new Set([...relayerNetwork.rpcUrls, ...currentNetwork.rpcUrls])],
-        suggestedRpcUrl: relayerNetwork.suggestedRpcUrl,
-        suggestedRpcBatchCount: relayerNetwork.suggestedRpcBatchCount,
         refreshInterval: relayerNetwork.refreshInterval,
         iconUrls: relayerNetwork.iconUrls,
         predefined: relayerNetwork.predefined
@@ -574,9 +669,8 @@ export const getNetworksUpdatedWithRelayerNetworks = (
 
     // If a predefined network is removed by the relayer, mark it as custom
     // and remove the predefined flag
-    // Update the hasRelayer flag to false just in case
     if (!predefinedChainIds.includes(network.chainId.toString()) && network.predefined) {
-      networks[chainId] = { ...network, predefined: false, hasRelayer: false }
+      networks[chainId] = { ...network, predefined: false }
     }
   })
 
@@ -597,6 +691,14 @@ export const networkChainIdToHex = (chainId: number | bigint) => {
   }
 }
 
+/**
+ * Ambire v2 smart accounts can be used on a network when it supports them and their contracts
+ * are deployed there. A bundler is not needed: without one, another account of the user pays
+ * the fee (see `getBaseAccount`).
+ */
+export const isAmbireV2SupportedOnNetwork = (network: Network): boolean =>
+  network.isSAEnabled && network.areContractsDeployed
+
 export const getAccountNetworks = (
   networks: Network[],
   accountStates: AccountStates,
@@ -606,19 +708,11 @@ export const getAccountNetworks = (
 
   // NOT a [Gnosis] Safe account
   if (!acc.safeCreation) {
-    // EOA
-    if (!acc.creation) return networks
-
-    // v1 SA
-    if (isAmbireV1LinkedAccount(acc.creation.factoryAddr)) {
-      // v1s don't work without the relayer
-      return networks.filter((network) => !!network.hasRelayer)
-    }
+    // EOA or v1 SA. v1s work on any network as another wallet of the user pays the fee
+    if (!acc.creation || isAmbireV1LinkedAccount(acc.creation.factoryAddr)) return networks
 
     // v2 SA
-    return networks.filter(
-      (network) => network.areContractsDeployed && (network.hasRelayer || network.erc4337.enabled)
-    )
+    return networks.filter(isAmbireV2SupportedOnNetwork)
   }
   if (!accountStates[acc.addr]) return networks
 
@@ -632,10 +726,8 @@ export const getAccountNetworks = (
 export const getAccountNotSupportedReason = (acc?: Account | null) => {
   if (!acc?.addr) return ''
   if (!acc.safeCreation) {
-    if (!acc.creation) return '' // EOA
-    if (isAmbireV1LinkedAccount(acc.creation.factoryAddr)) {
-      return 'Ambire v1 accounts are not supported on this network'
-    }
+    // EOA or v1, both supported on every network
+    if (!acc.creation || isAmbireV1LinkedAccount(acc.creation.factoryAddr)) return ''
     // v2
     return 'Ambire smart accounts are not supported on this network'
   }
@@ -671,25 +763,12 @@ export const getSupportedNetworks = (
 
   // NOT a [Gnosis] Safe account
   if (!acc.safeCreation) {
-    // EOA
-    if (!acc.creation) return checkedNetworks
-
-    // v1 SA
-    if (isAmbireV1LinkedAccount(acc.creation.factoryAddr)) {
-      // v1s don't work without the relayer
-      return checkedNetworks.map((n) => {
-        if (!!n.hasRelayer) return { ...n }
-        return {
-          ...n,
-          isNotSupported: true,
-          notSupportedReason: 'Ambire v1 accounts are not supported on this network'
-        }
-      })
-    }
+    // EOA or v1 SA. v1s work on any network as another wallet of the user pays the fee
+    if (!acc.creation || isAmbireV1LinkedAccount(acc.creation.factoryAddr)) return checkedNetworks
 
     // v2 SA
     return checkedNetworks.map((n) => {
-      if (n.areContractsDeployed && (n.hasRelayer || n.erc4337.enabled)) return { ...n }
+      if (isAmbireV2SupportedOnNetwork(n)) return { ...n }
       return {
         ...n,
         isNotSupported: true,

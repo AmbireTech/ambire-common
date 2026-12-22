@@ -13,8 +13,7 @@ export class NamoshiResolver extends EnsCompatibleResolver {
       id: 'namoshi',
       label: 'Namoshi',
       universalResolver: NAMOSHI_UNIVERSAL_RESOLVER,
-      chainId: CITREA_CHAIN_ID,
-      featureFlag: 'namoshiDomains'
+      chainId: CITREA_CHAIN_ID
     })
   }
 

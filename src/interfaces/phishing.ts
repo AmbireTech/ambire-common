@@ -10,3 +10,9 @@ export type BlacklistedStatus =
   | 'BLACKLISTED'
   | 'SUSPICIOUS_HOSTING'
   | 'VERIFIED'
+
+/** The banners that warn about the addresses and tokens in a transaction or a message */
+export const ADDRESS_CHECK_BANNER_IDS = {
+  BLACKLISTED: 'blacklisted-addresses-error-banner',
+  FAILED_TO_GET: 'blacklisted-addresses-warning-banner'
+} as const

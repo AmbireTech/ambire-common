@@ -63,10 +63,12 @@ const DEFAULT_STATE = {
 /**
  * Manages the invite gate and the OG status.
  *
- * The gate was mandatory for the extension between v4.20.0 and v5.1.0, and is mandatory for the
- * mobile app as of the mobile v6 series release since v6.21.0. Both use the same Relayer endpoint
- * and the same `invite` storage entry, so verifying is one and the same mechanism - the only
- * difference is that the extension no longer enforces it.
+ * The gate was mandatory for the extension between v4.20.0 and v5.1.0, and for the mobile app
+ * between v6.21.0 and v7.2.0. Both used the same Relayer endpoint and the same `invite` storage
+ * entry. No app enforces the gate anymore, so nothing calls `verify`, `grantAccess` or
+ * `resetErrorState` right now. They are kept, together with the stored state, because the
+ * verified code still feeds the analytics instance id and the same storage entry holds the
+ * OG status.
  *
  * The controller is platform-agnostic on purpose - it only stores and verifies. Whether the gate
  * is enforced at all is decided by the router of the app using it.
@@ -80,13 +82,13 @@ export class InviteController extends EventEmitter implements IInviteController 
 
   statuses: Statuses<keyof typeof STATUS_WRAPPED_METHODS> = STATUS_WRAPPED_METHODS
 
-  /** Whether the invite gate has been passed. Only the mobile app enforces it. */
+  /** Whether the invite gate has been passed. No app enforces the gate anymore. */
   inviteStatus: InviteState['status'] = INVITE_STATUS.UNVERIFIED
 
   /** Why the last verification failed, so that the screen can show it in the form itself. */
   errorMessage: string = ''
 
-  /** The invite code the gate was passed with. The extension builds its analytics instance id from it. */
+  /** The invite code the gate was passed with. The extension and the mobile app build their analytics instance id from it. */
   verifiedCode: InviteState['verifiedCode'] = null
 
   /**

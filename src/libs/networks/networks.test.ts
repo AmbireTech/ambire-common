@@ -1,3 +1,5 @@
+import { toBeHex } from 'ethers'
+
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals'
 
 import { AMBIRE_ACCOUNT_FACTORY, SINGLETON } from '../../consts/deploy'
@@ -7,18 +9,21 @@ import { Network, NetworkInfo, NetworkInfoLoading, RelayerNetwork } from '../../
 import { RPCProvider } from '../../interfaces/provider'
 import { getRpcProvider } from '../../services/provider'
 import wait from '../../utils/wait'
-
-import type { Account, AccountOnchainState, AccountStates } from '../../interfaces/account'
 import {
+  fetchNetworkPriceIds,
+  getAccountNetworks,
   getFeaturesByNetworkProperties,
   getLoadingNetworkInfo,
   getNetworkInfo,
   getNetworksUpdatedWithRelayerNetworks,
-  getSupportedNetworks,
   getStateOverrideSupport,
-  isNetworkInfoPending
+  getSupportedNetworks,
+  getValidNetworks,
+  isNetworkInfoPending,
+  sanityCheckImportantNetworkProperties
 } from './networks'
 
+import type { Account, AccountOnchainState, AccountStates } from '../../interfaces/account'
 const getByKey = <T>(record: Record<string, T>, key: string): T => {
   const value = record[key]
   if (value === undefined) throw new Error(`Missing test fixture for key ${key}`)
@@ -92,6 +97,181 @@ describe('Networks lib', () => {
       expect(saSupport2?.msg).toBe(
         "Unfortunately, this network doesn't support Smart Accounts. It can be used only with EOA accounts."
       )
+    })
+
+    describe('Smart account support does not depend on bundler support', () => {
+      const getSaSupport = (erc4337: NetworkInfo['erc4337']) =>
+        getFeaturesByNetworkProperties(
+          {
+            chainId: 1n,
+            isSAEnabled: true,
+            hasSingleton: true,
+            isOptimistic: false,
+            rpcNoStateOverride: false,
+            erc4337,
+            areContractsDeployed: true,
+            feeOptions: { is1559: true },
+            platformId: 'ethereum',
+            nativeAssetId: 'ethereum',
+            flagged: false
+          },
+          network
+        ).find((feature) => feature.id === 'saSupport')
+
+      test('is supported with a bundler, via ERC-4337', () => {
+        expect(
+          getSaSupport({ enabled: false, hasPaymaster: true, hasBundlerSupport: true })
+        ).toMatchObject({
+          level: 'success',
+          title: 'Ambire Smart Accounts via ERC-4337 (Account Abstraction)'
+        })
+      })
+
+      test('is supported without a bundler, just not via ERC-4337', () => {
+        const withoutBundler = [
+          getSaSupport({ enabled: true, hasPaymaster: true, hasBundlerSupport: false }),
+          // saved before bundler support was stored
+          getSaSupport({ enabled: false, hasPaymaster: true })
+        ]
+
+        withoutBundler.forEach((saSupport) => {
+          expect(saSupport).toMatchObject({ level: 'success', title: 'Ambire Smart Accounts' })
+        })
+      })
+
+      test('is not supported when the smart account check fails, even with a bundler', () => {
+        expect(
+          getFeaturesByNetworkProperties(
+            {
+              chainId: 1n,
+              isSAEnabled: false,
+              hasSingleton: true,
+              isOptimistic: false,
+              rpcNoStateOverride: false,
+              erc4337: { enabled: true, hasPaymaster: true, hasBundlerSupport: true },
+              areContractsDeployed: true,
+              feeOptions: { is1559: true },
+              platformId: 'ethereum',
+              nativeAssetId: 'ethereum',
+              flagged: false
+            },
+            network
+          ).find((feature) => feature.id === 'saSupport')
+        ).toMatchObject({ level: 'danger', title: 'Smart contract wallets are not supported' })
+      })
+    })
+
+    describe('Token prices', () => {
+      const networkInfo: NetworkInfo = {
+        chainId: 1n,
+        isSAEnabled: true,
+        hasSingleton: true,
+        isOptimistic: false,
+        rpcNoStateOverride: false,
+        erc4337: { enabled: true, hasPaymaster: true },
+        areContractsDeployed: true,
+        feeOptions: { is1559: true },
+        platformId: 'ethereum',
+        nativeAssetId: 'ethereum',
+        flagged: false
+      }
+      const getPricesFeature = (...args: Parameters<typeof getFeaturesByNetworkProperties>) =>
+        getFeaturesByNetworkProperties(...args).find((feature) => feature.id === 'prices')
+
+      test('are reported as supported when the network has price ids', () => {
+        expect(getPricesFeature(networkInfo, network)?.level).toBe('success')
+      })
+
+      test('are reported as unsupported when the network has no price ids', () => {
+        const pricesFeature = getPricesFeature(
+          { ...networkInfo, platformId: '', nativeAssetId: '' },
+          network
+        )
+
+        expect(pricesFeature?.level).toBe('danger')
+        expect(pricesFeature?.msg).toContain("don't support this network yet")
+      })
+
+      test('are reported as turned off when opted out, regardless of network support', () => {
+        const withPriceIds = getPricesFeature(networkInfo, network, false)
+        const withoutPriceIds = getPricesFeature(
+          { ...networkInfo, platformId: '', nativeAssetId: '' },
+          network,
+          false
+        )
+        const stillLoading = getPricesFeature(
+          { ...networkInfo, platformId: 'LOADING', nativeAssetId: 'LOADING' },
+          network,
+          false
+        )
+
+        ;[withPriceIds, withoutPriceIds, stillLoading].forEach((pricesFeature) => {
+          expect(pricesFeature?.level).toBe('warning')
+          expect(pricesFeature?.msg).toContain('turned off in your privacy settings')
+        })
+      })
+
+      test('the RPC error still takes priority over the opt-out', () => {
+        expect(
+          getFeaturesByNetworkProperties({ ...networkInfo, flagged: true }, network, false).map(
+            (feature) => feature.id
+          )
+        ).toEqual(['flagged'])
+      })
+    })
+  })
+
+  describe('fetchNetworkPriceIds', () => {
+    const respondWith = (body: unknown) =>
+      jest.fn(async () => ({ status: 200, json: async () => body })) as unknown as Fetch
+
+    test('returns the ids the price API knows the network by', async () => {
+      const fetch = respondWith({ platformId: 'some-platform', nativeAssetId: 'some-asset' })
+
+      expect(await fetchNetworkPriceIds(fetch, 424242n)).toEqual({
+        platformId: 'some-platform',
+        nativeAssetId: 'some-asset'
+      })
+      expect(fetch).toHaveBeenCalledWith(
+        'https://cena.ambire.com/api/v3/platform/424242',
+        expect.objectContaining({ signal: expect.any(AbortSignal) })
+      )
+    })
+
+    test('returns null when the price API does not support the network', async () => {
+      expect(await fetchNetworkPriceIds(respondWith({ error: 'not found' }), 424242n)).toBe(null)
+    })
+
+    test('returns null and aborts the request when the price API does not respond in time', async () => {
+      const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
+      let signal: AbortSignal | undefined
+      // Accepts the request, but never responds
+      const fetch = jest.fn((_url: string, init?: { signal?: AbortSignal }) => {
+        signal = init?.signal
+        return new Promise(() => {})
+      }) as unknown as Fetch
+
+      try {
+        expect(await fetchNetworkPriceIds(fetch, 424242n, 10)).toBe(null)
+        expect(signal?.aborted).toBe(true)
+        expect(consoleErrorSpy).toHaveBeenCalled()
+      } finally {
+        consoleErrorSpy.mockRestore()
+      }
+    })
+
+    test('returns null and logs the error when the request fails', async () => {
+      const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
+      const fetch = jest.fn(async () => {
+        throw new Error('offline')
+      }) as unknown as Fetch
+
+      try {
+        expect(await fetchNetworkPriceIds(fetch, 424242n)).toBe(null)
+        expect(consoleErrorSpy).toHaveBeenCalled()
+      } finally {
+        consoleErrorSpy.mockRestore()
+      }
     })
   })
   describe('getNetworksUpdatedWithRelayerNetworks works', () => {
@@ -224,7 +404,6 @@ describe('Networks lib', () => {
 
       relayerNetwork2.predefinedConfigVersion = 1
       relayerNetwork2.disabledByDefault = false
-      relayerNetwork2.smartAccounts!.hasRelayer = true
 
       const { mergedNetworks: result1 } = getNetworksUpdatedWithRelayerNetworks(
         networksObj,
@@ -234,7 +413,6 @@ describe('Networks lib', () => {
 
       expect(result1).toHaveProperty('2')
       expect(network2BeforeUpdate.predefined).toBe(true)
-      expect(network2BeforeUpdate.hasRelayer).toBe(true)
 
       delete relayerNetworksClone['2']
 
@@ -246,7 +424,6 @@ describe('Networks lib', () => {
 
       expect(result2).toHaveProperty('2')
       expect(network2AfterUpdate.predefined).toBe(false)
-      expect(network2AfterUpdate.hasRelayer).toBe(false)
     })
     it('Disabled networks remain disabled despite updates from the relayer', () => {
       const { mergedNetworks: result1 } = getNetworksUpdatedWithRelayerNetworks(
@@ -299,6 +476,137 @@ describe('Networks lib', () => {
       expect(network999.chainId).toBe(999n)
       expect(network999.name).toBe('Custom Network')
       expect(network999.rpcUrls).toEqual(['https://custom-rpc.com'])
+    })
+    describe('the relayer never replaces an RPC the user picked', () => {
+      const AMBIRE_RPC_URL = 'https://invictus.ambire.com/ethereum'
+      const USER_RPC_URL = 'https://user-picked-rpc.com'
+      const RELAYER_RPC_URL = 'https://new-relayer-rpc.com'
+      // Ethereum's predefinedConfigVersion in MOCK_RELAYER_NETWORKS
+      const CURRENT_CONFIG_VERSION = 3
+
+      const sync = (
+        networks: Record<string, Network>,
+        relayerNetworks: Record<string, RelayerNetwork>
+      ) => getNetworksUpdatedWithRelayerNetworks(networks, relayerNetworks).mergedNetworks
+
+      /** The relayer config with `rpcUrl` as Ethereum's RPC, bumped to `predefinedConfigVersion` */
+      const getRelayerConfig = (
+        rpcUrl: string,
+        predefinedConfigVersion: number,
+        rpcSettings: Pick<RelayerNetwork, 'rpcNoStateOverride' | 'selectedRpcBatchCount'> = {}
+      ) => {
+        const relayerNetworks = structuredClone(MOCK_RELAYER_NETWORKS)
+        const ethereum = getByKey(relayerNetworks, '1')
+        ethereum.predefinedConfigVersion = predefinedConfigVersion
+        ethereum.selectedRpcUrl = rpcUrl
+        ethereum.rpcUrls = [rpcUrl]
+        Object.assign(ethereum, rpcSettings)
+
+        return relayerNetworks
+      }
+
+      /** The stored networks after the first sync, with the user on `rpcUrl` for Ethereum */
+      const getNetworksWithRpc = (rpcUrl: string) => {
+        const networks = sync(networksObj, MOCK_RELAYER_NETWORKS)
+        getByKey(networks, '1').selectedRpcUrl = rpcUrl
+
+        return networks
+      }
+
+      it('a version bump keeps the RPC the user picked and the settings measured on it', () => {
+        const networks = getNetworksWithRpc(USER_RPC_URL)
+        // The user's RPC can't override state, unlike the relayer's
+        getByKey(networks, '1').rpcNoStateOverride = true
+
+        const ethereum = getByKey(
+          sync(
+            networks,
+            getRelayerConfig(RELAYER_RPC_URL, CURRENT_CONFIG_VERSION + 1, {
+              rpcNoStateOverride: false
+            })
+          ),
+          '1'
+        )
+
+        expect(ethereum.predefinedConfigVersion).toBe(CURRENT_CONFIG_VERSION + 1)
+        expect(ethereum.selectedRpcUrl).toBe(USER_RPC_URL)
+        expect(ethereum.rpcNoStateOverride).toBe(true)
+        expect(ethereum.rpcUrls).toContain(RELAYER_RPC_URL)
+      })
+      it("a version bump switches the RPC and its settings when the user is on Ambire's RPC", () => {
+        const ethereum = getByKey(
+          sync(
+            getNetworksWithRpc(AMBIRE_RPC_URL),
+            getRelayerConfig(RELAYER_RPC_URL, CURRENT_CONFIG_VERSION + 1, {
+              rpcNoStateOverride: true,
+              selectedRpcBatchCount: 5
+            })
+          ),
+          '1'
+        )
+
+        expect(ethereum.selectedRpcUrl).toBe(RELAYER_RPC_URL)
+        expect(ethereum.suggestedRpcUrl).toBe(RELAYER_RPC_URL)
+        expect(ethereum.rpcNoStateOverride).toBe(true)
+        expect(ethereum.suggestedRpcBatchCount).toBe(5)
+      })
+      it("a sync that suggests the user's RPC doesn't let the next version bump replace it", () => {
+        const suggestedUserRpc = sync(
+          getNetworksWithRpc(USER_RPC_URL),
+          getRelayerConfig(USER_RPC_URL, CURRENT_CONFIG_VERSION)
+        )
+        const bumped = sync(
+          suggestedUserRpc,
+          getRelayerConfig(RELAYER_RPC_URL, CURRENT_CONFIG_VERSION + 1)
+        )
+
+        expect(getByKey(bumped, '1').selectedRpcUrl).toBe(USER_RPC_URL)
+      })
+      it("a version bump that suggests the user's RPC doesn't let the next one replace it", () => {
+        const suggestedUserRpc = sync(
+          getNetworksWithRpc(USER_RPC_URL),
+          getRelayerConfig(USER_RPC_URL, CURRENT_CONFIG_VERSION + 1)
+        )
+        const bumpedAgain = sync(
+          suggestedUserRpc,
+          getRelayerConfig(RELAYER_RPC_URL, CURRENT_CONFIG_VERSION + 2)
+        )
+
+        expect(getByKey(bumpedAgain, '1').selectedRpcUrl).toBe(USER_RPC_URL)
+      })
+      it("a new RPC without a version bump doesn't make Ambire's RPC look picked by the user", () => {
+        const syncedWithoutBump = sync(
+          getNetworksWithRpc(AMBIRE_RPC_URL),
+          getRelayerConfig(RELAYER_RPC_URL, CURRENT_CONFIG_VERSION)
+        )
+        expect(getByKey(syncedWithoutBump, '1').selectedRpcUrl).toBe(AMBIRE_RPC_URL)
+
+        const bumped = sync(
+          syncedWithoutBump,
+          getRelayerConfig(RELAYER_RPC_URL, CURRENT_CONFIG_VERSION + 1)
+        )
+        expect(getByKey(bumped, '1').selectedRpcUrl).toBe(RELAYER_RPC_URL)
+      })
+      it('the RPC of a custom network is kept when the relayer starts supporting it', () => {
+        const relayerNetworksClone = structuredClone(MOCK_RELAYER_NETWORKS)
+        const relayerNetwork2 = getByKey(relayerNetworksClone, '2')
+        relayerNetwork2.predefinedConfigVersion = 1
+        relayerNetwork2.selectedRpcUrl = RELAYER_RPC_URL
+        const customNetwork: Network = {
+          ...network,
+          chainId: 2n,
+          rpcUrls: [USER_RPC_URL],
+          selectedRpcUrl: USER_RPC_URL,
+          predefined: false
+        }
+
+        const { mergedNetworks: result } = getNetworksUpdatedWithRelayerNetworks(
+          { ...networksObj, '2': customNetwork },
+          relayerNetworksClone
+        )
+
+        expect(getByKey(result, '2').selectedRpcUrl).toBe(USER_RPC_URL)
+      })
     })
     it('networksObj reference should not be modified', () => {
       expect(NEVER_MUTATE_NETWORKS_OBJ).toEqual(networksObj)
@@ -353,8 +661,14 @@ describe('getNetworkInfo emissions', () => {
    */
   const createProviderStub = ({
     gateSmartAccountProbes = false,
-    failSingletonCode = false
-  }: { gateSmartAccountProbes?: boolean; failSingletonCode?: boolean } = {}) => {
+    failSingletonCode = false,
+    rpcChainId = TEST_CHAIN_ID
+  }: {
+    gateSmartAccountProbes?: boolean
+    failSingletonCode?: boolean
+    /** The chain the RPC serves, which differs from the checked one for an RPC of another chain */
+    rpcChainId?: bigint
+  } = {}) => {
     const smartAccountGate = createGate()
     const calls: string[] = []
 
@@ -373,9 +687,9 @@ describe('getNetworkInfo emissions', () => {
         calls.push('getBlock')
         return { baseFeePerGas: 1n }
       },
-      send: async () => {
+      send: async (method: string) => {
         calls.push('send')
-        return '0x'
+        return method === 'eth_chainId' ? toBeHex(rpcChainId) : '0x'
       },
       call: async () => {
         calls.push('call')
@@ -455,6 +769,52 @@ describe('getNetworkInfo emissions', () => {
     ])
   })
 
+  describe('the chain the RPC serves', () => {
+    const getFinalInfo = async (provider: RPCProvider) => {
+      const emissions: NetworkInfoLoading<NetworkInfo>[] = []
+      await getNetworkInfo(
+        okFetch,
+        TEST_CHAIN_ID,
+        provider,
+        (info) => emissions.push(info),
+        undefined
+      )
+
+      return emissions[emissions.length - 1]!
+    }
+
+    test('asks the RPC which chain it serves, as the provider never does it itself', async () => {
+      const { provider } = createProviderStub()
+      const sendSpy = jest.spyOn(provider, 'send')
+
+      const finalInfo = await getFinalInfo(provider)
+
+      expect(sendSpy).toHaveBeenCalledWith('eth_chainId', [])
+      expect(finalInfo.flagged).toBe(false)
+    })
+
+    test('flags an RPC of another chain', async () => {
+      // e.g. an Optimism RPC suggested by an app for Base
+      const { provider } = createProviderStub({ rpcChainId: TEST_CHAIN_ID + 1n })
+
+      const finalInfo = await getFinalInfo(provider)
+
+      expect(finalInfo.flagged).toBe(true)
+      expect(isNetworkInfoPending(finalInfo)).toBe(false)
+    })
+
+    test('flags an RPC that does not answer which chain it serves', async () => {
+      const { provider } = createProviderStub()
+      const originalSend = provider.send.bind(provider)
+      jest.spyOn(provider, 'send').mockImplementation(async (method, params) => {
+        if (method === 'eth_chainId') throw new Error('the RPC did not respond')
+        return originalSend(method, params)
+      })
+
+      expect((await getFinalInfo(provider)).flagged).toBe(true)
+    })
+  })
+
   test('keeps flagged pending until the last emission, after the features already read as resolved', async () => {
     const { provider } = createProviderStub({ failSingletonCode: true })
     const emissions: NetworkInfoLoading<NetworkInfo>[] = []
@@ -489,6 +849,154 @@ describe('getNetworkInfo emissions', () => {
     expect(
       getFeaturesByNetworkProperties(finalInfo, undefined).map((feature) => feature.level)
     ).toEqual(['danger'])
+  })
+
+  describe('when opted out of token prices', () => {
+    const PRICE_API_PLATFORM_PATH = 'cena.ambire.com/api/v3/platform/'
+
+    const getPriceApiCalls = (fetch: Fetch) =>
+      (fetch as unknown as jest.Mock).mock.calls.filter(([url]) =>
+        String(url).includes(PRICE_API_PLATFORM_PATH)
+      )
+
+    test('does not call the price API, but still resolves the price ids', async () => {
+      const { provider } = createProviderStub()
+      const fetch = jest.fn(okFetch) as unknown as Fetch
+      const emissions: NetworkInfoLoading<NetworkInfo>[] = []
+
+      await getNetworkInfo(
+        fetch,
+        TEST_CHAIN_ID,
+        provider,
+        (info) => emissions.push(info),
+        undefined,
+        false
+      )
+
+      const finalInfo = emissions[emissions.length - 1]!
+      expect(getPriceApiCalls(fetch)).toEqual([])
+      // Resolved to empty instead of left 'LOADING', otherwise the network could never be added
+      expect(finalInfo.platformId).toBe('')
+      expect(finalInfo.nativeAssetId).toBe('')
+      expect(isNetworkInfoPending(finalInfo)).toBe(false)
+      expect(finalInfo.flagged).toBe(false)
+    })
+
+    test('keeps the price ids the network already has', async () => {
+      const { provider } = createProviderStub()
+      const fetch = jest.fn(okFetch) as unknown as Fetch
+      const emissions: NetworkInfoLoading<NetworkInfo>[] = []
+
+      await getNetworkInfo(
+        fetch,
+        TEST_CHAIN_ID,
+        provider,
+        (info) => emissions.push(info),
+        { ...network, chainId: TEST_CHAIN_ID, platformId: 'stored', nativeAssetId: 'stored-asset' },
+        false
+      )
+
+      const finalInfo = emissions[emissions.length - 1]!
+      expect(getPriceApiCalls(fetch)).toEqual([])
+      expect(finalInfo.platformId).toBe('stored')
+      expect(finalInfo.nativeAssetId).toBe('stored-asset')
+    })
+
+    test('calls the price API by default', async () => {
+      const { provider } = createProviderStub()
+      const fetch = jest.fn(okFetch) as unknown as Fetch
+
+      await getNetworkInfo(fetch, TEST_CHAIN_ID, provider, () => {}, undefined)
+
+      expect(getPriceApiCalls(fetch)).toHaveLength(1)
+    })
+  })
+
+  describe('when opted out of ERC-4337', () => {
+    const BUNDLER_HEALTH_URL = 'api.pimlico.io/health'
+
+    const getBundlerCalls = (fetch: Fetch) =>
+      (fetch as unknown as jest.Mock).mock.calls.filter(([url]) =>
+        String(url).includes(BUNDLER_HEALTH_URL)
+      )
+
+    const getFinalInfo = async (fetch: Fetch, storedNetwork: Network | undefined) => {
+      const { provider } = createProviderStub()
+      const emissions: NetworkInfoLoading<NetworkInfo>[] = []
+
+      await getNetworkInfo(
+        fetch,
+        TEST_CHAIN_ID,
+        provider,
+        (info) => emissions.push(info),
+        storedNetwork,
+        true,
+        false
+      )
+
+      return emissions[emissions.length - 1]!
+    }
+
+    test('does not ask the bundler, but still resolves the info', async () => {
+      const fetch = jest.fn(okFetch) as unknown as Fetch
+
+      const finalInfo = await getFinalInfo(fetch, undefined)
+
+      expect(getBundlerCalls(fetch)).toEqual([])
+      expect(isNetworkInfoPending(finalInfo)).toBe(false)
+      expect(finalInfo.flagged).toBe(false)
+    })
+
+    test('keeps the bundler support the network already has', async () => {
+      const fetch = jest.fn(okFetch) as unknown as Fetch
+      const storedNetwork: Network = {
+        ...network,
+        chainId: TEST_CHAIN_ID,
+        predefined: false,
+        erc4337: { enabled: true, hasPaymaster: false, hasBundlerSupport: true }
+      }
+
+      const finalInfo = await getFinalInfo(fetch, storedNetwork)
+
+      expect(getBundlerCalls(fetch)).toEqual([])
+      expect(finalInfo.erc4337).toEqual({
+        enabled: true,
+        hasPaymaster: false,
+        hasBundlerSupport: true
+      })
+      expect(
+        getFeaturesByNetworkProperties(finalInfo, storedNetwork).find(
+          (feature) => feature.id === 'saSupport'
+        )?.level
+      ).toBe('success')
+    })
+
+    test('keeps a network saved before bundler support was stored available', async () => {
+      const fetch = jest.fn(okFetch) as unknown as Fetch
+      const storedNetwork: Network = {
+        ...network,
+        chainId: TEST_CHAIN_ID,
+        predefined: false,
+        erc4337: { enabled: true, hasPaymaster: false }
+      }
+
+      const finalInfo = await getFinalInfo(fetch, storedNetwork)
+
+      expect(finalInfo.erc4337).toEqual({
+        enabled: true,
+        hasPaymaster: false,
+        hasBundlerSupport: undefined
+      })
+    })
+
+    test('asks the bundler by default', async () => {
+      const { provider } = createProviderStub()
+      const fetch = jest.fn(okFetch) as unknown as Fetch
+
+      await getNetworkInfo(fetch, TEST_CHAIN_ID, provider, () => {}, undefined)
+
+      expect(getBundlerCalls(fetch)).toHaveLength(1)
+    })
   })
 
   describe('timer cleanup', () => {
@@ -534,7 +1042,6 @@ const network: Network = {
   erc4337: { enabled: false, hasPaymaster: true, hasBundlerSupport: true },
   isSAEnabled: true,
   areContractsDeployed: true,
-  hasRelayer: true,
   platformId: 'ethereum',
   nativeAssetId: 'ethereum',
   hasSingleton: true,
@@ -586,6 +1093,88 @@ describe('getSupportedNetworks', () => {
       '2': { ...undeployedAccountState }
     }
   }
+
+  describe('Ambire v2 smart accounts', () => {
+    const v2Account: Account = {
+      addr: '0x4444444444444444444444444444444444444444',
+      associatedKeys: [],
+      initialPrivileges: [],
+      creation: { factoryAddr: AMBIRE_ACCOUNT_FACTORY, bytecode: '0x', salt: '0x' },
+      preferences: { label: 'v2', pfp: '' }
+    }
+    const notSupportedReason = 'Ambire smart accounts are not supported on this network'
+
+    test('are supported where the contracts are deployed and a bundler is available', () => {
+      const [supportedNetwork] = getSupportedNetworks(
+        [{ ...network, erc4337: { enabled: false, hasPaymaster: true, hasBundlerSupport: true } }],
+        {},
+        v2Account
+      )
+
+      expect(supportedNetwork?.isNotSupported).toBeUndefined()
+      expect(
+        getAccountNetworks(
+          [
+            { ...network, erc4337: { enabled: false, hasPaymaster: true, hasBundlerSupport: true } }
+          ],
+          {},
+          v2Account
+        )
+      ).toHaveLength(1)
+    })
+
+    test('are supported where the contracts are deployed, even without a bundler', () => {
+      const networksWithoutBundler = [
+        { ...network, erc4337: { enabled: true, hasPaymaster: true, hasBundlerSupport: false } },
+        { ...network, erc4337: { enabled: false, hasPaymaster: true, hasBundlerSupport: false } },
+        // saved before bundler support was stored
+        { ...network, erc4337: { enabled: true, hasPaymaster: false } },
+        { ...network, erc4337: { enabled: false, hasPaymaster: false } }
+      ]
+
+      networksWithoutBundler.forEach((networkWithoutBundler) => {
+        expect(
+          getSupportedNetworks([networkWithoutBundler], {}, v2Account)[0]?.isNotSupported
+        ).toBeUndefined()
+        expect(getAccountNetworks([networkWithoutBundler], {}, v2Account)).toHaveLength(1)
+      })
+    })
+
+    test('are not supported where the network does not support smart accounts', () => {
+      // like the predefined testnets: contracts deployed, smart accounts turned off, no bundler
+      const networkWithoutSmartAccounts = {
+        ...network,
+        isSAEnabled: false,
+        erc4337: { enabled: false, hasPaymaster: false, hasBundlerSupport: false }
+      }
+
+      expect(getSupportedNetworks([networkWithoutSmartAccounts], {}, v2Account)[0]).toMatchObject({
+        isNotSupported: true,
+        notSupportedReason
+      })
+      expect(getAccountNetworks([networkWithoutSmartAccounts], {}, v2Account)).toHaveLength(0)
+    })
+
+    test('are not supported where the smart account check fails, even with a bundler', () => {
+      const networkFailingTheCheck = {
+        ...network,
+        isSAEnabled: false,
+        erc4337: { enabled: true, hasPaymaster: true, hasBundlerSupport: true }
+      }
+
+      expect(getSupportedNetworks([networkFailingTheCheck], {}, v2Account)[0]).toMatchObject({
+        isNotSupported: true,
+        notSupportedReason
+      })
+      expect(getAccountNetworks([networkFailingTheCheck], {}, v2Account)).toHaveLength(0)
+    })
+
+    test('are not supported where the contracts are not deployed', () => {
+      expect(
+        getSupportedNetworks([{ ...network, areContractsDeployed: false }], {}, v2Account)[0]
+      ).toMatchObject({ isNotSupported: true, notSupportedReason })
+    })
+  })
 
   test('allows an undeployed Safe on the explicitly allowed chain only', () => {
     const otherNetwork = { ...network, chainId: 2n, name: 'Other network' }
@@ -661,7 +1250,6 @@ const mockRelayerNetworks = () => {
     iconUrls: ['1', '2'],
     chainId: 1,
     smartAccounts: {
-      hasRelayer: ethereumNetwork.hasRelayer,
       erc4337: ethereumNetwork.erc4337
     }
   } as RelayerNetwork
@@ -675,7 +1263,6 @@ const mockRelayerNetworks = () => {
     iconUrls: ['1', '2'],
     chainId: 2,
     smartAccounts: {
-      hasRelayer: ethereumNetwork.hasRelayer,
       erc4337: ethereumNetwork.erc4337
     }
   } as RelayerNetwork
@@ -695,3 +1282,37 @@ const mockRelayerNetworks = () => {
 
 const MOCK_RELAYER_NETWORKS = mockRelayerNetworks()
 const NEVER_MUTATE_NETWORKS_OBJ = structuredClone(networksObj)
+
+describe('Networks without a block explorer', () => {
+  const CUSTOM_CHAIN_ID = 4242423n
+  const { explorerUrl, ...networkWithoutExplorer } = predefinedNetworks[0]!
+  const customNetworkWithoutExplorer: Network = {
+    ...networkWithoutExplorer,
+    chainId: CUSTOM_CHAIN_ID,
+    name: 'Custom network without explorer',
+    predefined: false
+  }
+
+  test('pass the sanity check', () => {
+    // Guards the fixture: the predefined network must have had an explorer to remove
+    expect(explorerUrl).toBeTruthy()
+    expect(sanityCheckImportantNetworkProperties(customNetworkWithoutExplorer)).toBe(true)
+  })
+
+  test('fail the sanity check when the explorer URL is not a string', () => {
+    const networkWithNumberExplorer = {
+      ...customNetworkWithoutExplorer,
+      explorerUrl: 42
+    } as unknown as Network
+
+    expect(sanityCheckImportantNetworkProperties(networkWithNumberExplorer)).toBe(false)
+  })
+
+  test('are kept by getValidNetworks', () => {
+    const validNetworks = getValidNetworks({
+      [CUSTOM_CHAIN_ID.toString()]: customNetworkWithoutExplorer
+    })
+
+    expect(validNetworks[CUSTOM_CHAIN_ID.toString()]).toEqual(customNetworkWithoutExplorer)
+  })
+})

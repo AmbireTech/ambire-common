@@ -1,9 +1,39 @@
-import { IActivityOpsBackend, InternalAccountsOps } from '../../interfaces/activity'
+import {
+  IActivityOpsBackend,
+  InternalAccountsOps,
+  StoredAccountOpKey
+} from '../../interfaces/activity'
 import { IStorageController, StorageProps } from '../../interfaces/storage'
-import { SubmittedAccountOp } from '../../libs/accountOp/submittedAccountOp'
+import { SubmittedAccountOp, SubmittedAccountOpLike } from '../../libs/accountOp/submittedAccountOp'
 import { ActivityIdbStorage, ActivityKeyValueStorage } from './activityIdb'
 import { AmbireIdbDatabase } from './idbDatabase'
 import { ReportPersistenceError, toPersistenceError } from './persistenceError'
+
+/**
+ * Removes `ops` from `groups` in place. Account keys are matched ignoring case, as the legacy
+ * blob may not store them the way IDB does.
+ * @returns whether anything was removed
+ */
+function removeOpsFromGroups(groups: InternalAccountsOps, ops: StoredAccountOpKey[]): boolean {
+  let hasRemoved = false
+
+  ops.forEach(({ accountAddr, chainId, id }) => {
+    const accountKey = Object.keys(groups).find(
+      (key) => key.toLowerCase() === accountAddr.toLowerCase()
+    )
+    const opsByChain = accountKey ? groups[accountKey] : undefined
+    const chainOps = opsByChain?.[chainId.toString()]
+    if (!opsByChain || !chainOps) return
+
+    const remaining = chainOps.filter((op) => op.id !== id)
+    if (remaining.length === chainOps.length) return
+
+    opsByChain[chainId.toString()] = remaining
+    hasRemoved = true
+  })
+
+  return hasRemoved
+}
 
 interface AccountOpsPersistenceParams {
   storage: IStorageController
@@ -63,6 +93,14 @@ export class AccountOpsPersistence {
 
   #activeBackend: StorageProps['activityStorageBackend'] = 'keyValue'
 
+  /**
+   * Whether this session runs on the key-value copy although the history already moved to IDB
+   * (e.g. IDB did not open in time on a cold browser start). That copy is frozen at migration
+   * time, so it is not the whole history. Captured in init(), because finalizeInit() records the
+   * key-value backend as the active one right after.
+   */
+  #readsFrozenCopy = false
+
   #pickAdapter(idb?: AmbireIdbDatabase): IActivityOpsBackend {
     if (idb) {
       this.#activeBackend = 'idb'
@@ -85,6 +123,9 @@ export class AccountOpsPersistence {
     // would put a row in the empty store, making isEmpty() skip the retry forever.
     if (!migrated) this.#fallBackToKeyValue()
     else await this.#recoverFallbackWrites(previousBackend)
+
+    // After the fallback above, so the adapter is final
+    this.#readsFrozenCopy = previousBackend === 'idb' && this.#activeBackend === 'keyValue'
 
     return this.#loadStartupOps(fullWindowFor)
   }
@@ -250,6 +291,51 @@ export class AccountOpsPersistence {
     }
   }
 
+  /**
+   * Delete single ops, from the cache and the store. Never rejects: returns false when any part
+   * of the delete failed, so the caller can retry it on a later start.
+   */
+  async deleteOps(ops: StoredAccountOpKey[]): Promise<boolean> {
+    if (!ops.length) return true
+
+    let hasDeletedEverywhere = true
+
+    // First, as the key-value adapter writes the cache
+    removeOpsFromGroups(this.#getCache(), ops)
+
+    // Also dropped from the retained legacy copy, or #recoverFallbackWrites() would merge the
+    // deleted ops straight back in — the copy is frozen at migration time and still holds them.
+    // On key-value the legacy key is the store itself, which the adapter writes below.
+    if (this.#activeBackend === 'idb') {
+      try {
+        const legacy = await this.#storage.get('accountsOps', {})
+        if (removeOpsFromGroups(legacy, ops)) await this.#storage.set('accountsOps', legacy)
+      } catch (error) {
+        hasDeletedEverywhere = false
+        this.#report(
+          'The safety-net copy of your transaction history could not be updated.',
+          error,
+          'delete legacy ops'
+        )
+      }
+    }
+
+    try {
+      await this.#adapter.deleteOps(ops)
+    } catch (error) {
+      hasDeletedEverywhere = false
+      this.#report('Some transactions could not be deleted from your history.', error, 'delete ops')
+    }
+
+    // Row counts changed, so nothing cached about them survives. Cleared whole, as callers may
+    // key them by another spelling of the account address than the store does
+    this.#chainCounts.clear()
+    this.#loadedDepth.clear()
+    await Promise.all([...this.#totalOpsCount.keys()].map((addr) => this.#refreshCount(addr)))
+
+    return hasDeletedEverywhere
+  }
+
   /** Total ops ever. Synchronous because BannerController evaluates inside a sync callback. */
   getTotalOpsCount(accountAddr: string): number {
     // The cache IS the whole history here, so a stored count could only ever be staler.
@@ -402,6 +488,27 @@ export class AccountOpsPersistence {
     } catch (error) {
       // Leave the previous value; getTotalOpsCount falls back to the cache sum if unset.
       this.#report('The transaction count could not be refreshed.', error, 'count ops')
+    }
+  }
+
+  /**
+   * Calls `visit` once for every stored op, from whichever backend is active. Reads the whole
+   * history, so only for one-time passes over it. Never rejects: returns false when the read
+   * failed, or when this session can only see the frozen key-value copy (see #readsFrozenCopy),
+   * so the caller can retry the pass on a later start that reaches the whole history.
+   */
+  async forEachStoredOp(
+    visit: (accountAddr: string, op: SubmittedAccountOp | SubmittedAccountOpLike) => void
+  ): Promise<boolean> {
+    // The legacy copy is frozen at migration time, so walking it is not the whole history
+    if (this.#readsFrozenCopy) return false
+
+    try {
+      await this.#adapter.forEachOp(visit)
+      return true
+    } catch (error) {
+      this.#report('Your transaction history could not be read.', error, 'read every stored op')
+      return false
     }
   }
 

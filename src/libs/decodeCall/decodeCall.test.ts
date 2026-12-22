@@ -2,6 +2,7 @@ import { Interface } from 'ethers'
 
 import { DecodedCall } from '@/interfaces/decodeCall'
 
+import { suppressConsole } from '../../../test/helpers/console'
 import { IrCall } from '../humanizer/interfaces'
 import {
   CALLDATA_SELECTOR_HEX_LENGTH,
@@ -279,6 +280,7 @@ describe('decodeCallDataRecursively', () => {
   })
 
   test('returns null when the only known signature does not match the data', () => {
+    const { restore } = suppressConsole(true)
     const { decodedCall, selectors } = decodeCallDataRecursively(
       transferData,
       makeGetSignatures({ [selectorOf(transferData)]: 'transfer(bytes4[9],bytes5[6],int48[11])' })
@@ -286,6 +288,7 @@ describe('decodeCallDataRecursively', () => {
 
     expect(decodedCall).toBeNull()
     expect(selectors).toEqual([selectorOf(transferData)])
+    restore()
   })
 })
 
@@ -353,5 +356,25 @@ describe('withDecodedCalls', () => {
     expect(afterDecoding[1]!.decodedCall).toBeUndefined()
     expect(afterDecoding[0]).toBe(whileDecoding[0])
     expect(afterDecoding[2]).toBe(whileDecoding[2])
+  })
+})
+
+describe('upper-case call data', () => {
+  test('decodes like the lower-case form and looks every selector up in lower case', () => {
+    const upperCaseExecuteData = `0x${executeData.slice(2).toUpperCase()}`
+    const getSignatures = makeGetSignatures(ALL_KNOWN_SIGNATURES)
+    const lookedUpSelectors: string[] = []
+
+    const upperCase = decodeCallDataRecursively(upperCaseExecuteData, (selector) => {
+      lookedUpSelectors.push(selector)
+      return getSignatures(selector)
+    })
+    const lowerCase = decodeCallDataRecursively(executeData, getSignatures)
+
+    expect(upperCase.decodedCall?.signature).toBe(EXECUTE_SIGNATURE)
+    expect(upperCase.decodedCall).toEqual(lowerCase.decodedCall)
+    expect(upperCase.selectors.sort()).toEqual(lowerCase.selectors.sort())
+    expect(lookedUpSelectors.length).toBeGreaterThan(0)
+    lookedUpSelectors.forEach((selector) => expect(selector).toBe(selector.toLowerCase()))
   })
 })

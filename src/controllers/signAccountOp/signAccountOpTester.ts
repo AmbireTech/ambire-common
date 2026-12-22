@@ -1,3 +1,5 @@
+import { TxnReplacement } from '@/controllers/signAccountOp/txnReplacement'
+
 import { Account, IAccountsController } from '../../interfaces/account'
 import { IActivityController } from '../../interfaces/activity'
 import { IContractInfoController } from '../../interfaces/contractInfo'
@@ -9,6 +11,7 @@ import { INetworksController, Network } from '../../interfaces/network'
 import { IPhishingController } from '../../interfaces/phishing'
 import { Platform } from '../../interfaces/platform'
 import { IPortfolioController } from '../../interfaces/portfolio'
+import { IPrivacyPoolsController } from '../../interfaces/privacyPools'
 import { RPCProvider } from '../../interfaces/provider'
 import { UserRequest } from '../../interfaces/userRequest'
 import { AccountOp } from '../../libs/accountOp/accountOp'
@@ -16,7 +19,8 @@ import { BindedRelayerCall } from '../../libs/relayerCall/relayerCall'
 import { EstimationController } from '../estimation/estimation'
 import { GasPriceController } from '../gasPrice/gasPrice'
 import { SignAccountOpType } from './helper'
-import { OnBroadcastFailed, OnBroadcastSuccess, SignAccountOpController } from './signAccountOp'
+import { SignAccountOpController } from './signAccountOp'
+import { OnBroadcastFailed, OnBroadcastSuccess, OnPartialBroadcast } from './types'
 import { SignAccountOpPreferenceController } from './signAccountOpPreference'
 
 export class SignAccountOpTesterController extends SignAccountOpController {
@@ -47,13 +51,15 @@ export class SignAccountOpTesterController extends SignAccountOpController {
     fromRequestId: UserRequest['id']
     accountOp: AccountOp
     shouldSimulate: boolean
-    traceCall?: Function
     onUpdateAfterTraceCallSuccess?: () => Promise<void>
     onBroadcastSuccess: OnBroadcastSuccess
     onBroadcastFailed?: OnBroadcastFailed
+    onPartialBroadcast?: OnPartialBroadcast
+    replacement?: TxnReplacement
     estimateController: EstimationController
     gasPriceController: GasPriceController
     phishing: IPhishingController
+    privacyPools: IPrivacyPoolsController
   }) {
     super(props)
 

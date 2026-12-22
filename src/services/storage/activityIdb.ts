@@ -1,4 +1,8 @@
-import { IActivityOpsBackend, InternalAccountsOps } from '../../interfaces/activity'
+import {
+  IActivityOpsBackend,
+  InternalAccountsOps,
+  StoredAccountOpKey
+} from '../../interfaces/activity'
 import { IStorageController as IStorageControllerType } from '../../interfaces/storage'
 import { SubmittedAccountOp, SubmittedAccountOpLike } from '../../libs/accountOp/submittedAccountOp'
 import { AccountOpStatus } from '../../libs/accountOp/types'
@@ -16,10 +20,11 @@ export const STARTUP_RECENT_OPS_LIMIT = 20
 /**
  * Finalized ops loaded per (account, chainId) at startup for every OTHER account. Not zero,
  * because several readers ask about accounts the user is not viewing and none of them can wait
- * on a read: swapAndBridge matches a route's userTxHash against its sender's last 10 ops,
- * wallet_getCallsStatus serves whichever account the dapp is pinned to, and status polling
- * compares EOA nonces against confirmed ops for every account with something pending. Ten
- * matches the widest of those windows.
+ * on a read: swapAndBridge looks up the account op of each of its routes, wallet_getCallsStatus
+ * serves whichever account the dapp is pinned to, and status polling compares EOA nonces against
+ * confirmed ops for every account with something pending. Ten matches the widest of those
+ * windows. swapAndBridge has no window: its routes aren't restored after a restart, so their
+ * account ops were added since startup and are in memory regardless of this limit.
  */
 const STARTUP_RECENT_OPS_LIMIT_OTHER = 10
 /**
@@ -444,6 +449,29 @@ export class ActivityIdbStorage implements IActivityOpsBackend {
     await tx.done
   }
 
+  /** Delete single ops, in one transaction. */
+  async deleteOps(ops: StoredAccountOpKey[]): Promise<void> {
+    if (ops.length === 0) return
+
+    const tx = await this.#openTx('readwrite')
+    const store = tx.objectStore(this.#storeName)
+
+    try {
+      // .catch(() => {}) suppresses unhandled-rejection warnings; tx.done still rejects on failure
+      ops.forEach(({ accountAddr, chainId, id }) => {
+        store.delete([accountAddr, chainId.toString(), id]).catch(() => {})
+      })
+    } catch (error) {
+      // A malformed key throws synchronously. Without an abort the deletes already queued would
+      // still commit, leaving the batch half done
+      tx.abort()
+      tx.done.catch(() => {})
+      throw error
+    }
+
+    await tx.done
+  }
+
   /**
    * The newest `limit` ops for an account, newest first — across all chains, or one chain.
    *
@@ -474,6 +502,24 @@ export class ActivityIdbStorage implements IActivityOpsBackend {
     }
 
     return ops
+  }
+
+  /**
+   * Walks the whole store with one cursor in one readonly transaction. `visit` must stay
+   * synchronous: awaiting anything else between two cursor steps would let the transaction
+   * auto-commit and the next step throw.
+   */
+  async forEachOp(
+    visit: (accountAddr: string, op: SubmittedAccountOp | SubmittedAccountOpLike) => void
+  ): Promise<void> {
+    const tx = await this.#openTx('readonly')
+
+    let cursor = await tx.objectStore(this.#storeName).openCursor()
+    while (cursor) {
+      visit(cursor.value.accountAddr, cursor.value.op)
+
+      cursor = await cursor.continue()
+    }
   }
 
   /**
@@ -655,6 +701,11 @@ export class ActivityKeyValueStorage implements IActivityOpsBackend {
     await this.#storage.set('accountsOps', this.#getOps())
   }
 
+  // Takes no ops: the caller already removed them from the cache, which is what gets written
+  async deleteOps(): Promise<void> {
+    await this.#storage.set('accountsOps', this.#getOps())
+  }
+
   // The whole blob is in memory, so these are all served from it.
   async getRecentOps(
     accountAddr: string,
@@ -684,6 +735,15 @@ export class ActivityKeyValueStorage implements IActivityOpsBackend {
           (id) => id?.toLowerCase() === wanted
         )
       )
+    )
+  }
+
+  // The cache is the whole history on this backend, so it is walked instead of the stored blob.
+  async forEachOp(
+    visit: (accountAddr: string, op: SubmittedAccountOp | SubmittedAccountOpLike) => void
+  ): Promise<void> {
+    Object.entries(this.#getOps()).forEach(([accountAddr, byChain]) =>
+      Object.values(byChain).forEach((ops) => (ops ?? []).forEach((op) => visit(accountAddr, op)))
     )
   }
 

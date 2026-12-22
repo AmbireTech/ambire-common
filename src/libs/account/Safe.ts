@@ -7,7 +7,7 @@ import { IActivityController } from '../../interfaces/activity'
 import { Hex } from '../../interfaces/hex'
 import { RPCProvider } from '../../interfaces/provider'
 import { SafeTx } from '../../interfaces/safe'
-import { getSafeTypedData, getSafeV1TypedData } from '../../libs/signMessage/signMessage'
+import { getSafeTxTypedData } from '../../libs/signMessage/signMessage'
 import { AccountOp, getSignableCalls } from '../accountOp/accountOp'
 import { BROADCAST_OPTIONS } from '../broadcast/broadcast'
 import { getSigForCalculations } from '../estimate/estimateHelpers'
@@ -21,6 +21,8 @@ import { getBroadcastGas } from '../gasPrice/gasPrice'
 import { TokenResult } from '../portfolio'
 import { isNative } from '../portfolio/helpers'
 import { BaseAccount } from './BaseAccount'
+import { USER_OP_SIGNING_NOT_SUPPORTED_MESSAGE } from './consts'
+import { UserOpSigningData } from './types'
 
 // this class describes a plain EOA that cannot transition
 // to 7702 either because the network or the hardware wallet doesnt' support it
@@ -145,6 +147,14 @@ export class Safe extends BaseAccount {
     return BROADCAST_OPTIONS.byOtherEOA
   }
 
+  /**
+   * The userOp of a Safe carries the owners' signatures of the Safe transaction,
+   * so no key signs the userOp itself
+   */
+  getUserOpSigningData(): UserOpSigningData {
+    throw new Error(USER_OP_SIGNING_NOT_SUPPORTED_MESSAGE)
+  }
+
   canUseReceivingNativeForFee(): boolean {
     return false // because the account cannot pay by itself in native
   }
@@ -244,11 +254,12 @@ export class Safe extends BaseAccount {
    * We encapsulate the logic here
    */
   getTxnTypedData(safeTx: SafeTx) {
-    const safeVersion = this.accountState.safeVersion ?? ''
-    if (safeVersion.startsWith('1.1.') || safeVersion.startsWith('1.2'))
-      return getSafeV1TypedData(this.account.addr as Hex, safeTx)
-
-    return getSafeTypedData(this.network.chainId, this.account.addr as Hex, safeTx)
+    return getSafeTxTypedData(
+      this.network.chainId,
+      this.account.addr as Hex,
+      this.accountState.safeVersion,
+      safeTx
+    )
   }
 
   canSetCustomGasPrices(): boolean {

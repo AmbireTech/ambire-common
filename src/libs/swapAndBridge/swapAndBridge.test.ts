@@ -17,8 +17,12 @@ import {
   calculateAmountWarnings,
   enrichRouteWithOutputTokenPrice,
   getFeeTokenForSponsorship,
+  getIsActiveRouteAccountOp,
+  getIsTokenEligibleForSwapAndBridge,
   getIsBridgeRoute,
   getIsIntentRoute,
+  getIsRestorableActiveRoute,
+  getSentPartOfSwap,
   getSwapAndBridgeCalls,
   getSwapSponsorship,
   sortTokenListResponse
@@ -795,6 +799,73 @@ describe('swapAndBridge lib', () => {
   })
 })
 
+describe('getSentPartOfSwap', () => {
+  const ROUTE_ID = 'route-1'
+  const partlySentSwap = (
+    identifier: string,
+    meta: any = { swapTxn: { activeRouteId: ROUTE_ID } }
+  ) =>
+    ({
+      id: 'op-1',
+      accountAddr: '0xB674F3fd5F43464dB0448a57529eAF37F04cceA5',
+      chainId: 8453n,
+      calls: [
+        { id: `${ROUTE_ID}-approval`, activeRouteId: ROUTE_ID, to: '0x01', value: 0n, data: '0x' },
+        { id: ROUTE_ID, activeRouteId: ROUTE_ID, to: '0x02', value: 0n, data: '0x' }
+      ],
+      identifiedBy: { type: 'MultipleTxns', identifier },
+      meta
+    }) as any
+
+  test('keeps only the sent calls, each with the hash of its own txn', () => {
+    const { calls } = getSentPartOfSwap(partlySentSwap('0xa'))
+
+    // Speeding up the record must not include the swap that was never sent
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({ txnId: '0xa', to: '0x01' })
+  })
+
+  test('keeps every call when all of them were sent before the failure', () => {
+    const { calls } = getSentPartOfSwap(partlySentSwap('0xa-0xb'))
+
+    expect(calls.map((c) => c.txnId)).toEqual(['0xa', '0xb'])
+  })
+
+  test('detaches the record from the swap route, so the route of a retry is not affected', () => {
+    const sentPart = getSentPartOfSwap(partlySentSwap('0xa'))
+    const activeRouteIds = [
+      sentPart.meta?.swapTxn?.activeRouteId,
+      ...sentPart.calls.map((c) => c.id)
+    ]
+
+    expect(activeRouteIds).not.toContain(ROUTE_ID)
+    expect(activeRouteIds).not.toContain(`${ROUTE_ID}-approval`)
+    expect(sentPart.calls[0]!.activeRouteId).toBeUndefined()
+    // Still a swap, so the activity shows it as one
+    expect(sentPart.meta?.swapTxn).toBeDefined()
+  })
+
+  test('works for a record without swap meta', () => {
+    const op = partlySentSwap('0xa')
+    delete op.meta
+
+    const sentPart = getSentPartOfSwap(op)
+
+    expect(sentPart.meta).toBeUndefined()
+    expect(sentPart.calls).toHaveLength(1)
+  })
+
+  test('does not change the given account op', () => {
+    const op = partlySentSwap('0xa')
+
+    getSentPartOfSwap(op)
+
+    expect(op.calls).toHaveLength(2)
+    expect(op.calls[0].id).toBe(`${ROUTE_ID}-approval`)
+    expect(op.meta.swapTxn.activeRouteId).toBe(ROUTE_ID)
+  })
+})
+
 describe('getSwapAndBridgeCalls', () => {
   const cowSwapOrder: CowSwapOrderStruct = {
     sellToken: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
@@ -838,5 +909,136 @@ describe('getSwapAndBridgeCalls', () => {
 
     expect(calls).toHaveLength(1)
     expect(calls[0]).not.toHaveProperty('cowSwapOrder')
+  })
+})
+
+describe('getIsActiveRouteAccountOp', () => {
+  const identifiedBy = { type: 'UserOperation' as const, identifier: 'route-user-op-hash' }
+
+  test('matches the account op by its identifier, even when its transaction hash changed', () => {
+    const activeRoute = { identifiedBy, userTxHash: 'first-bundle-transaction' }
+
+    expect(
+      getIsActiveRouteAccountOp(activeRoute, {
+        identifiedBy,
+        txnId: 'replacement-bundle-transaction'
+      })
+    ).toBe(true)
+    expect(
+      getIsActiveRouteAccountOp(activeRoute, {
+        identifiedBy: { type: 'UserOperation', identifier: 'other-user-op-hash' },
+        txnId: 'first-bundle-transaction'
+      })
+    ).toBe(false)
+  })
+
+  test('matches by the transaction hash when the route has no account op identifier', () => {
+    const accountOp = {
+      identifiedBy: { type: 'Transaction' as const, identifier: 'transaction' },
+      txnId: 'transaction'
+    }
+
+    expect(
+      getIsActiveRouteAccountOp({ identifiedBy: null, userTxHash: 'transaction' }, accountOp)
+    ).toBe(true)
+    expect(
+      getIsActiveRouteAccountOp({ identifiedBy: null, userTxHash: 'other-transaction' }, accountOp)
+    ).toBe(false)
+    expect(getIsActiveRouteAccountOp({ identifiedBy: null, userTxHash: null }, accountOp)).toBe(
+      false
+    )
+  })
+})
+
+describe('getIsRestorableActiveRoute', () => {
+  const createStoredRoute = (overrides: Record<string, unknown> = {}) => ({
+    activeRouteId: 'route-1',
+    routeStatus: 'in-progress',
+    userTxHash: '0xhash',
+    sender: '0x0000000000000000000000000000000000000001',
+    steps: [],
+    identifiedBy: { type: 'Transaction', identifier: '0xhash' },
+    route: {
+      fromChainId: 8453,
+      toChainId: 42161,
+      providerId: 'lifi',
+      currentUserTxIndex: 0,
+      userTxs: [],
+      steps: []
+    },
+    ...overrides
+  })
+
+  test('restores a route in progress', () => {
+    expect(getIsRestorableActiveRoute(createStoredRoute())).toBe(true)
+  })
+
+  test('restores a route that does not know its identifier yet', () => {
+    expect(getIsRestorableActiveRoute(createStoredRoute({ identifiedBy: null }))).toBe(true)
+  })
+
+  test.each(['ready', 'waiting-approval-to-resolve', 'completed', 'failed', 'refunded'])(
+    'skips a %s route',
+    (routeStatus) => {
+      expect(getIsRestorableActiveRoute(createStoredRoute({ routeStatus }))).toBe(false)
+    }
+  )
+
+  test('skips a route saved by an older version, with a numeric id', () => {
+    expect(getIsRestorableActiveRoute(createStoredRoute({ activeRouteId: 123 }))).toBe(false)
+  })
+
+  test('skips a route without its transaction, steps or route data', () => {
+    expect(getIsRestorableActiveRoute(createStoredRoute({ userTxHash: null }))).toBe(false)
+    expect(getIsRestorableActiveRoute(createStoredRoute({ steps: undefined }))).toBe(false)
+    expect(getIsRestorableActiveRoute(createStoredRoute({ route: undefined }))).toBe(false)
+    expect(
+      getIsRestorableActiveRoute(createStoredRoute({ route: { fromChainId: 8453, toChainId: 1 } }))
+    ).toBe(false)
+    expect(getIsRestorableActiveRoute(createStoredRoute({ identifiedBy: {} }))).toBe(false)
+    expect(
+      getIsRestorableActiveRoute(
+        createStoredRoute({
+          route: { fromChainId: 8453, toChainId: 42161, providerId: 'lifi', currentUserTxIndex: 0 }
+        })
+      )
+    ).toBe(false)
+  })
+
+  test('skips anything that is not a route', () => {
+    expect(getIsRestorableActiveRoute(null)).toBe(false)
+    expect(getIsRestorableActiveRoute('route-1')).toBe(false)
+  })
+})
+
+describe('getIsTokenEligibleForSwapAndBridge', () => {
+  const token: TokenResult = {
+    symbol: 'USDC',
+    name: 'USD Coin',
+    decimals: 6,
+    address: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+    chainId: 8453n,
+    amount: 0n,
+    priceIn: [{ baseCurrency: 'usd', price: 1 }],
+    marketDataIn: [],
+    flags: { onGasTank: false, rewardsType: null, canTopUpGasTank: false, isFeeToken: false }
+  }
+
+  test('a token without a balance is not eligible', () => {
+    expect(getIsTokenEligibleForSwapAndBridge(token)).toBe(false)
+  })
+
+  test('a token the account will receive from a swap or bridge is eligible', () => {
+    expect(getIsTokenEligibleForSwapAndBridge({ ...token, pendingDeliveryAmount: 100n })).toBe(true)
+  })
+
+  test('a token a CoW Swap order will take all of is not eligible', () => {
+    expect(
+      getIsTokenEligibleForSwapAndBridge({ ...token, amount: 100n, pendingDeliveryAmount: -100n })
+    ).toBe(false)
+  })
+
+  test('a token without a price is eligible', () => {
+    expect(getIsTokenEligibleForSwapAndBridge({ ...token, amount: 100n, priceIn: [] })).toBe(true)
   })
 })

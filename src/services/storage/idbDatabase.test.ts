@@ -2,12 +2,20 @@ import 'fake-indexeddb/auto'
 
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb'
 import { IDBPDatabase, openDB } from 'idb'
+
 import { beforeEach, describe, expect, test } from '@jest/globals'
 
+import { suppressConsole } from '../../../test/helpers/console'
 import { SubmittedAccountOp } from '../../libs/accountOp/submittedAccountOp'
 import { AccountOpStatus } from '../../libs/accountOp/types'
+import {
+  IdbOpenReport,
+  isIdbOpenTimeoutError,
+  OPEN_TIMEOUT_MS,
+  openAmbireIdb,
+  resetAmbireIdbForTesting
+} from './idbDatabase'
 import { AMBIRE_IDB_SCHEMA, IdbAccountOpRow } from './idbSchema'
-import { openAmbireIdb, resetAmbireIdbForTesting } from './idbDatabase'
 
 beforeEach(() => {
   resetAmbireIdbForTesting()
@@ -47,6 +55,7 @@ describe('openAmbireIdb', () => {
     // reachable by nothing — blocking() cannot find it once the singleton is cleared — so if
     // it is not closed here it holds the database for the life of the context and every later
     // upgrade is blocked by it. That is what this asserts, via the consequence.
+    const { restore } = suppressConsole(true)
     const openRaw = (version: number) =>
       new Promise<IDBDatabase>((resolve, reject) => {
         const request = indexedDB.open(AMBIRE_IDB_SCHEMA.dbName, version)
@@ -62,10 +71,26 @@ describe('openAmbireIdb', () => {
     AMBIRE_IDB_SCHEMA.dbVersion = shippedVersion + 1
     resetAmbireIdbForTesting()
     try {
-      await expect(openAmbireIdb()).rejects.toThrow(/timed out/)
+      let onSettled: (report: IdbOpenReport) => void = () => {}
+      const settledReport = new Promise<IdbOpenReport>((resolve) => {
+        onSettled = resolve
+      })
+      const openError = await openAmbireIdb(onSettled).catch((error) => error)
+      expect(isIdbOpenTimeoutError(openError)).toBe(true)
 
       // The blocker goes away, so the abandoned open can finish and take its connection.
       otherContext.close()
+
+      // The report is what tells a slow open from a hung one, so it must still arrive after
+      // the deadline, with the real duration and the cause.
+      const report = await settledReport
+      expect(report).toEqual({
+        durationMs: expect.any(Number),
+        errorName: undefined,
+        upgradedFromVersion: shippedVersion,
+        wasBlocked: true
+      })
+      expect(report.durationMs).toBeGreaterThanOrEqual(OPEN_TIMEOUT_MS)
       await new Promise((resolve) => {
         setTimeout(resolve, 300)
       })
@@ -82,6 +107,7 @@ describe('openAmbireIdb', () => {
         // Already closed above on the happy path.
       }
     }
+    restore()
   }, 20000)
 
   test('returns the same promise on repeated calls (singleton)', async () => {
@@ -105,6 +131,7 @@ describe('openAmbireIdb', () => {
     // Regression guard: the handler used to drop the cached promise without ever
     // calling db.close(), so an upgrade from a newer app version stayed blocked
     // indefinitely and the user had to reload by hand.
+    const { restore } = suppressConsole(true)
     const held = await openAmbireIdb()
     expect(held.version).toBe(AMBIRE_IDB_SCHEMA.dbVersion)
 
@@ -114,6 +141,7 @@ describe('openAmbireIdb', () => {
 
     expect(upgraded.version).toBe(AMBIRE_IDB_SCHEMA.dbVersion + 1)
     upgraded.close()
+    restore()
   })
 
   test('a fresh install ends up with every store in the manifest', async () => {

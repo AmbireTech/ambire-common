@@ -1,4 +1,4 @@
-import { SubmittedAccountOp } from '../libs/accountOp/submittedAccountOp'
+import { SubmittedAccountOp, SubmittedAccountOpLike } from '../libs/accountOp/submittedAccountOp'
 import { ControllerInterface } from './controller'
 
 export type IActivityController = ControllerInterface<
@@ -8,6 +8,16 @@ export type IActivityController = ControllerInterface<
 export interface InternalAccountsOps {
   // account => network => SubmittedAccountOp[]
   [key: string]: { [key: string]: SubmittedAccountOp[] }
+}
+
+/**
+ * Where one op is stored. `accountAddr` is the account key the op is stored under, as
+ * `forEachOp` reports it.
+ */
+export interface StoredAccountOpKey {
+  accountAddr: string
+  chainId: bigint | string
+  id: string
 }
 
 /** One per storage service. ActivityController always holds one, whichever is available. */
@@ -50,6 +60,12 @@ export interface IActivityOpsBackend {
   deleteAccount(accountAddr: string): Promise<void>
 
   /**
+   * Delete single ops. Key-value writes the cache, so the caller removes them from it first.
+   * Ops that are not stored are ignored.
+   */
+  deleteOps(ops: StoredAccountOpKey[]): Promise<void>
+
+  /**
    * Exact stored count, for the whole account or one of its chains. Needed because the IDB
    * startup read is a window, so in-memory lengths are not a total.
    */
@@ -61,6 +77,14 @@ export interface IActivityOpsBackend {
    * a finalized status onto one the backend still has pending.
    */
   mergeGroups(ops: InternalAccountsOps): Promise<void>
+
+  /**
+   * Calls `visit` once for every stored op of every account, in no particular order. Reads the
+   * whole history, so it is only for one-time passes over it, never for a render path.
+   */
+  forEachOp(
+    visit: (accountAddr: string, op: SubmittedAccountOp | SubmittedAccountOpLike) => void
+  ): Promise<void>
 
   /** Whether the account already stores an op carrying this txnId, including per-call ones. */
   hasOpWithTxnId(accountAddr: string, txnId: string): Promise<boolean>

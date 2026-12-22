@@ -1,10 +1,14 @@
+/**
+ * The privacy and feature opt-outs the user toggles in the settings. They are saved and synced
+ * between products. Options that a product sets for itself are `MainControllerOptions`, not flags.
+ *
+ * Adding a feature that sends requests to another service (Ambire's or anyone else's): it must
+ * start off for the users with max privacy on (`FeatureFlagsController.maxPrivacy`). A new flag
+ * does that on its own, as the flags those users haven't saved yet start off. A feature that is
+ * not behind a flag must check `maxPrivacy` itself and stay off while it is on.
+ */
 export interface FeatureFlags {
-  withTransactionManagerController: boolean
-  withEmailVaultController: boolean
-  withContinuousUpdatesController: boolean
-  testnetMode: boolean
   tokenAndDefiAutoDiscovery: boolean
-  clearSigning: boolean
   apiForFunctionSelectors: boolean
   gasTank: boolean
   networkConfig: boolean
@@ -24,11 +28,21 @@ export interface FeatureFlags {
    */
   eip7702: boolean
   /**
-   * Off by default for privacy: passively bulk-resolving ENS/Namoshi for all
-   * accounts links them together. When enabled, the wallet keeps every account's
-   * ENS profile fresh in the background (the pre-privacy behaviour).
+   * When enabled, the wallet looks up the names (ENS, Namoshi) of all accounts together in the
+   * background and keeps them fresh. Off by default for privacy, because one batch with all
+   * addresses lets the name services link the accounts together.
    */
-  keepEnsProfilesUpToDate: boolean
+  domainsLookupAllAccounts: boolean
+  /**
+   * Load the profile pictures (avatars) of names. This can mean requests to the servers or
+   * IPFS gateways that the picture is stored on.
+   */
+  domainsAvatars: boolean
+  /**
+   * Let the names that are stored offchain resolve by contacting the servers they
+   * point to (EIP-3668). When disabled, those names don't resolve.
+   */
+  domainsCcipRead: boolean
   /**
    * Fetch the price movement and the exchanges of the tokens in the Swap & Bridge
    * receive list. Requires sending their addresses to our price API, so the user
@@ -50,19 +64,34 @@ export interface FeatureFlags {
    * the user enters.
    */
   walletStakingWithdrawalsLookup: boolean
-  /** Resolve Namoshi names (.btc, .citrea) on Citrea. */
-  namoshiDomains: boolean
-  /** Resolve GNS names (.gwei) on Ethereum. */
-  gnsDomains: boolean
+  /**
+   * Allow the user to opt out of the Email Vault (extension password recovery by email).
+   * When disabled, the Email Vault sends nothing to the relayer. Requires `ambireAnalytics`,
+   * because the relayer accepts the recovery requests only from apps that send their version.
+   */
+  emailVault: boolean
+  /**
+   * Allow the user to opt out of the `x-app-*` headers (build channel, app version and an
+   * installation id) and the balance hint sent with every request to Ambire's APIs.
+   * Disabling it also disables `emailVault`.
+   */
+  ambireAnalytics: boolean
+  /**
+   * Allow the user to opt out of Safe's Transaction Service API. When disabled, nothing is sent
+   * to it: Safe accounts can't be imported, their pending transactions and messages aren't
+   * synced, and owner signatures aren't shared with the other owners.
+   */
+  safeApi: boolean
+  /**
+   * Allow the user to opt out of the app catalog in Explore. When disabled, the catalog is not
+   * downloaded from DefiLlama, and the catalog apps (and so their icons, which load from other
+   * servers) are hidden. The apps the user connected to, added or starred stay.
+   */
+  dappCatalog: boolean
 }
 
 export const defaultFeatureFlags: FeatureFlags = {
-  withTransactionManagerController: false,
-  withEmailVaultController: true,
-  withContinuousUpdatesController: true,
-  testnetMode: false,
   tokenAndDefiAutoDiscovery: true,
-  clearSigning: true,
   apiForFunctionSelectors: true,
   gasTank: true,
   networkConfig: true,
@@ -71,49 +100,27 @@ export const defaultFeatureFlags: FeatureFlags = {
   tokenPrices: true,
   erc4337: true,
   eip7702: true,
-  keepEnsProfilesUpToDate: false,
+  domainsLookupAllAccounts: false,
+  domainsAvatars: true,
+  domainsCcipRead: true,
   swapAndBridgeTokenInfo: true,
   ledgerSigningReports: false,
   walletStakingWithdrawalsLookup: true,
-  // @TODO: Introduce a setting and flip to false
-  namoshiDomains: true,
-  gnsDomains: true
+  emailVault: true,
+  ambireAnalytics: true,
+  safeApi: true,
+  dappCatalog: true
 }
 
-/**
- * Who controls each feature flag: 'user' flags are the privacy opt-outs the user toggles in
- * the settings (and syncs between products), 'internal' ones are set by each product itself.
- * Every flag must be listed, so a new one cannot be added without deciding its scope.
- */
-export const featureFlagScopes = {
-  withTransactionManagerController: 'internal',
-  withEmailVaultController: 'internal',
-  withContinuousUpdatesController: 'internal',
-  testnetMode: 'internal',
-  tokenAndDefiAutoDiscovery: 'user',
-  clearSigning: 'user',
-  apiForFunctionSelectors: 'user',
-  gasTank: 'user',
-  networkConfig: 'user',
-  ambireSmartAccounts: 'user',
-  scamAndPhishingChecker: 'user',
-  tokenPrices: 'user',
-  erc4337: 'user',
-  eip7702: 'user',
-  keepEnsProfilesUpToDate: 'user',
-  swapAndBridgeTokenInfo: 'user',
-  ledgerSigningReports: 'user',
-  walletStakingWithdrawalsLookup: 'user',
-  namoshiDomains: 'internal',
-  gnsDomains: 'internal'
-} as const satisfies Record<keyof FeatureFlags, 'user' | 'internal'>
+/** The names of all feature flags */
+export const FEATURE_FLAG_NAMES = Object.keys(defaultFeatureFlags) as (keyof FeatureFlags)[]
 
-/** A feature flag the user controls, see `featureFlagScopes` */
-export type UserFeatureFlag = {
-  [K in keyof typeof featureFlagScopes]: (typeof featureFlagScopes)[K] extends 'user' ? K : never
-}[keyof typeof featureFlagScopes]
-
-/** The feature flags the user controls, see `featureFlagScopes` */
-export const USER_FEATURE_FLAGS = (Object.keys(featureFlagScopes) as (keyof FeatureFlags)[]).filter(
-  (flag): flag is UserFeatureFlag => featureFlagScopes[flag] === 'user'
+/** The flags of max privacy: every feature that needs another service is off */
+export const maxPrivacyFeatureFlags = FEATURE_FLAG_NAMES.reduce<FeatureFlags>(
+  (flags, flag) => ({ ...flags, [flag]: false }),
+  { ...defaultFeatureFlags }
 )
+
+/** Whether every feature flag has the same value in both */
+export const areFeatureFlagsEqual = (flags: FeatureFlags, otherFlags: FeatureFlags) =>
+  FEATURE_FLAG_NAMES.every((flag) => flags[flag] === otherFlags[flag])

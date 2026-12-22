@@ -1,4 +1,3 @@
-/* eslint-disable @typescript-eslint/no-floating-promises */
 import { getCreate2Address, keccak256 } from 'ethers'
 
 import EmittableError from '../../classes/EmittableError'
@@ -13,6 +12,7 @@ import { HARDWARE_WALLET_DEVICE_NAMES } from '../../consts/hardwareWallets'
 import {
   Account,
   AccountOnchainState,
+  AccountPreferences,
   AccountOnPage,
   AccountWithNetworkMeta,
   DerivedAccount,
@@ -28,19 +28,20 @@ import { Fetch } from '../../interfaces/fetch'
 import { KeyIterator } from '../../interfaces/keyIterator'
 import {
   dedicatedToOneSAPriv,
-  ExternalKey,
   ExternalSignerControllers,
+  HdExternalKey,
   IKeystoreController,
   Key,
-  ReadyToAddKeys
+  ReadyToAddKeys,
+  SyncedSeed
 } from '../../interfaces/keystore'
 import { INetworksController } from '../../interfaces/network'
+import { PreparePrivacyPoolsAccount, PrivacyPoolsAccountToAdd } from '../../interfaces/privacyPools'
 import { IProvidersController } from '../../interfaces/provider'
 import {
   getAccountImportStatus,
   getBasicAccount,
   getDefaultAccountPreferences,
-  getEmailAccount,
   getSmartAccount,
   isDerivedForSmartAccountKeyOnly,
   isSmartAccount
@@ -55,7 +56,25 @@ export const DEFAULT_PAGE = 1
 export const DEFAULT_PAGE_SIZE = 1
 const DEFAULT_SHOULD_SEARCH_FOR_LINKED_ACCOUNTS = true
 const DEFAULT_SHOULD_GET_ACCOUNTS_USED_ON_NETWORKS = true
-const DEFAULT_SHOULD_ADD_NEXT_ACCOUNT_AUTOMATICALLY = true
+const DEFAULT_SHOULD_SELECT_NEXT_ACCOUNT_AUTOMATICALLY = true
+
+/** What adding the prepared accounts writes (see `addPreparedAccounts`). */
+export type PreparedAccounts = {
+  accounts: Account[]
+  keys: ReadyToAddKeys
+  /** The recovery phrases a sync brought, stored before the keys that point to them */
+  seeds: SyncedSeed[]
+  accountsToRemove: Account[]
+  /** The derivation path the keys were derived with - none for a flow without a key iterator */
+  hdPathTemplate?: HD_PATH_TEMPLATE_TYPE
+}
+
+/**
+ * Whether the account on the page is a basic (non-linked, non-smart) account
+ * that is not imported yet with the same keys - the kind that gets added automatically.
+ */
+const isNewBasicAccount = ({ isLinked, account, importStatus }: AccountOnPage) =>
+  importStatus !== ImportStatus.ImportedWithTheSameKeys && !isLinked && !isSmartAccount(account)
 
 /**
  * Account Picker Controller
@@ -87,7 +106,7 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
     pageSize?: number
     shouldSearchForLinkedAccounts?: boolean
     shouldGetAccountsUsedOnNetworks?: boolean
-    shouldAddNextAccountAutomatically?: boolean
+    shouldSelectNextAccountAutomatically?: boolean
   } | null = null
 
   keyIterator?: KeyIterator | null
@@ -100,7 +119,7 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
 
   shouldGetAccountsUsedOnNetworks = DEFAULT_SHOULD_GET_ACCOUNTS_USED_ON_NETWORKS
 
-  shouldAddNextAccountAutomatically = DEFAULT_SHOULD_ADD_NEXT_ACCOUNT_AUTOMATICALLY
+  shouldSelectNextAccountAutomatically = DEFAULT_SHOULD_SELECT_NEXT_ACCOUNT_AUTOMATICALLY
 
   /* This is only the index of the current page */
   page: number = DEFAULT_PAGE
@@ -113,24 +132,92 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
 
   selectedAccountsFromCurrentSession: SelectedAccountForImport[] = []
 
-  // Accounts which identity is created on the Relayer (if needed), and are ready
-  // to be added to the user's account list by the Main Controller
+  /**
+   * The accounts the current flow is about to add, prepared by `prepareSelectedAccounts`
+   * or `prepareAccounts`. The personalize step shows them, and nothing is written until
+   * `addPreparedAccounts` - going back from it only resets the flow.
+   */
   readyToAddAccounts: Account[] = []
 
-  // Accounts that were selected in a previous session but are now deselected in the current one
+  /**
+   * Accounts that were selected in a previous session but are now deselected in the current
+   * one, or handed in by `prepareAccounts`. The personalize step lists them as being removed.
+   */
   readyToRemoveAccounts: Account[] = []
 
-  // The keys for the `readyToAddAccounts`, that are ready to be added to the
-  // user's keystore by the Main Controller
-  readyToAddKeys: ReadyToAddKeys = { internal: [], external: [] }
+  /**
+   * The prepared accounts the wallet has already that come with a key it doesn't hold (by
+   * address and type), e.g. a view-only account whose recovery phrase is imported. The
+   * personalize step lists them as getting new keys rather than as already added.
+   */
+  readyToUpdateKeysAccountAddrs: Account['addr'][] = []
 
-  // Identity for the smart accounts must be created on the Relayer, this
-  // represents the status of the operation, needed managing UI state
+  /**
+   * Whether the picker runs on a recovery phrase the wallet has just generated, so its
+   * accounts are new rather than imported. Set by `init`.
+   */
+  isFromNewSeed: boolean = false
+
+  /**
+   * A Privacy Pools account flow set up by `setPrivacyPoolsInitParams`, from a stored recovery
+   * phrase (`seedId`) or a new one. Prepared by the personalize step (`initIfNotStarted`).
+   */
+  privacyPoolsInitParams: { seedId: string | null } | null = null
+
+  // Kept private, as the public state goes to the UI
+  #privacyPoolsExtraEntropy?: string
+
+  // The passphrase of a phrase that doesn't save it, which derives the account's key on adding it
+  #privacyPoolsSeedPassphrase?: string
+
+  /**
+   * The Privacy Pools account the current flow is about to add. The personalize step shows it
+   * under `label`, and nothing is written until the user proceeds from there - going back from it
+   * only resets the flow.
+   */
+  privacyPoolsAccountToAdd: PrivacyPoolsAccountToAdd | null = null
+
+  /**
+   * Setting the Privacy Pools flow up or preparing its account, which `initIfNotStarted` awaits:
+   * personalize can ask for it before the flow's own screen has finished setting it up.
+   */
+  #privacyPoolsPromise?: Promise<void>
+
+  // Aborted by `reset`, so a preparation it outran does not bring the account back
+  #privacyPoolsAbortController?: AbortController
+
+  #onPreparePrivacyPoolsAccount: PreparePrivacyPoolsAccount
+
+  /**
+   * Keys handed in by a flow without a key iterator (`prepareAccounts`). Private, as
+   * internal keys carry the private key and the public state goes to the UI. The keys of
+   * selected accounts are derived only when they are added.
+   */
+  #readyToAddKeys: ReadyToAddKeys | null = null
+
+  // The recovery phrases handed in with the keys (a sync). Private for the same reason
+  #readyToAddSeeds: SyncedSeed[] = []
+
+  // Runs once the prepared accounts are added, for what a flow adds along with them
+  #onPreparedAccountsAdded?: () => Promise<void>
+
+  /**
+   * The selection `readyToAddAccounts` was prepared from, which their keys are derived
+   * from. Kept apart from the live selection, so changing that on the picker without
+   * preparing again (and leaving) leaves the prepared accounts intact.
+   */
+  #preparedSelection: SelectedAccountForImport[] = []
+
+  /** The accounts to remove once the prepared ones are added, kept apart for the same reason. */
+  #preparedAccountsToRemove: Account[] = []
+
+  /** The derivation path the prepared selection was made on, which its keys are derived with. */
+  #preparedHdPathTemplate?: HD_PATH_TEMPLATE_TYPE
+
+  // The status of writing the prepared accounts (`addPreparedAccounts`)
   addAccountsStatus: 'LOADING' | 'SUCCESS' | 'INITIAL' = 'INITIAL'
 
   selectNextAccountStatus: 'LOADING' | 'SUCCESS' | 'INITIAL' = 'INITIAL'
-
-  #addedAccountsFromCurrentSession: Account[] = []
 
   accountsLoading: boolean = false
 
@@ -150,9 +237,7 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
 
   addAccountsPromise?: Promise<void>
 
-  #onAddAccountsSuccessCallback: () => Promise<void>
-
-  #onAddAccountsSuccessCallbackPromise?: Promise<void>
+  #onAddPreparedAccounts: (prepared: PreparedAccounts) => Promise<void>
 
   #controllerSubscriptions: Function[] = []
 
@@ -172,11 +257,6 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
 
   #shouldDebounceFlags: { [key: string]: boolean } = {}
 
-  #addAccountsOnKeystoreReady: {
-    accounts?: SelectedAccountForImport[]
-    requestId?: string
-  } | null = null
-
   constructor({
     eventEmitterRegistry,
     accounts,
@@ -188,7 +268,8 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
     fetch,
     featureFlags,
     sendUiMessage,
-    onAddAccountsSuccessCallback
+    onAddPreparedAccounts,
+    onPreparePrivacyPoolsAccount
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
     accounts: IAccountsController
@@ -200,7 +281,9 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
     fetch: Fetch
     featureFlags?: IFeatureFlagsController
     sendUiMessage: (params: {}) => void
-    onAddAccountsSuccessCallback: () => Promise<void>
+    onAddPreparedAccounts: (prepared: PreparedAccounts) => Promise<void>
+    /** Checks a Privacy Pools account can be added, names it, and generates its new phrase */
+    onPreparePrivacyPoolsAccount: PreparePrivacyPoolsAccount
   }) {
     super(eventEmitterRegistry)
     this.#accounts = accounts
@@ -211,7 +294,8 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
     this.#externalSignerControllers = externalSignerControllers
     this.#callRelayer = relayerCall.bind({ url: relayerUrl, fetch })
     this.#sendUiMessage = sendUiMessage
-    this.#onAddAccountsSuccessCallback = onAddAccountsSuccessCallback
+    this.#onAddPreparedAccounts = onAddPreparedAccounts
+    this.#onPreparePrivacyPoolsAccount = onPreparePrivacyPoolsAccount
 
     this.#controllerSubscriptions.push(
       this.#accounts.onUpdate(() => {
@@ -225,18 +309,6 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
           },
           20
         )
-      })
-    )
-
-    this.#controllerSubscriptions.push(
-      this.#keystore.onUpdate(() => {
-        if (this.#addAccountsOnKeystoreReady && this.#keystore.isReadyToStoreKeys) {
-          this.addAccounts(
-            this.#addAccountsOnKeystoreReady.accounts,
-            this.#addAccountsOnKeystoreReady.requestId
-          )
-          this.#addAccountsOnKeystoreReady = null
-        }
       })
     )
   }
@@ -418,31 +490,59 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
     return nextSelectedAccount.filter((a) => !readyToRemoveAccountsAddr.includes(a.account.addr))
   }
 
-  get addedAccountsFromCurrentSession() {
-    return this.#addedAccountsFromCurrentSession
-  }
-
-  set addedAccountsFromCurrentSession(val: Account[]) {
-    this.#addedAccountsFromCurrentSession = Array.from(
-      new Map(val.map((account) => [account.addr, account])).values()
-    )
-  }
-
-  setInitParams(params: {
+  /**
+   * Sets the picker up for a new flow. A flow left without a reset (the UI can miss it, e.g.
+   * when going back mid screen transition on mobile) is dropped first, so the new one never
+   * shows its accounts. The temp seed is kept - the new flow may have just set it.
+   */
+  async setInitParams(params: {
     keyIterator: KeyIterator | null
     hdPathTemplate: HD_PATH_TEMPLATE_TYPE
     page?: number
     pageSize?: number
     shouldSearchForLinkedAccounts?: boolean
     shouldGetAccountsUsedOnNetworks?: boolean
-    shouldAddNextAccountAutomatically?: boolean
+    shouldSelectNextAccountAutomatically?: boolean
   }) {
+    if (this.isInitialized || this.readyToAddAccounts.length) await this.reset(false)
+
     this.initParams = params
     this.emitUpdate()
   }
 
-  async init() {
+  /**
+   * Starts the picker for the personalize step of a flow that only set it up (Create, a
+   * recovery phrase, a private key), selecting and preparing its next account. A picker
+   * started already (hardware wallets, back from the picker) or with prepared accounts keeps
+   * what it has. Decided here, as the UI's copy of the state can lag behind the flow that set
+   * it up (mobile holds updates back while a screen transition runs). Replies to `requestId`
+   * with the number of prepared accounts.
+   */
+  async initIfNotStarted(requestId?: string) {
+    await this.#privacyPoolsPromise
+    if (this.privacyPoolsInitParams && !this.privacyPoolsAccountToAdd) {
+      this.#privacyPoolsPromise = this.#preparePrivacyPoolsAccount(requestId)
+      await this.#privacyPoolsPromise
+      return
+    }
+
+    if (!this.initParams || this.isInitialized || this.readyToAddAccounts.length) {
+      this.#replyWithPreparedCount(requestId)
+      return
+    }
+
+    await this.init(requestId)
+  }
+
+  /**
+   * Starts the picker from `initParams`. With `shouldSelectNextAccountAutomatically` (the
+   * flows that go straight to the personalize step) it also selects the next account and
+   * prepares it. Replies to `requestId` with the number of prepared accounts once done, so
+   * the flow moves on only then.
+   */
+  async init(requestId?: string) {
     if (!this.initParams) {
+      this.#replyToRequest(requestId, 'The account picker has nothing to start from')
       this.emitError({
         level: 'silent',
         message: 'AccountPickerController init failed: missing initParams.',
@@ -458,27 +558,51 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
       pageSize,
       shouldSearchForLinkedAccounts = DEFAULT_SHOULD_SEARCH_FOR_LINKED_ACCOUNTS,
       shouldGetAccountsUsedOnNetworks = DEFAULT_SHOULD_GET_ACCOUNTS_USED_ON_NETWORKS,
-      shouldAddNextAccountAutomatically = DEFAULT_SHOULD_ADD_NEXT_ACCOUNT_AUTOMATICALLY
+      shouldSelectNextAccountAutomatically = DEFAULT_SHOULD_SELECT_NEXT_ACCOUNT_AUTOMATICALLY
     } = this.initParams
 
     await this.reset(false)
 
     this.keyIterator = keyIterator
-    if (!this.keyIterator) return this.#throwMissingKeyIterator()
+    if (!this.keyIterator) {
+      this.#replyToRequest(requestId, 'The account picker is missing a key iterator')
+      return this.#throwMissingKeyIterator()
+    }
     this.page = page || DEFAULT_PAGE
     if (pageSize) this.pageSize = pageSize
     this.hdPathTemplate = hdPathTemplate
+    this.isFromNewSeed =
+      this.#keystore.isTempSeedNew &&
+      this.#keystore.isKeyIteratorInitializedWithTempSeed(keyIterator)
     this.isInitialized = true
     this.#alreadyImportedAccounts = [...this.#accounts.accounts]
     this.shouldSearchForLinkedAccounts = shouldSearchForLinkedAccounts
     this.shouldGetAccountsUsedOnNetworks = shouldGetAccountsUsedOnNetworks
 
-    if (shouldAddNextAccountAutomatically) {
-      await this.selectNextAccount()
-      await this.addAccounts()
-    } else {
+    if (!shouldSelectNextAccountAutomatically) {
       await this.forceEmitUpdate()
+      this.#replyWithPreparedCount(requestId)
+      return
     }
+
+    try {
+      // Every key the user entered gets added, when their number is limited (private keys)
+      if (this.keyIterator.keysCount === undefined) await this.selectNextAccount()
+      else await this.#selectAllNewAccounts(this.keyIterator.keysCount)
+    } catch (error: any) {
+      this.#replyToRequest(requestId, error?.message || 'Finding the next account failed')
+      this.#emitCaughtError(error, 'Finding the next account failed. Please try again.')
+      return
+    }
+
+    // A reset during the selection leaves nothing to prepare
+    if (!this.isInitialized) {
+      this.#replyToRequest(requestId, 'The account selection was cancelled')
+      return
+    }
+
+    this.prepareSelectedAccounts()
+    this.#replyWithPreparedCount(requestId)
   }
 
   get type() {
@@ -493,6 +617,17 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
     return this.keyIterator?.derivableHdPathTemplates
   }
 
+  /**
+   * The last page that has accounts on it, when the key iterator has a limited number of
+   * keys. Undefined when there is no such limit.
+   */
+  get maxPage() {
+    const keysCount = this.keyIterator?.keysCount
+    if (keysCount === undefined) return undefined
+
+    return Math.ceil(keysCount / this.pageSize)
+  }
+
   async reset(resetInitParams: boolean = true) {
     this.#setPageRequestId++
     await this.addAccountsPromise
@@ -501,7 +636,24 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
       this.#findAndSetLinkedAccountsAbortController.abort()
       this.#findAndSetLinkedAccountsAbortController = undefined
     }
-    if (resetInitParams) this.initParams = null
+    if (resetInitParams) {
+      // A recovery phrase generated (or typed in) for this flow only lives as long as it
+      const keyIterator = this.keyIterator || this.initParams?.keyIterator
+      if (this.#keystore.isKeyIteratorInitializedWithTempSeed(keyIterator)) {
+        this.#keystore.deleteTempSeed()
+      }
+      // ...and so does one generated for a new Privacy Pools account
+      if (this.privacyPoolsAccountToAdd?.isNewSeed && this.#keystore.hasTempSeed) {
+        this.#keystore.deleteTempSeed()
+      }
+      this.initParams = null
+    }
+    this.privacyPoolsAccountToAdd = null
+    this.privacyPoolsInitParams = null
+    this.#privacyPoolsExtraEntropy = undefined
+    this.#privacyPoolsSeedPassphrase = undefined
+    this.#privacyPoolsAbortController?.abort()
+    this.#privacyPoolsAbortController = undefined
     this.keyIterator = null
     this.selectedAccountsFromCurrentSession = []
     this.page = DEFAULT_PAGE
@@ -519,11 +671,17 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
     this.#derivedAccounts = []
     this.#linkedAccounts = []
     this.readyToAddAccounts = []
+    this.readyToRemoveAccounts = []
+    this.readyToUpdateKeysAccountAddrs = []
+    this.#readyToAddKeys = null
+    this.#readyToAddSeeds = []
+    this.#onPreparedAccountsAdded = undefined
+    this.#preparedSelection = []
+    this.#preparedAccountsToRemove = []
+    this.#preparedHdPathTemplate = undefined
     this.networksWithAccountStateError = []
-    this.readyToAddKeys = { internal: [], external: [] }
+    this.isFromNewSeed = false
     this.isInitialized = false
-    this.addedAccountsFromCurrentSession = []
-    this.#addAccountsOnKeystoreReady = null
 
     await this.forceEmitUpdate()
   }
@@ -537,9 +695,123 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
     this.#controllerSubscriptions = []
   }
 
+  /**
+   * Sets a Privacy Pools account flow up, from a stored recovery phrase (`seedId`) or a new one,
+   * ending any other flow. Only that - the personalize step prepares the account behind its
+   * loading state (`initIfNotStarted`), so the flow moves on at once. A phrase whose passphrase
+   * isn't saved needs it, checked here and saved if the user chose to. Replies to `requestId`
+   * once set up, with `isWrongPassphrase` when the passphrase isn't the phrase's one.
+   */
+  async setPrivacyPoolsInitParams(
+    {
+      seedId,
+      extraEntropy,
+      seedPassphrase,
+      shouldSavePassphrase
+    }: {
+      seedId?: string
+      extraEntropy?: string
+      seedPassphrase?: string
+      shouldSavePassphrase?: boolean
+    },
+    requestId?: string
+  ) {
+    // Assigned before anything is awaited, so a personalize step already asking waits for it
+    this.#privacyPoolsPromise = (async () => {
+      try {
+        const seed = this.#keystore.seeds.find(({ id }) => id === seedId)
+        const isPassphraseKept =
+          !seed?.isPassphraseNeeded ||
+          (!!seedPassphrase &&
+            (shouldSavePassphrase
+              ? await this.#keystore.saveSeedPassphrase(seed.id, seedPassphrase)
+              : await this.#keystore.isSeedPassphraseCorrect(seed.id, seedPassphrase)))
+        // Shown by the passphrase sheet, so not reported as an error
+        if (!isPassphraseKept) {
+          this.#replyToRequest(requestId, undefined, { isWrongPassphrase: true })
+          return
+        }
+
+        await this.reset()
+        this.privacyPoolsInitParams = { seedId: seedId ?? null }
+        this.#privacyPoolsExtraEntropy = extraEntropy
+        // A saved passphrase derives the key from the phrase alone
+        if (seed?.isPassphraseNeeded && !shouldSavePassphrase)
+          this.#privacyPoolsSeedPassphrase = seedPassphrase
+        this.emitUpdate()
+        this.#replyToRequest(requestId, undefined, { isWrongPassphrase: false })
+      } catch (error: any) {
+        this.#replyToRequest(requestId, error?.message || 'Setting the account up failed')
+        this.#emitCaughtError(error, 'Setting the account up failed. Please try again.')
+      }
+    })()
+    await this.#privacyPoolsPromise
+  }
+
+  /**
+   * The passphrase the user entered for the account to add's recovery phrase, when it isn't
+   * saved - adding the account keeps its key, as the phrase alone can't derive it.
+   */
+  getPrivacyPoolsSeedPassphrase() {
+    return this.#privacyPoolsSeedPassphrase
+  }
+
+  /**
+   * Called once the new recovery phrase of the account to add is stored, ahead of the account:
+   * adding it again, after a failure, reuses the phrase rather than look for the temp seed.
+   */
+  onPrivacyPoolsAccountSeedStored(seedId: string) {
+    if (!this.privacyPoolsAccountToAdd?.isNewSeed) return
+
+    this.privacyPoolsAccountToAdd = {
+      isNewSeed: false,
+      seedId,
+      label: this.privacyPoolsAccountToAdd.label
+    }
+  }
+
+  async #preparePrivacyPoolsAccount(requestId?: string) {
+    if (!this.privacyPoolsInitParams) return
+
+    const abortController = new AbortController()
+    this.#privacyPoolsAbortController = abortController
+    try {
+      const accountToAdd = await this.#onPreparePrivacyPoolsAccount({
+        seedId: this.privacyPoolsInitParams.seedId,
+        extraEntropy: this.#privacyPoolsExtraEntropy,
+        signal: abortController.signal
+      })
+      // Reset meanwhile - the user left the flow
+      if (!accountToAdd || abortController.signal.aborted) {
+        if (accountToAdd?.isNewSeed) this.#keystore.deleteTempSeed()
+        this.#replyToRequest(requestId, 'The account is no longer being added')
+        return
+      }
+
+      this.privacyPoolsAccountToAdd = accountToAdd
+      this.emitUpdate()
+      this.#replyWithPreparedCount(requestId)
+    } catch (error: any) {
+      this.#replyToRequest(requestId, error?.message || 'Preparing the account failed')
+      this.#emitCaughtError(error, 'Preparing the account failed. Please try again.')
+    }
+  }
+
+  /**
+   * Drops the changes made to the selection since it was last prepared - all of it when
+   * nothing is prepared - so leaving the picker for the personalize step keeps the
+   * selection in line with the accounts shown there. That includes the derivation path
+   * the selection was made on.
+   */
   resetAccountsSelection() {
-    this.selectedAccountsFromCurrentSession = []
-    this.readyToRemoveAccounts = []
+    this.selectedAccountsFromCurrentSession = [...this.#preparedSelection]
+    this.readyToRemoveAccounts = [...this.#preparedAccountsToRemove]
+    if (this.#preparedHdPathTemplate && this.#preparedHdPathTemplate !== this.hdPathTemplate) {
+      this.hdPathTemplate = this.#preparedHdPathTemplate
+      // The page was derived on the other path, so the picker derives it again
+      this.#derivedAccounts = []
+      this.#linkedAccounts = []
+    }
 
     this.emitUpdate()
   }
@@ -688,8 +960,11 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
    * For internal keys only! Returns the ready to be added internal (private)
    * keys of the currently selected accounts.
    */
-  retrieveInternalKeysOfSelectedAccounts() {
-    if (!this.hdPathTemplate) {
+  retrieveInternalKeysOfSelectedAccounts(
+    selectedAccounts: SelectedAccountForImport[] = this.selectedAccountsFromCurrentSession,
+    hdPathTemplate: HD_PATH_TEMPLATE_TYPE | undefined = this.hdPathTemplate
+  ) {
+    if (!hdPathTemplate) {
       this.#throwMissingHdPath()
       return []
     }
@@ -700,8 +975,8 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
     }
 
     return this.keyIterator?.retrieveInternalKeys(
-      this.selectedAccountsFromCurrentSession,
-      this.hdPathTemplate,
+      selectedAccounts,
+      hdPathTemplate,
       this.#keystore.keys
     )
   }
@@ -847,12 +1122,10 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
           (acc) => acc.account.usedOnNetworks?.length
         )
 
-        // If at least one account is used - preselect all accounts on the page
-        // (except the linked ones). Usually there are are two accounts
-        // (since the private key flow gas `pageSize` of 1)
-        if (usedAccounts.length) {
-          accountsOnPageWithoutTheLinked.forEach((acc) => this.selectAccount(acc.account))
-        }
+        // Preselect every used account on the page (except the linked ones). Each private key
+        // gets its own account, so an unused key is not selected just because another one on
+        // the same page (bulk import) is used.
+        usedAccounts.forEach((acc) => this.selectAccount(acc.account))
       }
     } catch (e: any) {
       if (this.#isSetPageRequestCancelled(requestId, page)) return
@@ -873,13 +1146,6 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
   #updateStateWithTheLatestFromAccounts() {
     this.#alreadyImportedAccounts = [...this.#accounts.accounts]
 
-    this.addedAccountsFromCurrentSession = Array.from(
-      new Set([
-        ...(this.addedAccountsFromCurrentSession
-          .map((a) => this.#accounts.accounts.find((acc) => acc.addr === a.addr))
-          .filter(Boolean) as Account[])
-      ])
-    )
     this.#derivedAccounts = this.#derivedAccounts.map((derivedAcc) => {
       const updatedAccount = this.#accounts.accounts.find(
         (acc) => acc.addr === derivedAcc.account.addr
@@ -899,183 +1165,291 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
     this.readyToRemoveAccounts = this.readyToRemoveAccounts.filter((a) =>
       accountsAddr.includes(a.addr)
     )
-    this.readyToAddAccounts = this.readyToAddAccounts.filter((a) => !accountsAddr.includes(a.addr))
 
     this.emitUpdate()
   }
 
   /**
-   * Triggers the process of adding accounts via the AccountPicker flow by
-   * creating identity for the smart accounts (if needed) on the Relayer.
-   * Then the `onAccountPickerSuccess` listener in the Main Controller gets
-   * triggered, which uses the `readyToAdd...` properties to further set
-   * the newly added accounts data (like preferences, keys and others)
+   * Prepares the selected accounts to be added: the personalize step shows them and
+   * `addPreparedAccounts` adds them - nothing is written before. Built from the whole
+   * selection each time, so going back to the picker to change it and preparing again is
+   * all "add more accounts" takes.
    */
-  async addAccounts(accounts?: SelectedAccountForImport[], requestId?: string) {
-    this.addAccountsPromise = this.#addAccounts(accounts, requestId).finally(() => {
+  prepareSelectedAccounts(requestId?: string) {
+    if (!this.isInitialized) {
+      this.#replyToRequest(requestId, 'The account picker is not initialized')
+      return this.#throwNotInitialized()
+    }
+
+    this.#preparedSelection = [...this.selectedAccountsFromCurrentSession]
+    this.#preparedAccountsToRemove = [...this.readyToRemoveAccounts]
+    this.#preparedHdPathTemplate = this.hdPathTemplate
+    this.readyToAddAccounts = this.#preparedSelection.map(({ account }, i) => {
+      const alreadyImportedAcc = this.#alreadyImportedAccounts.find((a) => a.addr === account.addr)
+
+      return {
+        ...account,
+        // Persist the already imported account preferences on purpose, otherwise,
+        // re-importing the same account via different key type(s) would reset them.
+        preferences: alreadyImportedAcc
+          ? alreadyImportedAcc.preferences
+          : getDefaultAccountPreferences(account.addr, this.#alreadyImportedAccounts, i)
+      }
+    })
+    const keyType = this.type
+    this.readyToUpdateKeysAccountAddrs = keyType
+      ? this.#getAccountAddrsWithNewKeys(
+          this.#preparedSelection.map(({ account, accountKeys }) => ({
+            account,
+            keys: accountKeys.map(({ addr }) => ({ addr, type: keyType }))
+          }))
+        )
+      : []
+    this.#readyToAddKeys = null
+    this.#readyToAddSeeds = []
+    this.#onPreparedAccountsAdded = undefined
+
+    this.emitUpdate()
+    this.#replyToRequest(requestId)
+  }
+
+  /**
+   * Prepares accounts from a flow that has no key iterator (view-only, Safe, account
+   * JSON, a sync), for the personalize step to show and `addPreparedAccounts` to add.
+   * `onAdded` runs once they are added, for what the flow adds along with them. An account
+   * the wallet has already keeps its name unless `shouldOverridePreferences` (a sync, where
+   * the other device's name wins).
+   */
+  async prepareAccounts(
+    {
+      accounts,
+      keys = { internal: [], external: [] },
+      seeds = [],
+      accountsToRemove = [],
+      onAdded,
+      shouldOverridePreferences = false
+    }: {
+      accounts: Account[]
+      keys?: ReadyToAddKeys
+      seeds?: SyncedSeed[]
+      accountsToRemove?: Account[]
+      onAdded?: () => Promise<void>
+      shouldOverridePreferences?: boolean
+    },
+    requestId?: string
+  ) {
+    await this.reset()
+
+    this.readyToAddAccounts = accounts.map((account) => {
+      const alreadyImportedAcc = this.#accounts.accounts.find((a) => a.addr === account.addr)
+
+      // Persist the already imported account preferences on purpose, like
+      // `prepareSelectedAccounts` does. Adding the account again keeps them, so the
+      // personalize step would otherwise show a default name the account never gets.
+      // Overridden ones are saved on adding (see `#addPreparedAccounts`).
+      return alreadyImportedAcc && !shouldOverridePreferences
+        ? { ...account, preferences: alreadyImportedAcc.preferences }
+        : account
+    })
+    this.readyToRemoveAccounts = accountsToRemove
+    this.#preparedAccountsToRemove = accountsToRemove
+    const preparedKeys = [...keys.internal, ...keys.external]
+    this.readyToUpdateKeysAccountAddrs = this.#getAccountAddrsWithNewKeys(
+      accounts.map((account) => ({
+        account,
+        keys: preparedKeys.filter(({ addr }) => account.associatedKeys.includes(addr))
+      }))
+    )
+    this.#readyToAddKeys = keys
+    this.#readyToAddSeeds = seeds
+    this.#onPreparedAccountsAdded = onAdded
+    this.#preparedSelection = []
+
+    this.emitUpdate()
+    this.#replyToRequest(requestId)
+  }
+
+  /**
+   * Adds the prepared accounts - with the names (preferences) the user gave them - and
+   * their keys, removes the accounts to remove, and resets the picker: the flow is done.
+   * Replies to `requestId` once everything is written.
+   */
+  async addPreparedAccounts(
+    preferences: { addr: Account['addr']; preferences: AccountPreferences }[] = [],
+    requestId?: string
+  ) {
+    this.addAccountsPromise = this.#addPreparedAccounts(preferences).finally(() => {
       this.addAccountsPromise = undefined
     })
 
     try {
       await this.addAccountsPromise
     } catch (error: any) {
-      this.#replyToImportRequest(requestId, error?.message || 'Adding the accounts failed')
-
-      throw error
-    }
-  }
-
-  /**
-   * Replies to the UI request that triggered the import (if there is one), so the UI can
-   * await the import completing instead of watching the transient `addAccountsStatus`.
-   */
-  #replyToImportRequest(requestId?: string, error?: string) {
-    if (!requestId) return
-
-    this.#sendUiMessage(error ? { requestId, ok: false, error } : { requestId, ok: true })
-  }
-
-  async #addAccounts(accounts?: SelectedAccountForImport[], requestId?: string) {
-    if (!this.isInitialized) {
-      this.#replyToImportRequest(requestId, 'The account picker is not initialized')
-
-      return this.#throwNotInitialized()
-    }
-    if (!this.keyIterator) {
-      this.#replyToImportRequest(requestId, 'The account picker is missing a key iterator')
-
-      return this.#throwMissingKeyIterator()
-    }
-
-    if (!this.#keystore.isReadyToStoreKeys) {
-      // The import resumes (and replies to the request) once the keystore is ready.
-      this.#addAccountsOnKeystoreReady = { accounts, requestId }
+      this.addAccountsStatus = 'INITIAL'
+      this.emitUpdate()
+      this.#replyToRequest(requestId, error?.message || 'Adding the accounts failed')
+      this.#emitCaughtError(error, 'Adding the accounts failed. Please try again.')
       return
     }
 
+    await this.reset()
+    this.#replyToRequest(requestId)
+  }
+
+  async #addPreparedAccounts(
+    preferences: { addr: Account['addr']; preferences: AccountPreferences }[]
+  ) {
     this.addAccountsStatus = 'LOADING'
     await this.forceEmitUpdate()
 
-    this.readyToAddAccounts = [
-      ...(accounts || this.selectedAccountsFromCurrentSession).map((x, i) => {
-        const alreadyImportedAcc = this.#alreadyImportedAccounts.find(
-          (a) => a.addr === x.account.addr
-        )
+    const preferencesByAddr = new Map(preferences.map((p) => [p.addr, p.preferences]))
+    const accounts = this.readyToAddAccounts.map((account) => ({
+      ...account,
+      preferences: preferencesByAddr.get(account.addr) || account.preferences
+    }))
+    // Adding keeps the preferences of an account already in the wallet, so the ones the
+    // user changed on the personalize step (or a sync brought) are saved separately
+    const renamedImportedAccounts = accounts.filter(({ addr, preferences }) => {
+      const importedAcc = this.#accounts.accounts.find((a) => a.addr === addr)
 
-        return {
-          ...x.account,
-          // Persist the already imported account preferences on purpose, otherwise,
-          // re-importing the same account via different key type(s) would reset them.
-          preferences: alreadyImportedAcc
-            ? alreadyImportedAcc.preferences
-            : getDefaultAccountPreferences(x.account.addr, this.#alreadyImportedAccounts, i)
-        }
-      })
-    ]
-
-    const readyToAddKeys: ReadyToAddKeys = {
-      internal: [],
-      external: []
-    }
-
-    if (this.type === 'internal') {
-      readyToAddKeys.internal = this.retrieveInternalKeysOfSelectedAccounts()
-    } else {
-      // External keys flow
-      const keyType = this.type as ExternalKey['type']
-
-      const deviceIds: { [key in ExternalKey['type']]: string } = {
-        ledger: this.#externalSignerControllers.ledger?.deviceId || '',
-        trezor: this.#externalSignerControllers.trezor?.deviceId || '',
-        lattice: this.#externalSignerControllers?.lattice?.deviceId || '',
-        qr: this.#externalSignerControllers.qr?.deviceId || '',
-        nfc: this.#externalSignerControllers.nfc?.deviceId || '',
-        pq1: this.#externalSignerControllers.pq1?.deviceId || ''
-      }
-
-      const deviceModels: { [key in ExternalKey['type']]: string } = {
-        ledger: this.#externalSignerControllers.ledger?.deviceModel || '',
-        trezor: this.#externalSignerControllers.trezor?.deviceModel || '',
-        lattice: this.#externalSignerControllers.lattice?.deviceModel || '',
-        qr: this.#externalSignerControllers.qr?.deviceModel || '',
-        nfc: this.#externalSignerControllers.nfc?.deviceModel || '',
-        pq1: this.#externalSignerControllers.pq1?.deviceModel || ''
-      }
-
-      const masterFingerprint = this.#externalSignerControllers.qr?.masterFingerprint || ''
-
-      const nfcWalletType = this.#externalSignerControllers.nfc?.nfcWalletType
-
-      const hdPathTemplate = this.hdPathTemplate as HD_PATH_TEMPLATE_TYPE
-
-      const readyToAddExternalKeys = this.selectedAccountsFromCurrentSession.flatMap(
-        ({ account, accountKeys }) =>
-          accountKeys.map(({ addr, index }, i) => ({
-            addr,
-            type: keyType,
-            label: `${HARDWARE_WALLET_DEVICE_NAMES[this.type as ExternalKey['type']]} ${
-              getExistingKeyLabel(this.#keystore.keys, addr, this.type as Key['type']) ||
-              getDefaultKeyLabel(
-                this.#keystore.keys.filter((key) => account.associatedKeys.includes(key.addr)),
-                i
-              )
-            }`,
-            dedicatedToOneSA: isDerivedForSmartAccountKeyOnly(index),
-            meta: {
-              deviceId: deviceIds[keyType],
-              deviceModel: deviceModels[keyType],
-              // always defined in the case of external keys
-              hdPathTemplate,
-              ...(keyType === 'qr'
-                ? {
-                    masterFingerprint
-                  }
-                : {}),
-              ...(keyType === 'nfc'
-                ? {
-                    nfcWalletType
-                  }
-                : {}),
-              index,
-              createdAt: new Date().getTime()
-            }
-          }))
+      return (
+        !!importedAcc &&
+        (importedAcc.preferences.label !== preferences.label ||
+          importedAcc.preferences.pfp !== preferences.pfp)
       )
-
-      readyToAddKeys.external = readyToAddExternalKeys
-    }
-
-    this.readyToAddKeys = readyToAddKeys
-
-    this.addedAccountsFromCurrentSession = [
-      ...this.addedAccountsFromCurrentSession,
-      ...this.readyToAddAccounts
-    ]
-
-    this.selectedAccountsFromCurrentSession = []
-    this.#onAddAccountsSuccessCallbackPromise = this.#onAddAccountsSuccessCallback().finally(() => {
-      this.#onAddAccountsSuccessCallbackPromise = undefined
     })
 
-    // Explicitly emit an update here because the front-end needs this state immediately,
-    // without waiting for the promise below to resolve.
-    // Previously, this caused a bug in AccountPersonalizeScreen where
-    // `addedAccountsFromCurrentSession` was still empty while waiting for the Promise.
-    // As a result, the app redirected to the NextRoute instead of showing the Personalize screen.
-    await this.forceEmitUpdate()
+    await this.#onAddPreparedAccounts({
+      accounts,
+      keys: this.#readyToAddKeys || this.#getKeysOfPreparedSelection(),
+      seeds: this.#readyToAddSeeds,
+      accountsToRemove: this.#preparedAccountsToRemove,
+      hdPathTemplate: this.#preparedHdPathTemplate
+    })
 
-    await this.#onAddAccountsSuccessCallbackPromise
+    if (renamedImportedAccounts.length) {
+      await this.#accounts.updateAccountPreferences(
+        renamedImportedAccounts.map(({ addr, preferences }) => ({ addr, preferences }))
+      )
+    }
+    await this.#onPreparedAccountsAdded?.()
 
     this.addAccountsStatus = 'SUCCESS'
     await this.forceEmitUpdate()
+  }
 
-    this.#updateStateWithTheLatestFromAccounts()
+  /**
+   * The accounts the wallet has already, out of the given ones, that come with a key the
+   * keystore doesn't hold. A key of another type for the same address counts as new, as it is
+   * another way to sign.
+   */
+  #getAccountAddrsWithNewKeys(
+    accountsWithKeys: { account: Account; keys: Pick<Key, 'addr' | 'type'>[] }[]
+  ): Account['addr'][] {
+    const isKeyStored = ({ addr, type }: Pick<Key, 'addr' | 'type'>) =>
+      this.#keystore.keys.some((key) => key.addr === addr && key.type === type)
 
-    this.#replyToImportRequest(requestId)
+    return accountsWithKeys
+      .filter(
+        ({ account, keys }) =>
+          this.#accounts.accounts.some(({ addr }) => addr === account.addr) &&
+          keys.some((key) => !isKeyStored(key))
+      )
+      .map(({ account }) => account.addr)
+  }
 
-    // reset the addAccountsStatus in the next tick to ensure the FE receives the 'SUCCESS' state
-    this.addAccountsStatus = 'INITIAL'
-    await this.forceEmitUpdate()
+  /**
+   * The keys of the prepared accounts, derived only now as internal ones are private. On the
+   * path they were prepared on, whatever path the picker has been switched to since.
+   */
+  #getKeysOfPreparedSelection(): ReadyToAddKeys {
+    if (!this.keyIterator) return { internal: [], external: [] }
+
+    if (this.type === 'internal') {
+      return {
+        internal: this.retrieveInternalKeysOfSelectedAccounts(
+          this.#preparedSelection,
+          this.#preparedHdPathTemplate
+        ),
+        external: []
+      }
+    }
+
+    // PQ1 keys are never derived here: PQ1 has no key iterator (see `Pq1ExternalKey`)
+    const keyType = this.type as HdExternalKey['type']
+
+    const signer = this.#externalSignerControllers[keyType]
+
+    const masterFingerprint = this.#externalSignerControllers.qr?.masterFingerprint || ''
+
+    const nfcWalletType = this.#externalSignerControllers.nfc?.nfcWalletType
+
+    const hdPathTemplate = this.#preparedHdPathTemplate as HD_PATH_TEMPLATE_TYPE
+
+    const external = this.#preparedSelection.flatMap(({ account, accountKeys }) =>
+      accountKeys.map(({ addr, index }, i) => ({
+        addr,
+        type: keyType,
+        label: `${HARDWARE_WALLET_DEVICE_NAMES[keyType]} ${
+          getExistingKeyLabel(this.#keystore.keys, addr, keyType as Key['type']) ||
+          getDefaultKeyLabel(
+            this.#keystore.keys.filter((key) => account.associatedKeys.includes(key.addr)),
+            i
+          )
+        }`,
+        dedicatedToOneSA: isDerivedForSmartAccountKeyOnly(index),
+        meta: {
+          deviceId: signer?.deviceId || '',
+          deviceModel: signer?.deviceModel || '',
+          // always defined in the case of external keys
+          hdPathTemplate,
+          ...(keyType === 'qr'
+            ? {
+                masterFingerprint
+              }
+            : {}),
+          ...(keyType === 'nfc'
+            ? {
+                nfcWalletType
+              }
+            : {}),
+          index,
+          createdAt: new Date().getTime()
+        }
+      }))
+    )
+
+    return { internal: [], external }
+  }
+
+  /**
+   * Replies to the UI request behind a call (if there is one), so the UI can await it
+   * instead of watching a transient status.
+   */
+  #replyToRequest(requestId?: string, error?: string, res?: unknown) {
+    if (!requestId) return
+
+    this.#sendUiMessage(error ? { requestId, ok: false, error } : { requestId, ok: true, res })
+  }
+
+  /**
+   * Replies to the UI request with the number of prepared accounts, which the UI waits to see
+   * in its state - the reply can arrive before the update that carries them.
+   */
+  #replyWithPreparedCount(requestId?: string) {
+    if (!requestId) return
+
+    const preparedCount = this.readyToAddAccounts.length + (this.privacyPoolsAccountToAdd ? 1 : 0)
+    this.#sendUiMessage({ requestId, ok: true, res: preparedCount })
+  }
+
+  #emitCaughtError(error: any, fallbackMessage: string) {
+    if (error instanceof EmittableError) {
+      this.emitError(error)
+      return
+    }
+
+    this.emitError({ level: 'major', message: fallbackMessage, error })
   }
 
   async selectNextAccount() {
@@ -1090,6 +1464,10 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
     const maxPages = 10000 // limit, acts as a safeguard to prevent infinite loops
 
     while (currentPage <= maxPages) {
+      // A reset mid-search (the user left the flow) un-initializes the picker. Without
+      // this, every remaining page would fail and emit a "not initialized" error.
+      if (!this.isInitialized) break
+
       // TODO: Flag that excludes getting smart account key addresses
       // Load the accounts for the current page
 
@@ -1107,24 +1485,24 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
         })
       }
 
-      nextAccount = this.accountsOnPage.find(
-        ({ isLinked, account, importStatus }) =>
-          importStatus !== ImportStatus.ImportedWithTheSameKeys &&
-          !isLinked &&
-          !isSmartAccount(account)
-      )?.account
+      nextAccount = this.accountsOnPage.find(isNewBasicAccount)?.account
 
       if (nextAccount) {
         this.selectAccount(nextAccount)
         break
       }
 
+      // A key iterator with a limited number of keys (e.g. a list of private keys) returns an
+      // empty page after its last key, so there is no next account to look for
+      if (!this.accountsOnPage.length) break
+
       // If no account found on the page, move to the next page
       currentPage++
     }
 
-    // Should never happen
-    if (!nextAccount) {
+    // Should never happen, unless every key of a key iterator with a limited number
+    // of keys (e.g. a list of private keys) is already imported
+    if (!nextAccount && this.isInitialized && this.keyIterator?.keysCount === undefined) {
       const message = 'accountPicker: selectNextAccount called, but no next account found.'
       this.emitError({ message, level: 'silent', error: new Error(message) })
     }
@@ -1136,45 +1514,28 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
     await this.forceEmitUpdate()
   }
 
-  async createAndAddEmailAccount(selectedAccount: SelectedAccountForImport) {
-    const {
-      account: { email },
-      accountKeys: [recoveryKey]
-    } = selectedAccount
-    if (!this.isInitialized) return this.#throwNotInitialized()
-    if (!this.keyIterator) return this.#throwMissingKeyIterator()
-
-    const keyPublicAddress: string | undefined = (
-      await this.keyIterator.retrieve([{ from: 0, to: 1 }])
-    )[0]
-
-    if (!keyPublicAddress) {
-      const message =
-        'accountPicker: createAndAddEmailAccount called, but failed to derive the public key address.'
-      this.emitError({ message, level: 'silent', error: new Error(message) })
-      return
+  /**
+   * Selects every account that is not imported yet, out of a key iterator with
+   * a limited number of keys (e.g. a list of private keys), all loaded on one page.
+   */
+  async #selectAllNewAccounts(keysCount: number) {
+    await this.setPage({
+      page: DEFAULT_PAGE,
+      pageSize: keysCount,
+      shouldGetAccountsUsedOnNetworks: false,
+      shouldSearchForLinkedAccounts: false
+    })
+    if (this.pageError) {
+      throw new EmittableError({
+        message: this.pageError,
+        level: 'major',
+        error: new Error(this.pageError)
+      })
     }
 
-    const emailSmartAccount = await getEmailAccount(
-      {
-        emailFrom: email!,
-        secondaryKey: recoveryKey!.addr
-      },
-      keyPublicAddress
-    )
-
-    await this.addAccounts([{ ...selectedAccount, account: { ...emailSmartAccount, email } }])
-  }
-
-  // updates the account picker state so the main ctrl receives the readyToAddAccounts
-  // that should be added to the storage of the app
-  async addExistingEmailAccounts(accounts: Account[]) {
-    // There is no need to call the addAccounts method in order to add that
-    // account to the relayer because this func will be called only for accounts returned
-    // from relayer that only need to be stored in the storage of the app
-    this.readyToAddAccounts = accounts
-    this.addAccountsStatus = 'SUCCESS'
-    this.emitUpdate()
+    this.accountsOnPage
+      .filter(isNewBasicAccount)
+      .forEach(({ account }) => this.selectAccount(account))
   }
 
   removeNetworkData(chainId: bigint) {
@@ -1278,9 +1639,16 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
     accounts: DerivedAccountWithoutNetworkMeta[]
     page: number
   }): Promise<DerivedAccount[]> {
-    if (!this.shouldGetAccountsUsedOnNetworks) {
-      return accounts.map((a) => ({ ...a, account: { ...a.account, usedOnNetworks: null } }))
-    }
+    const accountsWithoutUsedOn = () =>
+      accounts.map((a) => ({ ...a, account: { ...a.account, usedOnNetworks: null } }))
+
+    if (!this.shouldGetAccountsUsedOnNetworks) return accountsWithoutUsedOn()
+
+    // Under max privacy, the accounts on the page are not checked on the networks: one check
+    // sends all their addresses together to each network's RPC, which can link them together.
+    // Waits for the saved settings, as max privacy reads as off until they are loaded
+    await this.#featureFlags?.initialLoadPromise
+    if (this.#featureFlags?.maxPrivacy) return accountsWithoutUsedOn()
 
     const accountsObj: { [key: Account['addr']]: DerivedAccount } = Object.fromEntries(
       accounts.map((a) => [a.account.addr, { ...a, account: { ...a.account, usedOnNetworks: [] } }])
@@ -1534,19 +1902,6 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
     await this.findAndSetLinkedAccountsPromise
   }
 
-  async enableAmbireSmartAccountsAndRescan() {
-    if (!this.#featureFlags) return
-
-    await this.#featureFlags.setFeatureFlag('ambireSmartAccounts', true)
-    this.#derivedAccounts = []
-    await this.setPage({
-      page: this.page,
-      pageSize: this.pageSize,
-      shouldSearchForLinkedAccounts: true,
-      shouldGetAccountsUsedOnNetworks: true
-    })
-  }
-
   /**
    * The corresponding derived account for the linked accounts should always be found,
    * except when something is wrong with the data we have stored on the Relayer.
@@ -1636,10 +1991,10 @@ export class AccountPickerController extends EventEmitter implements IAccountPic
       accountsOnPage: this.accountsOnPage,
       allKeysOnPage: this.allKeysOnPage,
       selectedAccounts: this.selectedAccounts,
-      addedAccountsFromCurrentSession: this.addedAccountsFromCurrentSession,
       type: this.type,
       subType: this.subType,
-      derivableHdPathTemplates: this.derivableHdPathTemplates
+      derivableHdPathTemplates: this.derivableHdPathTemplates,
+      maxPage: this.maxPage
     }
   }
 }

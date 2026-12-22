@@ -1,7 +1,6 @@
 import { Address } from 'viem'
 import { normalize as ensNormalize } from 'viem/ens'
 
-import { FeatureFlags } from '@/consts/featureFlags'
 import {
   getEnsAvatar,
   getEnsExpiry,
@@ -28,7 +27,6 @@ export type EnsCompatibleConfig = {
   label: string
   universalResolver: Address
   chainId: { mainnet: string; testnet: string }
-  featureFlag?: keyof FeatureFlags
   isFallback?: boolean
   /** Present when the service has an ENS registrar/NameWrapper, which is what makes it expirable. */
   expiry?: { baseRegistrar: string; nameWrapper: { mainnet: string; testnet: string } }
@@ -43,8 +41,6 @@ export abstract class EnsCompatibleResolver implements NameResolver {
 
   readonly label: string
 
-  readonly featureFlag?: keyof FeatureFlags
-
   readonly isFallback: boolean
 
   readonly capabilities: { reverse: boolean; avatar: boolean; expiry: boolean }
@@ -58,7 +54,6 @@ export abstract class EnsCompatibleResolver implements NameResolver {
   constructor(config: EnsCompatibleConfig) {
     this.id = config.id
     this.label = config.label
-    this.featureFlag = config.featureFlag
     this.isFallback = config.isFallback ?? false
     this.universalResolver = config.universalResolver
     this.chainId = config.chainId
@@ -100,6 +95,7 @@ export abstract class EnsCompatibleResolver implements NameResolver {
       domain,
       options: {
         resolveAvatar: options?.resolveAvatar,
+        ccipRead: ctx.ccipRead,
         universalResolverAddress: this.universalResolver,
         expiry: this.expiryConfig
           ? {
@@ -119,7 +115,8 @@ export abstract class EnsCompatibleResolver implements NameResolver {
       return Object.fromEntries(addresses.map((a) => [a, { name: null, failed: true }]))
 
     return reverseLookupEns(addresses, provider, {
-      universalResolverAddress: this.universalResolver
+      universalResolverAddress: this.universalResolver,
+      ccipRead: ctx.ccipRead
     })
   }
 
@@ -127,7 +124,10 @@ export abstract class EnsCompatibleResolver implements NameResolver {
     const provider = this.providerFor(ctx)
     if (!provider) return null
 
-    return getEnsAvatar(name, provider, { universalResolverAddress: this.universalResolver })
+    return getEnsAvatar(name, provider, {
+      universalResolverAddress: this.universalResolver,
+      ccipRead: ctx.ccipRead
+    })
   }
 
   async getExpiry(name: string, ctx: ResolveContext): Promise<NameExpiry | null> {
