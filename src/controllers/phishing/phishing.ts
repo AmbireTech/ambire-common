@@ -133,20 +133,19 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
   #updatePhishingInterval: RecurringTimeout
 
-  #shouldSyncDapps: boolean = false
-
   #continuouslyUpdatePhishingPromise?: Promise<void>
 
   get updatePhishingInterval() {
     return this.#updatePhishingInterval
   }
 
-  get shouldSyncDapps() {
-    return this.#shouldSyncDapps
-  }
-
-  resetShouldSyncDapps() {
-    this.#shouldSyncDapps = false
+  /**
+   * The version of the list the checks use now: the bundled list with the changes downloaded since.
+   * Null while the list is not loaded. It may also go down, when an app update ships a list that is
+   * older than the changes downloaded before it.
+   */
+  get listVersion(): number | null {
+    return this.#changes?.version ?? null
   }
 
   // Holds the initial load promise, so that one can wait until it completes
@@ -272,8 +271,8 @@ export class PhishingController extends EventEmitter implements IPhishingControl
 
   /**
    * Whether the list may be downloaded: once the user has an account. Before that the user is in
-   * onboarding, whose privacy setup may turn the scam checker off (e.g. by picking max privacy), so
-   * the list isn't requested until the choice is made. The checks still run, with the stored list.
+   * onboarding, whose privacy setup may turn the list updates off (e.g. by picking max privacy), so
+   * nothing is requested until the choice is made. The checks still run, with the list the app has.
    * The `MainController` asks for an update when the first account is added, which starts it.
    */
   get #isListDownloadAllowed() {
@@ -336,12 +335,8 @@ export class PhishingController extends EventEmitter implements IPhishingControl
   /**
    * The changes stored for this bundled list, or none. Changes made for another bundled version -
    * the app was updated since - mean nothing on top of this one, so they are dropped and the next
-   * update asks for the changes since the bundled version.
-   *
-   * Without changes stored for this bundled list, this is its first use on the device: the saved
-   * app statuses were checked against another list, or none, and the opt-out leaves no update to
-   * check them again. So they are checked again now, and an empty record for this list replaces
-   * what was stored, so the next start does not check them again.
+   * update asks for the changes since the bundled version. An empty record for this bundled list
+   * replaces them in the storage, as the opt-out leaves no update that would.
    */
   async #readStoredChanges(bundle: BundledPhishingList): Promise<PhishingListChanges> {
     const stored = await this.#storage.get('phishingListChanges', null)
@@ -362,8 +357,6 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     }
 
     const noChanges = getNoPhishingListChanges(bundle)
-    // Before the write, so the saved apps are checked again even when the write fails
-    this.#shouldSyncDapps = true
     await this.#storage.set('phishingListChanges', toStoredPhishingListChanges(noChanges))
 
     return noChanges
@@ -505,7 +498,6 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     }
 
     this.#changes = changes
-    this.#shouldSyncDapps = true
     this.emitUpdate()
 
     const updatedAt = Date.now()

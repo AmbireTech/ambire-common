@@ -368,60 +368,259 @@ describe('DappsController', () => {
     expect(controller.dappToConnect?.blacklisted).toBe('BLACKLISTED')
   })
 
-  test('should sync dapps blacklisted status only when phishing.shouldSyncDapps is true', async () => {
-    const { controller, mainCtrl } = await prepareTest(async (storageCtrl) => {
-      await storageCtrl.set('dappsV2', [
-        {
-          id: 'test-dapp.com',
-          name: 'Test dapp',
-          description: '',
-          url: 'https://test-dapp.com',
-          icon: null,
-          category: null,
-          tvl: null,
-          twitter: null,
-          geckoId: null,
-          chainIds: [1],
-          isConnected: false,
-          isFeatured: false,
-          isCustom: true,
-          chainId: 1,
-          favorite: false,
-          blacklisted: 'VERIFIED'
+  describe('check of all apps when the scam list changes', () => {
+    const LIST_VERSION = 20
+    const savedDapp = makeDapp({
+      id: 'test-dapp.com',
+      name: 'Test dapp',
+      url: 'https://test-dapp.com',
+      isCustom: true,
+      blacklisted: 'VERIFIED'
+    })
+    // Checked first, so a check can be stopped before it gets to `savedDapp`
+    const otherSavedDapp = makeDapp({
+      id: 'other-dapp.com',
+      name: 'Other dapp',
+      url: 'https://other-dapp.com',
+      isCustom: true,
+      blacklisted: 'VERIFIED'
+    })
+    const AAVE_ID = 'aave.com'
+    const ACCOUNT_ADDR = '0x77777777789A8BBEE6C64381e5E89E501fb0e4c8'
+
+    /** Two saved apps, last checked against `checkedListVersion` of the list */
+    const startApp = async ({
+      checkedListVersion,
+      listedDomains = [savedDapp.id],
+      listUpdate = { toVersion: LIST_VERSION, domains: [], addresses: [] },
+      lastDappsUpdateVersion = '1.0.0'
+    }: {
+      checkedListVersion: number | null
+      listedDomains?: string[]
+      listUpdate?: any
+      lastDappsUpdateVersion?: string
+    }) => {
+      const { controller, mainCtrl } = await prepareTest(
+        async (storageCtrl) => {
+          await storageCtrl.set('dappsV2', [otherSavedDapp, savedDapp])
+          await storageCtrl.set('lastDappsUpdateVersion', lastDappsUpdateVersion)
+          await storageCtrl.set('dappsPhishingListVersion', checkedListVersion)
+          // The phishing list is downloaded only once the user has an account
+          await storageCtrl.set('accounts', [
+            {
+              addr: ACCOUNT_ADDR,
+              associatedKeys: [ACCOUNT_ADDR],
+              initialPrivileges: [],
+              creation: null,
+              preferences: { label: '', pfp: ACCOUNT_ADDR }
+            }
+          ])
+        },
+        async (url: string) => {
+          const respond = (body: any) => ({ ok: true, status: 200, url, json: async () => body })
+          if (url === 'https://api.llama.fi/protocols') return respond(mockDapps)
+          if (url === 'https://api.llama.fi/v2/chains') return respond(mockChains)
+          if (url.includes('/scamchecker/get_update')) return respond(listUpdate)
+
+          return { ok: false, status: 500, url, json: async () => ({}) }
+        },
+        true,
+        true,
+        makeBundledPhishingListLoader({ version: LIST_VERSION, domains: listedDomains })
+      )
+
+      return {
+        controller,
+        mainCtrl,
+        // makeMainController stubs the list update out, so it runs only when a test asks for it
+        downloadListUpdate: async () => {
+          ;(
+            mainCtrl.phishing.continuouslyUpdatePhishing as unknown as jest.SpiedFunction<
+              typeof mainCtrl.phishing.continuouslyUpdatePhishing
+            >
+          ).mockRestore()
+          await mainCtrl.phishing.continuouslyUpdatePhishing()
+        },
+        loadListAndApps: async () => {
+          await mainCtrl.phishing.init()
+          await controller.init()
+          await controller.fetchAndUpdatePromise
+          // The check is not awaited by the load
+          await wait(20)
+        },
+        getStoredVersion: () => mainCtrl.storage.get('dappsPhishingListVersion', null)
+      }
+    }
+
+    /** Every checked item becomes a slice of its own, with `onPause` run between the slices. */
+    const pauseAfterEveryItem = (onPause: () => Promise<void>) => {
+      let now = 0
+      const nowSpy = jest.spyOn(performance, 'now').mockImplementation(() => {
+        now += 1000
+        return now
+      })
+      ;(globalThis as any).scheduler = { yield: onPause }
+
+      return () => {
+        nowSpy.mockRestore()
+        delete (globalThis as any).scheduler
+      }
+    }
+
+    const OTHER_VERSIONS = [
+      { situation: 'were never checked against a list', checkedListVersion: null },
+      { situation: 'were checked against an older list', checkedListVersion: LIST_VERSION - 5 },
+      // An app update may ship a list that is older than the last downloaded changes
+      { situation: 'were checked against a newer list', checkedListVersion: LIST_VERSION + 5 }
+    ]
+    OTHER_VERSIONS.forEach(({ situation, checkedListVersion }) => {
+      test(`runs when the apps ${situation}, and stores the version`, async () => {
+        const { controller, mainCtrl, loadListAndApps, getStoredVersion } = await startApp({
+          checkedListVersion
+        })
+
+        await loadListAndApps()
+
+        expect(controller.getDapp(savedDapp.id)?.blacklisted).toBe('BLACKLISTED')
+        expect(await getStoredVersion()).toBe(LIST_VERSION)
+        const storedDapps = await mainCtrl.storage.get('dappsV2', [])
+        expect(storedDapps.find((d) => d.id === savedDapp.id)?.blacklisted).toBe('BLACKLISTED')
+      })
+    })
+
+    test('waits for the list when the apps load while it is still loading', async () => {
+      const { controller, mainCtrl } = await startApp({ checkedListVersion: null })
+      const writeToStorage = mainCtrl.storage.set.bind(mainCtrl.storage)
+      let continueListLoad = () => {}
+      const listLoadPaused = new Promise<void>((resolvePaused) => {
+        jest.spyOn(mainCtrl.storage, 'set').mockImplementation(async (key: any, value: any) => {
+          // The last step of the list load
+          if (key === 'phishingListChanges') {
+            await new Promise<void>((resolve) => {
+              continueListLoad = resolve
+              resolvePaused()
+            })
+          }
+          return writeToStorage(key, value)
+        })
+      })
+
+      const listLoad = mainCtrl.phishing.init()
+      await listLoadPaused
+      await controller.init()
+      expect(controller.getDapp(savedDapp.id)?.blacklisted).toBe('VERIFIED')
+      continueListLoad()
+      await listLoad
+      await wait(20)
+
+      expect(controller.getDapp(savedDapp.id)?.blacklisted).toBe('BLACKLISTED')
+    })
+
+    test('does not run when the apps were checked against the same version', async () => {
+      const { controller, loadListAndApps } = await startApp({ checkedListVersion: LIST_VERSION })
+
+      await loadListAndApps()
+
+      // Listed, so a check would have changed the saved status
+      expect(controller.getDapp(savedDapp.id)?.blacklisted).toBe('VERIFIED')
+    })
+
+    test('runs after a downloaded update with changes, and stores its version', async () => {
+      const { controller, loadListAndApps, downloadListUpdate, getStoredVersion } = await startApp({
+        checkedListVersion: LIST_VERSION,
+        listedDomains: [],
+        listUpdate: {
+          toVersion: LIST_VERSION + 1,
+          domains: [{ op: 'add', domain: savedDapp.id }],
+          addresses: []
         }
-      ])
-      await storageCtrl.set('lastDappsUpdateVersion', '1.0.0')
+      })
+      await loadListAndApps()
+
+      await downloadListUpdate()
+      await wait(20)
+
+      expect(controller.getDapp(savedDapp.id)?.blacklisted).toBe('BLACKLISTED')
+      expect(await getStoredVersion()).toBe(LIST_VERSION + 1)
     })
 
-    await controller.fetchAndUpdatePromise
+    test('does not run after a downloaded update without changes', async () => {
+      const { controller, loadListAndApps, downloadListUpdate } = await startApp({
+        checkedListVersion: LIST_VERSION
+      })
+      await loadListAndApps()
 
-    const dappBefore = controller.getDapp('test-dapp.com')
-    expect(dappBefore?.blacklisted).toBe('VERIFIED')
+      await downloadListUpdate()
+      await wait(20)
 
-    const shouldSyncSpy = jest
-      .spyOn(mainCtrl.phishing, 'shouldSyncDapps', 'get')
-      .mockReturnValue(false)
-    const getDomainStatusSpy = jest.spyOn(mainCtrl.phishing, 'getDomainBlacklistedStatus')
-    const resetShouldSyncSpy = jest.spyOn(mainCtrl.phishing, 'resetShouldSyncDapps')
-
-    ;(mainCtrl.phishing as any).emitUpdate()
-
-    expect(controller.getDapp('test-dapp.com')?.blacklisted).toBe('VERIFIED')
-    expect(getDomainStatusSpy).not.toHaveBeenCalled()
-    expect(resetShouldSyncSpy).not.toHaveBeenCalled()
-
-    shouldSyncSpy.mockReturnValue(true)
-    getDomainStatusSpy.mockImplementation((url: string) =>
-      url === 'https://test-dapp.com' ? 'BLACKLISTED' : undefined
-    )
-    ;(mainCtrl.phishing as any).emitUpdate()
-    // The sync runs in slices, so it completes after the update that started it
-    await new Promise((resolve) => {
-      setTimeout(resolve, 0)
+      // Listed, so a check would have changed the saved status
+      expect(controller.getDapp(savedDapp.id)?.blacklisted).toBe('VERIFIED')
     })
 
-    expect(controller.getDapp('test-dapp.com')?.blacklisted).toBe('BLACKLISTED')
-    expect(resetShouldSyncSpy).toHaveBeenCalledTimes(1)
+    test('runs again on the next start when the app is closed during it', async () => {
+      const closedApp = await startApp({ checkedListVersion: LIST_VERSION - 5 })
+      let hasPaused = false
+      // Never continues after the first app
+      const stopPausing = pauseAfterEveryItem(() => {
+        hasPaused = true
+        return new Promise<void>(() => {})
+      })
+      try {
+        await closedApp.loadListAndApps()
+      } finally {
+        stopPausing()
+      }
+
+      expect(hasPaused).toBe(true)
+      expect(closedApp.controller.getDapp(savedDapp.id)?.blacklisted).toBe('VERIFIED')
+      const storedVersion = await closedApp.getStoredVersion()
+      expect(storedVersion).toBe(LIST_VERSION - 5)
+
+      const nextStart = await startApp({ checkedListVersion: storedVersion })
+      await nextStart.loadListAndApps()
+
+      expect(nextStart.controller.getDapp(savedDapp.id)?.blacklisted).toBe('BLACKLISTED')
+      expect(await nextStart.getStoredVersion()).toBe(LIST_VERSION)
+    })
+
+    test('covers an app of a rebuilt catalog that was checked right before the list changed', async () => {
+      const { controller, loadListAndApps, downloadListUpdate, getStoredVersion } = await startApp({
+        checkedListVersion: LIST_VERSION,
+        listedDomains: [],
+        listUpdate: {
+          toVersion: LIST_VERSION + 1,
+          domains: [{ op: 'add', domain: AAVE_ID }],
+          addresses: []
+        },
+        // Differs from the app version, so the load rebuilds the catalog
+        lastDappsUpdateVersion: 'test-version'
+      })
+      const checkDomains = PhishingController.prototype.updateDomainsBlacklistedStatus
+      let pausesUntilAaveIsChecked = Infinity
+      const checkDomainsSpy = jest
+        .spyOn(PhishingController.prototype, 'updateDomainsBlacklistedStatus')
+        .mockImplementation(async function (this: PhishingController, urls, callback) {
+          // The check reads the ids of all urls first, with a pause after each but the last one
+          pausesUntilAaveIsChecked = urls.length - 1 + urls.indexOf('https://aave.com') + 1
+          await checkDomains.call(this, urls, callback)
+        })
+      const stopPausing = pauseAfterEveryItem(async () => {
+        pausesUntilAaveIsChecked -= 1
+        if (pausesUntilAaveIsChecked === 0) await downloadListUpdate()
+      })
+      try {
+        await loadListAndApps()
+      } finally {
+        stopPausing()
+        checkDomainsSpy.mockRestore()
+      }
+
+      expect(pausesUntilAaveIsChecked).toBeLessThan(0)
+      // The catalog was really rebuilt from the downloaded list
+      expect(controller.dapps.some((d) => d.name === 'Lido')).toBe(true)
+      expect(controller.getDapp(AAVE_ID)?.blacklisted).toBe('BLACKLISTED')
+      expect(await getStoredVersion()).toBe(LIST_VERSION + 1)
+    })
   })
 
   describe('getDappVerificationBanner', () => {

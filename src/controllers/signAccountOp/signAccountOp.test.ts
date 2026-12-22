@@ -582,6 +582,8 @@ const init = async (
   if (options?.dapps) {
     await storageCtrl.set('dappsV2', options.dapps)
     await storageCtrl.set('lastDappsUpdateVersion', '1.0.0')
+    // Checked against the list of the test app already, so the statuses of `dapps` are kept
+    await storageCtrl.set('dappsPhishingListVersion', options.phishingList?.version ?? 1)
   }
   const keystore = new KeystoreController('default', storageCtrl, { internal: KeystoreSigner }, ui)
   await keystore.addSecret('passphrase', signer.pass, '', false)

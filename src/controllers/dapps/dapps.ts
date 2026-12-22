@@ -222,8 +222,15 @@ export class DappsController extends EventEmitter implements IDappsController {
 
   #retryFetchAndUpdateAttempts: number = 0
 
-  /** Bumped by every phishing sync, so a sync overtaken by a newer list drops its results. */
+  /** Bumped by every phishing sync, so a sync overtaken by another list drops its results. */
   #blacklistSyncId = 0
+
+  /**
+   * The version of the phishing list that all apps were last checked against, or are being checked
+   * against now. Stored only once the check ends, so a check that is cut short by closing the app
+   * runs again on the next start.
+   */
+  #dappsPhishingListVersion: number | null = null
 
   #retryFetchAndUpdateMaxAttempts: number = 3
 
@@ -501,13 +508,19 @@ export class DappsController extends EventEmitter implements IDappsController {
     // Decides whether the catalog is listed and downloaded
     await this.#featureFlags.initialLoadPromise
 
-    const [storedDapps, storedRecentDapps, storedTrending, storedDisguisedAsMetaMaskDapps] =
-      await Promise.all([
-        this.#storage.get('dappsV2', predefinedDapps),
-        this.#storage.get('recentDapps', [] as RecentDappEntry[]),
-        this.#storage.get('trending', { updatedAt: 0, tokens: [] as TrendingToken[] }),
-        this.#storage.get('disguisedAsMetaMaskDapps', [] as string[])
-      ])
+    const [
+      storedDapps,
+      storedRecentDapps,
+      storedTrending,
+      storedDisguisedAsMetaMaskDapps,
+      storedDappsPhishingListVersion
+    ] = await Promise.all([
+      this.#storage.get('dappsV2', predefinedDapps),
+      this.#storage.get('recentDapps', [] as RecentDappEntry[]),
+      this.#storage.get('trending', { updatedAt: 0, tokens: [] as TrendingToken[] }),
+      this.#storage.get('disguisedAsMetaMaskDapps', [] as string[]),
+      this.#storage.get('dappsPhishingListVersion', null)
+    ])
     // Normalize on read so a drifted record (e.g. isConnected: true but connectedSources: [])
     // can't show a dapp as connected in the UI while permission checks force a reconnect.
     // Ids are canonicalized as well: a record stored before trailing-dot normalization
@@ -549,9 +562,10 @@ export class DappsController extends EventEmitter implements IDappsController {
     this.#disguisedAsMetaMaskDappIds = storedDisguisedAsMetaMaskDapps
     this.#trendingTokens = storedTrending.tokens
     this.#trendingTokensUpdatedAt = storedTrending.updatedAt || null
+    this.#dappsPhishingListVersion = storedDappsPhishingListVersion
     this.#isReady = true
     this.emitUpdate()
-    // The phishing list loads at the same time, and may have changed before the saved apps loaded
+    // The phishing list loads at the same time, and may be here before the saved apps
     this.#syncDappsBlacklistedStatusIfPhishingChanged()
 
     if (this.#areExploreDownloadsRequested) {
@@ -777,6 +791,7 @@ export class DappsController extends EventEmitter implements IDappsController {
       this.#retryFetchAndUpdateInterval.stop()
     }
 
+    const phishingListVersion = this.#phishing.listVersion
     // The new catalog goes live together with the first scam statuses of its apps, in one step,
     // so no app is seen as LOADING while the local phishing list could already answer for it
     await this.#updateDappsBlacklistedStatus(unverifiedDappsArray, makeCatalogLive)
@@ -784,6 +799,12 @@ export class DappsController extends EventEmitter implements IDappsController {
     if (!isCatalogLive) {
       makeCatalogLive()
       this.emitUpdate()
+    }
+    // The check yields, so the phishing list may have changed after a part of the new catalog was
+    // checked. The sync that the change started may have checked the previous catalog only.
+    if (this.#phishing.listVersion !== phishingListVersion) {
+      this.#dappsPhishingListVersion = phishingListVersion
+      this.#syncDappsBlacklistedStatusIfPhishingChanged()
     }
     await this.#storage.set('dappsV2', Array.from(dappsMap.values()))
     await this.#storage.set('lastDappsUpdateVersion', this.#appVersion)
@@ -870,25 +891,27 @@ export class DappsController extends EventEmitter implements IDappsController {
   }
 
   /**
-   * Checks the saved apps again when the phishing list asks for it. Not before the saved apps are
-   * loaded: the request stays until then, as a check with no apps would drop it.
+   * Checks all apps again when the phishing list is not the one they were last checked against.
+   * Called when either of the two is loaded or changes, and does nothing until both are loaded.
+   * Any other version counts, not only a newer one, so the saved statuses always match the list
+   * in use (see `PhishingController.listVersion`).
    */
   #syncDappsBlacklistedStatusIfPhishingChanged() {
-    if (!this.#isReady || !this.#phishing.shouldSyncDapps) return
+    const { listVersion } = this.#phishing
+    if (!this.#isReady || listVersion === null) return
+    if (listVersion === this.#dappsPhishingListVersion) return
 
-    this.#syncDappsBlacklistedStatusWithPhishing().catch((error) =>
+    this.#dappsPhishingListVersion = listVersion
+    this.#syncDappsBlacklistedStatusWithPhishing(listVersion).catch((error) =>
       this.emitError({
         level: 'silent',
         message: 'Failed to update the scam status of the apps',
         error
       })
     )
-    this.#phishing.resetShouldSyncDapps()
   }
 
-  async #syncDappsBlacklistedStatusWithPhishing() {
-    if (!this.#dapps.size) return
-
+  async #syncDappsBlacklistedStatusWithPhishing(listVersion: number) {
     const syncId = ++this.#blacklistSyncId
     const updatedStatuses = new Map<string, BlacklistedStatus>()
     // In slices, as the catalog holds thousands of apps and the thread is shared with the UI on
@@ -900,18 +923,23 @@ export class DappsController extends EventEmitter implements IDappsController {
       updatedStatuses.set(dappId, updatedStatus)
     })
 
-    // A newer phishing list started a sync of its own, and its results are the ones to keep
-    if (syncId !== this.#blacklistSyncId || !updatedStatuses.size) return
+    // Another phishing list started a sync of its own, and its results are the ones to keep
+    if (syncId !== this.#blacklistSyncId) return
 
-    // Applied to the records as they are now, as the user may have changed one while the loop
-    // yielded
-    updatedStatuses.forEach((blacklisted, dappId) => {
-      const dapp = this.#dapps.get(dappId)
-      if (dapp) this.#dapps.set(dappId, { ...dapp, blacklisted })
-    })
+    if (updatedStatuses.size) {
+      // Applied to the records as they are now, as the user may have changed one while the loop
+      // yielded
+      updatedStatuses.forEach((blacklisted, dappId) => {
+        const dapp = this.#dapps.get(dappId)
+        if (dapp) this.#dapps.set(dappId, { ...dapp, blacklisted })
+      })
 
-    this.emitUpdate()
-    await this.#storage.set('dappsV2', Array.from(this.#dapps.values()))
+      this.emitUpdate()
+      await this.#storage.set('dappsV2', Array.from(this.#dapps.values()))
+    }
+
+    // After the statuses, so closing the app between the two writes only repeats the check
+    await this.#storage.set('dappsPhishingListVersion', listVersion)
   }
 
   /**
@@ -1893,8 +1921,8 @@ export class DappsController extends EventEmitter implements IDappsController {
         // which the user may silence - apart from one about the document embedding it.
         this.#dappToConnectContextStatus = contextStatus
         // A site that is already on the scam lists gets the stronger warning instead. Not tied to
-        // the scam checker - it can be turned off to avoid its network requests, while this check
-        // runs fully on the device.
+        // the setting that turns the scam list updates off - it stops network requests only, while
+        // this check runs fully on the device.
         this.dappToConnectImpersonation =
           effectiveStatus === 'BLACKLISTED'
             ? null
@@ -2099,8 +2127,8 @@ export class DappsController extends EventEmitter implements IDappsController {
   /**
    * True when the scam checker flags the app at `url`, or the page embedding it, as unsafe:
    * blacklisted, or hosted on a suspicious platform without the user having trusted it. Used to
-   * keep auto-login away from such apps, since it signs without showing the warning. While the
-   * scam checker is turned off nothing is flagged, so auto-login keeps working as usual.
+   * keep auto-login away from such apps, since it signs without showing the warning. Also when the
+   * scam list updates are turned off, as the checks still run against the list the app has.
    */
   isDappFlaggedAsUnsafe(url: string, sessionId?: string): boolean {
     const bannerId = this.getDappVerificationBanner([url], { sessionId })?.id

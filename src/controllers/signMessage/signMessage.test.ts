@@ -174,6 +174,8 @@ describe('SignMessageController', () => {
         await storageCtrl.set('selectedAccount', account.addr)
         await storageCtrl.set('dappsV2', getDappVerificationTestDapps())
         await storageCtrl.set('lastDappsUpdateVersion', '1.0.0')
+        // Checked against the list of the test app already, so the statuses above are kept
+        await storageCtrl.set('dappsPhishingListVersion', 1)
       },
       { skipAccountStateLoad: false, overrides: { keystoreSigners: { internal: InternalSigner } } }
     )

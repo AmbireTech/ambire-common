@@ -89,6 +89,11 @@ export type StorageProps = {
   dapps: Dapp[]
   recentDapps: RecentDappEntry[]
   disguisedAsMetaMaskDapps: string[]
+  /**
+   * The version of the phishing list that all of `dappsV2` was last checked against. Written only
+   * once such a check ends.
+   */
+  dappsPhishingListVersion: number | null
   trending: {
     updatedAt: number
     tokens: TrendingToken[]

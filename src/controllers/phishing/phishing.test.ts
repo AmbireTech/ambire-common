@@ -692,8 +692,8 @@ describe('PhishingController', () => {
       ])
     })
 
-    test('asks for the saved apps to be checked again on the first start with a bundled list only', async () => {
-      // List updates turned off, so no update ever stores changes or asks for a new check
+    test('stores an empty record in place of the changes made for another bundled list', async () => {
+      // List updates turned off, so no update ever replaces the stored changes
       const startApp = async (storedChanges: unknown) => {
         const { mainCtrl } = await makeMainController(
           async (storageCtrl) => {
@@ -710,14 +710,14 @@ describe('PhishingController', () => {
         )
         await mainCtrl.phishing.init()
         return {
-          shouldSyncDapps: mainCtrl.phishing.shouldSyncDapps,
+          listVersion: mainCtrl.phishing.listVersion,
           storedChanges: await mainCtrl.storage.get('phishingListChanges', null)
         }
       }
 
       // The first start: nothing stored for this list
       const firstStart = await startApp(null)
-      expect(firstStart.shouldSyncDapps).toBe(true)
+      expect(firstStart.listVersion).toBe(BUNDLED_VERSION)
       expect(firstStart.storedChanges).toEqual({
         baseVersion: BUNDLED_VERSION,
         version: BUNDLED_VERSION,
@@ -729,7 +729,7 @@ describe('PhishingController', () => {
 
       // The next start with the same bundled list
       const nextStart = await startApp(firstStart.storedChanges)
-      expect(nextStart.shouldSyncDapps).toBe(false)
+      expect(nextStart.listVersion).toBe(BUNDLED_VERSION)
       expect(nextStart.storedChanges).toEqual(firstStart.storedChanges)
 
       // An app update that ships a newer list
@@ -738,7 +738,7 @@ describe('PhishingController', () => {
         baseVersion: BUNDLED_VERSION - 5,
         version: BUNDLED_VERSION - 5
       })
-      expect(afterAppUpdate.shouldSyncDapps).toBe(true)
+      expect(afterAppUpdate.listVersion).toBe(BUNDLED_VERSION)
       expect(afterAppUpdate.storedChanges).toEqual(firstStart.storedChanges)
     })
 
