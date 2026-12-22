@@ -182,18 +182,18 @@ export type StoredLatticeSession = {
 }
 
 /**
- * The saved pairings of Ambire Ice devices, by the device id each device reports (the
- * `meta.deviceId` of its keys). A pairing is the host key and the credential the device issued
- * for it, so it is encrypted with the main key, stored apart from the keys and seeds and never
+ * A secret a hardware wallet needs to stay connected to this app (e.g. the pairing of an Ambire
+ * Ice: the host key and the credential the device issued for it), one per key type and device
+ * id (the `meta.deviceId` of its keys). The keystore doesn't read it, the app that saved it
+ * does. It is encrypted with the main key, stored apart from the keys and seeds and never
  * synced. `version` changes when the stored shape does, as in `StoredLatticeSession`.
  */
-export type StoredAmbireIcePairings = Record<
-  string,
-  {
-    version: number
-    encrypted: AESGCMEncrypted
-  }
->
+export type StoredDeviceSecret = {
+  keyType: ExternalKey['type']
+  deviceId: string
+  version: number
+  encrypted: AESGCMEncrypted
+}
 
 export type MainKeyEncryptedWithSecret = {
   id: string

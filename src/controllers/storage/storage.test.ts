@@ -556,14 +556,19 @@ describe('StorageController', () => {
 
     test('removes the plain Ambire Ice pairing and leaves the encrypted ones', async () => {
       const storage = produceMemoryStore()
-      const encryptedPairings = {
-        'ICE-1': { version: 1, encrypted: { cipherType: 'AES-GCM', ciphertext: 'aa', iv: 'bb' } }
-      }
+      const encryptedPairings = [
+        {
+          keyType: 'ambire' as const,
+          deviceId: 'ICE-1',
+          version: 1,
+          encrypted: { cipherType: 'AES-GCM' as const, ciphertext: 'aa', iv: 'bb' }
+        }
+      ]
       const storageCtrl = await bootWithPendingMigrations(
         [MIGRATION_KEY],
         {
           ambireIceThpPairing: { staticKey: 'ab'.repeat(32), credentials: [] },
-          keystoreAmbireIcePairings: encryptedPairings
+          keystoreDeviceSecrets: encryptedPairings
         },
         storage
       )
@@ -573,7 +578,7 @@ describe('StorageController', () => {
       // Read from the raw storage without the key's type, as the key is not in `StorageProps`
       const getRemovedKey = storage.get as (key: string, defaultValue: null) => Promise<unknown>
       expect(await getRemovedKey('ambireIceThpPairing', null)).toBeNull()
-      expect(await storageCtrl.get('keystoreAmbireIcePairings', {})).toEqual(encryptedPairings)
+      expect(await storageCtrl.get('keystoreDeviceSecrets', [])).toEqual(encryptedPairings)
       expect(passed).toContain(MIGRATION_KEY)
     })
   })

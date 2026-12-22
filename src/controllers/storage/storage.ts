@@ -246,7 +246,7 @@ export class StorageController extends EventEmitter implements IStorageControlle
   /**
    * Removes the Ambire Ice pairing that earlier builds kept in plain storage, as one entry for
    * all devices. The keystore keeps them encrypted now, one per device (see
-   * `KeystoreController.saveAmbireIcePairing`), so those devices get paired again. The accounts
+   * `KeystoreController.saveDeviceSecret`), so those devices get paired again. The accounts
    * and keys stay as they are.
    *
    * Safe to re-run: removing a key that is not stored does nothing.

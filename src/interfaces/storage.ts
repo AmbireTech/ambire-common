@@ -24,7 +24,7 @@ import { Domains } from './domains'
 import {
   Key,
   MainKeyEncryptedWithSecret,
-  StoredAmbireIcePairings,
+  StoredDeviceSecret,
   StoredKey,
   StoredKeystoreSeed,
   StoredLatticeSession
@@ -84,7 +84,7 @@ export type StorageProps = {
   keystoreKeys: StoredKey[]
   keystoreSeeds: StoredKeystoreSeed[]
   keystoreLatticeSession: StoredLatticeSession | null
-  keystoreAmbireIcePairings: StoredAmbireIcePairings
+  keystoreDeviceSecrets: StoredDeviceSecret[]
   // Dapps
   dappsV2: Dapp[]
   dapps: Dapp[]
