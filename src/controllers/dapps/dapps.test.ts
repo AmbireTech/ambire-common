@@ -535,6 +535,8 @@ describe('DappsController', () => {
         expect(getStatus(connectedDapp.id)).toBe('FAILED_TO_GET')
         // Needs no list
         expect(getStatus(sharedHostingDapp.id)).toBe('SUSPICIOUS_HOSTING')
+        // Keeps auto-login away, as the app may be on the list
+        expect(controller.isDappFlaggedAsUnsafe(connectedDapp.url)).toBe(true)
         // Explore must not wait for a list that never comes
         expect(controller.isReadyToDisplayDapps).toBe(true)
       } finally {

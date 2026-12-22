@@ -1027,7 +1027,7 @@ export class SignMessageController
 
   /**
    * Whether auto-login can't be turned on for the requesting app, because the scam checker flags
-   * it as unsafe. Clears as soon as the user trusts the app from the warning.
+   * it as unsafe or could not check it. Clears as soon as the user trusts the app from the warning.
    */
   get isAutoLoginBlockedByScamChecker(): boolean {
     if (!this.#dapps || !this.dapp?.url) return false

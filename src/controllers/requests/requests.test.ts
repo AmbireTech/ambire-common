@@ -7041,7 +7041,8 @@ describe('SIWE auto-login and signing authentication', () => {
 
   test.each([
     ['blacklisted', DAPP_VERIFICATION_BANNER_IDS.BLACKLISTED],
-    ['hosted on a suspicious platform', DAPP_VERIFICATION_BANNER_IDS.SUSPICIOUS_HOSTING]
+    ['hosted on a suspicious platform', DAPP_VERIFICATION_BANNER_IDS.SUSPICIOUS_HOSTING],
+    ['not verified', DAPP_VERIFICATION_BANNER_IDS.FAILED_TO_GET_OR_UNKNOWN]
   ])(
     'does not sign on the user behalf for an app that is %s, even with an active policy',
     async (_, bannerId) => {
@@ -7077,7 +7078,6 @@ describe('SIWE auto-login and signing authentication', () => {
 
   test.each([
     ['still being verified', DAPP_VERIFICATION_BANNER_IDS.LOADING],
-    ['not verified', DAPP_VERIFICATION_BANNER_IDS.FAILED_TO_GET_OR_UNKNOWN],
     ['not in the catalog', DAPP_VERIFICATION_BANNER_IDS.NOT_IN_CATALOG]
   ])('signs on the user behalf for an app that is %s', async (_, bannerId) => {
     const { controller, autoLoginCtrl, dappsCtrl } = await prepareTest(

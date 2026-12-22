@@ -1989,16 +1989,18 @@ export class DappsController extends EventEmitter implements IDappsController {
 
   /**
    * True when the scam checker flags the app at `url`, or the page embedding it, as unsafe:
-   * blacklisted, or hosted on a suspicious platform without the user having trusted it. Used to
-   * keep auto-login away from such apps, since it signs without showing the warning. Also when the
-   * scam list updates are turned off, as the checks still run against the list the app has.
+   * blacklisted, hosted on a suspicious platform without the user having trusted it, or not checked,
+   * e.g. because the scam list could not be read. Used to keep auto-login away from such apps, since
+   * it signs without showing the warning. Also when the scam list updates are turned off, as the
+   * checks still run against the list the app has.
    */
   isDappFlaggedAsUnsafe(url: string, sessionId?: string): boolean {
     const bannerId = this.getDappVerificationBanner([url], { sessionId })?.id
 
     return (
       bannerId === DAPP_VERIFICATION_BANNER_IDS.BLACKLISTED ||
-      bannerId === DAPP_VERIFICATION_BANNER_IDS.SUSPICIOUS_HOSTING
+      bannerId === DAPP_VERIFICATION_BANNER_IDS.SUSPICIOUS_HOSTING ||
+      bannerId === DAPP_VERIFICATION_BANNER_IDS.FAILED_TO_GET_OR_UNKNOWN
     )
   }
 
