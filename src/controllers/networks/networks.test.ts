@@ -873,6 +873,26 @@ describe('Networks Controller - merge networks from another device', () => {
     expect(controller.allNetworks).toEqual(networksBefore)
     expect(onAddOrUpdateNetworks).not.toHaveBeenCalled()
   })
+
+  test('does not sync the Colibri setting', async () => {
+    const { controller } = buildNetworksController()
+    await controller.initialLoadPromise
+    await settleBackgroundSync(controller)
+    const [offHere, onHere] = controller.allNetworks
+    await controller.updateNetwork({ isColibriEnabled: true }, onHere!.chainId)
+
+    await controller.mergeNetworks([
+      { ...offHere!, isColibriEnabled: true },
+      { ...onHere!, isColibriEnabled: false },
+      { ...CUSTOM_NETWORK, isColibriEnabled: true }
+    ])
+
+    const isColibriOn = (chainId: bigint) =>
+      !!controller.allNetworks.find((n) => n.chainId === chainId)?.isColibriEnabled
+    expect(isColibriOn(offHere!.chainId)).toBe(false)
+    expect(isColibriOn(onHere!.chainId)).toBe(true)
+    expect(isColibriOn(CUSTOM_NETWORK.chainId)).toBe(false)
+  })
 })
 
 describe('Networks Controller - disable all networks except Ethereum', () => {

@@ -478,6 +478,13 @@ describe('appDataSync payload', () => {
       expect(() => serializeAndParse(payload)).toThrow('invalid max privacy')
     })
 
+    it('rejects a max privacy state that is not a boolean', () => {
+      const payload: any = buildFullPayload()
+      payload.settings.isMaxPrivacyOn = 'yes'
+
+      expect(() => serializeAndParse(payload)).toThrow('invalid max privacy state')
+    })
+
     it('accepts the settings of an older version, without max privacy', () => {
       const payload = buildFullPayload()
 
