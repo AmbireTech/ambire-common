@@ -5,6 +5,10 @@ import { join } from 'path'
 import { describe, expect, jest, test } from '@jest/globals'
 
 import {
+  buildPhishingListBinary,
+  getDomainKey
+} from '../../../scripts/phishing/buildPhishingListBinary'
+import {
   applyPhishingListDelta,
   BundledPhishingList,
   fromStoredPhishingListChanges,
@@ -18,12 +22,6 @@ import {
   PhishingListDelta,
   toStoredPhishingListChanges
 } from './phishingList'
-
-// A CommonJS script, as the webpack config and the native builds run it with plain node
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const phishingListBuilder = require('../../../scripts/phishing/buildPhishingListBinary')
-
-const { buildPhishingListBinary, getDomainKey } = phishingListBuilder
 
 const ADDRESS_A = '0x1111111111111111111111111111111111111111'
 const ADDRESS_B = '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd'
@@ -261,7 +259,11 @@ describe('phishingList', () => {
     const snapshot = JSON.parse(
       readFileSync(join(__dirname, '../../consts/phishing/snapshot.json'), 'utf8')
     )
-    const bundle = parseBundledPhishingList(new Uint8Array(buildPhishingListBinary(snapshot)))
+    const binary = readFileSync(join(__dirname, '../../consts/phishing/bundled/phishing-list.bin'))
+    // The file the apps ship with was built from the snapshot, and not edited or left behind
+    expect(binary.equals(buildPhishingListBinary(snapshot))).toBe(true)
+
+    const bundle = parseBundledPhishingList(new Uint8Array(binary))
     const changes = getNoPhishingListChanges(bundle)
 
     expect(bundle.version).toBe(snapshot.version)

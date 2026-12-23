@@ -1,13 +1,15 @@
 # The bundled phishing list snapshot
 
 `src/consts/phishing/snapshot.json` is a copy of the relayer's phishing list (scam domains and
-addresses). Every build ships with it.
+addresses). `src/consts/phishing/bundled/phishing-list.bin` is the same list as a compact binary file.
+Every build ships with that file.
 
 ## Rules
 
-- NEVER edit `snapshot.json` by hand. Always run the script.
-- NEVER import `snapshot.json` from app or library code. It must not go into a JS bundle: the build
-  turns it into a binary file (`buildPhishingListBinary.js`).
+- NEVER edit `snapshot.json` or `phishing-list.bin` by hand. Always run the script. It writes both
+  (`buildPhishingListBinary.ts` builds the binary), and a test fails when they do not match.
+- NEVER import `snapshot.json` from app or library code. It must not go into a JS bundle.
+- NEVER add another file to `src/consts/phishing/bundled`. The Android app ships everything in it.
 - The app keeps the changes downloaded since the bundle as plain strings (`libs/phishingList`), and
   only the bundled list as hashes. Keep it one way. NEVER make the storage depend on the size of
   the changes at runtime (for example hashing them above a limit).
@@ -16,7 +18,8 @@ addresses). Every build ships with it.
 
 - Run `npm run phishing:update:snapshot` (`scripts/updatePhishingSnapshot.ts`). It gets the full
   list from the relayer in one request and writes the snapshot: the version, then the addresses
-  (lowercase) and the domains, each list sorted, with no duplicates and one entry per line.
+  (lowercase) and the domains, each list sorted, with no duplicates and one entry per line. Then it
+  builds the binary file from the snapshot.
 - `.github/workflows/update-phishing-snapshot.yml` runs it every Monday. When the list changed, it
   opens a PR, runs the unit tests and the lint and type check on it, and merges it if they pass. An
   update that passes gets no review.

@@ -7,7 +7,7 @@ import { includesKey } from '../sortedKeys/sortedKeys'
  * The phishing list the apps ship with, and the changes downloaded since.
  *
  * The bundled list is a binary file built from the committed snapshot by
- * `scripts/phishing/buildPhishingListBinary.js` (the format is described there). Domains are kept
+ * `scripts/phishing/buildPhishingListBinary.ts` (the format is described there). Domains are kept
  * as the first 6 bytes of their SHA-256, so the ~470k listed domains are ~2.8 MB instead of tens of
  * MB of strings. With ~470k keys among 2^48, an unlisted domain matches a listed key with a chance of
  * about 1 in 600 million. Addresses are kept whole.

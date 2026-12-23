@@ -1,7 +1,6 @@
-// eslint-disable-next-line @typescript-eslint/no-require-imports
-const { buildPhishingListBinary } = require('../../scripts/phishing/buildPhishingListBinary')
+import { buildPhishingListBinary } from '../../scripts/phishing/buildPhishingListBinary'
 
-/** The list a test app ships with: the snapshot shape the build step reads. */
+/** The list a test app ships with: the shape of the snapshot. */
 export type TestPhishingList = {
   version?: number
   domains?: string[]
@@ -9,7 +8,7 @@ export type TestPhishingList = {
 }
 
 /**
- * The bundled phishing list loader of a test app, built with the same build step as the apps.
+ * The bundled phishing list loader of a test app, built the same way as the file of the apps.
  * Empty by default: no domain or address is listed, so every check passes.
  */
 export const makeBundledPhishingListLoader = ({

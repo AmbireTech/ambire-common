@@ -176,8 +176,8 @@ export class PhishingController extends EventEmitter implements IPhishingControl
     ui: IUiController
     featureFlags: IFeatureFlagsController
     /**
-     * Reads the phishing list file the app ships with (built by
-     * `scripts/phishing/buildPhishingListBinary.js`). Only the platform knows where it is: a file
+     * Reads the phishing list file the app ships with
+     * (`src/consts/phishing/bundled/phishing-list.bin`). Only the platform knows where it is: a file
      * in the extension package, a native asset in the mobile app.
      */
     getBundledPhishingList: () => Promise<Uint8Array>

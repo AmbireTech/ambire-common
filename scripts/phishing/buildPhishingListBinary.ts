@@ -1,12 +1,14 @@
-/* eslint-disable @typescript-eslint/no-require-imports */
+import { createHash } from 'crypto'
+
+import { PhishingSnapshot } from './snapshot'
 
 /**
  * Builds the binary phishing list the apps ship with, from the committed snapshot
- * (`src/consts/phishing/snapshot.json`). Runs at build time: the extension's webpack config and the
- * mobile native builds call it, so it is plain CommonJS with Node's own crypto and no TypeScript
- * step.
+ * (`src/consts/phishing/snapshot.json`). `scripts/updatePhishingSnapshot.ts` runs it each time it
+ * updates the snapshot, and commits the file next to it. The app builds only copy that file.
  *
- * The same snapshot always gives the same bytes, so the build stays reproducible.
+ * The same snapshot always gives the same bytes, so the tests can check that the committed file
+ * was built from the committed snapshot.
  *
  * Format (all numbers big-endian):
  * - bytes 0-3: the magic "AMPL"
@@ -20,12 +22,7 @@
  *
  * `src/libs/phishingList/phishingList.ts` reads this format. Keep the two in step: the tests build a
  * file here and read it there.
- *
- * Usage: node buildPhishingListBinary.js <snapshot.json> <output.bin>
  */
-const { createHash } = require('crypto')
-const { mkdirSync, readFileSync, writeFileSync } = require('fs')
-const path = require('path')
 
 const MAGIC = 'AMPL'
 const FORMAT_VERSION = 1
@@ -37,11 +34,11 @@ const MAX_UINT32 = 0xffffffff
 const HEX_CHARACTERS = '0123456789abcdef'
 
 /** The lookup key of a domain: the first 6 bytes of the SHA-256 of its UTF-8 bytes. */
-const getDomainKey = (domain) =>
+export const getDomainKey = (domain: string): Buffer =>
   createHash('sha256').update(domain, 'utf8').digest().subarray(0, DOMAIN_KEY_BYTES)
 
 /** The 20 bytes of an address written as `0x` and 40 hex characters, in any case. */
-const getAddressBytes = (address) => {
+const getAddressBytes = (address: string): Buffer => {
   const lowercase = address.toLowerCase()
   if (lowercase.length !== 2 + ADDRESS_BYTES * 2 || !lowercase.startsWith('0x'))
     throw new Error(`The phishing snapshot holds an address that is not 20 bytes: ${address}`)
@@ -56,13 +53,13 @@ const getAddressBytes = (address) => {
 }
 
 /** Sorts the keys byte by byte and drops duplicates. */
-const toSortedUniqueKeys = (keys) => {
+const toSortedUniqueKeys = (keys: Buffer[]): Buffer[] => {
   const sorted = [...keys].sort(Buffer.compare)
 
-  return sorted.filter((key, index) => index === 0 || !key.equals(sorted[index - 1]))
+  return sorted.filter((key, index) => index === 0 || !key.equals(sorted[index - 1]!))
 }
 
-const assertSnapshotShape = (snapshot) => {
+const assertSnapshotShape = (snapshot: PhishingSnapshot) => {
   if (!snapshot || typeof snapshot !== 'object')
     throw new Error('The phishing snapshot is not an object')
   const { version, domains, addresses } = snapshot
@@ -78,7 +75,7 @@ const assertSnapshotShape = (snapshot) => {
  * Builds the binary list from a parsed snapshot (`{ version, addresses, domains }`). Two domains
  * whose keys are the same are both listed, so one key is enough for them.
  */
-const buildPhishingListBinary = (snapshot) => {
+export const buildPhishingListBinary = (snapshot: PhishingSnapshot): Buffer => {
   assertSnapshotShape(snapshot)
 
   const domainKeys = toSortedUniqueKeys(snapshot.domains.map(getDomainKey))
@@ -92,35 +89,4 @@ const buildPhishingListBinary = (snapshot) => {
   header.writeUInt32BE(addresses.length, 16)
 
   return Buffer.concat([header, ...domainKeys, ...addresses])
-}
-
-/** Reads the snapshot file, builds the binary list and writes it, creating the folder if needed. */
-const buildPhishingListBinaryFile = (snapshotPath, outputPath) => {
-  const snapshot = JSON.parse(readFileSync(snapshotPath, 'utf8'))
-  const binary = buildPhishingListBinary(snapshot)
-  mkdirSync(path.dirname(outputPath), { recursive: true })
-  writeFileSync(outputPath, binary)
-
-  return { version: snapshot.version, bytes: binary.length }
-}
-
-if (require.main === module) {
-  const [snapshotPath, outputPath] = process.argv.slice(2)
-  if (!snapshotPath || !outputPath) {
-    console.error('Usage: node buildPhishingListBinary.js <snapshot.json> <output.bin>')
-    process.exit(1)
-  }
-  const { version, bytes } = buildPhishingListBinaryFile(snapshotPath, outputPath)
-  console.log(`Built the phishing list ${outputPath} (version ${version}, ${bytes} bytes)`)
-}
-
-module.exports = {
-  ADDRESS_BYTES,
-  DOMAIN_KEY_BYTES,
-  FORMAT_VERSION,
-  HEADER_BYTES,
-  MAGIC,
-  buildPhishingListBinary,
-  buildPhishingListBinaryFile,
-  getDomainKey
 }

@@ -1,8 +1,9 @@
 name: Update the phishing list snapshot
 
 # The wallet ships with a snapshot of the relayer's phishing list (scam domains and addresses). Every
-# Monday this regenerates `src/consts/phishing/snapshot.json` with `npm run phishing:update:snapshot`
-# (see `scripts/phishing/AGENTS.md`), then:
+# Monday this regenerates `src/consts/phishing/snapshot.json`, and the binary file built from it that
+# the apps ship with, with `npm run phishing:update:snapshot` (see `scripts/phishing/AGENTS.md`),
+# then:
 #
 # - The snapshot changed: opens a PR with the changes (or updates the PR that is already open),
 #   runs the unit tests and the lint and type check on it, and merges it when all of them pass.
@@ -65,6 +66,7 @@ env:
   BASE_BRANCH: v2
   PR_BRANCH: automation/update-phishing-snapshot
   SNAPSHOT_PATH: src/consts/phishing/snapshot.json
+  BINARY_PATH: src/consts/phishing/bundled/phishing-list.bin
   ARTIFACT_NAME: phishing-snapshot
   OUTPUT_ARTIFACT_NAME: phishing-snapshot-output
   # Comma-separated GitHub logins: assigned to the PR and tagged when the update or its tests fail
@@ -119,7 +121,7 @@ jobs:
           echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
           # `git status` and not `git diff`, so that a snapshot that is not on the base branch yet
           # counts as a change too
-          snapshot_status=$(git status --porcelain -- "$SNAPSHOT_PATH")
+          snapshot_status=$(git status --porcelain -- "$SNAPSHOT_PATH" "$BINARY_PATH")
           if [ -z "$snapshot_status" ]; then
             echo "The snapshot hasn't changed"
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -129,7 +131,9 @@ jobs:
 
       - name: Prepare the upload 🗂️
         if: steps.changes.outputs.changed == 'true'
-        run: cp "$SNAPSHOT_PATH" "$RUNNER_TEMP/phishing-snapshot/snapshot.json"
+        run: |
+          cp "$SNAPSHOT_PATH" "$RUNNER_TEMP/phishing-snapshot/snapshot.json"
+          cp "$BINARY_PATH" "$RUNNER_TEMP/phishing-snapshot/phishing-list.bin"
 
       - name: Upload the snapshot 📦
         if: steps.changes.outputs.changed == 'true'
@@ -190,7 +194,6 @@ jobs:
           BASE_SHA: ${{ needs.generate.outputs.base_sha }}
           WORKFLOW_PATH: .github/workflows/update-phishing-snapshot.yml
         run: |
-          snapshot_file="$RUNNER_TEMP/phishing-snapshot/snapshot.json"
           body_file="$RUNNER_TEMP/phishing-snapshot-pr-body.md"
           # The script's summary gives the old and new version and the added and removed counts
           {
@@ -201,27 +204,40 @@ jobs:
             echo "Opened by [\`$WORKFLOW_PATH\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$BASE_BRANCH/$WORKFLOW_PATH). The workflow merges this PR when the unit tests and the lint and type check pass on it. Don't push to this branch: the next run replaces it."
           } > "$body_file"
 
-          # The blob of the snapshot. The request is passed as a file, as the base64 of the snapshot
-          # is longer than the limit of a single command-line argument
-          content_path="$RUNNER_TEMP/phishing-snapshot.base64"
-          blob_request_path="$RUNNER_TEMP/phishing-snapshot-blob.json"
-          base64 -w 0 "$snapshot_file" > "$content_path"
-          jq -n --rawfile content "$content_path" '{content: $content, encoding: "base64"}' \
-            > "$blob_request_path"
-          blob_sha=$(gh api -X POST "repos/$GITHUB_REPOSITORY/git/blobs" --input "$blob_request_path" --jq '.sha')
-          # A blob's sha is the hash of its bytes, so this fails if GitHub didn't store the
-          # generated file exactly (e.g. a cut upload)
-          expected_blob_sha=$(git hash-object --no-filters "$snapshot_file")
-          if [ "$blob_sha" != "$expected_blob_sha" ]; then
-            echo "GitHub stored the snapshot as the blob $blob_sha, but the generated file is $expected_blob_sha" >&2
-            exit 1
-          fi
+          # Creates the blob of a file and sets `blob_sha`. The request is passed as a file, as the
+          # base64 of the snapshot is longer than the limit of a single command-line argument. Not
+          # called with `$(...)`, where a failed command would not stop the function
+          create_blob() {
+            local file="$1"
+            local content_path="$RUNNER_TEMP/phishing-snapshot.base64"
+            local blob_request_path="$RUNNER_TEMP/phishing-snapshot-blob.json"
+            base64 -w 0 "$file" > "$content_path"
+            jq -n --rawfile content "$content_path" '{content: $content, encoding: "base64"}' \
+              > "$blob_request_path"
+            blob_sha=$(gh api -X POST "repos/$GITHUB_REPOSITORY/git/blobs" --input "$blob_request_path" --jq '.sha')
+            # A blob's sha is the hash of its bytes, so this fails if GitHub didn't store the
+            # generated file exactly (e.g. a cut upload)
+            expected_blob_sha=$(git hash-object --no-filters "$file")
+            if [ "$blob_sha" != "$expected_blob_sha" ]; then
+              echo "GitHub stored $file as the blob $blob_sha, but the generated file is $expected_blob_sha" >&2
+              exit 1
+            fi
+          }
+          create_blob "$RUNNER_TEMP/phishing-snapshot/snapshot.json"
+          snapshot_blob_sha="$blob_sha"
+          create_blob "$RUNNER_TEMP/phishing-snapshot/phishing-list.bin"
+          binary_blob_sha="$blob_sha"
 
-          # The tree of the commit the snapshot was generated from, with the new snapshot
+          # The tree of the commit the snapshot was generated from, with the new files
           base_tree_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$BASE_SHA" --jq '.tree.sha')
           tree_request_path="$RUNNER_TEMP/phishing-snapshot-tree.json"
-          jq -n --arg base_tree "$base_tree_sha" --arg path "$SNAPSHOT_PATH" --arg sha "$blob_sha" \
-            '{base_tree: $base_tree, tree: [{path: $path, mode: "100644", type: "blob", sha: $sha}]}' \
+          jq -n --arg base_tree "$base_tree_sha" \
+            --arg snapshot_path "$SNAPSHOT_PATH" --arg snapshot_sha "$snapshot_blob_sha" \
+            --arg binary_path "$BINARY_PATH" --arg binary_sha "$binary_blob_sha" \
+            '{base_tree: $base_tree, tree: [
+              {path: $snapshot_path, mode: "100644", type: "blob", sha: $snapshot_sha},
+              {path: $binary_path, mode: "100644", type: "blob", sha: $binary_sha}
+            ]}' \
             > "$tree_request_path"
           tree_sha=$(gh api -X POST "repos/$GITHUB_REPOSITORY/git/trees" --input "$tree_request_path" --jq '.sha')
 

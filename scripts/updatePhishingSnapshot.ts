@@ -1,6 +1,7 @@
 import { promises as fsPromises } from 'fs'
 import path from 'path'
 
+import { buildPhishingListBinary } from './phishing/buildPhishingListBinary'
 import {
   assertCanReplace,
   buildPhishingSnapshot,
@@ -11,7 +12,8 @@ import {
 } from './phishing/snapshot'
 
 // Regenerates `src/consts/phishing/snapshot.json`, the copy of the relayer's phishing list
-// (scam domains and addresses) that ships with the wallet. Run it with
+// (scam domains and addresses), and `src/consts/phishing/bundled/phishing-list.bin`, the file built
+// from it that ships with the wallet. Run it with
 // `npm run phishing:update:snapshot`; `.github/workflows/update-phishing-snapshot.yml` runs it every
 // week. It is NOT called at runtime, and app code must not import the snapshot (see
 // `scripts/phishing/AGENTS.md`).
@@ -34,6 +36,7 @@ const PHISHING_LIST_URL = 'https://cena.ambire.com/api/v3/scamchecker/data'
 const FETCH_TIMEOUT_MS = 120 * 1000
 
 const outputPath = path.join(__dirname, '..', 'src', 'consts', 'phishing', 'snapshot.json')
+const binaryOutputPath = path.join(path.dirname(outputPath), 'bundled', 'phishing-list.bin')
 
 const fetchPhishingList = async (): Promise<PhishingSnapshot> => {
   const response = await fetch(PHISHING_LIST_URL, {
@@ -68,9 +71,11 @@ const run = async () => {
     allowShrink: process.env.PHISHING_SNAPSHOT_ALLOW_SHRINK === 'true'
   })
   const serialized = serializePhishingSnapshot(snapshot)
+  const binary = buildPhishingListBinary(snapshot)
 
-  await fsPromises.mkdir(path.dirname(outputPath), { recursive: true })
+  await fsPromises.mkdir(path.dirname(binaryOutputPath), { recursive: true })
   await fsPromises.writeFile(outputPath, serialized, 'utf8')
+  await fsPromises.writeFile(binaryOutputPath, binary)
 
   const summary = getPhishingSnapshotSummary(previous, snapshot)
   if (process.env.PHISHING_SNAPSHOT_SUMMARY_PATH) {
@@ -80,6 +85,9 @@ const run = async () => {
   console.log(summary)
   console.log(
     `\nWrote ${path.relative(process.cwd(), outputPath)} (${(Buffer.byteLength(serialized, 'utf8') / 1024 / 1024).toFixed(2)} MB)`
+  )
+  console.log(
+    `Wrote ${path.relative(process.cwd(), binaryOutputPath)} (${(binary.length / 1024 / 1024).toFixed(2)} MB)`
   )
 }
 
