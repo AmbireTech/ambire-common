@@ -147,7 +147,7 @@ const getUserOwnedDappFields = (storedDapp: SavedDapp | undefined) => {
  * versions still have one, and so do the apps that the UI sends back.
  */
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
-const toSavedDapp = ({ blacklisted, ...savedDapp }: Dapp): SavedDapp => savedDapp
+const toSavedDapp = ({ blacklisted, ...savedDapp }: Dapp | SavedDapp): SavedDapp => savedDapp
 
 // The DappsController is responsible for the following tasks:
 // 1. Managing the dApp catalog

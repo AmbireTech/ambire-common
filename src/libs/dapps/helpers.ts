@@ -7,6 +7,7 @@ import {
   Dapp,
   DefiLlamaProtocol,
   RawTrendingToken,
+  SavedDapp,
   TrendingToken
 } from '../../interfaces/dapp'
 import { Platform } from '../../interfaces/platform'
@@ -246,9 +247,9 @@ const sortDapps = (a: Dapp, b: Dapp) => {
 
 const modifyDappPropsIfNeeded = (
   id: string,
-  dappsMap: Map<string, Dapp>,
+  dappsMap: Map<string, SavedDapp>,
   protocol: DefiLlamaProtocol,
-  onModify: (modifiedDapp: Dapp) => void
+  onModify: (modifiedDapp: SavedDapp) => void
 ) => {
   if (id === 'uniswap.org' || id === 'app.uniswap.org') {
     const uniswap = dappsMap.get(id)
@@ -391,7 +392,7 @@ export function isAccountAllowedForDapp(
 // Reconcile a dapp to the per-source connection invariant: `connectedSources` is the source of
 // truth and `isConnected` is always derived from it. Records written before per-source support
 // (or by a code path that updated only one of the two fields) can drift; this collapses them back.
-function normalizeDappConnection(dapp: Dapp): Dapp {
+function normalizeDappConnection(dapp: SavedDapp): SavedDapp {
   const connectedSources = Array.isArray(dapp.connectedSources)
     ? dapp.connectedSources
     : ((dapp.isConnected ? ['injected'] : []) as ConnectionSource[])

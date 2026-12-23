@@ -20,7 +20,7 @@ import { Account, AccountId, AccountPreferences } from './account'
 import { AutoLoginPoliciesByAccount, AutoLoginSettings } from './autoLogin'
 import { Selectors } from './contractInfo'
 import { ControllerInterface } from './controller'
-import { Dapp, RecentDappEntry, SavedDapp, TrendingToken } from './dapp'
+import { RecentDappEntry, SavedDapp, TrendingToken } from './dapp'
 import { Domains } from './domains'
 import {
   Key,
@@ -86,7 +86,7 @@ export type StorageProps = {
   keystoreLatticeSession: StoredLatticeSession | null
   // Dapps
   dappsV2: SavedDapp[]
-  dapps: Dapp[]
+  dapps: SavedDapp[]
   recentDapps: RecentDappEntry[]
   disguisedAsMetaMaskDapps: string[]
   trending: {

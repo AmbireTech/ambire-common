@@ -2,7 +2,7 @@ import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
 import { BIP44_STANDARD_DERIVATION_TEMPLATE } from '../../consts/derivation'
 import { FEATURE_FLAG_NAMES } from '../../consts/featureFlags'
 import { IAccountPickerController } from '../../interfaces/accountPicker'
-import { Dapp } from '../../interfaces/dapp'
+import { SavedDapp } from '../../interfaces/dapp'
 import { Domains } from '../../interfaces/domains'
 import { EmailVaultData } from '../../interfaces/emailVault'
 import { IEventEmitterRegistryController, Statuses } from '../../interfaces/eventEmitter'
@@ -887,9 +887,9 @@ export class StorageController extends EventEmitter implements IStorageControlle
       return
     }
 
-    const migratedDapps: Dapp[] = []
-    dapps.forEach((dapp: Dapp) => {
-      const updatedDapp: Dapp = {
+    const migratedDapps: SavedDapp[] = []
+    dapps.forEach((dapp: SavedDapp) => {
+      const updatedDapp: SavedDapp = {
         ...dapp,
         name: dapp.name || getDappNameFromId(dapp.id),
         description: dapp?.description?.startsWith('Custom app automatically added')
@@ -924,9 +924,9 @@ export class StorageController extends EventEmitter implements IStorageControlle
     const MIGRATION_KEY = 'migrateDappsAddConnectionSources'
     if (this.#passedMigrations.has(MIGRATION_KEY)) return
 
-    const dapps = await this.#storage.get('dappsV2', [] as Dapp[])
+    const dapps = await this.#storage.get('dappsV2', [] as SavedDapp[])
 
-    const hasConnectionDrift = (d: Dapp) =>
+    const hasConnectionDrift = (d: SavedDapp) =>
       !Array.isArray(d.connectedSources) || !!d.isConnected !== d.connectedSources.length > 0
     const needsMigration = dapps.some(hasConnectionDrift)
     if (needsMigration) {
@@ -950,11 +950,11 @@ export class StorageController extends EventEmitter implements IStorageControlle
     const MIGRATION_KEY = 'migrateDappsAddMissingIds'
     if (this.#passedMigrations.has(MIGRATION_KEY)) return
 
-    const dapps = await this.#storage.get('dappsV2', [] as Dapp[])
+    const dapps = await this.#storage.get('dappsV2', [] as SavedDapp[])
 
     if (dapps.some((d) => !d.id)) {
       const takenIds = new Set(dapps.filter((d) => !!d.id).map((d) => normalizeHostname(d.id)))
-      const migratedDapps: Dapp[] = []
+      const migratedDapps: SavedDapp[] = []
 
       dapps.forEach((dapp) => {
         if (dapp.id) {

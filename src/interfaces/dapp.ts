@@ -96,7 +96,7 @@ export type Dapp = PredefinedDapp & Partial<ExtraDappInfo>
  * An app as the `DappsController` keeps it, in memory and in the storage: without its scam status,
  * which only the `PhishingController` knows and which changes with the scam list.
  */
-export type SavedDapp = Omit<Dapp, 'blacklisted'>
+export type SavedDapp = Omit<Dapp, 'blacklisted'> & { blacklisted?: never }
 
 /**
  * When the website of an app served from an ENS name over IPFS (e.g. `tornadocash.eth.limo`)
