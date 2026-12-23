@@ -33,16 +33,27 @@ export class FeatureFlagsController extends EventEmitter implements IFeatureFlag
   #storage: IStorageController
 
   /**
+   * Whether max privacy is on: turned on as a whole with `setMaxPrivacy`, which turns every
+   * feature off and the new ones too (`newFeaturesOff`). It stays on when a feature is turned back
+   * on, as an exception, which is what turning one on from anywhere in the app does. Only the user
+   * turns it off: by turning the default privacy back on, by changing their privacy one option at
+   * a time (`leaveMaxPrivacy`), or by turning the new features back on.
+   *
+   * What only max privacy keeps off, and no flag covers, must check this and stay off while it
+   * is on (e.g. checking the accounts on the networks when importing them).
+   */
+  maxPrivacy: boolean = false
+
+  /**
    * Whether the features added in later versions that send requests to another service start
    * off for this user. The flags do that on their own: the ones not saved yet start off. Any
    * other such feature must check this and stay off.
    *
-   * Turned on with max privacy, which also turns every feature off, or on its own with
-   * `setNewFeaturesOff`, which keeps the features that are on now. Stays on when the user turns
-   * some features back on, as only the user turns it off: by turning the default privacy back
-   * on, or with `setNewFeaturesOff`.
+   * Always on under max privacy. Stays on when the user leaves max privacy one option at a time,
+   * as only the user turns it off: by turning the default privacy back on, or with
+   * `setNewFeaturesOff`.
    */
-  maxPrivacy: boolean = false
+  newFeaturesOff: boolean = false
 
   // Holds the initial load promise, so that one can wait until it completes
   initialLoadPromise?: Promise<void>
@@ -73,13 +84,17 @@ export class FeatureFlagsController extends EventEmitter implements IFeatureFlag
     // privacy choices of the user. Missing saved flags are not a failure: the read returns the
     // fallback and the defaults apply.
     // Reads can run in parallel, only the writes must not
-    const [features, savedMaxPrivacy] = await Promise.all([
+    const [features, savedMaxPrivacy, savedNewFeaturesOff] = await Promise.all([
       this.#storage.get('flags', {}),
-      this.#storage.get('maxPrivacy', false)
+      this.#storage.get('maxPrivacy', false),
+      this.#storage.get('newFeaturesOff', null)
     ])
     this.maxPrivacy = savedMaxPrivacy === true
-    // Under max privacy, the flags added in a later version start off too
-    const baseFlags = this.maxPrivacy ? maxPrivacyFeatureFlags : this.#flags
+    // Saved on its own since it can be on without max privacy. Before that, `maxPrivacy` was both,
+    // so a user who never saved it has the new features off when they have max privacy on
+    this.newFeaturesOff = this.maxPrivacy || savedNewFeaturesOff === true
+    // With the new features off, the flags added in a later version start off too
+    const baseFlags = this.newFeaturesOff ? maxPrivacyFeatureFlags : this.#flags
     this.#flags = { ...baseFlags, ...pickKnownFlags(features || {}) }
     this.isReady = true
     this.emitUpdate()
@@ -103,7 +118,10 @@ export class FeatureFlagsController extends EventEmitter implements IFeatureFlag
     const nextFlags = { ...this.#flags, ...pickKnownFlags(flags) }
     if (areFeatureFlagsEqual(nextFlags, this.#flags)) return
 
-    await this.#saveFlagsAndMaxPrivacy(nextFlags, this.maxPrivacy)
+    await this.#savePrivacy(nextFlags, {
+      maxPrivacy: this.maxPrivacy,
+      newFeaturesOff: this.newFeaturesOff
+    })
   }
 
   /**
@@ -113,35 +131,79 @@ export class FeatureFlagsController extends EventEmitter implements IFeatureFlag
   async setMaxPrivacy(isEnabled: boolean): Promise<void> {
     await this.initialLoadPromise
     const flags = isEnabled ? maxPrivacyFeatureFlags : defaultFeatureFlags
-    await this.#saveFlagsAndMaxPrivacy({ ...flags }, isEnabled)
+    await this.#savePrivacy({ ...flags }, { maxPrivacy: isEnabled, newFeaturesOff: isEnabled })
   }
 
   /**
-   * Sets only whether the features added in later versions start off (`maxPrivacy`). The
-   * features there are now stay as they are.
+   * Sets only whether the features added in later versions start off (`newFeaturesOff`). The
+   * features there are now stay as they are. Turning the new features on leaves max privacy, which
+   * keeps them off.
    */
   async setNewFeaturesOff(isOff: boolean): Promise<void> {
     await this.initialLoadPromise
-    if (isOff === this.maxPrivacy) return
+    if (isOff === this.newFeaturesOff) return
 
-    await this.#saveFlagsAndMaxPrivacy(this.#flags, isOff)
+    await this.#savePrivacy(this.#flags, {
+      maxPrivacy: isOff && this.maxPrivacy,
+      newFeaturesOff: isOff
+    })
   }
 
-  async #saveFlagsAndMaxPrivacy(flags: FeatureFlags, maxPrivacy: boolean): Promise<void> {
+  /**
+   * Turns max privacy off and keeps everything else as it is: the features that are on, and the
+   * new ones off. For when the user changes their privacy one option at a time instead.
+   */
+  async leaveMaxPrivacy(): Promise<void> {
+    await this.initialLoadPromise
+    if (!this.maxPrivacy) return
+
+    await this.#savePrivacy(this.#flags, { maxPrivacy: false, newFeaturesOff: this.newFeaturesOff })
+  }
+
+  /**
+   * Takes over the privacy synced from the other product, after its flags. The features that
+   * are on stay as they are, and max privacy keeps the new features off.
+   */
+  async setSyncedPrivacy({
+    maxPrivacy,
+    newFeaturesOff
+  }: {
+    maxPrivacy: boolean
+    newFeaturesOff: boolean
+  }): Promise<void> {
+    await this.initialLoadPromise
+    await this.#savePrivacy(this.#flags, {
+      maxPrivacy,
+      newFeaturesOff: maxPrivacy || newFeaturesOff
+    })
+  }
+
+  async #savePrivacy(
+    flags: FeatureFlags,
+    { maxPrivacy, newFeaturesOff }: { maxPrivacy: boolean; newFeaturesOff: boolean }
+  ): Promise<void> {
     const hasMaxPrivacyChanged = maxPrivacy !== this.maxPrivacy
+    const haveNewFeaturesOffChanged = newFeaturesOff !== this.newFeaturesOff
     const haveFlagsChanged = !areFeatureFlagsEqual(flags, this.#flags)
-    if (!hasMaxPrivacyChanged && !haveFlagsChanged) return
+    if (!hasMaxPrivacyChanged && !haveNewFeaturesOffChanged && !haveFlagsChanged) return
 
     this.#flags = flags
     this.maxPrivacy = maxPrivacy
+    this.newFeaturesOff = newFeaturesOff
     this.emitUpdate()
 
     // Not in parallel: the storage must not be written to concurrently.
-    // The flags are saved with every change of max privacy too, as it decides what the flags that
-    // aren't saved start as, so the ones there are now must be saved to keep their values. They go
-    // first: if the app stops between the two writes, the saved flags keep their values whatever
-    // max privacy is, while max privacy saved alone would turn off the flags not saved yet
+    // The flags are saved with every change of the new features too, as it decides what the flags
+    // that aren't saved start as, so the ones there are now must be saved to keep their values.
+    // They go first: if the app stops between the writes, the saved flags keep their values
+    // whatever the rest is, while the new features off saved alone would turn off the flags not
+    // saved yet
+    // The new features off are saved with every change of max privacy too: a user who turned max
+    // privacy on before they were saved apart has them only in max privacy, so turning it off
+    // alone would turn them back on after a restart
     await this.#storage.set('flags', this.#flags)
+    if (haveNewFeaturesOffChanged || hasMaxPrivacyChanged)
+      await this.#storage.set('newFeaturesOff', this.newFeaturesOff)
     if (hasMaxPrivacyChanged) await this.#storage.set('maxPrivacy', this.maxPrivacy)
   }
 

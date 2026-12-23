@@ -57,10 +57,16 @@ export class AppDataSyncNewerVersionError extends Error {
 export type AppDataSyncSettings = {
   featureFlags: Partial<FeatureFlags>
   /**
-   * Whether the features added in later versions start off (`FeatureFlagsController.maxPrivacy`).
-   * Missing in the payloads of the versions before it was synced
+   * Whether the features added in later versions start off
+   * (`FeatureFlagsController.newFeaturesOff`), under the name the older versions read: they had
+   * it and max privacy as one setting. Missing in the payloads of the versions before it was synced
    */
   maxPrivacy?: boolean
+  /**
+   * Whether max privacy is on (`FeatureFlagsController.maxPrivacy`). Missing in the payloads of the
+   * versions that had it and the new features as one setting, which have it in `maxPrivacy`
+   */
+  isMaxPrivacyOn?: boolean
   disabledSwapProviderIds: string[]
   /** Name services turned off (`DomainsController.disabledNameServiceIds`). Missing in older payloads */
   disabledNameServiceIds?: string[]
@@ -221,8 +227,14 @@ const validateSettings = (settings: any) => {
   if (settings === undefined) return
   if (!isPlainObject(settings)) throw new Error('appDataSync: invalid settings')
 
-  const { featureFlags, maxPrivacy, disabledSwapProviderIds, disabledNameServiceIds, app } =
-    settings
+  const {
+    featureFlags,
+    maxPrivacy,
+    isMaxPrivacyOn,
+    disabledSwapProviderIds,
+    disabledNameServiceIds,
+    app
+  } = settings
   if (
     !isPlainObject(featureFlags) ||
     !Object.values(featureFlags).every((v) => typeof v === 'boolean')
@@ -230,6 +242,8 @@ const validateSettings = (settings: any) => {
     throw new Error('appDataSync: invalid feature flags')
   if (maxPrivacy !== undefined && typeof maxPrivacy !== 'boolean')
     throw new Error('appDataSync: invalid max privacy')
+  if (isMaxPrivacyOn !== undefined && typeof isMaxPrivacyOn !== 'boolean')
+    throw new Error('appDataSync: invalid max privacy state')
   if (
     !Array.isArray(disabledSwapProviderIds) ||
     !disabledSwapProviderIds.every((id) => typeof id === 'string')
