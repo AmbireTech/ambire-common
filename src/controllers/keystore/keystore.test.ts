@@ -2635,6 +2635,31 @@ describe('KeystoreController device secrets', () => {
     await expect(getStoredDevices()).resolves.toEqual(['lattice:ICE-1'])
   })
 
+  test("forgets a device's secret on request, keeping its keys and the other devices' secrets", async () => {
+    await keystoreCtrl.addKeysExternallyStored([FIRST_KEY])
+    await keystoreCtrl.saveDeviceSecret('ambire', 'ICE-1', PAIRING)
+    await keystoreCtrl.saveDeviceSecret('ambire', 'ICE-2', OTHER_DEVICE_PAIRING)
+
+    // Nothing is saved for that device
+    await keystoreCtrl.removeDeviceSecret('ambire', 'ICE-3')
+    await expect(getStoredDevices()).resolves.toEqual(['ambire:ICE-1', 'ambire:ICE-2'])
+
+    await keystoreCtrl.removeDeviceSecret('ambire', 'ICE-1')
+    await expect(getStoredDevices()).resolves.toEqual(['ambire:ICE-2'])
+    await expect(keystoreCtrl.getDeviceSecrets('ambire')).resolves.toEqual([OTHER_DEVICE_PAIRING])
+    expect(keystoreCtrl.keys.map(({ addr }) => addr)).toEqual([FIRST_KEY.addr])
+
+    // One still waiting for the first password is forgotten too, so it isn't saved after it
+    storage = produceMemoryStore()
+    storageCtrl = new StorageController(storage)
+    const newKeystore = createKeystore()
+    await newKeystore.saveDeviceSecret('ambire', 'ICE-1', PAIRING)
+    await newKeystore.removeDeviceSecret('ambire', 'ICE-1')
+    await newKeystore.addSecret('password', pass, '', true)
+    expect(newKeystore.keyTypesWithDeviceSecrets).toEqual([])
+    await expect(getStoredEntries()).resolves.toEqual([])
+  })
+
   describe('a saved secret this app cannot read', () => {
     test("is removed and reported without its contents, keeping the other devices' secrets", async () => {
       await keystoreCtrl.saveDeviceSecret('ambire', 'ICE-1', PAIRING)
