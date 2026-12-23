@@ -72,7 +72,11 @@ export const dappIdsToBeRemoved = new Set([
   'decentraland.org',
   'internal',
   'x.com',
-  'twitter.com'
+  'twitter.com',
+  'github.com',
+  't.me',
+  'linktr.ee',
+  'bny.com'
 ])
 
 export const featuredDapps = new Set([
