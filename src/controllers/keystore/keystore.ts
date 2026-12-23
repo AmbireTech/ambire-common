@@ -2269,12 +2269,27 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     )
     if (isDeviceStillUsed) return
 
-    // Only a saved secret can be here: keys are removed only when unlocked, so after the first
-    // password was set and the secrets queued before it were saved
-    if (!this.#deviceSecrets.some((stored) => isSameDevice(stored, device))) return
+    await this.removeDeviceSecret(device.keyType, device.deviceId)
+  }
 
-    this.#deviceSecrets = this.#deviceSecrets.filter((stored) => !isSameDevice(stored, device))
+  /**
+   * Forgets the secret of a device, so it has to be connected from scratch next time (e.g. an
+   * Ambire Ice is paired with a new code). Its keys stay. A failure is only reported.
+   */
+  async removeDeviceSecret(keyType: ExternalKey['type'], deviceId: string) {
+    await this.initialLoadPromise
+    const device = { keyType, deviceId }
+    const isOtherDevice = (secret: Pick<StoredDeviceSecret, 'keyType' | 'deviceId'>) =>
+      !isSameDevice(secret, device)
+    const isSaved = !this.#deviceSecrets.every(isOtherDevice)
+    if (!isSaved && this.#deviceSecretsToAddOnKeystoreReady.every(isOtherDevice)) return
+
+    this.#deviceSecretsToAddOnKeystoreReady =
+      this.#deviceSecretsToAddOnKeystoreReady.filter(isOtherDevice)
+    this.#deviceSecrets = this.#deviceSecrets.filter(isOtherDevice)
     this.emitUpdate()
+    if (!isSaved) return
+
     try {
       await this.#writeDeviceSecrets()
     } catch (error: any) {
