@@ -191,7 +191,7 @@ export class DappsController extends EventEmitter implements IDappsController {
   /** The session `#dappToConnect` asks from, which knows the page that embeds the app, if any. */
   #dappToConnectSession: Session | null = null
 
-  // Worked out once, when the request to connect arrives. Connecting adds the site to the user's
+  // Worked out once, when the request to connect is shown. Connecting adds the site to the user's
   // apps, which would make it count as the app itself and drop the warning while still on screen.
   #dappToConnectImpersonation: Impersonation | null = null
 
