@@ -20,6 +20,7 @@ import { IProvidersController } from '../../interfaces/provider'
 import { IRequestsController } from '../../interfaces/requests'
 import { Storage } from '../../interfaces/storage'
 import { SocketAPIToken } from '../../interfaces/swapAndBridge'
+import { AccountOp } from '../../libs/accountOp/accountOp'
 import { HumanizerMeta } from '../../libs/humanizer/interfaces'
 import { getTokenInfo, TokenInfo } from '../../libs/portfolio/getTokenInfo'
 import { relayerCall } from '../../libs/relayerCall/relayerCall'
@@ -31,6 +32,7 @@ import { AutoLoginController } from '../autoLogin/autoLogin'
 import { BannerController } from '../banner/banner'
 import { ContractInfoController } from '../contractInfo/contractInfo'
 import { Erc7730Controller } from '../erc7730/erc7730'
+import { EstimationStatus } from '../estimation/types'
 import { FeatureFlagsController } from '../featureFlags/featureFlags'
 import { InviteController } from '../invite/invite'
 import { KeystoreController } from '../keystore/keystore'
@@ -42,6 +44,7 @@ import { ProvidersController } from '../providers/providers'
 import { RequestsController } from '../requests/requests'
 import { SafeController } from '../safe/safe'
 import { SelectedAccountController } from '../selectedAccount/selectedAccount'
+import * as signAccountOpModule from '../signAccountOp/signAccountOp'
 import { SignAccountOpPreferenceController } from '../signAccountOp/signAccountOpPreference'
 import { StorageController } from '../storage/storage'
 import { SurveyController } from '../survey/survey'
@@ -1768,6 +1771,195 @@ describe('SwapAndBridge Controller', () => {
     // e.g. the user rejected on the device
     isSigningSpy.mockReturnValue(false)
     expect(swapAndBridgeController.formStatus).not.toBe(SwapAndBridgeFormStatus.Proceeded)
+  })
+  describe('selecting another route', () => {
+    const [fromToken, , toToken] = PORTFOLIO_TOKENS as any[]
+    const createRoute = (routeId: string) => ({
+      routeId,
+      providerId: 'lifi',
+      steps: [],
+      userTxs: [],
+      fromChainId: 10,
+      toChainId: 10,
+      toAmount: '1000000000000000',
+      toToken: { ...toToken, priceUSD: '3660.27' }
+    })
+    const getTxData = (routeId: string) => `0x${Buffer.from(routeId).toString('hex')}`
+
+    /**
+     * Fetches a quote with 2 routes, the first of which gets selected. The transaction of each
+     * route is prepared once the test calls `prepareTransaction` for it
+     */
+    const setup = async () => {
+      // Mocked, as the real one estimates the swap, which needs the network
+      jest.spyOn(signAccountOpModule, 'SignAccountOpController').mockImplementation(((args: {
+        accountOp: AccountOp
+      }) => {
+        const signAccountOp = {
+          accountOp: args.accountOp,
+          estimation: { status: EstimationStatus.Success, onUpdate: () => () => {} },
+          onUpdate: () => () => {},
+          onError: () => () => {},
+          update: ({ accountOpData }: { accountOpData: Partial<AccountOp> }) => {
+            signAccountOp.accountOp = { ...signAccountOp.accountOp, ...accountOpData }
+          },
+          destroy: () => {}
+        }
+        return signAccountOp
+      }) as any)
+      jest
+        .spyOn(accountsCtrl, 'getOrFetchAccountOnChainState')
+        .mockResolvedValue({ nonce: 0n } as any)
+      jest.spyOn(portfolioCtrl, 'getTokenPrice').mockResolvedValue(3660.27)
+
+      const transactions: Record<string, ReturnType<typeof createDeferred<any>>> = {
+        first: createDeferred<any>(),
+        second: createDeferred<any>()
+      }
+      const firstRouteRequested = createDeferred<void>()
+      jest.spyOn(socketAPIMock, 'startRoute').mockImplementation(((route: any) => {
+        firstRouteRequested.resolve()
+        return transactions[route.routeId]!.promise
+      }) as any)
+      jest.spyOn(socketAPIMock, 'quote').mockImplementation((async () => ({
+        fromAsset: fromToken,
+        fromChainId: 10,
+        toAsset: toToken,
+        toChainId: 10,
+        routes: [createRoute('first'), createRoute('second')]
+      })) as any)
+
+      const controller = buildSwapAndBridgeController(new StorageController(produceMemoryStore()))
+      jest
+        .spyOn(controller, 'validateFromAmount', 'get')
+        .mockReturnValue({ severity: 'success', message: '' })
+      controller.fromChainId = 10
+      controller.fromSelectedToken = fromToken
+      controller.fromAmount = '1'
+      controller.toChainId = 10
+      controller.toSelectedToken = toToken
+
+      const quotePromise = controller.updateQuote()
+      await firstRouteRequested.promise
+
+      return {
+        controller,
+        quotePromise,
+        selectSecondRoute: () =>
+          controller.selectRoute(controller.quote!.routes.find((r) => r.routeId === 'second')!, {
+            isManualSelection: true
+          }),
+        prepareTransaction: (routeId: string, value: string = '0') =>
+          transactions[routeId]!.resolve({
+            activeRouteId: routeId,
+            approvalData: null,
+            chainId: 10,
+            txData: getTxData(routeId),
+            txTarget: '0x94b008aA00579c1307B0EF2c499aD98a8ce58e58',
+            userTxIndex: 0,
+            value
+          }),
+        getSwapTxn: () => controller.signAccountOpController?.accountOp.meta?.swapTxn,
+        cleanUp: () => {
+          controller.updateQuoteInterval.stop()
+          controller.updateActiveRoutesInterval.stop()
+        }
+      }
+    }
+
+    test('is not ready to submit until the transaction of the new route is prepared', async () => {
+      const {
+        controller,
+        quotePromise,
+        selectSecondRoute,
+        prepareTransaction,
+        getSwapTxn,
+        cleanUp
+      } = await setup()
+      prepareTransaction('first')
+      await quotePromise
+      expect(controller.formStatus).toBe(SwapAndBridgeFormStatus.ReadyToSubmit)
+
+      // Let the updates emitted on the next tick by the quote update pass
+      await wait(10)
+      const emittedFormStatuses: SwapAndBridgeFormStatus[] = []
+      controller.onUpdate(() => emittedFormStatuses.push(controller.formStatus))
+      const selectPromise = selectSecondRoute()
+      await wait(10)
+      // Emitted before the transaction is prepared, otherwise the screen keeps the buttons enabled
+      expect(emittedFormStatuses).toEqual([SwapAndBridgeFormStatus.ReadyToEstimate])
+
+      prepareTransaction('second')
+      await selectPromise
+      expect(controller.formStatus).toBe(SwapAndBridgeFormStatus.ReadyToSubmit)
+      expect(getSwapTxn()).toMatchObject({
+        activeRouteId: 'second',
+        txData: getTxData('second')
+      })
+      cleanUp()
+    })
+
+    test('disables a route with an invalid transaction, so another one can be selected', async () => {
+      const {
+        controller,
+        quotePromise,
+        selectSecondRoute,
+        prepareTransaction,
+        getSwapTxn,
+        cleanUp
+      } = await setup()
+      prepareTransaction('first')
+      await quotePromise
+
+      const selectPromise = selectSecondRoute()
+      prepareTransaction('second', 'not a number')
+      await selectPromise
+      expect(controller.formStatus).toBe(SwapAndBridgeFormStatus.InvalidRouteSelected)
+      expect(controller.quote!.routes.find((r) => r.routeId === 'second')!.disabled).toBe(true)
+
+      await controller.selectRoute(controller.quote!.routes.find((r) => r.routeId === 'first')!, {
+        isManualSelection: true
+      })
+      expect(controller.formStatus).toBe(SwapAndBridgeFormStatus.ReadyToSubmit)
+      expect(getSwapTxn()).toMatchObject({ activeRouteId: 'first' })
+      cleanUp()
+    })
+
+    test('selects the next route when the transaction of the one selected by default is invalid', async () => {
+      const { controller, quotePromise, prepareTransaction, getSwapTxn, cleanUp } = await setup()
+      prepareTransaction('first', 'not a number')
+      prepareTransaction('second')
+      await quotePromise
+      await wait(10)
+      expect(controller.quote!.selectedRoute!.routeId).toBe('second')
+      expect(controller.formStatus).toBe(SwapAndBridgeFormStatus.ReadyToSubmit)
+      expect(getSwapTxn()).toMatchObject({ activeRouteId: 'second' })
+      cleanUp()
+    })
+
+    test('drops the transaction of the previous route when it is prepared after the one of the new route', async () => {
+      const {
+        controller,
+        quotePromise,
+        selectSecondRoute,
+        prepareTransaction,
+        getSwapTxn,
+        cleanUp
+      } = await setup()
+
+      const selectPromise = selectSecondRoute()
+      prepareTransaction('second')
+      await selectPromise
+      prepareTransaction('first')
+      await quotePromise
+
+      expect(controller.formStatus).toBe(SwapAndBridgeFormStatus.ReadyToSubmit)
+      expect(getSwapTxn()).toMatchObject({
+        activeRouteId: 'second',
+        txData: getTxData('second')
+      })
+      cleanUp()
+    })
   })
   describe('continuous quote updates', () => {
     beforeEach(() => {
