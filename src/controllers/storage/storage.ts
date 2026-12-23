@@ -18,6 +18,7 @@ import {
 } from '../../libs/dapps/helpers'
 import { KeyIterator } from '../../libs/keyIterator/keyIterator'
 import { LegacyTokenPreference } from '../../libs/portfolio/customToken'
+import { isSortedUnique, toSortedUnique } from '../../libs/sortedList/sortedList'
 import {
   getShouldMigrateKeystoreSeedsWithoutHdPath,
   migrateCustomTokens,
@@ -102,6 +103,7 @@ export class StorageController extends EventEmitter implements IStorageControlle
       await this.#migrateDappsAddMissingIds() // As of v6.21.8
       await this.#removeFetchingDisabledSelectors() // As of v6.23.0
       await this.#indexSentToHistoryFromAccountsOps() // As of the accountsOps → IDB release
+      await this.#sortPhishingLists() // As of the sorted phishing lists release
       await this.#removeTokenRecordsWithoutChainId() // As of the Manage Tokens crash fix
       await this.#removeErc7730RegistryCache() // As of the bundled ERC-7730 registry release
       await this.#removeClearSigningFeatureFlag() // As of the bundled ERC-7730 registry release
@@ -175,6 +177,40 @@ export class StorageController extends EventEmitter implements IStorageControlle
   }
 
   /**
+   * Sorts the stored phishing lists, drops duplicates and lowercases the addresses. The
+   * PhishingController keeps them in that shape so it can look entries up with a binary search
+   * instead of building a Set on every load, but lists stored before that are in the relayer's
+   * order - and lists stored before addresses were normalized may hold checksummed ones, which the
+   * lowercased lookup never matches.
+   *
+   * Safe to re-run: lists already in that shape are left untouched, and nothing is stored when
+   * there is no list yet (the PhishingController stores it in that shape).
+   */
+  async #sortPhishingLists() {
+    const MIGRATION_KEY = 'sortPhishingLists'
+    if (this.#passedMigrations.has(MIGRATION_KEY)) return
+
+    const phishing = await this.#storage.get('phishing', null)
+    const hasLists =
+      !!phishing && Array.isArray(phishing.domains) && Array.isArray(phishing.addresses)
+    const isInCurrentShape =
+      hasLists &&
+      isSortedUnique(phishing.domains) &&
+      isSortedUnique(phishing.addresses) &&
+      phishing.addresses.every((address) => address === address.toLowerCase())
+
+    if (hasLists && !isInCurrentShape) {
+      await this.#storage.set('phishing', {
+        ...phishing,
+        domains: toSortedUnique(phishing.domains),
+        addresses: toSortedUnique(phishing.addresses.map((address) => address.toLowerCase()))
+      })
+    }
+
+    await this.#markMigrationPassed(MIGRATION_KEY)
+  }
+
+  /**
    * Removes the token preferences and custom tokens that have no `chainId`. #migrateNetworkIdToChainId
    * converts only the records whose `networkId` matches a stored network, so a record whose network
    * was gone by the time it ran keeps its `networkId` and never gets a `chainId`. The portfolio
@@ -223,8 +259,8 @@ export class StorageController extends EventEmitter implements IStorageControlle
 
   /**
    * Removes the whole phishing list stored by older versions (about 10 MB). The app ships with the
-   * list now and stores only the changes downloaded since, under `phishingListChanges`, so nothing
-   * reads or writes the old key anymore.
+   * list now and stores only the changes downloaded since, under `phishingListChanges`, so the old
+   * key is not used after this migration.
    *
    * Safe to re-run: removing a key that is not stored does nothing.
    */

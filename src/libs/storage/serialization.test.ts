@@ -8,11 +8,16 @@ import {
   stringifyStorageValue
 } from './serialization'
 
-describe('storage serialization', () => {
-  test('a native-JSON key written by richJson before is still read the same', () => {
-    const dapps = [{ id: 'app.uniswap.org', name: 'Uniswap', chainIds: [1, 10], icon: null }]
+const phishing = { version: 3, updatedAt: 1, domains: ['a.com'], addresses: ['0xabc'] }
 
-    expect(parseStorageValue('dappsV2', stringify(dapps))).toEqual(dapps)
+describe('storage serialization', () => {
+  test('the phishing list skips richJson', () => {
+    expect(NATIVE_JSON_STORAGE_KEYS.has('phishing')).toBe(true)
+    expect(stringifyStorageValue('phishing', phishing)).toBe(JSON.stringify(phishing))
+  })
+
+  test('the phishing list written by richJson before is still read the same', () => {
+    expect(parseStorageValue('phishing', stringify(phishing))).toEqual(phishing)
   })
 
   test('other keys keep richJson, so BigInts and Errors survive the round trip', () => {
@@ -25,7 +30,7 @@ describe('storage serialization', () => {
   })
 
   test('a BigInt under a native-JSON key fails loudly instead of being stored wrong', () => {
-    expect(() => stringifyStorageValue('dappsV2', [{ chainId: 1n }])).toThrow()
+    expect(() => stringifyStorageValue('phishing', { version: 1n })).toThrow()
   })
 
   test('the dApps catalog skips richJson and round-trips', () => {
@@ -45,8 +50,9 @@ describe('storage serialization', () => {
     const accountsOpsKey: NativeJsonStorageKey<'accountsOps'> = 'accountsOps'
     // @ts-expect-error networks hold BigInts (the chainId)
     const networksKey: NativeJsonStorageKey<'networks'> = 'networks'
+    const phishingKey: NativeJsonStorageKey<'phishing'> = 'phishing'
     const dappsKey: NativeJsonStorageKey<'dappsV2'> = 'dappsV2'
 
-    expect([accountsOpsKey, networksKey, dappsKey]).toHaveLength(3)
+    expect([accountsOpsKey, networksKey, phishingKey, dappsKey]).toHaveLength(4)
   })
 })

@@ -43,12 +43,13 @@ const defineNativeJsonKeys = <K extends keyof StorageProps>(
   keys: readonly (K & NativeJsonStorageKey<K>)[]
 ): readonly (keyof StorageProps)[] => keys
 
-const nativeJsonKeys = defineNativeJsonKeys(['dappsV2'])
+const nativeJsonKeys = defineNativeJsonKeys(['phishing', 'dappsV2'])
 
 /**
  * Storage keys whose values never hold a BigInt or an Error, so they are written and read with
  * the native JSON functions instead of richJson. richJson's stringify runs a replacer callback for
- * every node, which is what makes writing a large blob (e.g. the dApps catalog) slow.
+ * every node, which is what makes writing a large blob (e.g. the phishing list or the dApps catalog)
+ * slow.
  *
  * Only keys whose type can never contain a BigInt or an Error can be added - enforced by the
  * NativeJsonStorageKey type: native JSON throws on a BigInt and silently turns an Error into `{}`. Values richJson wrote earlier for these keys are
