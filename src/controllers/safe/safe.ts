@@ -27,6 +27,7 @@ import {
   findDeployData,
   getApiKit,
   getMessage,
+  getImportedSafeAssociatedKeys,
   getSafeAccountByOwner,
   getVerifiedSafeConfirmations,
   isSafeContract,
@@ -111,6 +112,7 @@ export class SafeController extends EventEmitter implements ISafeController {
   safeInfo?: SafeAccountCreation & {
     deployedOn: bigint[]
     address: Hex
+    /** The owners it was created with, saved as its keys, see `getImportedSafeAssociatedKeys` */
     owners: Hex[]
     // does the safe need special conditions to send/sign txns
     requiresModules: boolean
@@ -269,7 +271,7 @@ export class SafeController extends EventEmitter implements ISafeController {
     this.safeInfo = {
       ...safeCreation,
       address: safeInfo.address as Hex,
-      owners: safeInfo.owners as Hex[],
+      owners: getImportedSafeAssociatedKeys(safeCreation.setupData, safeInfo.owners),
       deployedOn: codes.filter((c) => c.code !== '0x').map((c) => c.chainId),
       requiresModules: safeInfo.owners.length === 1 && safeInfo.owners[0] === safeNullOwner
     }
@@ -695,7 +697,11 @@ export class SafeController extends EventEmitter implements ISafeController {
     const account = this.#accounts.accounts.find(({ addr }) => addr === safeAddr)
     if (!account) return new Set<string>()
 
-    return new Set(this.#keystore.getAccountKeys(account).map(({ addr }) => addr.toLowerCase()))
+    return new Set(
+      this.#keystore
+        .getAccountKeys(account, this.#accounts.accountStates[account.addr])
+        .map(({ addr }) => addr.toLowerCase())
+    )
   }
 
   /**
@@ -744,7 +750,7 @@ export class SafeController extends EventEmitter implements ISafeController {
         !!account.safeCreation &&
         account.addr !== selectedAccountAddr &&
         !!this.pendingCountBySafe[account.addr] &&
-        !this.#keystore.getAccountKeys(account).length
+        !this.#keystore.getAccountKeys(account, this.#accounts.accountStates[account.addr]).length
     )
     if (!safesWithoutOwner.length) return
 
@@ -796,7 +802,11 @@ export class SafeController extends EventEmitter implements ISafeController {
 
     const safesToUpdate = this.#accounts.accounts.filter(
       (account) =>
-        isSafeWithImportedOwner(account, this.#keystore) &&
+        isSafeWithImportedOwner(
+          account,
+          this.#keystore,
+          this.#accounts.accountStates[account.addr]
+        ) &&
         account.addr !== selectedAccountAddr &&
         !this.shouldSkipFetchPending(account.addr, FETCH_OTHER_SAFES_PENDING, {
           countBackgroundChecks: true
@@ -862,7 +872,11 @@ export class SafeController extends EventEmitter implements ISafeController {
     if (!this.#canSyncWithSafeApiFor(true)) return
 
     const safe = this.#accounts.accounts.find(({ addr }) => addr === safeAddr)
-    if (!safe || !isSafeWithImportedOwner(safe, this.#keystore)) return
+    if (
+      !safe ||
+      !isSafeWithImportedOwner(safe, this.#keystore, this.#accounts.accountStates[safe.addr])
+    )
+      return
 
     await this.#fetchOtherSafePending(safe.addr, true, createRequestPacer())
   }

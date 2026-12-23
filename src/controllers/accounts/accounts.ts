@@ -510,6 +510,13 @@ export class AccountsController extends EventEmitter implements IAccountsControl
       })),
       ...newAccountsNotAddedYet.map((a) => ({ ...a, newlyAdded: true }))
     ]
+    // Their states hold the keys they had when they were fetched, and the keys that sign for an
+    // account are read from its states, so they're fetched again with the new keys
+    const accountsWithNewKeys = nextAccounts.filter((nextAccount) => {
+      const prevAccount = this.accounts.find(({ addr }) => addr === nextAccount.addr)
+
+      return !!prevAccount && nextAccount.associatedKeys.length > prevAccount.associatedKeys.length
+    })
 
     this.accounts = getUniqueAccountsArray(nextAccounts)
     await this.#storage.set('accounts', this.accounts)
@@ -521,6 +528,9 @@ export class AccountsController extends EventEmitter implements IAccountsControl
     // update the state of new accounts. Otherwise, the user needs to restart his extension
     // eslint-disable-next-line @typescript-eslint/no-floating-promises
     this.updateAccountStates(newAccountsNotAddedYet)
+    // Forced, as their states may be fresh, but with the keys they had before
+    // eslint-disable-next-line @typescript-eslint/no-floating-promises
+    this.updateAccountStates(accountsWithNewKeys, 'latest', [], true)
 
     this.emitUpdate()
   }
@@ -740,11 +750,26 @@ export class AccountsController extends EventEmitter implements IAccountsControl
       .filter((r) => r.status === 'fulfilled' && r.value)
       .map((r) => (r as PromiseFulfilledResult<Account>).value)
 
+    // The keys that sign for an account are read from its states, which hold the keys it had
+    // when they were fetched, so the accounts whose keys the identity changed are fetched again
+    const accountsWithNewKeys = fulfilledAccountsWithIdentities.filter((updated) => {
+      const prevAccount = this.accounts.find(({ addr }) => addr === updated.addr)
+      const prevKeyAddrs = prevAccount?.associatedKeys || []
+
+      return (
+        updated.associatedKeys.length !== prevKeyAddrs.length ||
+        updated.associatedKeys.some((keyAddr) => !prevKeyAddrs.includes(keyAddr))
+      )
+    })
+
     // Update only accounts whose identity fetch succeeded
     this.accounts = this.accounts.map((a) => {
       const updated = fulfilledAccountsWithIdentities.find((f) => f.addr === a.addr)
       return updated || a
     })
+    // Forced, as their states may be fresh, but with the keys they had before
+    // eslint-disable-next-line @typescript-eslint/no-floating-promises
+    this.updateAccountStates(accountsWithNewKeys, 'latest', [], true)
 
     // Stop the interval immediately if all promises were fulfilled (otherwise,
     // it would make one more circle and then stop because of the guard upfront)

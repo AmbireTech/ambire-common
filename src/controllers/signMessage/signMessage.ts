@@ -23,6 +23,7 @@ import {
   KeystoreSignerInterface
 } from '../../interfaces/keystore'
 import { INetworksController, Network } from '../../interfaces/network'
+import { BlacklistedStatus, IPhishingController } from '../../interfaces/phishing'
 import { Platform } from '../../interfaces/platform'
 import { IProvidersController } from '../../interfaces/provider'
 import { ISafeController } from '../../interfaces/safe'
@@ -33,12 +34,14 @@ import {
   SignMessageUpdateParams
 } from '../../interfaces/signMessage'
 import { AuthorizationUserRequest, Message } from '../../interfaces/userRequest'
+import { getScamCheckableVisualizations, getScamCheckBanners } from '../../libs/banners/banners'
 import {
   getDappIdFromUrl,
   getUnauthenticatedDapps,
   isSigningAuthPlatform
 } from '../../libs/dapps/helpers'
 import { humanizeMessage } from '../../libs/humanizer'
+import { flattenHumanizerVisualizations, getAddressVisualization } from '../../libs/humanizer/utils'
 import { buildSafeMessageOrigin } from '../../libs/safe/helpers'
 import {
   canHotOwnersMeetSafeThreshold,
@@ -57,6 +60,7 @@ import {
   getPlainTextSignature,
   getSafeMessageTypedData,
   getVerifyMessageSignature,
+  getTypedMessageAddresses,
   isCallToSelfOrAmbireOp
 } from '../../libs/signMessage/signMessage'
 import { verifyMessage } from '../../libs/signMessage/verifyMessage'
@@ -67,7 +71,7 @@ import HumanizationController from '../humanization/humanization'
 import type { EIP712TypedData } from '@safe-global/types-kit'
 
 import type { HardwareWalletSigningRequest } from '../../interfaces/signAccountOp'
-import type { IrMessage } from '../../libs/humanizer/interfaces'
+import type { HumanizerVisualization, IrMessage } from '../../libs/humanizer/interfaces'
 /** The internal key if any, as it signs without a device, otherwise the first one */
 const getDefaultSigner = (keys: Key[]) => keys.find((k) => k.type === 'internal') || keys[0]
 
@@ -103,12 +107,27 @@ export class SignMessageController
    */
   #safe?: ISafeController
 
+  #phishing?: IPhishingController
+
   // Bumped when init() starts and whenever reset() is called; async operations
   // capture it and re-check after each await, so obsolete requests can't update
   // controller state or be signed under a previous approval.
   #signingGeneration = 0
 
-  signer?: KeystoreSignerInterface
+  /**
+   * Bumped when the user cancels the signing. Each `sign()` captures it, like
+   * `#signingGeneration`: a signing whose value no longer matches stops at its next step, drops a
+   * signature the device gives after the cancel, and only logs its error. A counter, not a flag,
+   * so a signing started right after the cancel can't clear it for the cancelled one
+   */
+  #signingAttempt = 0
+
+  // Kept private, because external signers hold their device controller (and
+  // its SDK), which must not be serialized and sent to the UI
+  #signer?: KeystoreSignerInterface
+
+  /** The type of the key that signs the message, set once signing starts. */
+  signingKeyType?: Key['type']
 
   isInitialized: boolean = false
 
@@ -126,6 +145,17 @@ export class SignMessageController
   humanizedMessage?: IrMessage
 
   isHumanizing = false
+
+  /**
+   * The scam check result of each address in the message, by lowercase address. Covers the
+   * addresses that the humanized message doesn't show too
+   */
+  addressesStatus: Record<string, BlacklistedStatus> = {}
+
+  /** The visualizations the scam check results are set on. Replaced by every new check */
+  #checkedVisualizations: HumanizerVisualization[] = []
+
+  #updateBlacklistedStatusPromise?: Promise<void>
 
   safeEip712Data: unknown | null = null
 
@@ -165,7 +195,8 @@ export class SignMessageController
     dapps?: IDappsController,
     erc7730?: IErc7730Controller,
     platform?: Platform,
-    safe?: ISafeController
+    safe?: ISafeController,
+    phishing?: IPhishingController
   ) {
     super(eventEmitterRegistry)
 
@@ -179,6 +210,7 @@ export class SignMessageController
     this.#erc7730 = erc7730
     this.#platform = platform
     this.#safe = safe
+    this.#phishing = phishing
     this.status = SignMessageStatus.Initial
 
     // `banners` is derived from DappsController state (the dapp verification status), so its
@@ -335,6 +367,9 @@ export class SignMessageController
     this.messageToSign = null
     this.humanizedMessage = undefined
     this.isHumanizing = false
+    this.addressesStatus = {}
+    this.#checkedVisualizations = []
+    this.#updateBlacklistedStatusPromise = undefined
     this.safeEip712Data = null
     this.hardwareWalletSigningRequest = null
     this.signedMessage = null
@@ -343,7 +378,8 @@ export class SignMessageController
     this.signed = []
     this.signatures = []
     this.signers = undefined
-    this.signer = undefined
+    this.#signer = undefined
+    this.signingKeyType = undefined
     this.status = SignMessageStatus.Initial
     this.emitUpdate()
   }
@@ -402,7 +438,7 @@ export class SignMessageController
     sign: () => Promise<T>
   ) {
     // The message is always signed by this controller's signer
-    this.#setHardwareWalletSigningRequest({ ...request, signerAddr: this.signer?.key.addr })
+    this.#setHardwareWalletSigningRequest({ ...request, signerAddr: this.#signer?.key.addr })
 
     try {
       return await sign()
@@ -423,9 +459,60 @@ export class SignMessageController
 
     this.humanizedMessage = humanizedMessage
     this.isHumanizing = false
+    this.#checkAddresses()
     this.emitUpdate()
 
     return true
+  }
+
+  /**
+   * Checks the addresses of the message against the local scam list. They are also taken from the
+   * raw message, as the humanized one may leave some out or be missing altogether
+   */
+  #checkAddresses() {
+    if (!this.#phishing || !this.messageToSign) return
+
+    const { content, accountAddr } = this.messageToSign
+    const rawAddresses = content.kind === 'typedMessage' ? getTypedMessageAddresses(content) : []
+    const visualizations = getScamCheckableVisualizations(
+      [
+        ...rawAddresses.map(getAddressVisualization),
+        // Last, so that the banners call an address a token when the humanized message does
+        ...flattenHumanizerVisualizations(this.humanizedMessage?.fullVisualization)
+      ],
+      accountAddr
+    )
+
+    this.#checkedVisualizations = visualizations
+    this.#updateBlacklistedStatusPromise = undefined
+    if (!visualizations.length) return
+
+    const updateBlacklistedStatusPromise = this.#phishing
+      .updateAddressesBlacklistedStatus(
+        visualizations.map(({ address }) => address.toLowerCase()),
+        (addressesStatus) => {
+          // The message was replaced, closed or humanized again
+          if (this.#checkedVisualizations !== visualizations) return
+
+          this.addressesStatus = addressesStatus
+          visualizations.forEach((visualization) => {
+            visualization.verification = addressesStatus[visualization.address.toLowerCase()]
+          })
+          this.emitUpdate()
+        }
+      )
+      .finally(() => {
+        if (this.#updateBlacklistedStatusPromise !== updateBlacklistedStatusPromise) return
+
+        this.#updateBlacklistedStatusPromise = undefined
+        this.emitUpdate()
+      })
+    this.#updateBlacklistedStatusPromise = updateBlacklistedStatusPromise
+  }
+
+  /** Whether the addresses in the message are still being checked against the scam list */
+  get safetyChecksLoading() {
+    return !!this.#updateBlacklistedStatusPromise
   }
 
   #setFallbackHumanization(humanizationId: number) {
@@ -507,10 +594,14 @@ export class SignMessageController
    * replaced before the async operation is completed. The `signingGeneration` captured
    * at the start of the operation must still match, otherwise a same-kind request that
    * called init() mid-signing would get its payload signed under the previous approval.
+   * The `signingAttempt` must still match too, otherwise the user cancelled this signing.
    */
-  #isSigningOperationValidAfterAsyncOperation(signingGeneration: number) {
+  #isSigningOperationValidAfterAsyncOperation(signingGeneration: number, signingAttempt: number) {
     return (
-      this.isInitialized && !!this.messageToSign && this.#signingGeneration === signingGeneration
+      this.isInitialized &&
+      !!this.messageToSign &&
+      this.#signingGeneration === signingGeneration &&
+      this.#signingAttempt === signingAttempt
     )
   }
 
@@ -556,12 +647,16 @@ export class SignMessageController
 
   /*
    * ⚠️ IMPORTANT: If you make changes here and they involve async operations,
-   * make sure to check `isSigningOperationValidAfterAsyncOperation` afterwards
-   * to ensure you’re not acting on obsolete data.
+   * make sure to check `isSigningOperationValidAfterAsyncOperation` (through
+   * `isSigningStillValid`) afterwards to ensure you’re not acting on obsolete data.
    */
-  async #sign(signingGeneration: number) {
+  async #sign(signingGeneration: number, signingAttempt: number) {
     // The message was replaced or reset before signing started, so the approval was not for it
     if (this.#signingGeneration !== signingGeneration) return
+    // Cancelled while `withStatus` was starting it
+    if (this.#signingAttempt !== signingAttempt) return
+    const isSigningStillValid = () =>
+      this.#isSigningOperationValidAfterAsyncOperation(signingGeneration, signingAttempt)
 
     if (!this.isInitialized) {
       return SignMessageController.#throwNotInitialized()
@@ -580,8 +675,9 @@ export class SignMessageController
     // but it was too confusing, so we threw it away
     // the array of signers should be changed back to a single signer
     const signerKey = this.signers[0]!
+    let signer: KeystoreSignerInterface
     try {
-      this.signer = await this.#keystore.getSigner(signerKey.addr, signerKey.type)
+      signer = await this.#keystore.getSigner(signerKey.addr, signerKey.type)
     } catch (error: any) {
       // The UI picks from the account state, which still lists a removed key until it reloads
       if (this.#isKeyStored(signerKey)) throw error
@@ -589,13 +685,17 @@ export class SignMessageController
         'The key picked to sign this message was removed from the wallet. Pick another key, or import it again to sign.'
       return Promise.reject(new EmittableError({ level: 'major', message, error }))
     }
-    if (this.signer.init) {
-      this.signer.init(this.#externalSignerControllers[signerKey.type])
+    // Checked before the signer is set: a signing cancelled or replaced meanwhile would replace
+    // the signer of the signing started after it
+    if (!isSigningStillValid()) return
+    if (signer.init) {
+      signer.init(this.#externalSignerControllers[signerKey.type])
     }
-    this.emitUpdate() // pass the signer to the UI
+    this.#signer = signer
+    this.signingKeyType = signerKey.type
+    this.emitUpdate() // pass the signing key type to the UI
 
     try {
-      if (!this.#isSigningOperationValidAfterAsyncOperation(signingGeneration)) return
       if (!this.#account) {
         throw new Error(
           'Account details needed for the signing mechanism are not found. Please try again, re-import your account or contact support if nothing else helps.'
@@ -613,7 +713,7 @@ export class SignMessageController
           fallbackAfterMs: ACCOUNT_STATE_FETCH_FALLBACK_TIMEOUT_MS
         }
       )
-      if (!this.#isSigningOperationValidAfterAsyncOperation(signingGeneration)) return
+      if (!isSigningStillValid()) return
       if (!accountState) {
         throw new Error(`Account details missing. Please try again`)
       }
@@ -633,14 +733,14 @@ export class SignMessageController
             this.network,
             this.#account,
             accountState,
-            this.signer,
+            signer,
             this.#invite.isOG,
             (request, sign) => this.#withHardwareWalletSigningRequest(request, sign),
             provider
           )
           // Check before the push, as `signatures` and `signed` are shared with the message that
           // replaced this one, which would then resolve with this (wrong) signature
-          if (!this.#isSigningOperationValidAfterAsyncOperation(signingGeneration)) return
+          if (!isSigningStillValid()) return
           this.signatures.push(signed.signature)
           this.signed.push(signerKey.addr)
 
@@ -658,7 +758,7 @@ export class SignMessageController
             }
           }
 
-          if (!this.#isSigningOperationValidAfterAsyncOperation(signingGeneration)) return
+          if (!isSigningStillValid()) return
 
           // get the final signature
           signature =
@@ -682,7 +782,7 @@ export class SignMessageController
             this.messageToSign.content,
             this.#account,
             accountState,
-            this.signer,
+            signer,
             this.network,
             this.#invite.isOG,
             (request, sign) => this.#withHardwareWalletSigningRequest(request, sign),
@@ -691,7 +791,7 @@ export class SignMessageController
           )
           // Check before the push, as `signatures` and `signed` are shared with the message that
           // replaced this one, which would then resolve with this (wrong) signature
-          if (!this.#isSigningOperationValidAfterAsyncOperation(signingGeneration)) return
+          if (!isSigningStillValid()) return
           this.signatures.push(signed.signature)
           this.signed.push(signerKey.addr)
 
@@ -709,7 +809,7 @@ export class SignMessageController
             }
           }
 
-          if (!this.#isSigningOperationValidAfterAsyncOperation(signingGeneration)) return
+          if (!isSigningStillValid()) return
 
           signature =
             this.signatures.length === 1 || !signed.hash
@@ -719,7 +819,7 @@ export class SignMessageController
 
         if (this.messageToSign.content.kind === 'authorization-7702') {
           // TODO: Deprecated. Sync with the latest sign7702 method changes if used
-          // signature = this.signer.sign7702(this.messageToSign.content.message)
+          // signature = this.#signer.sign7702(this.messageToSign.content.message)
           throw new ExternalSignerError(
             'Signing EIP-7702 authorization via this flow is not implemented',
             { sendCrashReport: true }
@@ -774,7 +874,7 @@ export class SignMessageController
                 })
         }
         const isValidSignature = await verifyMessage(verifyMessageParams)
-        if (!this.#isSigningOperationValidAfterAsyncOperation(signingGeneration)) return
+        if (!isSigningStillValid()) return
 
         if (!isValidSignature) {
           throw new Error(
@@ -805,6 +905,23 @@ export class SignMessageController
       return this.signedMessage
     } catch (e: any) {
       const error = e instanceof Error ? e : new Error(`Signing failed. Error details: ${e}`)
+
+      // E.g. the device rejected the request when the user cancelled it, or when the message
+      // was closed or replaced (`reset` and `init` clean the device up). Nothing waits for this
+      // signature anymore, so its error is neither shown nor reported as a crash
+      if (
+        this.#signingAttempt !== signingAttempt ||
+        this.#signingGeneration !== signingGeneration
+      ) {
+        this.emitError({
+          level: 'silent',
+          message: 'The cancelled signing ended.',
+          error,
+          sendCrashReport: false
+        })
+        return
+      }
+
       const message =
         e?.message || 'Something went wrong while signing the message. Please try again.'
 
@@ -823,8 +940,10 @@ export class SignMessageController
   async sign() {
     // Bind this op to the current message before the first await, as `withStatus` waits before
     // it runs the op. If init() replaces the message during any await, the op aborts.
+    // Same for the attempt, which a cancel bumps
     const signingGeneration = this.#signingGeneration
-    await this.withStatus('sign', async () => this.#sign(signingGeneration))
+    const signingAttempt = this.#signingAttempt
+    await this.withStatus('sign', async () => this.#sign(signingGeneration, signingAttempt))
   }
 
   removeAccountData(address: Account['addr']) {
@@ -836,17 +955,23 @@ export class SignMessageController
   /**
    * Unbrick mechanism.
    * Use this only when you are sure there's no way to continue, or
-   * a promise waiting to resolve that might change the state
+   * a promise waiting to resolve that might change the state.
+   * Also stops the signer's request waiting on the device (e.g. a Lattice1 waiting to be
+   * connected), so the next signature doesn't find it still waiting. A signing that hasn't
+   * reached the signer yet (e.g. still loading the account state) stops before it does.
    */
   cancelSignReq() {
+    // Before the cleanup, which rejects the request waiting on the device
+    this.#signingAttempt += 1
+    this.#onAbortOperation()
     this.statuses.sign = 'INITIAL'
     this.hardwareWalletSigningRequest = null
     this.emitUpdate()
   }
 
   #onAbortOperation() {
-    if (this.signer?.signingCleanup) {
-      void this.signer.signingCleanup()
+    if (this.#signer?.signingCleanup) {
+      void this.#signer.signingCleanup()
     }
   }
 
@@ -890,10 +1015,14 @@ export class SignMessageController
   }
 
   get banners(): DappVerificationBanner[] {
-    const banner = this.#getDappVerificationBanner()
-    if (!banner) return []
+    const banners: DappVerificationBanner[] = getScamCheckBanners(
+      this.#checkedVisualizations,
+      'message'
+    )
+    const dappVerificationBanner = this.#getDappVerificationBanner()
+    if (dappVerificationBanner) banners.push(dappVerificationBanner)
 
-    return [banner]
+    return banners
   }
 
   /**
@@ -941,6 +1070,7 @@ export class SignMessageController
       ...this,
       ...super.toJSON(),
       banners: this.banners,
+      safetyChecksLoading: this.safetyChecksLoading,
       isAutoLoginBlockedByScamChecker: this.isAutoLoginBlockedByScamChecker,
       signingAuthRequirement: this.signingAuthRequirement
     }

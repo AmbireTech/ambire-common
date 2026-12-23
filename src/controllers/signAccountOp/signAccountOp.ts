@@ -105,11 +105,12 @@ import {
   SubmittedAccountOp
 } from '../../libs/accountOp/submittedAccountOp'
 import { AccountOpStatus, Call } from '../../libs/accountOp/types'
-import { getScamDetectedText } from '../../libs/banners/banners'
+import { getScamCheckableVisualizations, getScamCheckBanners } from '../../libs/banners/banners'
 import {
   BROADCAST_OPTIONS,
   broadcastTransaction,
-  buildRawTransaction
+  buildRawTransaction,
+  isTxnAlreadyKnown
 } from '../../libs/broadcast/broadcast'
 import { getUnauthenticatedDapps, isSigningAuthPlatform } from '../../libs/dapps/helpers'
 import { withDecodedCalls } from '../../libs/decodeCall'
@@ -212,7 +213,6 @@ import {
   getUnknownTokenWarning,
   isNonceTooLow,
   isReplacementRefused,
-  isTxnAlreadyKnown,
   isUnderpriced,
   SignAccountOpType,
   toMevProtectionError
@@ -573,6 +573,14 @@ export class SignAccountOpController
    * Cleared when signing starts again
    */
   #isSigningCancelledByUser = false
+
+  /**
+   * The signers with a cleanup this op got for signing, which `#hwCleanup` stops. Emptied by each
+   * cleanup, not when signing ends, as a new signing can start before a cancelled one ends.
+   * Signers without a cleanup (e.g. of an internal key, which holds the decrypted private key)
+   * are not kept
+   */
+  #signersInUse = new Set<KeystoreSignerInterface>()
 
   /**
    * An earlier sent op that is not confirmed yet and holds a nonce this op needs, and the
@@ -1331,12 +1339,17 @@ export class SignAccountOpController
     if (!this.accountOp.signingKeyAddr || !this.accountOp.signingKeyType)
       throw new Error('signing not set')
 
-    const signer = await this.#keystore.getSigner(
-      this.accountOp.signingKeyAddr,
-      this.accountOp.signingKeyType
-    )
+    return this.#getSignerForSigning(this.accountOp.signingKeyAddr, this.accountOp.signingKeyType)
+  }
 
-    if (signer.init) signer.init(this.#externalSignerControllers[this.accountOp.signingKeyType])
+  /**
+   * Gets the signer of a key, connected to its device's controller. One with a cleanup is kept in
+   * `#signersInUse`, so the cleanup stops its requests on the device
+   */
+  async #getSignerForSigning(keyAddr: Key['addr'], keyType: Key['type']) {
+    const signer = await this.#keystore.getSigner(keyAddr, keyType)
+    if (signer.init) signer.init(this.#externalSignerControllers[keyType])
+    if (signer.signingCleanup) this.#signersInUse.add(signer)
     return signer
   }
 
@@ -1698,25 +1711,23 @@ export class SignAccountOpController
     if (this.#humanization.length) {
       const updateBlacklistedStatusPromise = this.#phishing
         .updateAddressesBlacklistedStatus(
-          this.#humanization
-            .flatMap((call) =>
-              flattenHumanizerVisualizations(call.fullVisualization)
-                .filter((v) => v.type === 'token' || v.type === 'address')
-                .map((v) => v.address)
-            )
-            .filter((addr): addr is string => Boolean(addr)),
+          this.#humanization.flatMap((call) =>
+            getScamCheckableVisualizations(
+              flattenHumanizerVisualizations(call.fullVisualization),
+              this.accountOp.accountAddr
+            ).map((v) => v.address)
+          ),
           (addressesStatus) => {
             if (!this.isCurrentHumanization(currentHumanizationId)) return
 
             for (const call of this.#humanization) {
               if (!call.fullVisualization) continue
 
-              for (const vis of flattenHumanizerVisualizations(call.fullVisualization)) {
-                if (
-                  (vis.type === 'token' || vis.type === 'address') &&
-                  vis.address &&
-                  addressesStatus[vis.address]
-                ) {
+              for (const vis of getScamCheckableVisualizations(
+                flattenHumanizerVisualizations(call.fullVisualization),
+                this.accountOp.accountAddr
+              )) {
+                if (addressesStatus[vis.address]) {
                   vis.verification = addressesStatus[vis.address]
                 }
               }
@@ -4532,7 +4543,7 @@ export class SignAccountOpController
     // by changing the status to InProgress. Check update() for more info
     this.status = { type: SigningStatus.InProgress }
 
-    this.#hwCleanup()
+    this.#cleanUpDevicesBeforeSigning()
 
     const isSafeDeploy = !!this.accountOp.meta?.isSafeDeploy
     const signingKeyAddr = this.accountOp.signingKeyAddr
@@ -4787,8 +4798,7 @@ export class SignAccountOpController
     const { signingKeyAddr, signingKeyType } = this.accountOp
     if (!signingKeyAddr || !signingKeyType) throw new Error('signing not set')
 
-    const safeSigner = await this.#keystore.getSigner(signingKeyAddr, signingKeyType)
-    if (safeSigner.init) safeSigner.init(this.#externalSignerControllers[signingKeyType])
+    const safeSigner = await this.#getSignerForSigning(signingKeyAddr, signingKeyType)
 
     const { safeTxn, typedData, safeTxnHash, signingRequest } =
       this.#getSafeSigningData(accountState)
@@ -5298,13 +5308,10 @@ export class SignAccountOpController
           return this.throwBroadcastAccountOp({ message: pq1BroadcastBlocker, accountState })
         }
         const { gasFeePayment } = accountOp
-        const signer = await this.#keystore.getSigner(
+        const signer = await this.#getSignerForSigning(
           accountOp.signingKeyAddr,
           accountOp.signingKeyType
         )
-        if (signer.init) {
-          signer.init(this.#externalSignerControllers[accountOp.signingKeyType])
-        }
         if (!signer.broadcastAccountOp) {
           return this.throwBroadcastAccountOp({
             message: `Signer for key type ${accountOp.signingKeyType} does not implement broadcastAccountOp`,
@@ -5382,13 +5389,10 @@ export class SignAccountOpController
           return this.throwBroadcastAccountOp({ message })
         }
 
-        const signer = await this.#keystore.getSigner(
+        const signer = await this.#getSignerForSigning(
           gasFeePayment.paidBy,
           gasFeePayment.paidByKeyType
         )
-        if (signer.init) {
-          signer.init(this.#externalSignerControllers[gasFeePayment.paidByKeyType])
-        }
 
         const txnLength = this.baseAccount.shouldBroadcastCallsSeparately(accountOp)
           ? accountOp.calls.length
@@ -5515,7 +5519,9 @@ export class SignAccountOpController
           // the rest of the batch looks sent when it never was.
           const sentCount = multipleTxnsBroadcastRes.length
           const notSentCount = accountOp.calls.length - sentCount
-          const reason = error?.message || 'the transaction could not be signed'
+          const reason = error?.message
+            ? getHumanReadableBroadcastError(error).message
+            : 'the transaction could not be signed'
           this.emitError({
             level: 'major',
             message: `Only ${sentCount} of ${accountOp.calls.length} transactions in this batch ${
@@ -5770,9 +5776,50 @@ export class SignAccountOpController
     }
   }
 
+  /**
+   * Runs a device cleanup without waiting for it, logging its failure, whether it rejects or
+   * throws right away, so the cleanup that called it (e.g. `destroy`) always runs to its end
+   */
+  #runDeviceCleanup(cleanup: () => Promise<void> | undefined, failureMessage: string) {
+    const logFailure = (error: unknown) => {
+      console.error(`signAccountOp: ${failureMessage}`, error)
+    }
+    try {
+      Promise.resolve(cleanup()).catch(logFailure)
+    } catch (error) {
+      logFailure(error)
+    }
+  }
+
+  /**
+   * Stops the requests of this op's signers on their devices (see `#signersInUse`). An op that
+   * never signed has none, so it leaves alone a device signing another op or a message (e.g. a
+   * swap quote refresh destroys an op that never signed). How much a signer's cleanup stops
+   * depends on its device: the Lattice1's stops only that signer's request, while e.g. a Ledger's
+   * or Trezor's stops whatever the device has pending
+   */
   #hwCleanup() {
     this.hardwareWalletSigningRequest = null
     this.activeSigningKeyType = null
+
+    const signers = [...this.#signersInUse]
+    this.#signersInUse.clear()
+    signers.forEach((signer) => {
+      this.#runDeviceCleanup(
+        () => signer.signingCleanup?.(),
+        'failed to stop the signing on the device'
+      )
+    })
+  }
+
+  /**
+   * Before signing: stops this op's earlier signing, and whatever is pending on the devices of its
+   * signing keys (e.g. a Ledger's request or a Trezor's popup), as `sign()` always did. Unlike
+   * `#hwCleanup`, this goes to the device controllers, so it also stops a request another op or
+   * message has waiting on the same device.
+   */
+  #cleanUpDevicesBeforeSigning() {
+    this.#hwCleanup()
 
     const paidByKeyType = this.accountOp.gasFeePayment?.paidByKeyType
     const uniqueSigningKeys = [...new Set([this.accountOp.signingKeyType, paidByKeyType])]
@@ -5781,7 +5828,10 @@ export class SignAccountOpController
     uniqueSigningKeys.forEach((keyType) => {
       if (!keyType || keyType === 'internal') return
 
-      this.#externalSignerControllers[keyType]?.signingCleanup?.()
+      this.#runDeviceCleanup(
+        () => this.#externalSignerControllers[keyType]?.signingCleanup?.(),
+        'failed to clean up the device before signing'
+      )
     })
   }
 
@@ -5868,10 +5918,10 @@ export class SignAccountOpController
         // Checked against the service's own message only, so a bundler error that merely
         // echoes the user operation (with its fee fields) isn't mistaken for a fee change
         // and the user isn't stuck in a "Gas fee updated" loop for an error a retry can't fix
-        if (!this.hasCustomGasPrices) message = 'Transaction fees changed. Please try again'
-        else message = originalMessage
-
-        if (!this.hasCustomGasPrices) {
+        if (this.hasCustomGasPrices) {
+          message = 'The network fee you set is too low. Please increase it and try again.'
+        } else {
+          message = 'Transaction fees changed. Please try again'
           this.#requestGasFeeChangedConfirmation()
 
           // eslint-disable-next-line @typescript-eslint/no-floating-promises
@@ -6056,38 +6106,7 @@ export class SignAccountOpController
       flattenHumanizerVisualizations(call.fullVisualization)
     )
 
-    // Keep only token/address types AND ensure uniqueness by address
-    const addressVisualizations = Array.from(
-      new Map(
-        visualizations
-          .filter((v) => (v.type === 'token' || v.type === 'address') && v.address)
-          .map((v) => [v.address, v]) // key: address → value: visualization
-      ).values()
-    )
-
-    const blacklistedItems = addressVisualizations.filter((v) => v.verification === 'BLACKLISTED')
-
-    if (blacklistedItems.length) {
-      banners.push({
-        id: 'blacklisted-addresses-error-banner',
-        type: 'error',
-        title: 'Potentially harmful transaction',
-        text: getScamDetectedText(blacklistedItems)
-      })
-    } else {
-      const hasFailedToGet = visualizations.some(
-        (v) => (v.type === 'token' || v.type === 'address') && v.verification === 'FAILED_TO_GET'
-      )
-
-      if (hasFailedToGet) {
-        banners.push({
-          id: 'blacklisted-addresses-warning-banner',
-          type: 'warning',
-          title: 'Safety check unavailable',
-          text: "We couldn't check the addresses or tokens in this transaction for malicious activity. Proceed with caution."
-        })
-      }
-    }
+    banners.push(...getScamCheckBanners(visualizations, 'transaction'))
 
     const dappVerificationBanner = this.#getDappVerificationBanner()
     if (dappVerificationBanner) banners.push(dappVerificationBanner)

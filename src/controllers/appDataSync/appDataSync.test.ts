@@ -448,6 +448,23 @@ describe('AppDataSyncController', () => {
     expect(importingDevice.featureFlags.flags).toEqual(exportingDevice.featureFlags.flags)
   })
 
+  test('syncs the name services the user turned off', async () => {
+    const exportingDevice = await makeExportingDevice()
+    await exportingDevice.domains.setNameServiceEnabled('wns', false)
+    const payload = await exportPayload(exportingDevice, [], {
+      includeSeeds: true,
+      appSettings: { themeType: 'dark' },
+      includeNetworks: false,
+      includeContacts: false
+    })
+
+    const importingDevice = await makeImportingDevice({ withPassword: false })
+    await importingDevice.domains.setNameServiceEnabled('gns', false)
+    await importingDevice.appDataSync.importData({ payload, password: EXPORTING_PASS })
+
+    expect(importingDevice.domains.disabledNameServiceIds).toEqual(['wns'])
+  })
+
   test('syncs max privacy with the features turned back on as exceptions', async () => {
     const exportingDevice = await makeExportingDevice()
     await exportingDevice.featureFlags.setMaxPrivacy(true)

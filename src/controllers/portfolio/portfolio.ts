@@ -381,7 +381,8 @@ export class PortfolioController
           const accountKeysCount = getAccountKeysCount({
             accountAddr,
             keys: this.#keystore.keys,
-            accounts: this.#accounts.accounts
+            accounts: this.#accounts.accounts,
+            accountStates: this.#accounts.accountStates
           })
           const totalBalance = Math.round(getAccountPortfolioTotal(this.#state[accountAddr]))
 
@@ -1379,7 +1380,8 @@ export class PortfolioController
       const accountKeysCount = getAccountKeysCount({
         accountAddr: accountId,
         keys: this.#keystore.keys,
-        accounts: this.#accounts.accounts
+        accounts: this.#accounts.accounts,
+        accountStates: this.#accounts.accountStates
       })
       const sigsParam = accountKeysCount > 0 ? `?sigs=${accountKeysCount}` : ''
       try {

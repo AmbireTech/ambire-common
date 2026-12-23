@@ -1,4 +1,4 @@
-import { Wallet, ZeroAddress } from 'ethers'
+import { getAddress, Wallet, ZeroAddress } from 'ethers'
 
 import { afterEach, describe, expect, jest, test } from '@jest/globals'
 
@@ -27,13 +27,16 @@ import { Hex } from '../../interfaces/hex'
 import { IInviteController } from '../../interfaces/invite'
 import { IKeystoreController, Key } from '../../interfaces/keystore'
 import { INetworksController } from '../../interfaces/network'
+import { ADDRESS_CHECK_BANNER_IDS } from '../../interfaces/phishing'
 import { IProvidersController } from '../../interfaces/provider'
 import { ISafeController } from '../../interfaces/safe'
 import { ISignMessageController } from '../../interfaces/signMessage'
 import { Message } from '../../interfaces/userRequest'
 import { Erc7730Registry } from '../../libs/humanizer/erc7730/types'
+import { flattenHumanizerVisualizations } from '../../libs/humanizer/utils'
 import * as safeLib from '../../libs/safe/safe'
 import { Erc7730Controller } from '../erc7730/erc7730'
+import { PhishingController } from '../phishing/phishing'
 import { UiController } from '../ui/ui'
 import { SignMessageController } from './signMessage'
 
@@ -206,7 +209,7 @@ describe('SignMessageController', () => {
     expect(signMessageController.isInitialized).toBeFalsy()
     expect(signMessageController.messageToSign).toBeNull()
     expect(signMessageController.signedMessage).toBeNull()
-    expect(signMessageController.signer).toBeUndefined()
+    expect(signMessageController.signingKeyType).toBeUndefined()
   })
 
   test('does not initialize after being reset while accounts are loading', async () => {
@@ -261,6 +264,392 @@ describe('SignMessageController', () => {
     await expect(initPromise).resolves.toBeUndefined()
     expect(controller.isInitialized).toBeFalsy()
     expect(controller.messageToSign).toBeNull()
+  })
+
+  describe('cancelling the signing request', () => {
+    test('works before anything was signed', () => {
+      expect(signMessageController.signingKeyType).toBeUndefined()
+
+      expect(() => signMessageController.cancelSignReq()).not.toThrow()
+      expect(signMessageController.statuses.sign).toBe('INITIAL')
+    })
+
+    describe('while the device is signing', () => {
+      const signingKey = { addr: account.addr, type: 'internal' as const }
+      const deviceSignature = `0x${'11'.repeat(65)}`
+
+      /**
+       * A hardware wallet signer whose device answers when the test says so. Its cleanup does
+       * what the device does when the request is cancelled, if `rejectOnCleanup` is set.
+       */
+      const mockDeviceSigner = ({ rejectOnCleanup }: { rejectOnCleanup: boolean }) => {
+        const signingStarted = createDeferred<void>()
+        let resolveRequest: (signature: string) => void = () => {}
+        let rejectRequest: (error: Error) => void = () => {}
+        const mockSigner = {
+          signMessage: jest.fn<() => Promise<string>>().mockImplementationOnce(
+            () =>
+              new Promise<string>((resolve, reject) => {
+                resolveRequest = resolve
+                rejectRequest = reject
+                signingStarted.resolve()
+              })
+          ),
+          signingCleanup: jest.fn(async () => {
+            if (rejectOnCleanup) rejectRequest(new Error('Operation cancelled by user'))
+          }),
+          key: { ...signingKey, dedicatedToOneSA: true, meta: {} }
+        }
+        // @ts-expect-error mocked signer shape
+        jest.spyOn(keystoreCtrl, 'getSigner').mockResolvedValue(mockSigner)
+        // A plain EOA: the signature is used as it is, without verifying it on chain
+        jest.spyOn(accountsCtrl, 'getOrFetchAccountOnChainState').mockResolvedValue({
+          ...accountOnchainState,
+          isEOA: true,
+          importedAccountKeys: [mockSigner.key]
+        } as AccountOnchainState)
+
+        return {
+          mockSigner,
+          signingStarted: signingStarted.promise,
+          approveOnDevice: (signature: string) => resolveRequest(signature),
+          rejectOnDevice: (error: Error) => rejectRequest(error)
+        }
+      }
+
+      /** The errors the user sees as a toast, without the ones only reported */
+      const shownErrors = () =>
+        signMessageController.emittedErrors.filter((error) => error.level !== 'silent')
+
+      const startSigning = async (signingStarted: Promise<void>) => {
+        await signMessageController.init({ messageToSign })
+        signMessageController.setSigners([signingKey])
+        const signPromise = signMessageController.sign()
+        await signingStarted
+        return signPromise
+      }
+
+      // Not jest.restoreAllMocks(), which also removes the stubs that makeMainController
+      // put on the shared controllers
+      afterEach(() => {
+        jest.spyOn(keystoreCtrl, 'getSigner').mockRestore()
+        jest.spyOn(accountsCtrl, 'getOrFetchAccountOnChainState').mockRestore()
+      })
+
+      test('stops the request waiting on the device, so the next signature can use it', async () => {
+        const { mockSigner, signingStarted } = mockDeviceSigner({ rejectOnCleanup: true })
+        const signPromise = startSigning(signingStarted)
+        await signingStarted
+        signMessageController.hardwareWalletSigningRequest = {
+          type: 'message',
+          data: messageToSign.content,
+          signerAddr: account.addr
+        }
+
+        signMessageController.cancelSignReq()
+
+        expect(mockSigner.signingCleanup).toHaveBeenCalledTimes(1)
+        expect(signMessageController.statuses.sign).toBe('INITIAL')
+        expect(signMessageController.hardwareWalletSigningRequest).toBeNull()
+        await signPromise
+      })
+
+      test('works for a signer without a device to clean up', async () => {
+        const { mockSigner, signingStarted, approveOnDevice } = mockDeviceSigner({
+          rejectOnCleanup: false
+        })
+        // @ts-expect-error mocked signer shape
+        jest.spyOn(keystoreCtrl, 'getSigner').mockResolvedValue({
+          ...mockSigner,
+          signingCleanup: undefined
+        })
+        const signPromise = startSigning(signingStarted)
+        await signingStarted
+
+        expect(() => signMessageController.cancelSignReq()).not.toThrow()
+        expect(signMessageController.statuses.sign).toBe('INITIAL')
+        approveOnDevice(deviceSignature)
+        await signPromise
+        expect(signMessageController.signedMessage).toBeNull()
+      })
+
+      test('shows no error when the device rejects the cancelled request', async () => {
+        const { mockSigner, signingStarted } = mockDeviceSigner({ rejectOnCleanup: true })
+        const signPromise = startSigning(signingStarted)
+        await signingStarted
+
+        signMessageController.cancelSignReq()
+        await signPromise
+
+        expect(mockSigner.signingCleanup).toHaveBeenCalledTimes(1)
+        // Reported, not shown
+        expect(signMessageController.emittedErrors).toEqual([
+          {
+            level: 'silent',
+            message: 'The cancelled signing ended.',
+            error: new Error('Operation cancelled by user'),
+            sendCrashReport: false
+          }
+        ])
+        expect(signMessageController.signedMessage).toBeNull()
+        expect(signMessageController.statuses.sign).toBe('INITIAL')
+      })
+
+      test('shows no error when the device rejects a message that was closed', async () => {
+        const { mockSigner, signingStarted } = mockDeviceSigner({ rejectOnCleanup: true })
+        const signPromise = startSigning(signingStarted)
+        await signingStarted
+
+        // The user rejected the request, or the dapp replaced the message
+        signMessageController.reset()
+        await signPromise
+
+        expect(mockSigner.signingCleanup).toHaveBeenCalledTimes(1)
+        expect(shownErrors()).toEqual([])
+        expect(signMessageController.emittedErrors).toEqual([
+          expect.objectContaining({ level: 'silent', sendCrashReport: false })
+        ])
+      })
+
+      test('signs again after a cancel', async () => {
+        const { mockSigner, signingStarted } = mockDeviceSigner({ rejectOnCleanup: true })
+        const signPromise = startSigning(signingStarted)
+        await signingStarted
+        signMessageController.cancelSignReq()
+        await signPromise
+        mockSigner.signMessage.mockResolvedValueOnce(deviceSignature)
+
+        await signMessageController.sign()
+
+        expect(signMessageController.signedMessage?.signature).toBe(deviceSignature)
+        expect(signMessageController.signatures).toEqual([deviceSignature])
+        expect(shownErrors()).toEqual([])
+      })
+
+      test('shows the error of the next signing after a cancel', async () => {
+        const { mockSigner, signingStarted } = mockDeviceSigner({ rejectOnCleanup: true })
+        const signPromise = startSigning(signingStarted)
+        await signingStarted
+        signMessageController.cancelSignReq()
+        await signPromise
+        mockSigner.signMessage.mockRejectedValueOnce(new Error('The device rejected the request'))
+
+        await signMessageController.sign()
+
+        expect(shownErrors()).toEqual([
+          expect.objectContaining({ level: 'major', message: 'The device rejected the request' })
+        ])
+      })
+
+      test('still shows the error of a signature that was not cancelled', async () => {
+        const { signingStarted, rejectOnDevice } = mockDeviceSigner({ rejectOnCleanup: false })
+        const signPromise = startSigning(signingStarted)
+        await signingStarted
+
+        rejectOnDevice(new Error('The device rejected the request'))
+        await signPromise
+
+        expect(signMessageController.emittedErrors).toEqual([
+          expect.objectContaining({ message: 'The device rejected the request' })
+        ])
+        expect(signMessageController.signedMessage).toBeNull()
+      })
+
+      test('drops the signature the device gives after a cancel', async () => {
+        // A device that can't take the request off its screen, so the user can still approve it
+        const { mockSigner, signingStarted, approveOnDevice } = mockDeviceSigner({
+          rejectOnCleanup: false
+        })
+        const signPromise = startSigning(signingStarted)
+        await signingStarted
+
+        signMessageController.cancelSignReq()
+        approveOnDevice(deviceSignature)
+        await signPromise
+
+        expect(mockSigner.signingCleanup).toHaveBeenCalledTimes(1)
+        expect(signMessageController.signedMessage).toBeNull()
+        expect(signMessageController.signatures).toEqual([])
+        expect(signMessageController.signed).toEqual([])
+        expect(shownErrors()).toEqual([])
+      })
+    })
+
+    describe('before it reaches the device', () => {
+      const signingKey = { addr: account.addr, type: 'internal' as const }
+      const deviceSignature = `0x${'22'.repeat(65)}`
+
+      /**
+       * A hardware wallet signer that signs right away, and an account state that the signing
+       * waits for until the test says so (`init` gets it right away). The signing has the signer
+       * by then, so a cancel reaches its cleanup.
+       */
+      const mockSlowAccountState = () => {
+        const accountStateRequested = createDeferred<void>()
+        const heldAccountState = createDeferred<AccountOnchainState>()
+        const mockSigner = {
+          signMessage: jest.fn(async () => deviceSignature),
+          signingCleanup: jest.fn(async () => {}),
+          key: { ...signingKey, dedicatedToOneSA: true, meta: {} }
+        }
+        // A plain EOA: the signature is used as it is, without verifying it on chain
+        const accountState = {
+          ...accountOnchainState,
+          isEOA: true,
+          importedAccountKeys: [mockSigner.key]
+        } as AccountOnchainState
+        let accountStateRequests = 0
+        // @ts-expect-error mocked signer shape
+        jest.spyOn(keystoreCtrl, 'getSigner').mockResolvedValue(mockSigner)
+        jest.spyOn(accountsCtrl, 'getOrFetchAccountOnChainState').mockImplementation(async () => {
+          accountStateRequests += 1
+          // The 1st is for init(), the 2nd for the signing the test holds, any later one for a
+          // signing started after it
+          if (accountStateRequests !== 2) return accountState
+          accountStateRequested.resolve()
+          return heldAccountState.promise
+        })
+
+        return {
+          mockSigner,
+          accountStateRequested: accountStateRequested.promise,
+          releaseAccountState: () => heldAccountState.resolve(accountState)
+        }
+      }
+
+      /** The errors the user sees as a toast, without the ones only reported */
+      const shownErrors = () =>
+        signMessageController.emittedErrors.filter((error) => error.level !== 'silent')
+
+      const initForSigning = async () => {
+        await signMessageController.init({ messageToSign })
+        signMessageController.setSigners([signingKey])
+      }
+
+      // Not jest.restoreAllMocks(), which also removes the stubs that makeMainController
+      // put on the shared controllers
+      afterEach(() => {
+        jest.spyOn(keystoreCtrl, 'getSigner').mockRestore()
+        jest.spyOn(accountsCtrl, 'getOrFetchAccountOnChainState').mockRestore()
+      })
+
+      test('BUG: a cancel while the account state loads never sends the request to the device', async () => {
+        const { mockSigner, accountStateRequested, releaseAccountState } = mockSlowAccountState()
+        await initForSigning()
+        const signPromise = signMessageController.sign()
+        await accountStateRequested
+
+        signMessageController.cancelSignReq()
+        releaseAccountState()
+        await signPromise
+
+        expect(mockSigner.signingCleanup).toHaveBeenCalledTimes(1)
+        expect(mockSigner.signMessage).not.toHaveBeenCalled()
+        expect(signMessageController.signedMessage).toBeNull()
+        expect(signMessageController.signatures).toEqual([])
+        expect(shownErrors()).toEqual([])
+      })
+
+      test('a cancel right after sign() is called stops the signing before it starts', async () => {
+        const { mockSigner } = mockSlowAccountState()
+        await initForSigning()
+
+        // `withStatus` waits for an update before it starts the signing
+        const signPromise = signMessageController.sign()
+        signMessageController.cancelSignReq()
+        await signPromise
+
+        expect(keystoreCtrl.getSigner).not.toHaveBeenCalled()
+        expect(mockSigner.signMessage).not.toHaveBeenCalled()
+        expect(signMessageController.signedMessage).toBeNull()
+        expect(shownErrors()).toEqual([])
+      })
+
+      test('a signing started right after a cancel does not let the cancelled one go on', async () => {
+        const { mockSigner, accountStateRequested, releaseAccountState } = mockSlowAccountState()
+        await initForSigning()
+        const cancelledSignPromise = signMessageController.sign()
+        await accountStateRequested
+        signMessageController.cancelSignReq()
+
+        // The user signs again before the cancelled signing gets the account state
+        await signMessageController.sign()
+        expect(mockSigner.signMessage).toHaveBeenCalledTimes(1)
+        expect(signMessageController.signedMessage?.signature).toBe(deviceSignature)
+
+        releaseAccountState()
+        await cancelledSignPromise
+
+        // Only the signing that wasn't cancelled reached the device and was added
+        expect(mockSigner.signMessage).toHaveBeenCalledTimes(1)
+        expect(signMessageController.signatures).toEqual([deviceSignature])
+        expect(signMessageController.signed).toEqual([signingKey.addr])
+        expect(shownErrors()).toEqual([])
+      })
+
+      test('BUG: the signer of a cancelled signing does not replace the one of the next signing', async () => {
+        const cancelledSigner = {
+          signMessage: jest.fn(async () => `0x${'33'.repeat(65)}`),
+          signingCleanup: jest.fn(async () => {}),
+          key: { ...signingKey, dedicatedToOneSA: true, meta: {} }
+        }
+        const nextSigner = {
+          ...cancelledSigner,
+          signMessage: jest.fn(async () => deviceSignature),
+          signingCleanup: jest.fn(async () => {})
+        }
+        const cancelledSignerFetch = createDeferred<typeof cancelledSigner>()
+        let isNextSignerHandedOut = false
+        const signerRequested = createDeferred<void>()
+        jest
+          .spyOn(keystoreCtrl, 'getSigner')
+          // @ts-expect-error mocked signer shape
+          .mockImplementationOnce(() => {
+            signerRequested.resolve()
+            return cancelledSignerFetch.promise
+          })
+          // @ts-expect-error mocked signer shape
+          .mockImplementationOnce(async () => {
+            isNextSignerHandedOut = true
+            return nextSigner
+          })
+        const accountState = {
+          ...accountOnchainState,
+          isEOA: true,
+          importedAccountKeys: [cancelledSigner.key]
+        } as AccountOnchainState
+        const heldAccountState = createDeferred<AccountOnchainState>()
+        const accountStateRequested = createDeferred<void>()
+        jest.spyOn(accountsCtrl, 'getOrFetchAccountOnChainState').mockImplementation(async () => {
+          // Held only for the next signing, once it has its signer
+          if (!isNextSignerHandedOut) return accountState
+          accountStateRequested.resolve()
+          return heldAccountState.promise
+        })
+        await initForSigning()
+        // Cancelled while the keystore hands out its signer
+        const cancelledSignPromise = signMessageController.sign()
+        await signerRequested.promise
+        signMessageController.cancelSignReq()
+        const nextSignPromise = signMessageController.sign()
+        await accountStateRequested.promise
+
+        // The cancelled signing gets its signer while the next one waits for the account state
+        cancelledSignerFetch.resolve(cancelledSigner)
+        await cancelledSignPromise
+        heldAccountState.resolve(accountState)
+        await nextSignPromise
+
+        expect(cancelledSigner.signMessage).not.toHaveBeenCalled()
+        expect(nextSigner.signMessage).toHaveBeenCalledTimes(1)
+        expect(signMessageController.signedMessage?.signature).toBe(deviceSignature)
+        expect(shownErrors()).toEqual([])
+        // The signer is private, so tell which one it kept by the one a cancel cleans up
+        signMessageController.cancelSignReq()
+        expect(nextSigner.signingCleanup).toHaveBeenCalledTimes(1)
+        expect(cancelledSigner.signingCleanup).not.toHaveBeenCalled()
+      })
+    })
   })
 
   describe('the signatures of a Safe message that needs more owners', () => {
@@ -1272,6 +1661,250 @@ describe('SignMessageController', () => {
       })
 
       expect(extensionSignMessageController.signingAuthRequirement).toBe(null)
+    })
+  })
+
+  describe('scam check of the addresses in the message', () => {
+    const SCAM_ADDRESS = '0x20a9ff01b49cd8967cdd8081c547236eed1d1a4e'
+    const SCAM_LIST = {
+      version: 1,
+      updatedAt: Date.now(),
+      domains: [],
+      addresses: [SCAM_ADDRESS]
+    }
+    const FLAGGED_BANNER = {
+      id: ADDRESS_CHECK_BANNER_IDS.BLACKLISTED,
+      type: 'error',
+      title: 'Potentially harmful message',
+      text: 'The address in this message was flagged as dangerous. Proceed at your own risk.'
+    }
+
+    const makePermit = (spender: string): Message => {
+      const permit = createPermitTypedMessage()
+      if (permit.content.kind !== 'typedMessage') throw new Error('The permit is not typed data')
+
+      permit.content.message.spender = spender
+      permit.content.types.EIP712Domain = [
+        { name: 'name', type: 'string' },
+        { name: 'version', type: 'string' },
+        { name: 'chainId', type: 'uint256' },
+        { name: 'verifyingContract', type: 'address' }
+      ]
+      return permit
+    }
+
+    /** A message no humanizer knows, with an address in a text field of a nested list */
+    const makeUnknownTypedMessage = (recipient: string): Message => ({
+      fromRequestId: 3,
+      accountAddr: account.addr,
+      chainId: 1n,
+      signature: null,
+      content: {
+        kind: 'typedMessage',
+        domain: { name: 'Unknown app' },
+        types: {
+          EIP712Domain: [{ name: 'name', type: 'string' }],
+          Payout: [
+            { name: 'destination', type: 'string' },
+            { name: 'amount', type: 'uint256' }
+          ],
+          UnknownBatch: [{ name: 'payouts', type: 'Payout[]' }]
+        },
+        primaryType: 'UnknownBatch',
+        message: { payouts: [{ destination: recipient, amount: '1' }] }
+      }
+    })
+
+    const makeControllers = async ({
+      scamList,
+      isListLoaded = true,
+      otherAccounts = []
+    }: {
+      scamList?: typeof SCAM_LIST
+      isListLoaded?: boolean
+      otherAccounts?: Account[]
+    } = {}) => {
+      const { mainCtrl } = await makeMainController(
+        async (storageCtrl) => {
+          await storageCtrl.set('accounts', [account, ...otherAccounts])
+          await storageCtrl.set('selectedAccount', account.addr)
+          if (scamList) await storageCtrl.set('phishing', scamList)
+        },
+        {
+          skipDappsAndPhishingInit: true,
+          overrides: {
+            fetch: async () => {
+              throw new Error('No network in this test')
+            }
+          }
+        }
+      )
+      if (isListLoaded) await mainCtrl.phishing.init()
+
+      const accounts = {
+        initialLoadPromise: Promise.resolve(),
+        accounts: [account],
+        getOrFetchAccountOnChainState: async () => accountOnchainState
+      } as unknown as IAccountsController
+      const controller = new SignMessageController(
+        mainCtrl.keystore,
+        mainCtrl.providers,
+        mainCtrl.networks,
+        accounts,
+        {},
+        mainCtrl.invite,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        mainCtrl.phishing
+      )
+
+      return { controller, phishing: mainCtrl.phishing }
+    }
+
+    const waitForSafetyChecks = async (controller: SignMessageController) => {
+      while (controller.safetyChecksLoading)
+        await new Promise((resolve) => {
+          setTimeout(resolve, 0)
+        })
+    }
+
+    test('flags a permit that lets a listed address spend a token', async () => {
+      const { controller } = await makeControllers({ scamList: SCAM_LIST })
+
+      await controller.init({ messageToSign: makePermit(SCAM_ADDRESS) })
+      expect(controller.safetyChecksLoading).toBe(true)
+      await waitForSafetyChecks(controller)
+
+      expect(controller.banners).toEqual([FLAGGED_BANNER])
+      // What the screen colors the spender with
+      const shownSpender = flattenHumanizerVisualizations(
+        controller.humanizedMessage?.fullVisualization
+      ).find(({ address }) => address === SCAM_ADDRESS)
+      expect(shownSpender).toMatchObject({ type: 'address', verification: 'BLACKLISTED' })
+    })
+
+    test('calls a listed token a token, even though it is also an address of the raw message', async () => {
+      const token = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
+      const { controller } = await makeControllers({
+        scamList: { ...SCAM_LIST, addresses: [token] }
+      })
+
+      await controller.init({
+        messageToSign: makePermit('0x77777777789A8BBEE6C64381e5E89E501fb0e4c8')
+      })
+      await waitForSafetyChecks(controller)
+
+      expect(controller.banners).toEqual([
+        {
+          ...FLAGGED_BANNER,
+          text: 'The token in this message was flagged as dangerous. Proceed at your own risk.'
+        }
+      ])
+    })
+
+    test.each([
+      { description: 'in lower case', recipient: SCAM_ADDRESS },
+      {
+        description: 'with a casing that breaks its checksum',
+        recipient: `0x${SCAM_ADDRESS.slice(2).toUpperCase()}`
+      }
+    ])(
+      'flags a listed address $description in a message that cannot be humanized',
+      async ({ recipient }) => {
+        const { controller } = await makeControllers({ scamList: SCAM_LIST })
+
+        await controller.init({ messageToSign: makeUnknownTypedMessage(recipient) })
+        await waitForSafetyChecks(controller)
+
+        expect(controller.humanizedMessage?.fullVisualization).toBeUndefined()
+        expect(controller.banners).toEqual([FLAGGED_BANNER])
+        expect(controller.addressesStatus).toEqual({ [SCAM_ADDRESS]: 'BLACKLISTED' })
+      }
+    )
+
+    test('checks the other accounts of the wallet too', async () => {
+      const otherAccount: Account = {
+        ...account,
+        addr: getAddress(SCAM_ADDRESS),
+        associatedKeys: [getAddress(SCAM_ADDRESS)]
+      }
+      const { controller } = await makeControllers({
+        scamList: SCAM_LIST,
+        otherAccounts: [otherAccount]
+      })
+
+      await controller.init({ messageToSign: makePermit(otherAccount.addr) })
+      await waitForSafetyChecks(controller)
+
+      expect(controller.banners).toEqual([FLAGGED_BANNER])
+    })
+
+    test('shows nothing when only the account that signs is listed', async () => {
+      const { controller } = await makeControllers({
+        scamList: { ...SCAM_LIST, addresses: [SCAM_ADDRESS, account.addr.toLowerCase()].sort() }
+      })
+
+      await controller.init({
+        messageToSign: makePermit('0x77777777789A8BBEE6C64381e5E89E501fb0e4c8')
+      })
+      await waitForSafetyChecks(controller)
+
+      // The account is the owner in the permit
+      expect(controller.addressesStatus).not.toHaveProperty(account.addr.toLowerCase())
+      expect(controller.banners).toEqual([])
+    })
+
+    test('warns that the addresses could not be checked when there is no scam list', async () => {
+      const { restore } = suppressConsole()
+      const { controller, phishing } = await makeControllers({ isListLoaded: false })
+      // makeMainController stubs the download out, but this test is about it failing
+      jest.mocked(PhishingController.prototype.continuouslyUpdatePhishing).mockRestore()
+
+      await controller.init({ messageToSign: makePermit(SCAM_ADDRESS) })
+      expect(controller.safetyChecksLoading).toBe(true)
+      // Starts the download of the list, which fails
+      await phishing.init()
+      await waitForSafetyChecks(controller)
+      phishing.updatePhishingInterval.stop()
+      restore()
+
+      expect(controller.banners).toEqual([
+        {
+          id: ADDRESS_CHECK_BANNER_IDS.FAILED_TO_GET,
+          type: 'warning',
+          title: 'Safety check unavailable',
+          text: "We couldn't check the addresses or tokens in this message for malicious activity. Proceed with caution."
+        }
+      ])
+    })
+
+    test('a late result of a replaced message changes nothing on the next one', async () => {
+      const { controller, phishing } = await makeControllers({
+        scamList: SCAM_LIST,
+        isListLoaded: false
+      })
+      const checkSpy = jest.spyOn(phishing, 'updateAddressesBlacklistedStatus')
+
+      await controller.init({ messageToSign: makePermit(SCAM_ADDRESS) })
+      expect(controller.safetyChecksLoading).toBe(true)
+      await controller.init({ messageToSign })
+      expect(controller.safetyChecksLoading).toBe(false)
+
+      // The list arrives, so the check of the first message finishes
+      await phishing.init()
+      await checkSpy.mock.results[0]!.value
+
+      expect(controller.messageToSign).toEqual(messageToSign)
+      expect(controller.banners).toEqual([])
+      expect(controller.addressesStatus).toEqual({})
+
+      // The same list does flag the first message, so the result above was dropped, not missing
+      await controller.init({ messageToSign: makePermit(SCAM_ADDRESS) })
+      await waitForSafetyChecks(controller)
+      expect(controller.banners).toEqual([FLAGGED_BANNER])
     })
   })
 

@@ -1,4 +1,4 @@
-import { Network } from '../interfaces/network'
+import { Network } from '../interfaces/networkConfig'
 import { PIMLICO } from './bundlers'
 
 export const INVICTUS_RPC_URL_IDENTIFIER = 'invictus.ambire.com'

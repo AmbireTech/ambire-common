@@ -59,7 +59,12 @@ import { DecodedCall } from '../../interfaces/decodeCall'
 import { ErrorRef } from '../../interfaces/eventEmitter'
 import { Fetch } from '../../interfaces/fetch'
 import { Hex } from '../../interfaces/hex'
-import { ExternalSignerController, ExternalSignerControllers } from '../../interfaces/keystore'
+import {
+  ExternalSignerController,
+  ExternalSignerControllers,
+  KeystoreSignerInterface
+} from '../../interfaces/keystore'
+import { ADDRESS_CHECK_BANNER_IDS } from '../../interfaces/phishing'
 import { Platform } from '../../interfaces/platform'
 import { IProvidersController } from '../../interfaces/provider'
 import { FeeSpeed, SigningStatus, TraceCallDiscoveryStatus } from '../../interfaces/signAccountOp'
@@ -104,7 +109,6 @@ import { generateUuid } from '../../utils/uuid'
 import wait from '../../utils/wait'
 import { AccountsController } from '../accounts/accounts'
 import { ActivityController } from '../activity/activity'
-import { AddressBookController } from '../addressBook/addressBook'
 import { AutoLoginController } from '../autoLogin/autoLogin'
 import { BannerController } from '../banner/banner'
 import {
@@ -652,7 +656,6 @@ const init = async (
     banner: bannerCtrl,
     ui: ui
   })
-  const addressBookCtrl = new AddressBookController(storageCtrl, accountsCtrl, selectedAccountCtrl)
   await accountsCtrl.initialLoadPromise
   await waitForAccountsCtrlFirstLoad(accountsCtrl)
   await networksCtrl.initialLoadPromise
@@ -705,7 +708,6 @@ const init = async (
   const phishing = new PhishingController({
     fetch,
     storage: storageCtrl,
-    addressBook: addressBookCtrl,
     accounts: accountsCtrl,
     ui,
     featureFlags: featureFlagsCtrl
@@ -3550,7 +3552,7 @@ describe('throwBroadcastAccountOp', () => {
     expect(controller.gasFeeChangedConfirmationRequired).toBe(false)
     expect(controller.previousFee).toBe(null)
   })
-  it('fee changed with custom gas prices keeps the original error and no soft confirmation', async () => {
+  it('fee changed with custom gas prices asks for a higher fee and shows no soft confirmation', async () => {
     const { controller } = await init(
       eoaAccount,
       createEOAAccountOp(eoaAccount),
@@ -3587,15 +3589,13 @@ describe('throwBroadcastAccountOp', () => {
     }
     expect(controller.hasCustomGasPrices).toBe(true)
 
-    const originalMessage =
+    const error = new Error(
       'Transaction fee underpriced. Min expected: 0.03700292154970737. Please select a higher fee and try again'
-    const error = new Error(originalMessage)
+    )
 
-    try {
-      await controller.throwBroadcastAccountOp({ error })
-    } catch (e: any) {
-      expect(e.message).toBe(originalMessage)
-    }
+    expect(() => controller.throwBroadcastAccountOp({ error })).toThrow(
+      'The network fee you set is too low. Please increase it and try again.'
+    )
 
     expect(controller.gasFeeChangedConfirmationRequired).toBe(false)
 
@@ -4038,6 +4038,39 @@ describe('significant balance decrease banners', () => {
       secondaryText:
         'May be inaccurate when moving funds to another network or providing liquidity.'
     })
+  })
+})
+
+describe('scam check banners', () => {
+  test('checks every address except the account that signs', async () => {
+    const otherAccount: Account = {
+      ...eoaAccount,
+      addr: '0x20A9Ff01B49cD8967Cdd8081C547236EED1D1a4e',
+      associatedKeys: ['0x20A9Ff01B49cD8967Cdd8081C547236EED1D1a4e']
+    }
+    const { controller } = await initDappVerificationBannerTest(verifiedDapp, {
+      calls: [otherAccount.addr, eoaAccount.addr].map((to) => ({ to, value: 1n, data: '0x' })),
+      initialSetStorage: async (storageCtrl) => {
+        await storageCtrl.set('accounts', [eoaAccount, otherAccount])
+        await storageCtrl.set('phishing', {
+          version: 1,
+          updatedAt: Date.now(),
+          domains: [],
+          addresses: [otherAccount.addr, eoaAccount.addr].map((a) => a.toLowerCase()).sort()
+        })
+      }
+    })
+    while (controller.isHumanizing || controller.safetyChecksLoading) await wait(0)
+
+    // Says "address", not "2 of the addresses", as only the other account is flagged
+    expect(controller.banners).toEqual([
+      {
+        id: ADDRESS_CHECK_BANNER_IDS.BLACKLISTED,
+        type: 'error',
+        title: 'Potentially harmful transaction',
+        text: 'The destination address in this transaction was flagged as dangerous. Proceed at your own risk.'
+      }
+    ])
   })
 })
 
@@ -4572,6 +4605,236 @@ describe('external signer PIN sessions', () => {
   })
 })
 
+describe('stopping the signing on the device', () => {
+  suppressConsoleBeforeEach(true)
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
+
+  const gasPrices = {
+    slow: { maxFeePerGas: toBeHex(200n) as Hex, maxPriorityFeePerGas: toBeHex(100n) as Hex },
+    medium: { maxFeePerGas: toBeHex(400n) as Hex, maxPriorityFeePerGas: toBeHex(200n) as Hex },
+    fast: { maxFeePerGas: toBeHex(600n) as Hex, maxPriorityFeePerGas: toBeHex(300n) as Hex },
+    ape: { maxFeePerGas: toBeHex(800n) as Hex, maxPriorityFeePerGas: toBeHex(400n) as Hex }
+  }
+
+  /**
+   * An op of an EOA paying in native, with a device controller that records the cleanups that
+   * reach it, as when the device signs another op or a message meanwhile
+   */
+  const initWithDevice = async () => {
+    const device = {
+      type: 'lattice',
+      deviceModel: '',
+      deviceId: '',
+      signingCleanup: jest.fn(async () => {})
+    } as unknown as ExternalSignerController & { signingCleanup: jest.Mock }
+    const feePaymentOptions = [
+      {
+        paidBy: eoaAccount.addr,
+        availableAmount: 1000000000000000000n,
+        gasUsed: 0n,
+        addedNative: 5000n,
+        token: nativeFeeToken
+      }
+    ]
+    const { controller } = await init(
+      eoaAccount,
+      createEOAAccountOp(eoaAccount),
+      eoaSigner,
+      {
+        providerEstimation: { gasUsed: 10000n, feePaymentOptions },
+        flags: {},
+        updatedAt: Date.now()
+      } as any,
+      gasPrices,
+      false,
+      {
+        externalSignerControllers: { lattice: device } as any,
+        // Sends the txn by itself, not through an EIP-7702 delegation
+        featureFlags: { eip7702: false }
+      }
+    )
+
+    return { controller, device }
+  }
+
+  /**
+   * Gives every signer the keystore hands out a cleanup of its own, which rejects its request
+   * waiting on the device, as a hardware wallet does. The request waits until then.
+   */
+  const mockSignersOnDevice = () => {
+    const signingStarted = createDeferred<void>()
+    const signerCleanups: jest.Mock[] = []
+    let rejectRequest: (error: Error) => void = () => {}
+    jest
+      .spyOn(broadcastLib, 'buildRawTransaction')
+      .mockImplementation(async () => ({ to: '0x', value: 0n }) as any)
+    jest.spyOn(KeystoreSigner.prototype, 'signRawTransaction').mockImplementation(
+      () =>
+        new Promise<Hex>((_resolve, reject) => {
+          rejectRequest = reject
+          signingStarted.resolve()
+        })
+    )
+    const getSigner = KeystoreController.prototype.getSigner
+    jest.spyOn(KeystoreController.prototype, 'getSigner').mockImplementation(async function (
+      this: KeystoreController,
+      ...args
+    ) {
+      const signer = await getSigner.apply(this, args)
+      const signingCleanup = jest.fn(async () => {
+        rejectRequest(new Error('Operation cancelled by user'))
+      })
+      signer.signingCleanup = signingCleanup
+      signerCleanups.push(signingCleanup)
+      return signer
+    })
+
+    return { signingStarted: signingStarted.promise, signerCleanups }
+  }
+
+  test('BUG: destroying an op that never signed leaves alone a device signing something else', async () => {
+    const { controller, device } = await initWithDevice()
+    // E.g. a swap quote refresh replaces the op of a quote the user didn't sign
+    ;(controller.accountOp as any).signingKeyType = 'lattice'
+
+    controller.destroy()
+
+    expect(device.signingCleanup).not.toHaveBeenCalled()
+  })
+
+  test('a cancel stops the request of the signer the op signs with', async () => {
+    const { controller, device } = await initWithDevice()
+    const { signingStarted, signerCleanups } = mockSignersOnDevice()
+    const signAndBroadcastPromise = controller.signAndBroadcast().catch(() => {})
+    await signingStarted
+
+    controller.cancelSignReq()
+    await signAndBroadcastPromise
+
+    expect(signerCleanups.length).toBeGreaterThan(0)
+    signerCleanups.forEach((signingCleanup) => expect(signingCleanup).toHaveBeenCalledTimes(1))
+    // Not through the device's controller, which may be signing something else too
+    expect(device.signingCleanup).not.toHaveBeenCalled()
+    expect(controller.status?.type).toBe(SigningStatus.ReadyToSign)
+  })
+
+  test('destroying an op while it signs stops the request of its signer', async () => {
+    const { controller, device } = await initWithDevice()
+    const { signingStarted, signerCleanups } = mockSignersOnDevice()
+    const signAndBroadcastPromise = controller.signAndBroadcast().catch(() => {})
+    await signingStarted
+
+    controller.destroy()
+    await signAndBroadcastPromise
+
+    expect(signerCleanups.length).toBeGreaterThan(0)
+    signerCleanups.forEach((signingCleanup) => expect(signingCleanup).toHaveBeenCalledTimes(1))
+    expect(device.signingCleanup).not.toHaveBeenCalled()
+  })
+
+  test('stops the signers of a cancelled signing only once', async () => {
+    const { controller } = await initWithDevice()
+    const { signingStarted, signerCleanups } = mockSignersOnDevice()
+    const signAndBroadcastPromise = controller.signAndBroadcast().catch(() => {})
+    await signingStarted
+    controller.cancelSignReq()
+    await signAndBroadcastPromise
+
+    // Nothing of this op is on the device anymore
+    controller.destroy()
+
+    signerCleanups.forEach((signingCleanup) => expect(signingCleanup).toHaveBeenCalledTimes(1))
+  })
+
+  test('a failing cleanup is logged, not thrown', async () => {
+    const { controller } = await initWithDevice()
+    const { signingStarted, signerCleanups } = mockSignersOnDevice()
+    const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {})
+    const signAndBroadcastPromise = controller.signAndBroadcast().catch(() => {})
+    await signingStarted
+    signerCleanups.forEach((signingCleanup) =>
+      signingCleanup.mockRejectedValueOnce(new Error('The device is disconnected'))
+    )
+
+    expect(() => controller.destroy()).not.toThrow()
+    await wait(0)
+
+    expect(consoleError).toHaveBeenCalledWith(
+      'signAccountOp: failed to stop the signing on the device',
+      new Error('The device is disconnected')
+    )
+    // The cleanup didn't reject the request, so the signing waits; it's not awaited here
+    void signAndBroadcastPromise
+  })
+
+  test('a cleanup that throws right away is logged, and the rest of destroy still runs', async () => {
+    const { controller } = await initWithDevice()
+    const { signingStarted, signerCleanups } = mockSignersOnDevice()
+    const consoleError = jest.spyOn(console, 'error').mockImplementation(() => {})
+    const signAndBroadcastPromise = controller.signAndBroadcast().catch(() => {})
+    await signingStarted
+    signerCleanups.forEach((signingCleanup) =>
+      signingCleanup.mockImplementationOnce(() => {
+        throw new Error('The device controller is missing')
+      })
+    )
+
+    expect(() => controller.destroy()).not.toThrow()
+
+    expect(consoleError).toHaveBeenCalledWith(
+      'signAccountOp: failed to stop the signing on the device',
+      new Error('The device controller is missing')
+    )
+    // Reset after the cleanup in destroy()
+    expect(controller.gasPrices).toBeUndefined()
+    // The cleanup didn't reject the request, so the signing waits; it's not awaited here
+    void signAndBroadcastPromise
+  })
+
+  test('does not keep a signer without a cleanup, e.g. of an internal key', async () => {
+    const { controller } = await initWithDevice()
+    const { signingStarted } = mockSignersOnDevice()
+    const signers: KeystoreSignerInterface[] = []
+    const getSigner = jest.mocked(KeystoreController.prototype.getSigner).getMockImplementation()!
+    jest.spyOn(KeystoreController.prototype, 'getSigner').mockImplementation(async function (
+      this: KeystoreController,
+      ...args
+    ) {
+      const signer = await getSigner.apply(this, args)
+      // Like an internal key's signer, which holds the decrypted private key
+      delete signer.signingCleanup
+      signers.push(signer)
+      return signer
+    })
+    const signAndBroadcastPromise = controller.signAndBroadcast().catch(() => {})
+    await signingStarted
+
+    // Only a signer the op kept would have this cleanup called
+    const laterCleanups = signers.map((signer) => {
+      const signingCleanup = jest.fn(async () => {})
+      signer.signingCleanup = signingCleanup
+      return signingCleanup
+    })
+    controller.destroy()
+
+    expect(signers.length).toBeGreaterThan(0)
+    laterCleanups.forEach((signingCleanup) => expect(signingCleanup).not.toHaveBeenCalled())
+    void signAndBroadcastPromise
+  })
+
+  test('starting to sign stops what is pending on the devices of its keys', async () => {
+    const { controller, device } = await initWithDevice()
+    ;(controller.accountOp as any).signingKeyType = 'lattice'
+
+    // The op has no Lattice1 key to sign with, so the signing fails after the cleanup
+    await controller.sign().catch(() => {})
+
+    expect(device.signingCleanup).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('unlimited approval warnings', () => {
   const usdt = '0xdac17f958d2ee523a2206206994597c13d831ec7'
   const spender = '0x46705dfff24256421a05d056c29e81bdc09723b8'
@@ -5058,6 +5321,30 @@ describe('broadcasting a batch one transaction at a time', () => {
       expect(updateAccountState).toHaveBeenCalledWith(eoaAccount.addr, 'pending', [1n], {
         force: true
       })
+    })
+
+    test('a partly sent batch says in plain words why the rest was refused, without the signed txn', async () => {
+      const { controller } = await initBatch()
+      const { broadcastTransaction } = mockBroadcastChain(null)
+      broadcastTransaction
+        .mockImplementationOnce(async () => ({ hash: '0xhash1' }) as any)
+        .mockRejectedValueOnce(nodeError('insufficient funds for gas * price + value'))
+
+      await controller.signAndBroadcast().catch(() => {})
+
+      expect(getPartialBroadcastError(controller)?.message).toBe(
+        'Only 1 of 3 transactions in this batch was sent. The remaining 2 could not be sent: The transaction cannot be broadcast because of insufficient funds for the transaction fee. Please add more fee tokens to your account and try again. You can send them again.'
+      )
+    })
+
+    test('a custom fee that is too low gets a plain message, without the signed txn', async () => {
+      const controller = await initRawTxn()
+      controller.customGasPrices = batchGasPrices
+
+      expect(() =>
+        controller.throwBroadcastAccountOp({ error: nodeError('transaction underpriced') })
+      ).toThrow('The network fee you set is too low. Please increase it and try again.')
+      expect(controller.gasFeeChangedConfirmationRequired).toBe(false)
     })
   })
 

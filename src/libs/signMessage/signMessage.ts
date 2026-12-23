@@ -28,6 +28,7 @@ import { Network } from '../../interfaces/network'
 import { SafeTx } from '../../interfaces/safe'
 import { EIP7702Signature } from '../../interfaces/signatures'
 import { PlainTextMessageUserRequest, TypedMessageUserRequest } from '../../interfaces/userRequest'
+import { isValidAddress } from '../../services/address'
 import { stripHexPrefix } from '../../utils/stripHexPrefix'
 import {
   AccountOp,
@@ -131,6 +132,27 @@ export const doesEIP712MessageContainAddress = (
   message: TypedMessageUserRequest['meta']['params'],
   address: string
 ) => stringify(message).toLowerCase().includes(address.toLowerCase())
+
+const getAddressesInValue = (value: unknown): string[] => {
+  if (typeof value === 'string') {
+    const address = value.toLowerCase()
+    return isValidAddress(address) ? [address] : []
+  }
+  if (typeof value !== 'object' || value === null) return []
+
+  return Object.values(value).flatMap(getAddressesInValue)
+}
+
+/**
+ * Every address in the domain and the values of a typed message, in lower case and without
+ * repeats. The declared types are ignored, as some apps put addresses in text fields.
+ */
+export const getTypedMessageAddresses = ({
+  domain,
+  message
+}: Pick<TypedMessageUserRequest['meta']['params'], 'domain' | 'message'>): string[] => [
+  ...new Set(getAddressesInValue([domain, message]))
+]
 
 export const adaptTypedMessageForMetaMaskSigUtil = (
   typedMessage: TypedMessageUserRequest['meta']['params']

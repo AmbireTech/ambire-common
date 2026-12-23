@@ -188,14 +188,6 @@ const isNonceTooLow = (error: unknown): boolean =>
   (error instanceof Error && error.message.includes('nonce too low'))
 
 /**
- * Whether the node refused a raw txn because it already has the exact same txn, so it was sent
- * before. A wrong match would report a txn as sent when it never went out, so only the exact
- * answer of Geth and its forks counts.
- */
-const isTxnAlreadyKnown = (error: unknown): boolean =>
-  error instanceof Error && error.message.includes('already known')
-
-/**
  * Returns only the message the broadcast service (bundler, RPC, relayer) responded with.
  *
  * ethers wraps a failed JSON-RPC request in an error whose message also contains the
@@ -262,7 +254,6 @@ export {
   getUnknownTokenWarning,
   isNonceTooLow,
   isReplacementRefused,
-  isTxnAlreadyKnown,
   isUnderpriced,
   MEV_PROTECTION_FAILED_MESSAGE,
   toMevProtectionError
