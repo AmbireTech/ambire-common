@@ -6065,6 +6065,7 @@ describe('RequestsController ', () => {
         const { controller, dappsCtrl } = await prepareTest(true)
         jest.spyOn(dappsCtrl, 'getDapp').mockReturnValue({
           ...TEST_DAPP,
+          blacklisted: undefined,
           accountPreferences: {
             enabled: true,
             selectedAccount: ACCOUNT_ADDR,

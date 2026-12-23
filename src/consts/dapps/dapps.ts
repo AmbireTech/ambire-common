@@ -1,4 +1,4 @@
-import { SavedDapp } from '@/interfaces/dapp'
+import { Dapp } from '@/interfaces/dapp'
 
 export const dappIdsToBeRemoved = new Set([
   'legends.ambire.com', // Remove legends from the list as it was replaced with rewards.ambire.com
@@ -84,7 +84,7 @@ export const featuredDapps = new Set([
 ])
 
 // NOTE: The final dApp list sorting preserves the order of this list
-export const predefinedDapps: SavedDapp[] = [
+export const predefinedDapps: Dapp[] = [
   {
     id: 'rewards.ambire.com',
     url: 'https://rewards.ambire.com',

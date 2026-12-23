@@ -20,7 +20,7 @@ import { Account, AccountId, AccountPreferences } from './account'
 import { AutoLoginPoliciesByAccount, AutoLoginSettings } from './autoLogin'
 import { Selectors } from './contractInfo'
 import { ControllerInterface } from './controller'
-import { RecentDappEntry, SavedDapp, TrendingToken } from './dapp'
+import { Dapp, RecentDappEntry, TrendingToken } from './dapp'
 import { Domains } from './domains'
 import {
   Key,
@@ -85,8 +85,10 @@ export type StorageProps = {
   keystoreSeeds: StoredKeystoreSeed[]
   keystoreLatticeSession: StoredLatticeSession | null
   // Dapps
-  dappsV2: SavedDapp[]
-  dapps: SavedDapp[]
+  // Apps stored by older versions may still have a scam status. The DappsController removes it when
+  // it loads them.
+  dappsV2: Dapp[]
+  dapps: Dapp[]
   recentDapps: RecentDappEntry[]
   disguisedAsMetaMaskDapps: string[]
   trending: {
