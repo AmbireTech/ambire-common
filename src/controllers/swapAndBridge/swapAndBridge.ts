@@ -3760,9 +3760,14 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
 
   /**
    * Guard to ensure we only proceed with data that matches the latest active quote in `this.#updateQuoteId`.
+   *
+   * Selecting another route doesn't change the quote id. So if the data is for a specific route, pass
+   * its id as `routeIdGuard` too, to drop the data once another route is selected.
    */
-  #isQuoteIdObsoleteAfterAsyncOperation(quoteIdGuard: string) {
-    return quoteIdGuard && quoteIdGuard !== this.#updateQuoteId
+  #isQuoteIdObsoleteAfterAsyncOperation(quoteIdGuard: string, routeIdGuard?: string) {
+    if (quoteIdGuard && quoteIdGuard !== this.#updateQuoteId) return true
+
+    return !!routeIdGuard && routeIdGuard !== this.quote?.selectedRoute?.routeId
   }
 
   /**
@@ -3774,7 +3779,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
    * this check prevents applying outdated data to the current form state.
    *
    * ⚠️ IMPORTANT: If you make changes here and they involve async operations,
-   * make sure to check `isObsolete` afterwards
+   * make sure to check `isQuoteIdObsoleteAfterAsyncOperation` afterwards
    * to ensure you’re not acting on obsolete data.
    */
   async initSignAccountOpIfNeeded(quoteIdGuard: string) {
@@ -3808,12 +3813,9 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     // shouldn't happen ever
     if (!provider) return
 
-    // Selecting another route doesn't change the quote id, so a late result for the previously
-    // selected route must be dropped too. Otherwise it replaces the transaction of the new one
-    const selectedRouteId = this.quote?.selectedRoute?.routeId
-    const isObsolete = () =>
-      this.#isQuoteIdObsoleteAfterAsyncOperation(quoteIdGuard) ||
-      this.quote?.selectedRoute?.routeId !== selectedRouteId
+    // A late result for the previously selected route must be dropped. Otherwise it replaces the
+    // transaction of the new one
+    const routeIdGuard = this.quote?.selectedRoute?.routeId
 
     const accountState = await this.#accounts.getOrFetchAccountOnChainState(
       account.addr,
@@ -3830,11 +3832,11 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       return
     }
 
-    if (isObsolete()) return
+    if (this.#isQuoteIdObsoleteAfterAsyncOperation(quoteIdGuard, routeIdGuard)) return
 
     const userTxn = await this.getRouteStartUserTx()
 
-    if (isObsolete()) return
+    if (this.#isQuoteIdObsoleteAfterAsyncOperation(quoteIdGuard, routeIdGuard)) return
 
     const handleRouteFailure = (disabledReason: string = 'Invalid quote') => {
       // eslint-disable-next-line @typescript-eslint/no-floating-promises
@@ -3872,7 +3874,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     try {
       swapOrBridgeCalls = await getSwapAndBridgeCalls(userTxn, account, provider, accountState)
     } catch (error: any) {
-      if (isObsolete()) return
+      if (this.#isQuoteIdObsoleteAfterAsyncOperation(quoteIdGuard, routeIdGuard)) return
 
       // The provider returned a transaction that can't be used, e.g. with an invalid amount
       this.emitError({
@@ -3884,7 +3886,7 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       return
     }
 
-    if (isObsolete()) return
+    if (this.#isQuoteIdObsoleteAfterAsyncOperation(quoteIdGuard, routeIdGuard)) return
 
     const feeToken = getFeeTokenForSponsorship(this.fromSelectedToken, this.quote, this.fromAmount)
     const isIntent = this.quote?.selectedRoute
