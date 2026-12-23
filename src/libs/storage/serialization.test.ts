@@ -8,16 +8,28 @@ import {
   stringifyStorageValue
 } from './serialization'
 
-const phishing = { version: 3, updatedAt: 1, domains: ['a.com'], addresses: ['0xabc'] }
+const phishingListChanges = {
+  baseVersion: 3,
+  version: 4,
+  updatedAt: 1,
+  addedDomains: ['a.com'],
+  removedDomains: ['b.com'],
+  addedAddresses: ['0xabc'],
+  removedAddresses: []
+}
 
 describe('storage serialization', () => {
-  test('the phishing list skips richJson', () => {
-    expect(NATIVE_JSON_STORAGE_KEYS.has('phishing')).toBe(true)
-    expect(stringifyStorageValue('phishing', phishing)).toBe(JSON.stringify(phishing))
+  test('the phishing list changes skip richJson', () => {
+    expect(NATIVE_JSON_STORAGE_KEYS.has('phishingListChanges')).toBe(true)
+    expect(stringifyStorageValue('phishingListChanges', phishingListChanges)).toBe(
+      JSON.stringify(phishingListChanges)
+    )
   })
 
-  test('the phishing list written by richJson before is still read the same', () => {
-    expect(parseStorageValue('phishing', stringify(phishing))).toEqual(phishing)
+  test('the phishing list changes written by richJson before are still read the same', () => {
+    expect(parseStorageValue('phishingListChanges', stringify(phishingListChanges))).toEqual(
+      phishingListChanges
+    )
   })
 
   test('other keys keep richJson, so BigInts and Errors survive the round trip', () => {
@@ -30,7 +42,7 @@ describe('storage serialization', () => {
   })
 
   test('a BigInt under a native-JSON key fails loudly instead of being stored wrong', () => {
-    expect(() => stringifyStorageValue('phishing', { version: 1n })).toThrow()
+    expect(() => stringifyStorageValue('phishingListChanges', { version: 1n })).toThrow()
   })
 
   test('the dApps catalog skips richJson and round-trips', () => {
@@ -50,7 +62,7 @@ describe('storage serialization', () => {
     const accountsOpsKey: NativeJsonStorageKey<'accountsOps'> = 'accountsOps'
     // @ts-expect-error networks hold BigInts (the chainId)
     const networksKey: NativeJsonStorageKey<'networks'> = 'networks'
-    const phishingKey: NativeJsonStorageKey<'phishing'> = 'phishing'
+    const phishingKey: NativeJsonStorageKey<'phishingListChanges'> = 'phishingListChanges'
     const dappsKey: NativeJsonStorageKey<'dappsV2'> = 'dappsV2'
 
     expect([accountsOpsKey, networksKey, phishingKey, dappsKey]).toHaveLength(4)
