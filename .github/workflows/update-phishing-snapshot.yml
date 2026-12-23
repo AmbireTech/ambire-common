@@ -56,7 +56,7 @@ concurrency:
   group: ${{ github.workflow }}
 
 # `bash` runs with `pipefail`, so a failed command fails the step also when its output is piped
-# (`gh ... | head`, `npm run ... | tee`). The default shell is `bash -e`, without `pipefail`
+# (`gh ... | jq`, `npm run ... | tee`). The default shell is `bash -e`, without `pipefail`
 defaults:
   run:
     shell: bash
@@ -169,7 +169,8 @@ jobs:
         # an open PR from an earlier run would only revert newer changes
         if: needs.generate.outputs.changed == 'false'
         run: |
-          open_pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$PR_BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[].number' | head -n 1)
+          # `head` includes the owner, so that only a PR from this repository is found
+          open_pr_number=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=$BASE_BRANCH&head=$GITHUB_REPOSITORY_OWNER:$PR_BRANCH" --jq '.[0].number // empty')
           if [ -n "$open_pr_number" ]; then
             gh pr close "$open_pr_number" --repo "$GITHUB_REPOSITORY" --delete-branch \
               --comment "The update passed, and the phishing list snapshot on $BASE_BRANCH is already up to date."
@@ -242,7 +243,7 @@ jobs:
               -f ref="refs/heads/$PR_BRANCH" -f sha="$head_sha" --silent
           fi
 
-          open_pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$PR_BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[].number' | head -n 1)
+          open_pr_number=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=$BASE_BRANCH&head=$GITHUB_REPOSITORY_OWNER:$PR_BRANCH" --jq '.[0].number // empty')
           if [ -n "$open_pr_number" ]; then
             # Also turns the draft PR of an earlier failed update back into an update PR
             gh pr edit "$open_pr_number" --repo "$GITHUB_REPOSITORY" --title "$PR_TITLE" --body-file "$body_file"
@@ -417,7 +418,7 @@ jobs:
               -f ref="refs/heads/$PR_BRANCH" -f sha="$empty_commit_sha" --silent
           fi
 
-          open_pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$PR_BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[].number' | head -n 1)
+          open_pr_number=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=$BASE_BRANCH&head=$GITHUB_REPOSITORY_OWNER:$PR_BRANCH" --jq '.[0].number // empty')
           if [ -n "$open_pr_number" ]; then
             gh pr edit "$open_pr_number" --repo "$GITHUB_REPOSITORY" --title "$FAILED_PR_TITLE" \
               --body-file "$body_file" --add-assignee "$MAINTAINERS"
