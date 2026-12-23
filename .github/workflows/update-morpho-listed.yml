@@ -126,7 +126,8 @@ jobs:
         # open PR from an earlier run would only revert newer changes
         if: needs.generate.outputs.changed == 'false'
         run: |
-          open_pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$PR_BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[].number' | head -n 1)
+          # `head` includes the owner, so that only a PR from this repository is found
+          open_pr_number=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=$BASE_BRANCH&head=$GITHUB_REPOSITORY_OWNER:$PR_BRANCH" --jq '.[0].number // empty')
           if [ -n "$open_pr_number" ]; then
             gh pr close "$open_pr_number" --repo "$GITHUB_REPOSITORY" --delete-branch \
               --comment "The list on $BASE_BRANCH is already up to date."
@@ -170,7 +171,7 @@ jobs:
             > "$request_path"
           gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/$LISTED_PATH" --input "$request_path" --silent
 
-          open_pr_number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$PR_BRANCH" --base "$BASE_BRANCH" --state open --json number --jq '.[].number' | head -n 1)
+          open_pr_number=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=$BASE_BRANCH&head=$GITHUB_REPOSITORY_OWNER:$PR_BRANCH" --jq '.[0].number // empty')
           if [ -n "$open_pr_number" ]; then
             gh pr edit "$open_pr_number" --repo "$GITHUB_REPOSITORY" --body-file "$summary_file"
           else
