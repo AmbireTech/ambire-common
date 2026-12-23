@@ -191,6 +191,10 @@ export class DappsController extends EventEmitter implements IDappsController {
   /** The session `#dappToConnect` asks from, which knows the page that embeds the app, if any. */
   #dappToConnectSession: Session | null = null
 
+  // Worked out once, when the request to connect arrives. Connecting adds the site to the user's
+  // apps, which would make it count as the app itself and drop the warning while still on screen.
+  #dappToConnectImpersonation: Impersonation | null = null
+
   /**
    * When the website of `dappToConnect` was last replaced. Null unless it's served from an ENS
    * name over IPFS (e.g. `tornadocash.eth.limo`).
@@ -388,7 +392,7 @@ export class DappsController extends EventEmitter implements IDappsController {
     // this check runs fully on the device.
     if (dapp.blacklisted === 'LOADING' || dapp.blacklisted === 'BLACKLISTED') return null
 
-    return this.#getDappToConnectImpersonation(dapp, this.#dappToConnectSession)
+    return this.#dappToConnectImpersonation
   }
 
   /**
@@ -1866,6 +1870,10 @@ export class DappsController extends EventEmitter implements IDappsController {
         if (!this.#dappToConnect || this.#dappToConnect.id !== dapp.id) {
           this.#dappToConnect = dapp
           this.#dappToConnectSession = dappPromises[0].session
+          this.#dappToConnectImpersonation = this.#getDappToConnectImpersonation(
+            dapp,
+            dappPromises[0].session
+          )
           // Don't persist the preferences after the dapp has been disconnected
           delete this.#dappToConnect.accountPreferences
           const ensName = getEnsNameFromGatewayUrl(dapp.url)
@@ -1882,6 +1890,7 @@ export class DappsController extends EventEmitter implements IDappsController {
       if (this.#dappToConnect) {
         this.#dappToConnect = null
         this.#dappToConnectSession = null
+        this.#dappToConnectImpersonation = null
         this.dappToConnectWebsiteContentUpdate = null
         this.emitUpdate()
       }

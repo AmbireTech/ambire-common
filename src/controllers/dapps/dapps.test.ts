@@ -4920,6 +4920,24 @@ describe('DappsController', () => {
       }
     })
 
+    test('keeps the impersonation warning after the site is connected', async () => {
+      const { controller } = await prepareTest()
+      await controller.initialLoadPromise
+      // Named like its own domain, so once connected it counts as a known app of the user
+      const session = await controller.getOrCreateDappSession({
+        tabId: 92,
+        url: 'https://uniswap.xyz'
+      })
+      controller.setSessionProp(session.sessionId, { name: 'Uniswap' })
+      await controller.setDappToConnectIfNeeded(makeConnectRequest(session))
+      expect(controller.dappToConnectImpersonation).toMatchObject({ appName: 'Uniswap' })
+
+      await controller.addDapp({ ...controller.dappToConnect!, isConnected: true })
+
+      expect(controller.getDapp('uniswap.xyz')?.isConnected).toBe(true)
+      expect(controller.dappToConnectImpersonation).toMatchObject({ appName: 'Uniswap' })
+    })
+
     test('clears the impersonation warning when there is no app to connect anymore', async () => {
       const { controller, mainCtrl, session } = await prepareSession(
         IMPERSONATED_APP_ICON,
