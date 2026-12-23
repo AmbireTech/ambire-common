@@ -3386,6 +3386,21 @@ export class RequestsController extends EventEmitter implements IRequestsControl
             ? this.#swapAndBridge.quote
             : null
 
+        // The user selected another route and its transaction is still being prepared. The form
+        // is not ready to submit then, but the screen may not show that yet. Adding it now would
+        // add the previously selected route instead of the one the user picked
+        if (
+          !activeRouteId &&
+          this.#swapAndBridge.quote?.selectedRoute?.routeId !== transaction.activeRouteId
+        ) {
+          const message = 'The selected route is still loading. Please try again in a moment.'
+          throw new EmittableError({
+            message,
+            level: 'major',
+            error: new SwapAndBridgeError(message)
+          })
+        }
+
         // learn the receiving token
         if (this.#swapAndBridge.toSelectedToken && this.#swapAndBridge.toChainId) {
           this.#addTokensToBeLearned(

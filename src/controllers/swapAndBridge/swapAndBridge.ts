@@ -1004,6 +1004,10 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
 
     if (
       !this.signAccountOpController ||
+      // Another route got selected and its transaction is still being prepared. The estimation
+      // is still the one of the previous route, so submitting would use the previous route
+      this.signAccountOpController.accountOp.meta?.swapTxn?.activeRouteId !==
+        this.quote.selectedRoute?.routeId ||
       this.signAccountOpController.estimation.status !== EstimationStatus.Success
     )
       return SwapAndBridgeFormStatus.ReadyToEstimate
@@ -3231,6 +3235,10 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     this.quote.selectedRouteSteps = route.steps
     if (isManualSelection) this.quote.selectedRoute.isSelectedManually = true
 
+    // Preparing the transaction of the route takes a while, so let the screen know right away that
+    // the form is not ready to submit
+    this.emitUpdate()
+
     if (this.#updateQuoteId) await this.initSignAccountOpIfNeeded(this.#updateQuoteId)
     this.emitUpdate()
   }
@@ -3752,9 +3760,14 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
 
   /**
    * Guard to ensure we only proceed with data that matches the latest active quote in `this.#updateQuoteId`.
+   *
+   * Selecting another route doesn't change the quote id. So if the data is for a specific route, pass
+   * its id as `routeIdGuard` too, to drop the data once another route is selected.
    */
-  #isQuoteIdObsoleteAfterAsyncOperation(quoteIdGuard: string) {
-    return quoteIdGuard && quoteIdGuard !== this.#updateQuoteId
+  #isQuoteIdObsoleteAfterAsyncOperation(quoteIdGuard: string, routeIdGuard?: string) {
+    if (quoteIdGuard && quoteIdGuard !== this.#updateQuoteId) return true
+
+    return !!routeIdGuard && routeIdGuard !== this.quote?.selectedRoute?.routeId
   }
 
   /**
@@ -3800,6 +3813,10 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
     // shouldn't happen ever
     if (!provider) return
 
+    // A late result for the previously selected route must be dropped. Otherwise it replaces the
+    // transaction of the new one
+    const routeIdGuard = this.quote?.selectedRoute?.routeId
+
     const accountState = await this.#accounts.getOrFetchAccountOnChainState(
       account.addr,
       network.chainId
@@ -3815,17 +3832,15 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
       return
     }
 
-    if (this.#isQuoteIdObsoleteAfterAsyncOperation(quoteIdGuard)) return
+    if (this.#isQuoteIdObsoleteAfterAsyncOperation(quoteIdGuard, routeIdGuard)) return
 
     const userTxn = await this.getRouteStartUserTx()
 
-    if (this.#isQuoteIdObsoleteAfterAsyncOperation(quoteIdGuard)) return
+    if (this.#isQuoteIdObsoleteAfterAsyncOperation(quoteIdGuard, routeIdGuard)) return
 
-    // if no txn is provided because of a route failure (large slippage),
-    // auto select the next route and continue on
-    if (!userTxn || !userTxn.success) {
+    const handleRouteFailure = (disabledReason: string = 'Invalid quote') => {
       // eslint-disable-next-line @typescript-eslint/no-floating-promises
-      this.markSelectedRouteAsFailed(userTxn?.title || 'Invalid quote')
+      this.markSelectedRouteAsFailed(disabledReason)
 
       if (!this.quote?.selectedRoute?.isSelectedManually) {
         // eslint-disable-next-line @typescript-eslint/no-floating-promises
@@ -3835,6 +3850,12 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
 
       this.updateQuoteStatus = 'INITIAL'
       this.emitUpdate()
+    }
+
+    // if no txn is provided because of a route failure (large slippage),
+    // auto select the next route and continue on
+    if (!userTxn || !userTxn.success) {
+      handleRouteFailure(userTxn?.title)
       return
     }
 
@@ -3849,9 +3870,23 @@ export class SwapAndBridgeController extends EventEmitter implements ISwapAndBri
         ) as CallsUserRequest
       )?.signAccountOp.accountOp.calls || []
 
-    const swapOrBridgeCalls = await getSwapAndBridgeCalls(userTxn, account, provider, accountState)
+    let swapOrBridgeCalls: Call[]
+    try {
+      swapOrBridgeCalls = await getSwapAndBridgeCalls(userTxn, account, provider, accountState)
+    } catch (error: any) {
+      if (this.#isQuoteIdObsoleteAfterAsyncOperation(quoteIdGuard, routeIdGuard)) return
 
-    if (this.#isQuoteIdObsoleteAfterAsyncOperation(quoteIdGuard)) return
+      // The provider returned a transaction that can't be used, e.g. with an invalid amount
+      this.emitError({
+        level: 'silent',
+        message: 'Failed to prepare the transaction of the selected swap route',
+        error
+      })
+      handleRouteFailure()
+      return
+    }
+
+    if (this.#isQuoteIdObsoleteAfterAsyncOperation(quoteIdGuard, routeIdGuard)) return
 
     const feeToken = getFeeTokenForSponsorship(this.fromSelectedToken, this.quote, this.fromAmount)
     const isIntent = this.quote?.selectedRoute

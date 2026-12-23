@@ -2011,12 +2011,15 @@ describe('RequestsController ', () => {
           return getAccountState(...args)
         })
 
+      const onError = jest.fn()
+      controller.onError(onError)
+
       await controller.build({
         type: 'swapAndBridgeRequest',
         params: { openActionWindow: false }
       })
 
-      return { controller, swapAndBridge }
+      return { controller, swapAndBridge, onError }
     }
 
     afterEach(() => {
@@ -2038,16 +2041,19 @@ describe('RequestsController ', () => {
       request.signAccountOp.destroy()
     })
 
-    test('does not track the swap from a quote it was not built from', async () => {
-      // e.g. the quote got refreshed after the swap was prepared
-      const { controller, swapAndBridge } = await buildSwapAndResetFormMidway('refreshed-route')
+    test('does not add the swap while the transaction of a newly selected route is being prepared', async () => {
+      // The transaction is still the one of the previously selected route
+      const { controller, swapAndBridge, onError } =
+        await buildSwapAndResetFormMidway('newly-selected-route')
 
-      expect(swapAndBridge.activeRoutes.map((r) => r.activeRouteId)).not.toContain(ROUTE_ID)
-      expect(swapAndBridge.activeRoutes.map((r) => r.activeRouteId)).not.toContain(
-        'refreshed-route'
+      expect(controller.userRequests).toHaveLength(0)
+      expect(swapAndBridge.activeRoutes).toHaveLength(0)
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({
+          level: 'major',
+          message: 'The selected route is still loading. Please try again in a moment.'
+        })
       )
-      const request = controller.userRequests[0]
-      if (request?.kind === 'calls') request.signAccountOp.destroy()
     })
   })
 
