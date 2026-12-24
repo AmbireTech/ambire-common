@@ -95,13 +95,14 @@ function getDataFromError(error: Error): string {
   const errorData =
     (error as any).data ?? (error as any).error?.data ?? (error as any)?.info?.error?.data
 
-  if (errorData === undefined) {
+  // RPCs can also send `data: null`
+  if (errorData === undefined || errorData === null) {
     return ''
   }
 
   let returnData = typeof errorData === 'string' ? errorData : errorData.data
 
-  if (typeof returnData === 'object' && returnData.data) {
+  if (typeof returnData === 'object' && returnData?.data) {
     returnData = returnData.data
   }
 
