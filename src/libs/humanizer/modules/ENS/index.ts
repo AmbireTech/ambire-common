@@ -29,12 +29,15 @@ const setABIAbi = parseAbi(['function setABI(bytes32,uint256,bytes)'])
 const renewAbi = parseAbi(['function renew(string id,uint256 duration)'])
 const renewAllAbi = parseAbi(['function renewAll(string[] calldata names, uint256 duration)'])
 
-const YEAR_IN_SECONDS = 60n * 60n * 24n * 365n
+const DAY_IN_SECONDS = 60n * 60n * 24n
+const YEAR_IN_SECONDS = DAY_IN_SECONDS * 365n
 const getDurationText = (duration: bigint): string => {
-  const durationLabel = `${duration / YEAR_IN_SECONDS} year${
-    duration < 2n * YEAR_IN_SECONDS ? '' : 's'
-  }`
-  return durationLabel
+  const years = duration / YEAR_IN_SECONDS
+  const days = (duration % YEAR_IN_SECONDS) / DAY_IN_SECONDS
+  const yearsText = years ? `${years} year${years === 1n ? '' : 's'}` : ''
+  const daysText = days ? `${days} day${days === 1n ? '' : 's'}` : ''
+
+  return [yearsText, daysText].filter(Boolean).join(' and ') || 'less than 1 day'
 }
 
 const registerSelector = toFunctionSelector(registerAbi[0])
@@ -55,7 +58,7 @@ export const ensModule: HumanizerCallModule = (accountOp: AccountOp, call: IrCal
     if (call.data.slice(0, 10) === registerSelector) {
       const { args } = decodeFunctionData({ abi: registerAbi, data: call.data })
       const [name, owner, duration] = args
-      const fullVisualization = [getAction('Register'), getLabel(`${name}.ens`, true)]
+      const fullVisualization = [getAction('Register'), getLabel(`${name}.eth`, true)]
 
       if (owner !== accountOp.accountAddr)
         fullVisualization.push(getLabel('to'), getAddressVisualization(owner))
