@@ -169,6 +169,11 @@ describe('EOA7702', () => {
       )
     })
 
+    test('BUG: counts the broadcast gas from the bytes of the calldata', () => {
+      // 260 bytes of calldata: 33 non-zero (16 gas each) and 227 zero (4 gas each)
+      expect(getBroadcastGas(smarterEoa, getOp(1))).toBe(21000n + 33n * 16n + 227n * 4n)
+    })
+
     test('uses the ambire estimation and adds the broadcast gas when the provider estimation has failed', () => {
       const op = getOp(1)
       const summary = getSummary({ ambireEstimation })

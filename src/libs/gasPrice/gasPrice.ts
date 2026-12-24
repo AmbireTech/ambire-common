@@ -1,4 +1,4 @@
-import { Interface, JsonRpcProvider, toBeHex } from 'ethers'
+import { getBytes, Interface, JsonRpcProvider, toBeHex } from 'ethers'
 
 import AmbireAccount from '../../../contracts/compiled/AmbireAccount.json'
 import AmbireFactory from '../../../contracts/compiled/AmbireFactory.json'
@@ -249,7 +249,7 @@ export function getBroadcastGas(baseAcc: BaseAccount, op: AccountOp): bigint {
   if (calldata === '0x') return 0n
 
   const FIXED_OVERHEAD = 21000n
-  const bytes = Buffer.from(baseAcc.getBroadcastCalldata(op).substring(2))
+  const bytes = getBytes(calldata)
   const nonZeroBytes = BigInt(bytes.filter((b) => b).length)
   const zeroBytes = BigInt(BigInt(bytes.length) - nonZeroBytes)
   const txDataGas = zeroBytes * 4n + nonZeroBytes * 16n
