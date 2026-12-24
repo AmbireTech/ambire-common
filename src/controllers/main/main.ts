@@ -119,6 +119,7 @@ import { AccountOpStatus } from '@/libs/accountOp/types'
 import { HumanizerMeta } from '@/libs/humanizer/interfaces'
 import { KeyIterator, MAX_BULK_PRIVATE_KEYS } from '@/libs/keyIterator/keyIterator'
 import { getAccountKeysCount, getAccountRemovalKeys } from '@/libs/keys/keys'
+import { ComputeSha256 } from '@/libs/phishingList/phishingList'
 import { PrivacyPoolsProverFactory } from '@/libs/privacyPools/prover'
 import { BindedRelayerCall, relayerCall } from '@/libs/relayerCall/relayerCall'
 import { SafeResults, toCallsUserRequest, toSigMessageUserRequests } from '@/libs/safe/safe'
@@ -283,6 +284,8 @@ export class MainController extends EventEmitter implements IMainController {
     privacyPoolsProverFactory,
     privacyPoolsMerkleTreeBuilder,
     idb,
+    getBundledPhishingList,
+    computeSha256,
     options
   }: {
     eventEmitterRegistry?: IEventEmitterRegistryController
@@ -306,6 +309,10 @@ export class MainController extends EventEmitter implements IMainController {
     /** Where to build Privacy Pools' large Merkle trees if not here - see `PrivacyPoolsController`. */
     privacyPoolsMerkleTreeBuilder?: MerkleTreeBuilder
     idb?: AmbireIdbDatabase
+    /** Reads the phishing list file the app ships with, a build asset only the platform knows. */
+    getBundledPhishingList: () => Promise<Uint8Array>
+    /** A native SHA-256 for the phishing list lookups, where the JS one is slow - see `PhishingController`. */
+    computeSha256?: ComputeSha256
     /** Overrides `DEFAULT_MAIN_CONTROLLER_OPTIONS` */
     options?: Partial<MainControllerOptions>
   }) {
@@ -620,7 +627,9 @@ export class MainController extends EventEmitter implements IMainController {
       storage: this.storage,
       accounts: this.accounts,
       ui: this.ui,
-      featureFlags: this.featureFlags
+      featureFlags: this.featureFlags,
+      getBundledPhishingList,
+      computeSha256
     })
     this.dapps = new DappsController({
       eventEmitterRegistry,
@@ -1033,8 +1042,8 @@ export class MainController extends EventEmitter implements IMainController {
    * account, and this starts them once the first one is added. Each skips what is still fresh.
    */
   #startDownloadsHeldDuringOnboarding() {
-    // Does nothing before the scam list is loaded from storage (on mobile, until the dashboard),
-    // as its load downloads it
+    // Does nothing before the app asks for the updates of the scam list (on mobile, on the
+    // dashboard), as that downloads them
     this.phishing
       .continuouslyUpdatePhishing()
       .catch((error) =>

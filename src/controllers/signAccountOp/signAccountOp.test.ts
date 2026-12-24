@@ -31,11 +31,13 @@ import {
   getDappRequestData,
   getDappVerificationTestDapps,
   loadingDapp,
+  mockDappVerificationStatuses,
   makeDapp,
   suspiciousHostingDapp,
   verifiedDapp
 } from '../../../test/helpers/dapps'
 import { makeFeatureFlagsWithSavedFlags } from '../../../test/helpers/featureFlags'
+import { makeBundledPhishingListLoader, TestPhishingList } from '../../../test/helpers/phishing'
 import { assertAccountStateLoaded, assertPortfolioLoaded } from '../../../test/helpers/setupChecks'
 import { mockUiManager } from '../../../test/helpers/ui'
 import { mockBundlerRequestsBeforeEach } from '../../../test/mocks/bundler'
@@ -565,6 +567,8 @@ const init = async (
     pauseOnInit?: boolean
     /** Builds the TxnReplacement passed to the controller, for tests of speeding up a transaction */
     createReplacement?: (activity: ActivityController) => TxnReplacement
+    /** The phishing list the test app ships with. An empty one by default */
+    phishingList?: TestPhishingList
   }
 ) => {
   // Its own, as the listeners of the controllers built here would pile up on a shared one
@@ -710,7 +714,8 @@ const init = async (
     storage: storageCtrl,
     accounts: accountsCtrl,
     ui,
-    featureFlags: featureFlagsCtrl
+    featureFlags: featureFlagsCtrl,
+    getBundledPhishingList: makeBundledPhishingListLoader(options?.phishingList)
   })
   if (options?.dapps) {
     await phishing.init()
@@ -940,7 +945,8 @@ const initDappVerificationBannerTest = async (
     contractInfoFetch,
     contractInfo,
     initialSetStorage,
-    type
+    type,
+    phishingList
   }: {
     isPermit2?: boolean
     calls?: AccountOp['calls']
@@ -952,6 +958,7 @@ const initDappVerificationBannerTest = async (
     contractInfo?: ContractInfoController
     initialSetStorage?: (storageCtrl: StorageController) => Promise<void>
     type?: SignAccountOpType
+    phishingList?: TestPhishingList
   } = {}
 ) => {
   const accountOp = createEOAAccountOp(eoaAccount)
@@ -1038,7 +1045,8 @@ const initDappVerificationBannerTest = async (
       contractInfoFetch,
       contractInfo,
       initialSetStorage,
-      type
+      type,
+      phishingList
     }
   )
 }
@@ -4052,13 +4060,8 @@ describe('scam check banners', () => {
       calls: [otherAccount.addr, eoaAccount.addr].map((to) => ({ to, value: 1n, data: '0x' })),
       initialSetStorage: async (storageCtrl) => {
         await storageCtrl.set('accounts', [eoaAccount, otherAccount])
-        await storageCtrl.set('phishing', {
-          version: 1,
-          updatedAt: Date.now(),
-          domains: [],
-          addresses: [otherAccount.addr, eoaAccount.addr].map((a) => a.toLowerCase()).sort()
-        })
-      }
+      },
+      phishingList: { addresses: [otherAccount.addr, eoaAccount.addr] }
     })
     while (controller.isHumanizing || controller.safetyChecksLoading) await wait(0)
 
@@ -4075,6 +4078,15 @@ describe('scam check banners', () => {
 })
 
 describe('dapp verification banners', () => {
+  let statusesSpy: ReturnType<typeof mockDappVerificationStatuses>
+
+  beforeEach(() => {
+    statusesSpy = mockDappVerificationStatuses()
+  })
+  afterEach(() => {
+    statusesSpy.mockRestore()
+  })
+
   test('should return loading banners', async () => {
     const { controller } = await initDappVerificationBannerTest(loadingDapp)
 

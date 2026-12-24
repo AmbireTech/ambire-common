@@ -64,6 +64,10 @@ export interface ExtraDappInfo {
   isFeatured: boolean
   isCustom: boolean
   favorite: boolean
+  /**
+   * The scam status of the app for the scam list in use. Worked out each time the app is shown and
+   * never stored, see `SavedDapp`.
+   */
   blacklisted: BlacklistedStatus
   /**
    * Whether the user marked this dApp as trusted, silencing the suspicious-hosting warning for it.
@@ -87,6 +91,12 @@ export interface ExtraDappInfo {
 }
 
 export type Dapp = PredefinedDapp & Partial<ExtraDappInfo>
+
+/**
+ * An app as the `DappsController` keeps it, in memory and in the storage: without its scam status,
+ * which only the `PhishingController` knows and which changes with the scam list.
+ */
+export type SavedDapp = Omit<Dapp, 'blacklisted'> & { blacklisted?: never }
 
 /**
  * When the website of an app served from an ENS name over IPFS (e.g. `tornadocash.eth.limo`)

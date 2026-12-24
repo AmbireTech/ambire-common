@@ -34,6 +34,7 @@ import {
   IDappsController,
   RawTrendingToken,
   RecentDappEntry,
+  SavedDapp,
   TrendingToken
 } from '../../interfaces/dapp'
 import { IEventEmitterRegistryController } from '../../interfaces/eventEmitter'
@@ -111,7 +112,7 @@ const getDappCategories = (dapps: Dapp[]): string[] =>
  * Whether the app is one of the user's own (connected, added or starred), so it stays listed
  * when the user opts out of the app catalog.
  */
-const isUserOwnDapp = (dapp: Dapp) =>
+const isUserOwnDapp = (dapp: SavedDapp) =>
   !!dapp.connectedSources?.length || !!dapp.isCustom || !!dapp.favorite
 
 const mergeSource = (
@@ -126,7 +127,7 @@ const mergeSource = (
  * What the user chose for an app (its connection, network, favorite, trust and account
  * scoping), carried over from its stored record when the catalog rebuilds it.
  */
-const getUserOwnedDappFields = (storedDapp: Dapp | undefined) => {
+const getUserOwnedDappFields = (storedDapp: SavedDapp | undefined) => {
   const connectedSources = storedDapp?.connectedSources ?? []
 
   return {
@@ -140,6 +141,13 @@ const getUserOwnedDappFields = (storedDapp: Dapp | undefined) => {
     grantedPermissionAt: storedDapp?.grantedPermissionAt
   }
 }
+
+/**
+ * The app without its scam status, which is never kept (see `SavedDapp`). Apps stored by older
+ * versions still have one, and so do the apps that the UI sends back.
+ */
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+const toSavedDapp = ({ blacklisted, ...savedDapp }: Dapp): SavedDapp => savedDapp
 
 // The DappsController is responsible for the following tasks:
 // 1. Managing the dApp catalog
@@ -167,7 +175,7 @@ export class DappsController extends EventEmitter implements IDappsController {
 
   dappSessions: { [sessionId: string]: Session } = {}
 
-  #dapps = new Map<string, Dapp>()
+  #dapps = new Map<string, SavedDapp>()
 
   /**
    * Rejection counters and quiet periods, keyed by dapp id.
@@ -178,21 +186,14 @@ export class DappsController extends EventEmitter implements IDappsController {
 
   #disguisedAsMetaMaskDappIds: string[] = []
 
-  dappToConnect: Dapp | null = null
+  #dappToConnect: SavedDapp | null = null
 
-  // Set while dappToConnect's status was derived from a dangerous frame context instead of the
-  // dApp's own hosting. The user's trust covers the hosting only, so it must not silence this.
-  #dappToConnectContextStatus: BlacklistedStatus | undefined
+  /** The session `#dappToConnect` asks from, which knows the page that embeds the app, if any. */
+  #dappToConnectSession: Session | null = null
 
-  #dappToConnectSession: Session | undefined
-
-  /**
-   * The well-known or connected app `dappToConnect` pretends to be, if any. Checked here, not in
-   * the UI, because the check needs the icon the site declares, which the UI never gets (see
-   * `SessionProp.declaredIcon`). Null until the scam lists are checked, as a site that is already
-   * on them gets the stronger warning.
-   */
-  dappToConnectImpersonation: Impersonation | null = null
+  // Worked out once, when the request to connect is shown. Connecting adds the site to the user's
+  // apps, which would make it count as the app itself and drop the warning while still on screen.
+  #dappToConnectImpersonation: Impersonation | null = null
 
   /**
    * When the website of `dappToConnect` was last replaced. Null unless it's served from an ENS
@@ -206,7 +207,8 @@ export class DappsController extends EventEmitter implements IDappsController {
    */
   #ensWebsiteContentUpdates = new Map<string, EnsWebsiteContentUpdate>()
 
-  isReadyToDisplayDapps: boolean = true
+  /** Only drops while the app catalog is downloaded, see `isReadyToDisplayDapps`. */
+  #isCatalogReady: boolean = true
 
   #isReady = false
 
@@ -223,9 +225,6 @@ export class DappsController extends EventEmitter implements IDappsController {
   #retryFetchAndUpdateInterval: IRecurringTimeout
 
   #retryFetchAndUpdateAttempts: number = 0
-
-  /** Bumped by every phishing sync, so a sync overtaken by a newer list drops its results. */
-  #blacklistSyncId = 0
 
   #retryFetchAndUpdateMaxAttempts: number = 3
 
@@ -301,17 +300,18 @@ export class DappsController extends EventEmitter implements IDappsController {
     this.#selectedAccount = selectedAccount
     this.#featureFlags = featureFlags
 
-    this.#phishing.onUpdate(() => {
-      if (!this.#phishing.shouldSyncDapps) return
-      this.#syncDappsBlacklistedStatusWithPhishing().catch((error) =>
-        this.emitError({
-          level: 'silent',
-          message: 'Failed to update the scam status of the apps',
-          error
-        })
-      )
-      this.#phishing.resetShouldSyncDapps()
-    })
+    // The scam statuses are worked out when the apps are read, so the apps have to be read again
+    // once the scam list is loaded or changes. Not on the other updates of the phishing controller,
+    // e.g. after an address check, as the apps stay the same then.
+    let { isReady: wasScamListReady, listVersion: prevScamListVersion } = this.#phishing
+    this.#phishing.onUpdate((forceEmit) => {
+      const { isReady, listVersion } = this.#phishing
+      if (isReady === wasScamListReady && listVersion === prevScamListVersion) return
+
+      wasScamListReady = isReady
+      prevScamListVersion = listVersion
+      this.propagateUpdate(forceEmit)
+    }, 'dapps-scam-list')
 
     // Retry fetching and updating dapps after 5 minutes of user inactivity if the initial attempt fails
     this.#retryFetchAndUpdateInterval = new RecurringTimeout(
@@ -358,6 +358,44 @@ export class DappsController extends EventEmitter implements IDappsController {
   }
 
   /**
+   * Whether Explore can list the apps. Not while the catalog is downloaded, and not before the scam
+   * list is loaded (or failed to load), as the blacklisted apps can't be left out until then.
+   */
+  get isReadyToDisplayDapps() {
+    return this.#isCatalogReady && this.#phishing.isReady
+  }
+
+  /** The app that the current request wants to connect, if any. */
+  get dappToConnect(): Dapp | null {
+    if (!this.#dappToConnect) return null
+
+    return this.#withScamStatus(this.#dappToConnect, this.#dappToConnectContextStatus)
+  }
+
+  get #dappToConnectContextStatus(): BlacklistedStatus | undefined {
+    return this.#dappToConnectSession
+      ? this.#getFrameContextStatus(this.#dappToConnectSession)
+      : undefined
+  }
+
+  /**
+   * The well-known or connected app `dappToConnect` pretends to be, if any. Checked here, not in
+   * the UI, because the check needs the icon the site declares, which the UI never gets (see
+   * `SessionProp.declaredIcon`). Null until the scam lists are checked, as a site that is already
+   * on them gets the stronger warning.
+   */
+  get dappToConnectImpersonation(): Impersonation | null {
+    const dapp = this.dappToConnect
+    if (!dapp || !this.#dappToConnectSession) return null
+    // A site that is already on the scam lists gets the stronger warning instead. Not tied to
+    // the setting that turns the scam list updates off - it stops network requests only, while
+    // this check runs fully on the device.
+    if (dapp.blacklisted === 'LOADING' || dapp.blacklisted === 'BLACKLISTED') return null
+
+    return this.#dappToConnectImpersonation
+  }
+
+  /**
    * Whether the app asked for the downloads of Explore. Until then the trending tokens aren't
    * fetched either (their timer in the `ContinuousUpdatesController` waits for this).
    */
@@ -392,12 +430,12 @@ export class DappsController extends EventEmitter implements IDappsController {
    * but hidden. Its catalog icon must not load then: it's on DefiLlama's or another server, which
    * would learn that the user visits the app. The user's own apps keep theirs.
    */
-  #isHiddenCatalogDapp(dapp: Dapp) {
+  #isHiddenCatalogDapp(dapp: SavedDapp) {
     return !this.#isDappCatalogEnabled && !isUserOwnDapp(dapp)
   }
 
   /** The app without its catalog icon when it's a hidden catalog entry, so the fallback shows */
-  #withoutHiddenCatalogIcon(dapp: Dapp): Dapp {
+  #withoutHiddenCatalogIcon(dapp: SavedDapp): SavedDapp {
     return this.#isHiddenCatalogDapp(dapp) ? { ...dapp, icon: null } : dapp
   }
 
@@ -424,17 +462,6 @@ export class DappsController extends EventEmitter implements IDappsController {
     this.#retryFetchAndUpdateInterval.stop()
   }
 
-  /** Not awaited by the callers, so the stored apps show without waiting for it */
-  #recheckStoredDappsBlacklistedStatusInBackground() {
-    this.#recheckStoredDappsBlacklistedStatus().catch((error) =>
-      this.emitError({
-        level: 'silent',
-        message: 'Failed to update the scam status of the apps',
-        error
-      })
-    )
-  }
-
   get dapps(): Dapp[] {
     // Clone the original map so we don’t mutate #dapps
     const filteredMap = new Map(this.#dapps)
@@ -449,10 +476,6 @@ export class DappsController extends EventEmitter implements IDappsController {
 
       const isPredefined = predefinedDappIds.has(d.id)
       const isConnected = !!d.connectedSources?.length
-      if (!isConnected && d.blacklisted === 'BLACKLISTED') {
-        filteredMap.delete(key)
-        continue
-      }
       if (isPredefined || d.isFeatured || isConnected || d.isCustom) continue
 
       const domainId = getDomainFromUrl(d.url)
@@ -474,6 +497,14 @@ export class DappsController extends EventEmitter implements IDappsController {
       }
     }
 
+    // After the other filters, as they leave out most of the catalog, which then needs no check
+    for (const [key, d] of filteredMap) {
+      const isConnected = !!d.connectedSources?.length
+      if (!isConnected && this.#phishing.getDomainBlacklistedStatus(d.url) === 'BLACKLISTED') {
+        filteredMap.delete(key)
+      }
+    }
+
     for (const [, d] of filteredMap) {
       const domainId = getDomainFromUrl(d.url)
       if (!domainId) continue
@@ -485,7 +516,7 @@ export class DappsController extends EventEmitter implements IDappsController {
 
     return Array.from(filteredMap.values())
       .sort(sortDapps)
-      .map((d) => this.#withTrustFlags(d))
+      .map((d) => this.#withScamStatus(d))
   }
 
   get recentDapps(): Dapp[] {
@@ -495,8 +526,8 @@ export class DappsController extends EventEmitter implements IDappsController {
       .slice()
       .sort((a, b) => b.openedAt - a.openedAt)
       .map((entry) => this.#dapps.get(entry.id))
-      .filter((d): d is Dapp => !!d)
-      .map((d) => this.#withTrustFlags(this.#withoutHiddenCatalogIcon(d)))
+      .filter((d): d is SavedDapp => !!d)
+      .map((d) => this.#withScamStatus(this.#withoutHiddenCatalogIcon(d)))
   }
 
   get disguisedAsMetaMaskDappIds(): string[] {
@@ -546,7 +577,7 @@ export class DappsController extends EventEmitter implements IDappsController {
       const icon = dapp.isCustom
         ? getLoadableDappIcon({ icon: dapp.icon, siteUrl: dapp.url, isInAppCatalog: false })
         : dapp.icon
-      this.#dapps.set(id, normalizeDappConnection({ ...dapp, id, icon }))
+      this.#dapps.set(id, normalizeDappConnection({ ...toSavedDapp(dapp), id, icon }))
     })
     if (skippedDappsWithoutIdCount) {
       this.emitError({
@@ -564,27 +595,20 @@ export class DappsController extends EventEmitter implements IDappsController {
     this.#isReady = true
     this.emitUpdate()
 
-    if (this.#areExploreDownloadsRequested) {
-      void this.fetchAndUpdateDapps()
-      return
-    }
-    // The catalog waits for `startExploreDownloads`, but the stored apps, e.g. the connected ones,
-    // still get the scam check that the catalog download gives them
-    this.#recheckStoredDappsBlacklistedStatusInBackground()
+    // Otherwise the catalog waits for `startExploreDownloads`
+    if (this.#areExploreDownloadsRequested) void this.fetchAndUpdateDapps()
   }
 
   async fetchAndUpdateDapps() {
-    if (!this.isReadyToDisplayDapps) return
+    if (!this.#isCatalogReady) return
     // Opted out: nothing is requested from DefiLlama. A retry of a download that failed after the
-    // user opted out ends here too. The stored apps, e.g. the connected ones, still get the scam
-    // check that the up-to-date catalog gets below.
+    // user opted out ends here too.
     if (!this.#isDappCatalogEnabled) {
       this.#stopRetryingFetchAndUpdate()
-      this.#recheckStoredDappsBlacklistedStatusInBackground()
       return
     }
 
-    this.isReadyToDisplayDapps = false
+    this.#isCatalogReady = false
     this.emitUpdate()
 
     this.fetchAndUpdatePromise = this.#fetchAndUpdateDapps()
@@ -609,7 +633,7 @@ export class DappsController extends EventEmitter implements IDappsController {
       })
       .finally(() => {
         this.fetchAndUpdatePromise = undefined
-        this.isReadyToDisplayDapps = true
+        this.#isCatalogReady = true
         this.emitUpdate()
       })
   }
@@ -618,15 +642,11 @@ export class DappsController extends EventEmitter implements IDappsController {
     // NOTE: For debugging purposes — uncomment to force a fetch and update every time
     // const lastDappsUpdateVersion = 'debug-force-fetch'
     const lastDappsUpdateVersion = await this.#storage.get('lastDappsUpdateVersion', null)
-    if (lastDappsUpdateVersion && lastDappsUpdateVersion === this.#appVersion) {
-      // IMPORTANT: Do NOT await this call — we want `isReadyToDisplayDapps` to resolve immediately
-      this.#recheckStoredDappsBlacklistedStatusInBackground()
-      return
-    }
+    if (lastDappsUpdateVersion && lastDappsUpdateVersion === this.#appVersion) return
 
     if (this.#shouldRetryFetchAndUpdate) this.#retryFetchAndUpdateAttempts += 1
 
-    const dappsMap = new Map<string, Dapp>()
+    const dappsMap = new Map<string, SavedDapp>()
 
     let fetchedDappsList: DefiLlamaProtocol[] = []
     let fetchedChainsList: DefiLlamaChain[] = []
@@ -689,7 +709,7 @@ export class DappsController extends EventEmitter implements IDappsController {
         .map((chainName: string) => chainNamesToIds.get(chainName.toLowerCase())!)
         .filter((chainId: number) => !!chainId && knownChainIds.has(chainId.toString()))
 
-      const updatedDapp: Dapp = {
+      const updatedDapp: SavedDapp = {
         id,
         name: formatDappName(dapp.name),
         description: dapp.description,
@@ -702,13 +722,12 @@ export class DappsController extends EventEmitter implements IDappsController {
         // Always false, even if the user connected to the app before it was listed - it's part of
         // the catalog now, so it should be treated (and verified) like any other catalog app.
         isCustom: false,
-        blacklisted: 'LOADING',
         twitter: dapp.twitter,
         geckoId: dapp.gecko_id,
         ...getUserOwnedDappFields(prevDapps.get(id))
       }
 
-      modifyDappPropsIfNeeded(id, dappsMap, dapp, (modifiedDapp: Dapp) => {
+      modifyDappPropsIfNeeded(id, dappsMap, dapp, (modifiedDapp: SavedDapp) => {
         dappsMap.set(id, modifiedDapp)
       })
 
@@ -741,7 +760,6 @@ export class DappsController extends EventEmitter implements IDappsController {
           chainId: prevStoredDapp?.chainId ?? 1,
           favorite: prevStoredDapp?.favorite ?? false,
           isTrustedByUser: prevStoredDapp?.isTrustedByUser ?? false,
-          blacklisted: 'LOADING',
           twitter: pd.twitter || null,
           geckoId: null,
           accountPreferences: prevStoredDapp?.accountPreferences
@@ -773,52 +791,16 @@ export class DappsController extends EventEmitter implements IDappsController {
 
     // Delete legacy IDs
     for (const id of dappIdsToBeRemoved) dappsMap.delete(id)
-    const unverifiedDappsArray = Array.from(dappsMap.values())
 
-    let isCatalogLive = false
-    const makeCatalogLive = () => {
-      if (isCatalogLive) return
-      isCatalogLive = true
+    this.#applyDappChangesSince(prevDapps, dappsMap)
+    this.#dapps = dappsMap
+    this.#isCatalogReady = true
+    this.#shouldRetryFetchAndUpdate = false
+    this.#retryFetchAndUpdateInterval.stop()
+    this.emitUpdate()
 
-      this.#applyDappChangesSince(prevDapps, dappsMap)
-      this.#dapps = dappsMap
-      this.isReadyToDisplayDapps = true
-      this.#shouldRetryFetchAndUpdate = false
-      this.#retryFetchAndUpdateInterval.stop()
-    }
-
-    // The new catalog goes live together with the first scam statuses of its apps, in one step,
-    // so no app is seen as LOADING while the local phishing list could already answer for it
-    await this.#updateDappsBlacklistedStatus(unverifiedDappsArray, makeCatalogLive)
-    // When nothing answered, e.g. the check failed
-    if (!isCatalogLive) {
-      makeCatalogLive()
-      this.emitUpdate()
-    }
     await this.#storage.set('dappsV2', Array.from(dappsMap.values()))
     await this.#storage.set('lastDappsUpdateVersion', this.#appVersion)
-  }
-
-  /**
-   * Checks the stored apps that have no final scam status yet against the phishing list, along
-   * with the ones that now match the suspicious hosting pattern.
-   */
-  async #recheckStoredDappsBlacklistedStatus() {
-    const dappsWithoutBlacklistedStatus: Dapp[] = []
-    // In slices, as the catalog holds thousands of apps and the thread is shared with the UI on
-    // mobile
-    await forEachInSlices(Array.from(this.#dapps.values()), (d) => {
-      const shouldRecheck =
-        !d.blacklisted ||
-        ['LOADING', 'FAILED_TO_GET'].includes(d.blacklisted) ||
-        // Re-check dApps stored with a non-SUSPICIOUS_HOSTING status that now match the
-        // suspicious hosting pattern, so existing entries are migrated on startup.
-        (d.blacklisted !== 'SUSPICIOUS_HOSTING' &&
-          this.#phishing.getDomainBlacklistedStatus(d.url) === 'SUSPICIOUS_HOSTING')
-      if (shouldRecheck) dappsWithoutBlacklistedStatus.push(d)
-    })
-
-    await this.#updateDappsBlacklistedStatus(dappsWithoutBlacklistedStatus)
   }
 
   /**
@@ -827,7 +809,7 @@ export class DappsController extends EventEmitter implements IDappsController {
    * into the rebuilt catalog, so what the user did wins over the snapshot. Records are replaced
    * on every change, so a record that differs from the snapshot's is one that changed.
    */
-  #applyDappChangesSince(snapshot: Map<string, Dapp>, rebuiltDapps: Map<string, Dapp>) {
+  #applyDappChangesSince(snapshot: Map<string, SavedDapp>, rebuiltDapps: Map<string, SavedDapp>) {
     this.#dapps.forEach((liveDapp, id) => {
       const snapshotDapp = snapshot.get(id)
       if (liveDapp === snapshotDapp) return
@@ -857,54 +839,6 @@ export class DappsController extends EventEmitter implements IDappsController {
       if (rebuiltDapp === snapshotDapp) rebuiltDapps.delete(id)
       else rebuiltDapps.set(id, { ...rebuiltDapp, ...getUserOwnedDappFields(undefined) })
     })
-  }
-
-  /**
-   * Checks the apps against the phishing list and applies their statuses, possibly in several
-   * answers. `beforeApply` runs right before every answer is applied.
-   */
-  async #updateDappsBlacklistedStatus(dapps: Dapp[], beforeApply?: () => void) {
-    await this.#phishing.updateDomainsBlacklistedStatus(
-      dapps.map((d) => d.url),
-      (blacklistedStatus) => {
-        beforeApply?.()
-        Object.entries(blacklistedStatus).forEach(([dappId, status]) => {
-          const dapp = this.#dapps.get(dappId)
-          if (dapp && dapp.blacklisted !== status) {
-            this.#dapps.set(dapp.id, { ...dapp, blacklisted: status })
-          }
-        })
-        this.emitUpdate()
-      }
-    )
-  }
-
-  async #syncDappsBlacklistedStatusWithPhishing() {
-    if (!this.#dapps.size) return
-
-    const syncId = ++this.#blacklistSyncId
-    const updatedStatuses = new Map<string, BlacklistedStatus>()
-    // In slices, as the catalog holds thousands of apps and the thread is shared with the UI on
-    // mobile
-    await forEachInSlices(Array.from(this.#dapps.entries()), ([dappId, dapp]) => {
-      const updatedStatus = this.#phishing.getDomainBlacklistedStatus(dapp.url)
-      if (!updatedStatus || dapp.blacklisted === updatedStatus) return
-
-      updatedStatuses.set(dappId, updatedStatus)
-    })
-
-    // A newer phishing list started a sync of its own, and its results are the ones to keep
-    if (syncId !== this.#blacklistSyncId || !updatedStatuses.size) return
-
-    // Applied to the records as they are now, as the user may have changed one while the loop
-    // yielded
-    updatedStatuses.forEach((blacklisted, dappId) => {
-      const dapp = this.#dapps.get(dappId)
-      if (dapp) this.#dapps.set(dappId, { ...dapp, blacklisted })
-    })
-
-    this.emitUpdate()
-    await this.#storage.set('dappsV2', Array.from(this.#dapps.values()))
   }
 
   /**
@@ -1199,7 +1133,7 @@ export class DappsController extends EventEmitter implements IDappsController {
     return getLoadableDappIcon({ icon, siteUrl, isInAppCatalog: this.#isInAppCatalog(siteUrl) })
   }
 
-  #getDappToConnectImpersonation(dapp: Dapp, session: Session): Impersonation | null {
+  #getDappToConnectImpersonation(dapp: SavedDapp, session: Session): Impersonation | null {
     const connectedApps = Array.from(this.#dapps.values())
       .filter((d) => d.isConnected)
       .map(({ name, url }) => ({ name, url }))
@@ -1222,7 +1156,7 @@ export class DappsController extends EventEmitter implements IDappsController {
     icon: Dapp['icon']
     chainId?: Dapp['chainId']
     isConnected: Dapp['isConnected']
-  }): Promise<Dapp> {
+  }): Promise<SavedDapp> {
     await this.initialLoadPromise
 
     const existing = this.#dapps.get(dapp.id)
@@ -1267,7 +1201,6 @@ export class DappsController extends EventEmitter implements IDappsController {
       isFeatured: existingByDomain?.isFeatured || false,
       isCustom: existingByDomain?.isCustom ?? true,
       tvl: existingByDomain?.tvl || null,
-      blacklisted: 'LOADING',
       geckoId: existingByDomain?.geckoId || null,
       twitter: existingByDomain?.twitter || null
     }
@@ -1345,7 +1278,7 @@ export class DappsController extends EventEmitter implements IDappsController {
 
     if (existing) {
       const mergedSources = mergeSource(existing.connectedSources, source)
-      const dappUpdate: Partial<Dapp> = {
+      const dappUpdate: Partial<SavedDapp> = {
         chainId: dapp.chainId,
         connectedSources: mergedSources,
         isConnected: mergedSources.length > 0
@@ -1367,7 +1300,7 @@ export class DappsController extends EventEmitter implements IDappsController {
 
     const sources: ConnectionSource[] = dapp.isConnected ? [source] : []
     this.#dapps.set(dapp.id, {
-      ...dapp,
+      ...toSavedDapp(dapp),
       // The record may come back from the UI, so its icon is checked again before it's stored. So
       // is a catalog app's while the catalog is off, as its catalog icon must not be stored then.
       icon:
@@ -1400,7 +1333,7 @@ export class DappsController extends EventEmitter implements IDappsController {
     }
   }
 
-  updateDapp(id: string, dapp: Partial<Dapp>) {
+  updateDapp(id: string, dapp: Partial<SavedDapp>) {
     if (!this.isReady) return
 
     const existing = this.#dapps.get(id)
@@ -1488,19 +1421,19 @@ export class DappsController extends EventEmitter implements IDappsController {
     this.emitUpdate()
   }
 
-  updateDappToConnect(id: string, data: Partial<Dapp>) {
-    if (!this.dappToConnect || this.dappToConnect.id !== id) {
+  updateDappToConnect(id: string, data: Partial<SavedDapp>) {
+    if (!this.#dappToConnect || this.#dappToConnect.id !== id) {
       this.emitError({
         level: 'silent',
-        message: `Trying to update dappToConnect with id ${id}, but current dappToConnect is ${this.dappToConnect?.id}`,
+        message: `Trying to update dappToConnect with id ${id}, but current dappToConnect is ${this.#dappToConnect?.id}`,
         error: new Error('updateDappToConnect: id not found')
       })
       return
     }
 
-    this.dappToConnect = { ...this.dappToConnect, ...data }
+    this.#dappToConnect = { ...this.#dappToConnect, ...data }
     if ('accountPreferences' in data) {
-      this.dappToConnect.accountPreferences = withoutUnusedAccountPreferences(
+      this.#dappToConnect.accountPreferences = withoutUnusedAccountPreferences(
         data.accountPreferences
       )
     }
@@ -1797,20 +1730,26 @@ export class DappsController extends EventEmitter implements IDappsController {
   }
 
   /**
-   * Stamps a dApp handed to the UI with its trust flags, so no consumer has to resolve the hosting
-   * rules on its own. Both flags are only ever meaningful for a dApp the hosting check flagged, so
-   * the platform lookup is skipped for the rest of the catalog - and a trust the user gave before
-   * the dApp's status changed stays on the record without silencing anything.
+   * Stamps a dApp handed to the UI with its scam status and its trust flags, so no consumer has to
+   * resolve the hosting rules on its own. Both flags are only ever meaningful for a dApp the hosting
+   * check flagged, so the platform lookup is skipped for the rest of the catalog - and a trust the
+   * user gave before the dApp's status changed stays on the record without silencing anything.
    *
-   * `isStatusFromFrameContext` reports a SUSPICIOUS_HOSTING that came from the dApp's frame context
-   * rather than its own hosting - the user's trust does not cover that, so neither flag is set.
+   * `contextStatus` is the status of the dApp's frame context (see `#getFrameContextStatus`) - the
+   * user's trust covers the dApp's own hosting only, so neither flag is set then.
    */
-  #withTrustFlags(dapp: Dapp, isStatusFromFrameContext = false): Dapp {
-    if (dapp.blacklisted !== 'SUSPICIOUS_HOSTING' || isStatusFromFrameContext)
-      return { ...dapp, isTrustedByUser: false, canBeTrustedByUser: false }
+  #withScamStatus(dapp: SavedDapp, contextStatus?: BlacklistedStatus): Dapp {
+    const intrinsicStatus = this.#phishing.getDomainBlacklistedStatus(dapp.url)
+    // BLACKLISTED on the dApp itself always wins over any session context status.
+    const blacklisted =
+      intrinsicStatus === 'BLACKLISTED' ? 'BLACKLISTED' : (contextStatus ?? intrinsicStatus)
+
+    if (blacklisted !== 'SUSPICIOUS_HOSTING' || contextStatus)
+      return { ...dapp, blacklisted, isTrustedByUser: false, canBeTrustedByUser: false }
 
     return {
       ...dapp,
+      blacklisted,
       isTrustedByUser: !!dapp.isTrustedByUser,
       canBeTrustedByUser: canBeTrustedByUser(dapp.url)
     }
@@ -1857,7 +1796,7 @@ export class DappsController extends EventEmitter implements IDappsController {
    * where the trust given on that screen gets persisted.
    */
   async #setDappTrustedByUser(id: string, isTrustedByUser: boolean) {
-    if (this.dappToConnect?.id === id) this.dappToConnect.isTrustedByUser = isTrustedByUser
+    if (this.#dappToConnect?.id === id) this.#dappToConnect.isTrustedByUser = isTrustedByUser
 
     const dapp = this.#dapps.get(id)
     const shouldPersistDapps = !!dapp && !!dapp.isTrustedByUser !== isTrustedByUser
@@ -1866,42 +1805,6 @@ export class DappsController extends EventEmitter implements IDappsController {
     this.emitUpdate()
 
     if (shouldPersistDapps) await this.#storage.set('dappsV2', Array.from(this.#dapps.values()))
-  }
-
-  async #updateDappToConnectSecurityCheck(dapp: Dapp, session: Session) {
-    await this.#phishing.updateDomainsBlacklistedStatus([dapp.url], (blacklistedStatus) => {
-      const intrinsicStatus = blacklistedStatus[dapp.id] || 'FAILED_TO_GET'
-
-      // Check whether the dApp is embedded in a dangerous top-level document
-      // (e.g. a phishing page hosting the dApp in an iframe). Context status is
-      // not stored in #dapps so the dApp's global status stays uncontaminated.
-      const contextStatus = this.#getFrameContextStatus(session)
-      // BLACKLISTED on the dApp itself always wins over any session context status.
-      const effectiveStatus =
-        intrinsicStatus === 'BLACKLISTED' ? 'BLACKLISTED' : (contextStatus ?? intrinsicStatus)
-
-      if (this.dappToConnect && this.dappToConnect.id === dapp.id) {
-        this.dappToConnect.blacklisted = effectiveStatus
-        // Remembered so the trust flags can tell a warning about the dApp's own hosting -
-        // which the user may silence - apart from one about the document embedding it.
-        this.#dappToConnectContextStatus = contextStatus
-        // A site that is already on the scam lists gets the stronger warning instead. Not tied to
-        // the scam checker - it can be turned off to avoid its network requests, while this check
-        // runs fully on the device.
-        this.dappToConnectImpersonation =
-          effectiveStatus === 'BLACKLISTED'
-            ? null
-            : this.#getDappToConnectImpersonation(this.dappToConnect, session)
-      }
-
-      // Update #dapps with intrinsic status only — never the context-derived one.
-      const existingDapp = this.#dapps.get(dapp.id)
-      if (existingDapp && existingDapp.blacklisted !== intrinsicStatus) {
-        this.#dapps.set(dapp.id, { ...existingDapp, blacklisted: intrinsicStatus })
-      }
-
-      this.emitUpdate()
-    })
   }
 
   async #updateDappToConnectWebsiteContentUpdate(dappId: string, ensName: string) {
@@ -1941,33 +1844,18 @@ export class DappsController extends EventEmitter implements IDappsController {
     }
 
     // The user may have moved on to another connection request in the meantime
-    if (this.dappToConnect?.id !== dappId) return
+    if (this.#dappToConnect?.id !== dappId) return
 
     this.dappToConnectWebsiteContentUpdate = websiteContentUpdate
     this.emitUpdate()
   }
 
-  /** Enables scam checking and immediately refreshes the pending connection request. */
-  async enableScamCheckerAndRefreshDappToConnect() {
-    const dapp = this.dappToConnect
-    const session = this.#dappToConnectSession
-
-    if (dapp) {
-      dapp.blacklisted = 'LOADING'
-      this.#dappToConnectContextStatus = undefined
-      this.dappToConnectImpersonation = null
-      this.emitUpdate()
-    }
-
-    await this.#featureFlags.setFeatureFlag('scamAndPhishingChecker', true)
-
-    if (!dapp || !session || this.dappToConnect?.id !== dapp.id) return
-
-    await this.#updateDappToConnectSecurityCheck(dapp, session)
-  }
-
   async setDappToConnectIfNeeded(currentRequest: UserRequest | null) {
     try {
+      // The request of an app shows the scam status of that app, which needs the scam list. On
+      // mobile it may come before the app loads the list, e.g. while the app is starting.
+      if (currentRequest) void this.#phishing.loadList()
+
       if (currentRequest && currentRequest.kind === 'dappConnect') {
         const { dappPromises } = currentRequest
         const existingDapp = this.#dapps.get(dappPromises[0].session.id)
@@ -1979,21 +1867,19 @@ export class DappsController extends EventEmitter implements IDappsController {
           chainId: existingDapp?.chainId || 1,
           isConnected: false
         })
-        if (!this.dappToConnect || this.dappToConnect.id !== dapp.id) {
-          this.dappToConnect = dapp
-          // Don't persist the preferences after the dapp has been disconnected
-          delete this.dappToConnect.accountPreferences
-          this.#dappToConnectContextStatus = undefined
-          this.dappToConnectImpersonation = null
+        if (!this.#dappToConnect || this.#dappToConnect.id !== dapp.id) {
+          this.#dappToConnect = dapp
           this.#dappToConnectSession = dappPromises[0].session
+          this.#dappToConnectImpersonation = this.#getDappToConnectImpersonation(
+            dapp,
+            dappPromises[0].session
+          )
+          // Don't persist the preferences after the dapp has been disconnected
+          delete this.#dappToConnect.accountPreferences
           const ensName = getEnsNameFromGatewayUrl(dapp.url)
           this.dappToConnectWebsiteContentUpdate = ensName ? { status: 'LOADING' } : null
           this.emitUpdate()
 
-          const session = dappPromises[0].session
-
-          // eslint-disable-next-line @typescript-eslint/no-floating-promises
-          this.#updateDappToConnectSecurityCheck(dapp, session)
           // eslint-disable-next-line @typescript-eslint/no-floating-promises
           if (ensName) this.#updateDappToConnectWebsiteContentUpdate(dapp.id, ensName)
         }
@@ -2001,11 +1887,10 @@ export class DappsController extends EventEmitter implements IDappsController {
         return
       }
 
-      if (this.dappToConnect) {
-        this.dappToConnect = null
-        this.#dappToConnectContextStatus = undefined
-        this.dappToConnectImpersonation = null
-        this.#dappToConnectSession = undefined
+      if (this.#dappToConnect) {
+        this.#dappToConnect = null
+        this.#dappToConnectSession = null
+        this.#dappToConnectImpersonation = null
         this.dappToConnectWebsiteContentUpdate = null
         this.emitUpdate()
       }
@@ -2029,7 +1914,7 @@ export class DappsController extends EventEmitter implements IDappsController {
   }) {
     const storedDapp = this.#dapps.get(currentSessionId) || this.#dapps.get(dappId) || null
     const dapp = storedDapp
-      ? this.#withTrustFlags(this.#withoutHiddenCatalogIcon(storedDapp))
+      ? this.#withScamStatus(this.#withoutHiddenCatalogIcon(storedDapp))
       : null
 
     const message: GetCurrentDappRes = {
@@ -2043,14 +1928,15 @@ export class DappsController extends EventEmitter implements IDappsController {
   }
 
   protected hasUnverifiedDappUrls(dapps: string[]): boolean {
-    const verifiedDappUrlsSet = new Set<string>()
-    for (const dapp of this.#dapps.values()) {
-      if (dapp.blacklisted === 'VERIFIED') {
-        verifiedDappUrlsSet.add(dapp.url.toLowerCase())
-      }
-    }
+    const knownDappUrlsSet = new Set<string>()
+    for (const dapp of this.#dapps.values()) knownDappUrlsSet.add(dapp.url.toLowerCase())
 
-    return dapps.some((dappUrl) => !!dappUrl && !verifiedDappUrlsSet.has(dappUrl.toLowerCase()))
+    return dapps.some(
+      (dappUrl) =>
+        !!dappUrl &&
+        (!knownDappUrlsSet.has(dappUrl.toLowerCase()) ||
+          this.#phishing.getDomainBlacklistedStatus(dappUrl) !== 'VERIFIED')
+    )
   }
 
   async hasUnverifiedDappsAndSendResToUi({
@@ -2112,22 +1998,25 @@ export class DappsController extends EventEmitter implements IDappsController {
 
   /**
    * True when the scam checker flags the app at `url`, or the page embedding it, as unsafe:
-   * blacklisted, or hosted on a suspicious platform without the user having trusted it. Used to
-   * keep auto-login away from such apps, since it signs without showing the warning. While the
-   * scam checker is turned off nothing is flagged, so auto-login keeps working as usual.
+   * blacklisted, hosted on a suspicious platform without the user having trusted it, or not checked,
+   * e.g. because the scam list could not be read. Used to keep auto-login away from such apps, since
+   * it signs without showing the warning. Also when the scam list updates are turned off, as the
+   * checks still run against the list the app has.
    */
   isDappFlaggedAsUnsafe(url: string, sessionId?: string): boolean {
     const bannerId = this.getDappVerificationBanner([url], { sessionId })?.id
 
     return (
       bannerId === DAPP_VERIFICATION_BANNER_IDS.BLACKLISTED ||
-      bannerId === DAPP_VERIFICATION_BANNER_IDS.SUSPICIOUS_HOSTING
+      bannerId === DAPP_VERIFICATION_BANNER_IDS.SUSPICIOUS_HOSTING ||
+      bannerId === DAPP_VERIFICATION_BANNER_IDS.FAILED_TO_GET_OR_UNKNOWN
     )
   }
 
   /**
    * Returns the highest-priority dApp verification banner for the provided dApp URLs, or `null` if
-   * the scam checker is disabled or no banner applies.
+   * no banner applies. Also when the scam list updates are turned off, as the checks still run
+   * against the list the app has.
    *
    * Priority order:
    * 1) dApp is blacklisted (`BLACKLISTED`)
@@ -2147,8 +2036,6 @@ export class DappsController extends EventEmitter implements IDappsController {
       sessionId
     }: { includeDappNamesInText?: boolean; sessionId?: string } = {}
   ): DappVerificationBanner | null {
-    if (!this.#featureFlags.isFeatureEnabled('scamAndPhishingChecker')) return null
-
     const validDappUrls = dappUrls
       .map((url) => url?.toLowerCase())
       .filter((url): url is string => !!url)
@@ -2162,7 +2049,7 @@ export class DappsController extends EventEmitter implements IDappsController {
       const dapp = this.#dapps.get(id)
 
       // BLACKLISTED on the dApp itself always wins over any session context status.
-      const intrinsic = dapp?.blacklisted
+      const intrinsic = dapp && this.#phishing.getDomainBlacklistedStatus(dapp.url)
       // The user's trust covers the dApp's own hosting only - never BLACKLISTED, and never a
       // dangerous frame context, whose danger belongs to the document embedding the dApp. Reported
       // as VERIFIED so a trusted dApp stands exactly where any other app outside the catalog does,
@@ -2309,10 +2196,10 @@ export class DappsController extends EventEmitter implements IDappsController {
       recentDapps: this.recentDapps,
       disguisedAsMetaMaskDappIds: this.disguisedAsMetaMaskDappIds,
       categories: getDappCategories(dapps),
-      dappToConnect: this.dappToConnect
-        ? this.#withTrustFlags(this.dappToConnect, !!this.#dappToConnectContextStatus)
-        : null,
+      dappToConnect: this.dappToConnect,
+      dappToConnectImpersonation: this.dappToConnectImpersonation,
       isReady: this.isReady,
+      isReadyToDisplayDapps: this.isReadyToDisplayDapps,
       trendingTokens: this.trendingTokens,
       shouldRetryFetchAndUpdate: this.shouldRetryFetchAndUpdate,
       retryFetchAndUpdateInterval: this.retryFetchAndUpdateInterval,
