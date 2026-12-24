@@ -161,6 +161,23 @@ describe('Error decoders work', () => {
         expect(decodedError.reason).toEqual('insufficient funds for gas * price + value: balance 0')
       })
     })
+    it('BUG: decodes RPC errors that come without data or a message', () => {
+      const rpcMessage = 'insufficient funds for gas * price + value: balance 0'
+      const rpcError = { code: -32000, message: rpcMessage }
+      const errors = [
+        { info: { error: { ...rpcError, data: null } } },
+        { info: { error: { ...rpcError, data: { data: null } } } },
+        { error: { code: -32000 } }
+      ].map((fields) => Object.assign(new Error(rpcMessage), { code: -32000 }, fields))
+
+      errors.forEach((error) => {
+        expect(decodeError(error)).toEqual({
+          type: ErrorType.RpcError,
+          reason: rpcMessage,
+          data: ''
+        })
+      })
+    })
   })
   describe('InnerCallFailureHandler', () => {
     it('Error is decoded InnerCallFailureHandler it if not panic or revert', async () => {
@@ -270,6 +287,21 @@ describe('Error decoders work', () => {
         expect(decodedError.reason).toBe('pimlico_getUserOperationGasPrice')
         expect(decodedError.data).toBe('pimlico_getUserOperationGasPrice')
       }
+    })
+    it('finds the bundler reason in the inner error or, when that has no message, in the error itself', () => {
+      const bundlerMessage = 'UserOperation reverted with reason: AA31 paymaster deposit too low'
+      const expectedError = {
+        type: ErrorType.BundlerError,
+        reason: 'paymaster deposit too low',
+        data: 'paymaster deposit too low'
+      }
+
+      expect(
+        decodeError(Object.assign(new Error('failed'), { error: { message: bundlerMessage } }))
+      ).toEqual(expectedError)
+      expect(
+        decodeError(Object.assign(new Error(bundlerMessage), { error: { code: -32000 } }))
+      ).toEqual(expectedError)
     })
   })
   it('Should handle RevertError correctly when reverted with reason', async () => {
