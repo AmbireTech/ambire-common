@@ -136,41 +136,73 @@ const fulfillAdvancedOrderAbi = parseAbi([
   'function fulfillAdvancedOrder(((address offerer, address zone, (uint8 itemType, address token, uint256 identifierOrCriteria, uint256 startAmount, uint256 endAmount)[] offer, (uint8 itemType, address token, uint256 identifierOrCriteria, uint256 startAmount, uint256 endAmount, address recipient)[] consideration, uint8 orderType, uint256 startTime, uint256 endTime, bytes32 zoneHash, uint256 salt, bytes32 conduitKey, uint256 totalOriginalConsiderationItems) parameters, uint120 numerator, uint120 denominator, bytes signature, bytes extraData), (uint256 orderIndex, uint8 side, uint256 index, uint256 identifier, bytes32[] criteriaProof)[], bytes32 fulfillerConduitKey, address recipient) payable returns (bool fulfilled)'
 ])
 
+interface Asset {
+  address: string
+  isNft: boolean
+  id: bigint
+  amount: bigint
+}
 interface Order {
-  items: { address: string; id: bigint; fromAmount: bigint; endAmount: bigint }[]
-  payment: { address: string; amountOrId: bigint }[]
+  items: Asset[]
+  payment: Asset[]
   end: bigint
 }
+type CriteriaResolver = { orderIndex: bigint; side: number; index: bigint; identifier: bigint }
+
+/** Seaport item types: 0 native, 1 ERC-20, 2 and 3 NFTs, 4 and 5 any NFT that fits a criteria */
+const FIRST_NFT_ITEM_TYPE = 2
+/** From this type on, a basic order is an ERC-20 offer for an NFT of the user */
+const FIRST_BASIC_OFFER_ORDER_TYPE = 16
+const OFFER_SIDE = 0
+const CONSIDERATION_SIDE = 1
+
 const parsePrice = (price: bigint, numerator: bigint, denumerator: bigint): bigint =>
   BigInt((price * numerator) / denumerator)
-const parseOrder = (order: any): Order => {
+const parseOrder = (
+  order: any,
+  orderIndex: number,
+  criteriaResolvers: readonly CriteriaResolver[]
+): Order => {
   const { parameters: params, numerator: num, denominator: denum } = order
   const { offer: offers, consideration, endTime } = params
-  const items = offers.map((o: any): Order['items'][0] => {
-    const { token: address, identifierOrCriteria: id, startAmount: fromAmount, endAmount } = o
+  // An offer can be for any NFT of a collection. Which one is given is in the resolvers then
+  const getNftId = (side: number, index: number, identifierOrCriteria: bigint) =>
+    criteriaResolvers.find(
+      (r) => Number(r.orderIndex) === orderIndex && r.side === side && Number(r.index) === index
+    )?.identifier ?? identifierOrCriteria
+
+  const items = offers.map((o: any, index: number): Asset => {
+    const { itemType, token: address, identifierOrCriteria, startAmount, endAmount } = o
+    const isNft = Number(itemType) >= FIRST_NFT_ITEM_TYPE
+    // Amounts can change over time, so what the user gets is at least the lower one
+    const amount = !isNft && endAmount < startAmount ? endAmount : startAmount
     return {
       address,
-      id,
-      fromAmount: parsePrice(fromAmount, num, denum),
-      endAmount: parsePrice(endAmount, num, denum)
+      isNft,
+      id: getNftId(OFFER_SIDE, index, identifierOrCriteria),
+      amount: parsePrice(amount, num, denum)
     }
   })
-  const payment: Order['payment'][0][] = []
+  const payment: Asset[] = []
   const tokenPayments: { [addr: string]: bigint } = {}
-  consideration.forEach((o: any) => {
-    const { itemType: type, token, identifierOrCriteria: tokenId, endAmount } = o
-    if (Number(type) === 0 || Number(type) === 1)
-      tokenPayments[token] = (tokenPayments[token] || 0n) + parsePrice(endAmount, num, denum)
-    if (Number(type) === 2 || Number(type) === 3)
-      payment.push({ address: token as string, amountOrId: BigInt(tokenId) })
+  consideration.forEach((o: any, index: number) => {
+    const { itemType, token, identifierOrCriteria, startAmount, endAmount } = o
+    // and what the user gives is up to the higher one
+    const amount = parsePrice(startAmount > endAmount ? startAmount : endAmount, num, denum)
+    if (Number(itemType) >= FIRST_NFT_ITEM_TYPE) {
+      const id = getNftId(CONSIDERATION_SIDE, index, identifierOrCriteria)
+      payment.push({ address: token, isNft: true, id, amount })
+    } else {
+      tokenPayments[token] = (tokenPayments[token] || 0n) + amount
+    }
   })
-  Object.entries(tokenPayments).forEach(([address, amountOrId]) => {
-    payment.push({ address, amountOrId })
+  Object.entries(tokenPayments).forEach(([address, amount]) => {
+    payment.push({ address, isNft: false, id: 0n, amount })
   })
   return { items, payment, end: BigInt(endTime) }
 }
 
-const dedupe1155Orders = (orders: Order[]): any[] => {
+const dedupe1155Orders = (orders: Order[]): Order[] => {
   if (!orders[0] || orders.length <= 30) return orders
   const uniqueOrders = [...new Set(orders.map((o) => stringify(o)))]
   if (uniqueOrders.length > 1) return orders
@@ -181,23 +213,36 @@ const dedupe1155Orders = (orders: Order[]): any[] => {
   const finalOrder = orders[0]
   if (!finalOrder.items[0]) return orders
   if (!finalOrder.payment[0]) return orders
-  finalOrder.items[0].endAmount *= correctNumberOfOrders
-  finalOrder.items[0].fromAmount *= correctNumberOfOrders
-  finalOrder.payment[0].amountOrId *= correctNumberOfOrders
+  finalOrder.items[0].amount *= correctNumberOfOrders
+  finalOrder.payment[0].amount *= correctNumberOfOrders
   return [finalOrder]
 }
+const humanizeAsset = ({ address, isNft, id, amount }: Asset) => {
+  if (!isNft) return [getToken(address, amount)]
+  if (amount === 1n) return [getToken(address, id)]
+  return [getLabel(amount.toString(), true), getToken(address, id)]
+}
 const humanizerOrder = ({ items, payment, end }: Order) => {
+  const nftsToGive = payment.filter(({ isNft }) => isNft)
+  const isOfferForNfts = !!nftsToGive.length && items.every(({ isNft }) => !isNft)
+
+  if (isOfferForNfts) {
+    const fees = payment.filter(({ isNft }) => !isNft)
+    return [
+      getAction('Sell'),
+      ...nftsToGive.flatMap(humanizeAsset),
+      getLabel('for at least'),
+      ...items.flatMap(humanizeAsset),
+      ...(fees.length ? [getLabel('and pay fees of up to'), ...fees.flatMap(humanizeAsset)] : []),
+      getDeadline(end)
+    ]
+  }
+
   return [
     getAction('Buy'),
-    ...items
-      .map(({ address, id, fromAmount }) =>
-        fromAmount === 1n
-          ? [getToken(address, id)]
-          : [getLabel(fromAmount.toString(), true), getToken(address, id)]
-      )
-      .flat(),
+    ...items.flatMap(humanizeAsset),
     getLabel('for up to'),
-    ...payment.map(({ address, amountOrId }) => getToken(address, amountOrId)),
+    ...payment.flatMap(humanizeAsset),
     getDeadline(end)
   ]
 }
@@ -243,8 +288,40 @@ export const openSeaModule: HumanizerCallModule = (accountOp: AccountOp, call: I
       argsParam = args[0]
     }
 
-    const { considerationToken, considerationAmount, offerToken, offerIdentifier, endTime } =
-      argsParam
+    const {
+      considerationToken,
+      considerationIdentifier,
+      considerationAmount,
+      offerToken,
+      offerIdentifier,
+      offerAmount,
+      basicOrderType,
+      additionalRecipients,
+      endTime
+    } = argsParam
+    // The marketplace and creator fees, paid on top of what the other party gets
+    const fees: bigint = additionalRecipients.reduce(
+      (sum: bigint, { amount }: { amount: bigint }) => sum + amount,
+      0n
+    )
+
+    if (basicOrderType >= FIRST_BASIC_OFFER_ORDER_TYPE) {
+      const nft: Asset = {
+        address: considerationToken,
+        isNft: true,
+        id: considerationIdentifier,
+        amount: considerationAmount
+      }
+      const offer: Asset = { address: offerToken, isNft: false, id: 0n, amount: offerAmount }
+      const payment = fees ? [nft, { ...offer, amount: fees }] : [nft]
+
+      return {
+        ...call,
+        fullVisualization: getStructuredVisualization(
+          humanizerOrder({ items: [offer], payment, end: endTime })
+        )
+      }
+    }
 
     return {
       ...call,
@@ -252,7 +329,7 @@ export const openSeaModule: HumanizerCallModule = (accountOp: AccountOp, call: I
         getAction('Buy'),
         getToken(offerToken, offerIdentifier),
         getLabel('for'),
-        getToken(considerationToken, considerationAmount),
+        getToken(considerationToken, considerationAmount + fees),
         getDeadline(endTime)
       ])
     }
@@ -263,9 +340,9 @@ export const openSeaModule: HumanizerCallModule = (accountOp: AccountOp, call: I
       abi: fulfillAvailableAdvancedOrdersAbi,
       data: call.data
     })
-    const [orders] = args
+    const [orders, criteriaResolvers] = args
 
-    let totalOrders: Order[] = orders.map((o: any) => parseOrder(o))
+    let totalOrders: Order[] = orders.map((o, index) => parseOrder(o, index, criteriaResolvers))
     // opensea allows batch buy of 30 items at most
     // if we detect more than 30 orders, that means the dapp attempts to
     // execute n-30 EIP1155 orders that are being deduplicated accordingly on a contract level
@@ -289,8 +366,8 @@ export const openSeaModule: HumanizerCallModule = (accountOp: AccountOp, call: I
       abi: fulfillAdvancedOrderAbi,
       data: call.data
     })
-    const [order] = args
-    const parsedOrder: Order = parseOrder(order)
+    const [order, criteriaResolvers] = args
+    const parsedOrder: Order = parseOrder(order, 0, criteriaResolvers)
     const fullVisualization = humanizerOrder(parsedOrder)
     return { ...call, fullVisualization: getStructuredVisualization(fullVisualization) }
   }
