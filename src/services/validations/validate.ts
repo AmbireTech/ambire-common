@@ -352,7 +352,7 @@ const validateSendTransferAmount = (amount: string, selectedAsset: TokenResult):
   }
 
   try {
-    if (sanitizedAmount && selectedAsset && selectedAsset.decimals) {
+    if (sanitizedAmount && selectedAsset && typeof selectedAsset.decimals === 'number') {
       if (Number(sanitizedAmount) < 1 / 10 ** selectedAsset.decimals)
         return {
           message: 'Token amount too low.',
