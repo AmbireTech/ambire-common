@@ -54,6 +54,8 @@ export const PRIVACY_POOLS_SAGA_SYNC_PUBLIC_KEY =
 /**
  * How long one read from `PRIVACY_POOLS_SAGA_SYNC_URL` may take before the provider reads the
  * history instead. One read can carry a pool's whole history, so it is longer than a request's.
+ * Counts only the time the thread was free (see `withResponsiveTimeout`), so a slow phone busy
+ * checking the history it got is not mistaken for a CDN that does not answer.
  */
 export const PRIVACY_POOLS_SAGA_READ_TIMEOUT = 60_000
 
