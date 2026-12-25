@@ -6904,3 +6904,215 @@ describe('Safe execTransaction calls made by a Safe owner', () => {
     })
   })
 })
+
+describe('1inch Limit Order Protocol orders with the bundled descriptors', () => {
+  const ROUTER = '0x111111125421cA6dc452d289314280a0f8842A65'
+  const USDC = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
+  const WETH = WETH_ADDRESS
+  const OTHER_SIDE = '0x2b5ad5c4795c026514f8317c7a215e218dccd6cf'
+  const HAS_EXTENSION = 1n << 249n
+  const POST_INTERACTION = 1n << 251n
+  const NO_PARTIAL_FILLS = 1n << 255n
+  const MAKER_AMOUNT = 1n << 255n
+  const SELL = 1000_000000n // 1,000 USDC
+  const WANT = 300000000000000000n // 0.3 WETH
+
+  /** The token rows of a visualization, as `label: amount of token` */
+  const getTokenRows = (visualization: HumanizerStructuredVisualization | undefined) =>
+    (visualization?.fields || []).flatMap((row) =>
+      getRowValues(row)
+        .filter((value) => value.type === 'token')
+        .map((value) => `${getRowLabel(row)}: ${value.value} of ${value.address}`)
+    )
+
+  describe('signing an order', () => {
+    const getOrderMessage = (salt: bigint, makerTraits: bigint) =>
+      ({
+        fromRequestId: 1,
+        accountAddr: accountOp.accountAddr,
+        chainId: 1n,
+        signature: null,
+        content: {
+          kind: 'typedMessage',
+          types: {
+            EIP712Domain: [
+              { name: 'name', type: 'string' },
+              { name: 'version', type: 'string' },
+              { name: 'chainId', type: 'uint256' },
+              { name: 'verifyingContract', type: 'address' }
+            ],
+            Order: [
+              { name: 'salt', type: 'uint256' },
+              { name: 'maker', type: 'address' },
+              { name: 'receiver', type: 'address' },
+              { name: 'makerAsset', type: 'address' },
+              { name: 'takerAsset', type: 'address' },
+              { name: 'makingAmount', type: 'uint256' },
+              { name: 'takingAmount', type: 'uint256' },
+              { name: 'makerTraits', type: 'uint256' }
+            ]
+          },
+          domain: {
+            name: '1inch Aggregation Router',
+            version: '6',
+            chainId: '1',
+            verifyingContract: ROUTER
+          },
+          primaryType: 'Order',
+          message: {
+            salt: salt.toString(),
+            maker: accountOp.accountAddr,
+            receiver: ZeroAddress,
+            makerAsset: USDC,
+            takerAsset: WETH,
+            makingAmount: SELL.toString(),
+            takingAmount: WANT.toString(),
+            makerTraits: makerTraits.toString()
+          }
+        }
+      }) as any
+
+    const humanizeOrder = async (salt: bigint, makerTraits: bigint) => {
+      const message = getOrderMessage(salt, makerTraits)
+      const descriptor = await getTestErc7730MessageDescriptor(message, BUNDLED_ERC7730_REGISTRY)
+      expect(descriptor?.path).toBe('registry/1inch/eip712-AggregationRouterV6.json')
+
+      return humanizeMessage(message, { erc7730Descriptor: descriptor! })
+    }
+
+    test('shows the amount asked for an order without an extension, with no warning', async () => {
+      const irMessage = await humanizeOrder(7n, NO_PARTIAL_FILLS)
+
+      expect(getTokenRows(irMessage.fullVisualization)).toEqual([
+        `Send: ${SELL} of ${USDC}`,
+        `Receive minimum: ${WANT} of ${WETH}`
+      ])
+      expect(irMessage.warnings).toEqual([])
+    })
+
+    // The salt of an order with an extension ends with the hash of the extension, which isn't part
+    // of the message. An extension can set the amount the order receives when it is filled.
+    test.each([
+      ['an extension', HAS_EXTENSION],
+      ['a call after the fill', POST_INTERACTION],
+      [
+        'an extension and a call after the fill',
+        HAS_EXTENSION | POST_INTERACTION | NO_PARTIAL_FILLS
+      ]
+    ])(
+      "doesn't promise the amount asked for an order with %s, and warns",
+      async (_, makerTraits) => {
+        const salt = (7n << 160n) | 0xcfa510ca35732dad323788bd714067652d2e9cb6n
+        const irMessage = await humanizeOrder(salt, makerTraits)
+
+        expect(getTokenRows(irMessage.fullVisualization)).toEqual([`Send: ${SELL} of ${USDC}`])
+        expect(irMessage.warnings?.map((warning) => warning.code)).toEqual([
+          'ONE_INCH_ORDER_AMOUNT_NOT_GUARANTEED'
+        ])
+      }
+    )
+  })
+
+  describe('filling an order', () => {
+    const ORDER =
+      '(uint256 salt,uint256 maker,uint256 receiver,uint256 makerAsset,uint256 takerAsset,uint256 makingAmount,uint256 takingAmount,uint256 makerTraits)'
+    const routerInterface = new ethers.Interface([
+      `function fillOrder(${ORDER} order,bytes32 r,bytes32 vs,uint256 amount,uint256 takerTraits) payable returns (uint256,uint256,bytes32)`
+    ])
+
+    // The account fills an order of the other side, which gives WETH for USDC
+    const humanizeFill = async (
+      order: { makingAmount: bigint; takingAmount: bigint; makerTraits?: bigint },
+      amount: bigint,
+      takerTraits: bigint
+    ) => {
+      const data = routerInterface.encodeFunctionData('fillOrder', [
+        [
+          101n,
+          BigInt(OTHER_SIDE),
+          0n,
+          BigInt(WETH),
+          BigInt(USDC),
+          order.makingAmount,
+          order.takingAmount,
+          order.makerTraits ?? 0n
+        ],
+        ethers.ZeroHash,
+        ethers.ZeroHash,
+        amount,
+        takerTraits
+      ])
+      const fillAccountOp = { ...accountOp, chainId: 1n, calls: [{ to: ROUTER, value: 0n, data }] }
+      const descriptors = await getTestErc7730Descriptors(fillAccountOp, BUNDLED_ERC7730_REGISTRY)
+      expect(descriptors[0]?.path).toBe('registry/1inch/calldata-AggregationRouterV6.json')
+
+      return humanizeAccountOp(fillAccountOp, { erc7730Descriptors: descriptors }).calls[0]!
+    }
+
+    test('shows what the account sends and receives for the whole order', async () => {
+      const irCall = await humanizeFill({ makingAmount: WANT, takingAmount: SELL }, SELL, 0n)
+
+      expect(getTokenRows(irCall.fullVisualization)).toEqual([
+        `Amount to Send: ${SELL} of ${USDC}`,
+        `Amount to Receive: ${WANT} of ${WETH}`
+      ])
+    })
+
+    test('shows what the account receives when it fills only a small part of a large order', async () => {
+      const irCall = await humanizeFill({ makingAmount: WANT, takingAmount: SELL * WANT }, SELL, 0n)
+
+      expect(getTokenRows(irCall.fullVisualization)).toEqual([
+        `Amount to Send: ${SELL} of ${USDC}`,
+        `Amount to Receive: 1 of ${WETH}`
+      ])
+    })
+
+    test('counts the fill amount in the token the order gives when the fill says so', async () => {
+      // 1 WETH for 10,000 USDC, of which the account takes 1,000,000 wei of WETH
+      const irCall = await humanizeFill(
+        { makingAmount: WANT, takingAmount: (WANT * 10000_000000n) / 1_000000n },
+        1_000000n,
+        MAKER_AMOUNT
+      )
+
+      expect(getTokenRows(irCall.fullVisualization)).toEqual([
+        `Amount to Send: ${10000_000000n} of ${USDC}`,
+        `Amount to Receive: ${1_000000n} of ${WETH}`
+      ])
+    })
+
+    test('shows the limit the fill enforces as the minimum or the maximum', async () => {
+      const minimumToReceive = WANT - 1n
+      const sellFill = await humanizeFill(
+        { makingAmount: WANT, takingAmount: SELL },
+        SELL,
+        minimumToReceive
+      )
+      expect(getTokenRows(sellFill.fullVisualization)).toEqual([
+        `Amount to Send: ${SELL} of ${USDC}`,
+        `Minimum to Receive: ${minimumToReceive} of ${WETH}`
+      ])
+
+      const maximumToSend = SELL + 1n
+      const buyFill = await humanizeFill(
+        { makingAmount: WANT, takingAmount: SELL },
+        WANT,
+        MAKER_AMOUNT | maximumToSend
+      )
+      expect(getTokenRows(buyFill.fullVisualization)).toEqual([
+        `Maximum to Send: ${maximumToSend} of ${USDC}`,
+        `Amount to Receive: ${WANT} of ${WETH}`
+      ])
+    })
+
+    test("doesn't work out an amount set by the extension of an order", async () => {
+      const irCall = await humanizeFill(
+        { makingAmount: WANT, takingAmount: SELL, makerTraits: HAS_EXTENSION },
+        SELL,
+        0n
+      )
+
+      expect(getTokenRows(irCall.fullVisualization)).toEqual([`Amount to Send: ${SELL} of ${USDC}`])
+    })
+  })
+})

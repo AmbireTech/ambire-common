@@ -1291,6 +1291,122 @@ const getUintAddressValue = (value: unknown): string | null => {
   return null
 }
 
+/**
+ * Flags of the `makerTraits` of a 1inch Limit Order Protocol order (`MakerTraitsLib`): the order
+ * has an extension, which can name contracts that set the amounts when the order is filled, or
+ * calls contracts before or after the fill
+ */
+const ONE_INCH_EXTENSION_FLAGS =
+  (1n << 249n) | // HAS_EXTENSION_FLAG
+  (1n << 252n) | // PRE_INTERACTION_CALL_FLAG
+  (1n << 251n) // POST_INTERACTION_CALL_FLAG
+/**
+ * The `takerTraits` of a 1inch fill (`TakerTraitsLib`): when this flag is set, the fill amount is
+ * in the token the order gives (the maker's), otherwise in the token the order takes
+ */
+const ONE_INCH_MAKER_AMOUNT_FLAG = 1n << 255n
+/**
+ * The low bits of the `takerTraits` of a 1inch fill: the limit the router enforces - the least
+ * the taker receives, or the most it pays when the fill amount is in the maker's token. 0 is none
+ */
+const ONE_INCH_THRESHOLD_MASK = (1n << 185n) - 1n
+
+/** Whether a 1inch order's amounts can be set by other contracts when the order is filled */
+const hasOneInchOrderExtension = (makerTraits: unknown): boolean => {
+  const traits = toBigIntOrNull(makerTraits)
+  if (traits === null) return true
+
+  return (traits & ONE_INCH_EXTENSION_FLAGS) !== 0n
+}
+
+type OneInchAmountRow = { label: string; token: string; amount: bigint }
+
+/**
+ * The amounts a taker sends and receives when filling a 1inch order, worked out as the router does
+ * (`OrderMixin._fill`): from the fill amount, the unit `takerTraits` counts it in, and the limit it
+ * enforces. A computed amount is shown only for an order without an extension, whose amounts are a
+ * plain proportion of the order's; an extension's are known only to the simulation.
+ */
+const getOneInchTakerAmountRows = (
+  order: Record<string, unknown>,
+  takerTraitsValue: unknown,
+  fillAmount: bigint
+): OneInchAmountRow[] | null => {
+  const makerAsset = getUintAddressValue(order.makerAsset)
+  const takerAsset = getUintAddressValue(order.takerAsset)
+  const makingAmount = toBigIntOrNull(order.makingAmount)
+  const takingAmount = toBigIntOrNull(order.takingAmount)
+  const takerTraits = toBigIntOrNull(takerTraitsValue)
+  if (!makerAsset || !takerAsset || !makingAmount || !takingAmount || takerTraits === null) {
+    return null
+  }
+
+  const threshold = takerTraits & ONE_INCH_THRESHOLD_MASK
+  const canComputeAmounts = !hasOneInchOrderExtension(order.makerTraits)
+
+  if ((takerTraits & ONE_INCH_MAKER_AMOUNT_FLAG) !== 0n) {
+    const receiveRow = { label: 'Amount to Receive', token: makerAsset, amount: fillAmount }
+    if (threshold) {
+      return [{ label: 'Maximum to Send', token: takerAsset, amount: threshold }, receiveRow]
+    }
+    if (!canComputeAmounts) return [receiveRow]
+
+    // Rounded up, as `AmountCalculatorLib.getTakingAmount`
+    const sendAmount = (fillAmount * takingAmount + makingAmount - 1n) / makingAmount
+    return [{ label: 'Amount to Send', token: takerAsset, amount: sendAmount }, receiveRow]
+  }
+
+  const sendRow = { label: 'Amount to Send', token: takerAsset, amount: fillAmount }
+  if (threshold) {
+    return [sendRow, { label: 'Minimum to Receive', token: makerAsset, amount: threshold }]
+  }
+  if (!canComputeAmounts) return [sendRow]
+
+  // Rounded down, as `AmountCalculatorLib.getMakingAmount`
+  const receiveAmount = (fillAmount * makingAmount) / takingAmount
+  return [sendRow, { label: 'Amount to Receive', token: makerAsset, amount: receiveAmount }]
+}
+
+/**
+ * A 1inch order whose amounts can be set by other contracts when it is filled (see
+ * `hasOneInchOrderExtension`) doesn't guarantee the amount it asks for, so the row with that
+ * amount is removed and the user is warned. The extension itself isn't part of the signed message,
+ * so there is no way to tell what it does.
+ */
+const getOneInchOrderMessageWithExtension = (
+  match: DescriptorFormatMatch,
+  context: FormatContext,
+  fullVisualization: HumanizerStructuredVisualization
+): { fullVisualization: HumanizerStructuredVisualization; warnings: HumanizerWarning[] } => {
+  if (
+    !isOneInchDescriptor(context.descriptorPath) ||
+    !match.formatKey.startsWith('Order(') ||
+    // Only the orders of the current protocol have `makerTraits`. Older ones show their amount
+    // getters as rows of their own
+    !('makerTraits' in match.values) ||
+    !hasOneInchOrderExtension(match.values.makerTraits)
+  ) {
+    return { fullVisualization, warnings: [] }
+  }
+
+  const askedAmountLabels = (match.format.fields || [])
+    .map((field) => resolveFieldReference(field, context))
+    .filter((field) => field.path === 'takingAmount')
+    .map((field) => (field.label || field.path || '').trim().toLowerCase())
+
+  return {
+    fullVisualization: updateErc7730Rows(fullVisualization, (rows) =>
+      rows.filter((row) => !askedAmountLabels.includes(getRowLabel(row).trim().toLowerCase()))
+    ),
+    warnings: [
+      getWarning(
+        'The amount you would receive for this order is not guaranteed: it can be decided by the other side when the order is filled, and it can be far less than you expect. Only sign it on a site you fully trust.',
+        'ONE_INCH_ORDER_AMOUNT_NOT_GUARANTEED'
+      )
+    ]
+  }
+}
+
 const getOneInchFillOrderSwapVisualization = (
   match: DescriptorFormatMatch,
   context: FormatContext,
@@ -1327,23 +1443,26 @@ const getOneInchFillOrderSwapVisualization = (
     (row) => !getRowValues(row).some((value) => value.type === 'token')
   )
 
+  const amountRows = isMakerAccount
+    ? [
+        { label: 'Amount to Send', token: outgoingToken, amount: outgoingAmount },
+        { label: 'Minimum to Receive', token: incomingToken, amount: incomingAmount }
+      ]
+    : getOneInchTakerAmountRows(order, match.values.takerTraits, outgoingAmount)
+  if (!amountRows) return fullVisualization
+
   return getErc7730Visualization(
     fullVisualization.intent[0]?.content || 'Fill order',
     [
-      {
-        content: {
-          type: 'single',
-          label: 'Amount to Send',
-          value: getToken(outgoingToken, outgoingAmount, context.chainId)
-        }
-      },
-      {
-        content: {
-          type: 'single',
-          label: 'Minimum to Receive',
-          value: getToken(incomingToken, incomingAmount, context.chainId)
-        }
-      },
+      ...amountRows.map(
+        ({ label, token, amount }): HumanizerRow => ({
+          content: {
+            type: 'single',
+            label,
+            value: getToken(token, amount, context.chainId)
+          }
+        })
+      ),
       ...additionalRows
     ],
     dapp
@@ -1776,19 +1895,21 @@ export const humanizeMessageWithErc7730 = (
           getSafeTxGasRefund(message)
         )
       : fullVisualization
+  if (!safeTxVisualization) return null
 
-  return safeTxVisualization
-    ? {
-        ...message,
-        fullVisualization: safeTxVisualization,
-        warnings: dedupeWarnings([
-          ...getSafeTxMessageWarnings(message),
-          // warnings the calls nested in this message produced while it was being formatted
-          ...context.collectedWarnings
-        ]),
-        canHideDropdownArrow: true
-      }
-    : null
+  const oneInchOrder = getOneInchOrderMessageWithExtension(match, context, safeTxVisualization)
+
+  return {
+    ...message,
+    fullVisualization: oneInchOrder.fullVisualization,
+    warnings: dedupeWarnings([
+      ...oneInchOrder.warnings,
+      ...getSafeTxMessageWarnings(message),
+      // warnings the calls nested in this message produced while it was being formatted
+      ...context.collectedWarnings
+    ]),
+    canHideDropdownArrow: true
+  }
 }
 
 export { buildSafeTxGasRefund } from './safeTxGasRefund'
