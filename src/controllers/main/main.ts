@@ -2374,7 +2374,7 @@ export class MainController extends EventEmitter implements IMainController {
       await this.activity.removeAccountData(address)
       this.requests.removeAccountData(address)
       this.signMessage.removeAccountData(address)
-      this.dapps.removeAccountData(address)
+      await this.dapps.removeAccountData(address)
 
       if (this.selectedAccount.account?.addr === address) {
         await this.#selectFallbackAccount()

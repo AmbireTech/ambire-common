@@ -1867,7 +1867,7 @@ describe('DappsController', () => {
       ])
 
       // Remove the selected account - ADDR_2 should be promoted to selectedAccount
-      controller.removeAccountData(ADDR_1)
+      await controller.removeAccountData(ADDR_1)
 
       let dapp = controller.getDapp(dappId)!
       expect(dapp.isConnected).toBe(true)
@@ -1875,7 +1875,7 @@ describe('DappsController', () => {
       expect(dapp.accountPreferences!.selectedAccount).toBe(ADDR_2)
 
       // Remove a non-selected account - selectedAccount should remain ADDR_2
-      controller.removeAccountData(ADDR_3)
+      await controller.removeAccountData(ADDR_3)
 
       dapp = controller.getDapp(dappId)!
       expect(dapp.accountPreferences!.accounts).toEqual([ADDR_2])
@@ -1895,11 +1895,42 @@ describe('DappsController', () => {
         })
       ])
 
-      controller.removeAccountData(ADDR_1)
+      await controller.removeAccountData(ADDR_1)
 
       const dapp = controller.getDapp(dappId)!
       expect(dapp.isConnected).toBe(false)
       expect(dapp.accountPreferences).toBeUndefined()
+    })
+
+    test('a dapp limited to the removed account loses its permission, is told and stays disconnected after a restart', async () => {
+      const dappId = 'limited-dapp.com'
+      const { controller, mainCtrl } = await prepareWithDapps([
+        makeDapp({
+          id: dappId,
+          name: 'Limited Dapp',
+          url: `https://${dappId}`,
+          isConnected: true,
+          connectedSources: ['injected'],
+          accountPreferences: { enabled: true, selectedAccount: ADDR_1, accounts: [ADDR_1] }
+        })
+      ])
+      const session = new Session({ tabId: 7, url: `https://${dappId}` })
+      controller.dappSessions[session.sessionId] = session
+      const sendMessageSpy = jest.spyOn(session, 'sendMessage').mockImplementation(() => {})
+      expect(controller.hasPermission(dappId)).toBe(true)
+
+      await controller.removeAccountData(ADDR_1)
+
+      expect(controller.hasPermission(dappId)).toBe(false)
+      expect(controller.getDapp(dappId)!.connectedSources).toEqual([])
+      expect(controller.getDapp(dappId)!.accountPreferences).toBeUndefined()
+      expect(sendMessageSpy).toHaveBeenCalledWith('disconnect', undefined)
+
+      const storedDapp = (await mainCtrl.storage.get('dappsV2', [])).find(
+        (d: Dapp) => d.id === dappId
+      )
+      expect(storedDapp!.connectedSources).toEqual([])
+      expect(storedDapp!.accountPreferences).toBeUndefined()
     })
 
     test('skips dapps without accountPreferences or where address is absent; always calls emitUpdate', async () => {
@@ -1926,7 +1957,7 @@ describe('DappsController', () => {
       ])
 
       const emitUpdateSpy = jest.spyOn(controller as any, 'emitUpdate')
-      controller.removeAccountData(ADDR_1)
+      await controller.removeAccountData(ADDR_1)
 
       expect(controller.getDapp(dappNoPrefsId)!.accountPreferences).toBeUndefined()
       expect(controller.getDapp(dappOtherAccountsId)!.accountPreferences!.accounts).toEqual([
@@ -2068,10 +2099,10 @@ describe('DappsController', () => {
         })
       ])
 
-      controller.removeAccountData(ADDR_3)
+      await controller.removeAccountData(ADDR_3)
       expect(controller.getDapp(dappId)!.accountPreferences!.isSelectedAccountPinned).toBe(true)
 
-      controller.removeAccountData(ADDR_1)
+      await controller.removeAccountData(ADDR_1)
       const preferences = controller.getDapp(dappId)!.accountPreferences!
       expect(preferences.selectedAccount).toBe(ADDR_2)
       expect(preferences.isSelectedAccountPinned).toBe(false)
@@ -2171,10 +2202,10 @@ describe('DappsController', () => {
         })
       ])
 
-      controller.removeAccountData(ADDR_3)
+      await controller.removeAccountData(ADDR_3)
       expect(controller.getDapp(dappId)!.accountPreferences!.isSelectedAccountPinned).toBe(true)
 
-      controller.removeAccountData(ADDR_2)
+      await controller.removeAccountData(ADDR_2)
       const dapp = controller.getDapp(dappId)!
       expect(dapp.isConnected).toBe(true)
       expect(dapp.accountPreferences).toBeUndefined()
@@ -2211,7 +2242,7 @@ describe('DappsController', () => {
         .mockResolvedValue(undefined)
       const removeAccountDataSpy = jest
         .spyOn(mainCtrl.dapps, 'removeAccountData')
-        .mockImplementation(() => {})
+        .mockResolvedValue(undefined)
 
       await mainCtrl.selectAccount(ADDR_1)
       expect(onSelectedAccountChangeSpy).toHaveBeenCalledWith(ADDR_1)
