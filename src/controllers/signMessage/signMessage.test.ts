@@ -1067,11 +1067,11 @@ describe('SignMessageController', () => {
     })
     const visualization = signMessageController.humanizedMessage?.fullVisualization as any
 
-    expect(visualization.fields.map((row: any) => row.content.label)).toEqual([
-      'From',
-      'Send',
-      'Receive minimum'
-    ])
+    // The order has an extension (see its `makerTraits`), so the amount it asks for isn't promised
+    expect(visualization.fields.map((row: any) => row.content.label)).toEqual(['From', 'Send'])
+    expect(
+      signMessageController.humanizedMessage?.warnings?.map((warning) => warning.code)
+    ).toEqual(['ONE_INCH_ORDER_AMOUNT_NOT_GUARANTEED'])
     expect(visualization.fields).not.toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -1083,12 +1083,6 @@ describe('SignMessageController', () => {
       type: 'token',
       address: '0x350a791bfc2c21f9ed5d10980dad2e2638ffa7f6',
       value: 366891214241290415n,
-      chainId: 10n
-    })
-    expect(visualization.fields[2].content.value).toMatchObject({
-      type: 'token',
-      address: '0x76fb31fb4af56892a25e32cfc43de717950c9278',
-      value: 39061263450812873n,
       chainId: 10n
     })
   })
