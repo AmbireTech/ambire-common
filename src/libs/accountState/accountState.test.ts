@@ -6,7 +6,8 @@ import { DEFAULT_ACCOUNT_LABEL } from '../../consts/account'
 import {
   AMBIRE_ACCOUNT_FACTORY,
   ENTRY_POINT_MARKER,
-  ERC_4337_ENTRYPOINT
+  ERC_4337_ENTRYPOINT,
+  MAX_UINT256
 } from '../../consts/deploy'
 import { networks } from '../../consts/networks'
 import { Account } from '../../interfaces/account'
@@ -471,6 +472,83 @@ describe('AccountState', () => {
       const assertion = expect(statePromise).rejects.toThrow(RPC_HARDCODED_ERRORS.rpcTimeout)
       await jest.advanceTimersByTimeAsync(1)
       await assertion
+    })
+  })
+
+  describe('when the RPC cannot execute the account state call', () => {
+    const eoaAddr = ethers.Wallet.createRandom().address
+    const eoa: Account = {
+      addr: eoaAddr,
+      associatedKeys: [eoaAddr],
+      initialPrivileges: [],
+      creation: null,
+      preferences: { label: DEFAULT_ACCOUNT_LABEL, pfp: eoaAddr }
+    }
+    const safeAddr = ethers.Wallet.createRandom().address
+    const safe: Account = {
+      ...eoa,
+      addr: safeAddr,
+      safeCreation: { factoryAddr: '0x', singleton: '0x', setupData: '0x', saltNonce: '0x' },
+      preferences: { label: DEFAULT_ACCOUNT_LABEL, pfp: safeAddr }
+    }
+    // Like zkSync chains without an EVM emulator, e.g. zkLink Nova
+    const networkWithoutContractCalls = { ...polygon, rpcNoStateOverride: true, has7702: false }
+    const callError = 'Failed to serialize transaction: toAddressIsNull'
+
+    const getProviderWithoutContractCalls = () => {
+      const providerWithoutCalls = getRpcProvider(polygon.rpcUrls, polygon.chainId)
+      const responses: Record<string, string> = {
+        eth_blockNumber: '0x64',
+        eth_getBalance: '0x5',
+        eth_getCode: '0x',
+        eth_getTransactionCount: '0x7'
+      }
+      jest.spyOn(providerWithoutCalls, 'send').mockImplementation(async (method) => {
+        if (!responses[method]) throw new Error(callError)
+        return responses[method]
+      })
+
+      return providerWithoutCalls
+    }
+
+    afterEach(() => {
+      jest.restoreAllMocks()
+    })
+
+    test('should read the state of a basic account with regular requests', async () => {
+      const key = getInternalKey(eoaAddr)
+      const [state] = await getAccountState(
+        getProviderWithoutContractCalls(),
+        networkWithoutContractCalls,
+        [eoa],
+        [key]
+      )
+
+      expect(state).toMatchObject({
+        accountAddr: eoaAddr,
+        isEOA: true,
+        isDeployed: false,
+        eoaNonce: 7n,
+        nonce: 7n,
+        erc4337Nonce: MAX_UINT256,
+        associatedKeys: [eoaAddr],
+        importedAccountKeys: [key],
+        balance: 5n,
+        currentBlock: 100n,
+        isSmarterEoa: false,
+        delegatedContract: null,
+        threshold: 0,
+        safeVersion: null
+      })
+    })
+
+    test.each([
+      ['there is a Safe among the accounts', networkWithoutContractCalls, [eoa, safe]],
+      ['the network supports EIP-7702', { ...networkWithoutContractCalls, has7702: true }, [eoa]]
+    ])('should fail with the error of the RPC when %s', async (_, network, accounts) => {
+      await expect(
+        getAccountState(getProviderWithoutContractCalls(), network, accounts, [])
+      ).rejects.toThrow(callError)
     })
   })
 })
