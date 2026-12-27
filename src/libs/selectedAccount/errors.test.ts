@@ -353,6 +353,20 @@ describe('selectedAccount errors', () => {
         })
       })
 
+      it('should add NftFetchError', () => {
+        const errors: SelectedAccountBalanceError[] = []
+        const result = addPortfolioError(errors, 'Ethereum', 'NftFetchError')
+
+        expect(result).toHaveLength(1)
+        expect(result[0]).toEqual({
+          id: 'NftFetchError',
+          networkNames: ['Ethereum'],
+          type: 'warning',
+          title: 'Failed to retrieve some NFTs on Ethereum',
+          text: 'Your tokens and balance are shown, but some NFTs may be missing.'
+        })
+      })
+
       it('should add NoApiHintsError', () => {
         const errors: SelectedAccountBalanceError[] = []
         const result = addPortfolioError(errors, 'Polygon', 'NoApiHintsError')

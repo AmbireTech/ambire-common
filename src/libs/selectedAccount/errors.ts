@@ -181,6 +181,11 @@ export const addPortfolioError = (
         text = 'Account balance and asset prices may be inaccurate.'
         type = 'warning'
         break
+      case PORTFOLIO_LIB_ERROR_NAMES.NftFetchError:
+        title = 'Failed to retrieve some NFTs'
+        text = 'Your tokens and balance are shown, but some NFTs may be missing.'
+        type = 'warning'
+        break
       case PORTFOLIO_LIB_ERROR_NAMES.NoApiHintsError:
         title = 'Automatic asset discovery is temporarily unavailable'
         text =

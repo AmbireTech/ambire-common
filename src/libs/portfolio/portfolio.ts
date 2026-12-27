@@ -194,6 +194,11 @@ export class Portfolio {
     const limits: LimitsOptions = this.deploylessTokens.isLimitedAt24kbData
       ? LIMITS.deploylessProxyMode
       : LIMITS.deploylessStateOverrideMode
+    const nftPages = paginate(collectionsHints, limits.erc721)
+    // A failed NFT page is reported and left out, so it doesn't take down the tokens and the
+    // other collections of the network. A failed token page still fails the whole update, as the
+    // native token, the fee tokens, the block number and the simulation result come from them
+    const failedNftPageErrors: Error[] = []
     const [tokensWithErr, collectionsWithErr] = await Promise.all([
       flattenResults(
         paginate(hints.erc20s, opts.simulation ? limits.erc20Simulation : limits.erc20).map(
@@ -208,7 +213,7 @@ export class Portfolio {
         )
       ),
       flattenResults(
-        paginate(collectionsHints, limits.erc721).map((page) =>
+        nftPages.map((page) =>
           getNFTs(
             this.network,
             this.deploylessNfts,
@@ -216,10 +221,23 @@ export class Portfolio {
             accountAddr,
             page,
             limits
-          )
+          ).catch((error: unknown) => {
+            failedNftPageErrors.push(error instanceof Error ? error : new Error(String(error)))
+            return []
+          })
         )
       )
     ])
+
+    if (failedNftPageErrors.length) {
+      errors.push({
+        name: PORTFOLIO_LIB_ERROR_NAMES.NftFetchError,
+        message: `${failedNftPageErrors.length} of ${nftPages.length} NFT requests failed: ${
+          failedNftPageErrors[0]!.message
+        }`,
+        level: 'warning'
+      })
+    }
 
     const [tokensWithErrResult, metaData] = tokensWithErr
     const { blockNumber, beforeNonce, afterNonce } = metaData as {

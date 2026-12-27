@@ -14,6 +14,7 @@ import { Account, AccountStates } from '../../interfaces/account'
 import { Network } from '../../interfaces/network'
 import { getRpcProvider } from '../../services/provider'
 import { getBaseAccount } from '../account/getBaseAccount'
+import { Deployless } from '../deployless/deployless'
 import { AccountOp } from '../accountOp/accountOp'
 import { getAccountState } from '../accountState/accountState'
 import { ERC20 } from '../humanizer/const/abis'
@@ -813,6 +814,48 @@ describe('Portfolio', () => {
     restore()
     // Destroy the failing provider
     failingProvider.destroy()
+  })
+
+  test('a failed NFT request keeps the tokens, the native token and the fee tokens', async () => {
+    // Only the NFT request fails here, the token one goes through
+    const collectionThatBreaksTheRequest = '0x000000000000000000000000000000000000dEaD'
+    const originalCall = Deployless.prototype.call
+    const callSpy = jest.spyOn(Deployless.prototype, 'call').mockImplementation(function (
+      this: Deployless,
+      methodName,
+      args,
+      opts
+    ) {
+      if (methodName === 'getAllNFTs') return Promise.reject(new Error('out of gas'))
+
+      return originalCall.call(this, methodName, args, opts)
+    })
+
+    try {
+      const result = await portfolio.get('0x77777777789A8BBEE6C64381e5E89E501fb0e4c8', {
+        additionalErc20Hints: [USDT_ADDRESS],
+        additionalErc721Hints: { [collectionThatBreaksTheRequest]: [1n] }
+      })
+
+      expect(callSpy).toHaveBeenCalledWith('getAllNFTs', expect.anything(), expect.anything())
+      expect(result.tokens.find((t) => t.address === USDT_ADDRESS)?.amount).toBeGreaterThan(0n)
+      expect(result.feeTokens.some((t) => t.address === ZeroAddress)).toBe(true)
+      expect(result.feeTokens.some((t) => t.address === USDT_ADDRESS)).toBe(true)
+      expect(result.collections).toEqual([])
+      // A collection in a request that failed is not known to be a non-collection
+      expect(result.collectionErrors).toEqual([])
+      const nftErrors = result.errors.filter(
+        (e) => e.name === PORTFOLIO_LIB_ERROR_NAMES.NftFetchError
+      )
+      expect(nftErrors).toEqual([
+        expect.objectContaining({
+          message: expect.stringContaining('out of gas'),
+          level: 'warning'
+        })
+      ])
+    } finally {
+      callSpy.mockRestore()
+    }
   })
 
   describe('Hints', () => {
