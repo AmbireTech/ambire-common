@@ -12,6 +12,7 @@ import {
   getStructuredVisualization,
   getText,
   getToken,
+  getWarning,
   HexIrCall,
   isHexCall,
   toBigIntOrNull,
@@ -19,6 +20,9 @@ import {
 } from '../../utils'
 import { getOneInchContractName } from './contracts'
 import { getOneInchFill, getOneInchNativeOrder, getOneInchRow, OneInchOrder } from './orders'
+
+/** The code of the warning shown when a swap does not tell which token the account pays */
+export const ONE_INCH_UNKNOWN_SENT_TOKEN_WARNING_CODE = 'ONE_INCH_UNKNOWN_SENT_TOKEN'
 
 const cancelOrderAbi = parseAbi(['function cancelOrder(uint256 makerTraits, bytes32 orderHash)'])
 const swapAbi = parseAbi([
@@ -88,6 +92,17 @@ const toAddress = (value: unknown): string | null => {
   return null
 }
 
+/** The value of the highest 3 bits of a pool of the router V6 (`ProtocolLib`) for Uniswap V3 */
+const UNISWAP_V3_PROTOCOL = 1n
+
+/**
+ * Whether the first pool of the swap decides which token the account pays, and not the call. The
+ * routers do that for Uniswap V3 pools.
+ */
+const isSentTokenFromPool = (functionName: string, firstPool: unknown): boolean =>
+  functionName.startsWith('uniswapV3') ||
+  (typeof firstPool === 'bigint' && firstPool >> 253n === UNISWAP_V3_PROTOCOL)
+
 /**
  * A swap that names no token for the amount that the account receives. Its `minReturn` is left out:
  * the user cannot tell what a number without a token means.
@@ -104,10 +119,11 @@ const getSwapRows = (accOp: AccountOp, call: HexIrCall): OneInchCallRows | null 
   )
   // Only the functions that swap the native token sent with the call have no amount
   const amount = toBigIntOrNull(values.amount) ?? call.value
-  const token = toAddress(values.token ?? values.srcToken)
+  const namedToken = toAddress(values.token ?? values.srcToken)
   // Without a token, the router takes it from the pool, or takes the native token when the call
   // sends it
-  const isNative = !token && call.value === amount
+  const isNative = !namedToken && call.value === amount
+  const isTokenUnknown = !isNative && isSentTokenFromPool(abiItem.name, values.dex)
   const pool = toAddress(
     Array.isArray(values.pools) ? values.pools.at(-1) : (values.dex3 ?? values.dex2 ?? values.dex)
   )
@@ -117,16 +133,24 @@ const getSwapRows = (accOp: AccountOp, call: HexIrCall): OneInchCallRows | null 
     fields: [
       getOneInchRow(
         'Amount to Send',
-        token || isNative
-          ? getToken(token ?? zeroAddress, amount, accOp.chainId)
-          : getText(amount.toString())
+        isTokenUnknown
+          ? getText(`${amount} units of an unknown token`)
+          : getToken(namedToken ?? zeroAddress, amount, accOp.chainId)
       ),
       getOneInchRow(
         'Beneficiary',
         getAddressVisualization(toAddress(values.to ?? values.recipient) ?? accOp.accountAddr)
       ),
       ...(pool ? [getOneInchRow('Last pool', getAddressVisualization(pool))] : [])
-    ]
+    ],
+    warnings: isTokenUnknown
+      ? [
+          getWarning(
+            "We can't tell which token you pay in this swap. Only continue if the balance changes show the token you expect.",
+            ONE_INCH_UNKNOWN_SENT_TOKEN_WARNING_CODE
+          )
+        ]
+      : []
   }
 }
 

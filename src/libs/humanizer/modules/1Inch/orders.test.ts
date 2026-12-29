@@ -38,6 +38,7 @@ const WETH_AMOUNT = 300000000000000000n
 const ORDER_AMOUNT_WARNING = 'ONE_INCH_ORDER_AMOUNT_NOT_GUARANTEED'
 const FILL_AMOUNT_WARNING = 'ONE_INCH_FILL_AMOUNT_NOT_GUARANTEED'
 const OTHER_RECIPIENT_WARNING = 'ONE_INCH_OTHER_RECIPIENT'
+const NO_TOKEN_WARNING = 'ONE_INCH_NO_RECEIVED_TOKEN'
 
 const getRowText = (row: HumanizerRow): string => {
   const part = getRowValues(row)[0]!
@@ -124,13 +125,13 @@ describe('signing a 1inch order', () => {
   }
 
   describe('of the Aggregation Router V6', () => {
-    const humanizeV6Order = (makerTraits: bigint, receiver = ZeroAddress) =>
+    const humanizeV6Order = (makerTraits: bigint, receiver = ZeroAddress, takerAsset = WETH) =>
       humanizeOrder({ name: '1inch Aggregation Router', version: '6', verifyingContract: ROUTER }, [
         ['salt', 'uint256', '7'],
         ['maker', 'address', ACCOUNT],
         ['receiver', 'address', receiver],
         ['makerAsset', 'address', USDC],
-        ['takerAsset', 'address', WETH],
+        ['takerAsset', 'address', takerAsset],
         ['makingAmount', 'uint256', USDC_AMOUNT.toString()],
         ['takingAmount', 'uint256', WETH_AMOUNT.toString()],
         ['makerTraits', 'uint256', makerTraits.toString()]
@@ -171,6 +172,20 @@ describe('signing a 1inch order', () => {
       expect(shown.rows).toContain(`To: ${OTHER}`)
       expect(shown.warnings).toEqual([OTHER_RECIPIENT_WARNING])
       expect((await humanizeV6Order(0n, ACCOUNT)).warnings).toEqual([])
+    })
+
+    test('does not show the zero address as ETH to receive, and warns', async () => {
+      const rows = [`From: ${ACCOUNT}`, `Send: ${USDC_AMOUNT} of ${USDC}`, 'Token to Receive: None']
+      expect(await humanizeV6Order(0n, ZeroAddress, ZeroAddress)).toEqual({
+        title: '1inch Order',
+        rows,
+        warnings: [NO_TOKEN_WARNING]
+      })
+      expect(await humanizeV6Order(HAS_EXTENSION, ZeroAddress, ZeroAddress)).toEqual({
+        title: '1inch Order',
+        rows,
+        warnings: [NO_TOKEN_WARNING, ORDER_AMOUNT_WARNING]
+      })
     })
   })
 
@@ -275,6 +290,7 @@ describe('filling a 1inch order', () => {
   type Fill = {
     name?: FillName
     maker?: string
+    makerAsset?: string
     makingAmount?: bigint
     takingAmount?: bigint
     makerTraits?: bigint
@@ -286,6 +302,7 @@ describe('filling a 1inch order', () => {
   const getFillData = ({
     name = 'fillOrder',
     maker = OTHER,
+    makerAsset = WETH,
     makingAmount = WETH_AMOUNT,
     takingAmount = USDC_AMOUNT,
     makerTraits = 0n,
@@ -294,7 +311,7 @@ describe('filling a 1inch order', () => {
     args = '0x'
   }: Fill) =>
     router.encodeFunctionData(name, [
-      [7n, maker, 0n, WETH, USDC, makingAmount, takingAmount, makerTraits],
+      [7n, maker, 0n, makerAsset, USDC, makingAmount, takingAmount, makerTraits],
       ...(name.startsWith('fillContract') ? ['0x1234'] : [ZeroHash, ZeroHash]),
       amount,
       takerTraits,
@@ -352,6 +369,18 @@ describe('filling a 1inch order', () => {
     ).toEqual(wholeOrder)
   })
 
+  test('shows all that the account pays when it is not enough for more than the whole order', async () => {
+    const order = { makingAmount: 1n, takingAmount: USDC_AMOUNT }
+    expect((await humanizeFill({ ...order, amount: 2n * USDC_AMOUNT - 1n })).rows).toEqual([
+      `Amount to Send: ${2n * USDC_AMOUNT - 1n} of ${USDC}`,
+      `Amount to Receive: 1 of ${WETH}`
+    ])
+    expect((await humanizeFill({ ...order, amount: 2n * USDC_AMOUNT })).rows).toEqual([
+      `Amount to Send: ${USDC_AMOUNT} of ${USDC}`,
+      `Amount to Receive: 1 of ${WETH}`
+    ])
+  })
+
   test('shows the account as the one that pays, also when it is the maker', async () => {
     expect((await humanizeFill({ maker: ACCOUNT })).rows).toEqual((await humanizeFill({})).rows)
   })
@@ -368,6 +397,34 @@ describe('filling a 1inch order', () => {
       `Amount to Send: ${WETH_AMOUNT} of ${ZeroAddress}`,
       `Amount to Receive: ${USDC_AMOUNT} of ${USDC}`
     ])
+  })
+
+  test('does not show the zero address as ETH to receive, and warns', async () => {
+    const fill = { makerAsset: ZeroAddress, name: 'fillOrderArgs' } as const
+    const sent = `Amount to Send: ${USDC_AMOUNT} of ${USDC}`
+    const received = 'Token to Receive: None'
+    const extension = { ...fill, makerTraits: HAS_EXTENSION }
+
+    expect(await humanizeFill(fill)).toEqual({
+      title: 'Fill order',
+      rows: [sent, received],
+      warnings: [NO_TOKEN_WARNING]
+    })
+    expect(await humanizeFill({ ...extension, takerTraits: 5n })).toEqual({
+      title: 'Fill order',
+      rows: [sent, received],
+      warnings: [NO_TOKEN_WARNING]
+    })
+    expect(await humanizeFill(extension)).toEqual({
+      title: 'Fill order',
+      rows: [sent, received],
+      warnings: [NO_TOKEN_WARNING, FILL_AMOUNT_WARNING]
+    })
+    expect(await humanizeFill({ ...extension, takerTraits: MAKING_AMOUNT | 5n })).toEqual({
+      title: 'Fill order',
+      rows: [`Maximum to Send: 5 of ${USDC}`, received],
+      warnings: [NO_TOKEN_WARNING]
+    })
   })
 
   test('shows the address that gets the tokens and warns when it is not the account', async () => {
@@ -482,13 +539,13 @@ describe('filling a 1inch order', () => {
 })
 
 describe('creating a 1inch order that sells ETH', () => {
-  const humanizeCreate = async (makerTraits: bigint, receiver: string) =>
+  const humanizeCreate = async (makerTraits: bigint, receiver: string, takerAsset = USDC) =>
     getShown(
       await humanizeCall({
         to: NATIVE_ORDER_FACTORY,
         value: WETH_AMOUNT,
         data: new Interface([`function create(${ORDER} makerOrder)`]).encodeFunctionData('create', [
-          [7n, ACCOUNT, receiver, WETH, USDC, WETH_AMOUNT, USDC_AMOUNT, makerTraits]
+          [7n, ACCOUNT, receiver, WETH, takerAsset, WETH_AMOUNT, USDC_AMOUNT, makerTraits]
         ])
       })
     )
@@ -502,6 +559,20 @@ describe('creating a 1inch order that sells ETH', () => {
     }
     expect(await humanizeCreate(0n, ACCOUNT)).toEqual(shown)
     expect((await humanizeCreate(0n, OTHER)).warnings).toEqual([OTHER_RECIPIENT_WARNING])
+  })
+
+  test('does not show the zero address as ETH to receive, and warns', async () => {
+    const rows = [sendRow, 'Token to Receive: None', `Beneficiary: ${ACCOUNT}`]
+    expect(await humanizeCreate(0n, ACCOUNT, ZeroAddress)).toEqual({
+      title: 'Create order',
+      rows,
+      warnings: [NO_TOKEN_WARNING]
+    })
+    expect(await humanizeCreate(HAS_EXTENSION, ACCOUNT, ZeroAddress)).toEqual({
+      title: 'Create order',
+      rows,
+      warnings: [NO_TOKEN_WARNING, ORDER_AMOUNT_WARNING]
+    })
   })
 
   test('shows no received amount and warns when it has an extension', async () => {

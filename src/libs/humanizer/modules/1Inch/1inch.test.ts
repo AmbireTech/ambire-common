@@ -191,7 +191,7 @@ describe('1Inch', () => {
     const AMOUNT = 2000000n
     const MIN_RETURN = 999n
 
-    const getRows = (
+    const getShown = (
       router: string,
       signature: string,
       args: unknown[],
@@ -204,13 +204,19 @@ describe('1Inch', () => {
       )
       expect(irCall.fullVisualization?.intent.map(({ content }) => content)).toEqual(['Swap'])
       expect(irCall.preferredOverErc7730).toBe(true)
-      expect(irCall.warnings).toEqual([])
 
-      return irCall.fullVisualization!.fields.map((row) => {
+      const rows = irCall.fullVisualization!.fields.map((row) => {
         const part = getRowValues(row)[0]!
         const text = part.type === 'token' ? `${part.value} of ${part.address}` : part.address
         return `${getRowLabel(row)}: ${text ?? part.content}`
       })
+      return { rows, warnings: irCall.warnings?.map(({ code }) => code) }
+    }
+    const getRows = (...params: Parameters<typeof getShown>) => {
+      const { rows, warnings } = getShown(...params)
+      expect(warnings).toEqual([])
+
+      return rows
     }
     const rowsOf = (sent: string, recipient = ACCOUNT) => [
       `Amount to Send: ${sent}`,
@@ -261,11 +267,6 @@ describe('1Inch', () => {
     })
 
     const swapsToOther: SwapCase[] = [
-      [
-        'V4',
-        'uniswapV3SwapToWithPermit(address,address,uint256,uint256,uint256[],bytes)',
-        [OTHER, USDT, AMOUNT, MIN_RETURN, POOLS, '0x12']
-      ],
       [
         'V5',
         'unoswapTo(address,address,uint256,uint256,uint256[])',
@@ -353,11 +354,45 @@ describe('1Inch', () => {
       )
     })
 
-    test('does not guess the sent token when the pool decides it', () => {
-      const args = [AMOUNT, MIN_RETURN, POOLS]
-      expect(
-        getRows(ROUTERS.V5, 'function uniswapV3Swap(uint256,uint256,uint256[])', args)
-      ).toEqual(rowsOf(AMOUNT.toString()))
+    test('shows an unknown sent token and warns when a Uniswap V3 pool decides it', () => {
+      const v3Pool = (1n << 253n) | BigInt(POOL)
+      const v3SwapToWithPermit =
+        'uniswapV3SwapToWithPermit(address,address,uint256,uint256,uint256[],bytes)'
+      const permitArgs = [OTHER, USDT, AMOUNT, MIN_RETURN, POOLS, '0x12']
+      const cases: [...SwapCase, recipient?: string][] = [
+        ['V4', 'uniswapV3Swap(uint256,uint256,uint256[])', [AMOUNT, MIN_RETURN, POOLS]],
+        ['V5', 'uniswapV3Swap(uint256,uint256,uint256[])', [AMOUNT, MIN_RETURN, POOLS]],
+        [
+          'V5',
+          'uniswapV3SwapTo(address,uint256,uint256,uint256[])',
+          [OTHER, AMOUNT, MIN_RETURN, POOLS],
+          OTHER
+        ],
+        ['V4', v3SwapToWithPermit, permitArgs, OTHER],
+        ['V5', v3SwapToWithPermit, permitArgs, OTHER],
+        ['V6', 'unoswap(uint256,uint256,uint256,uint256)', [USDT, AMOUNT, MIN_RETURN, v3Pool]],
+        [
+          'V6',
+          'unoswapTo2(uint256,uint256,uint256,uint256,uint256,uint256)',
+          [OTHER, USDT, AMOUNT, MIN_RETURN, v3Pool, flagged(POOL)],
+          OTHER
+        ]
+      ]
+      cases.forEach(([version, signature, args, recipient]) =>
+        expect(getShown(ROUTERS[version], `function ${signature}`, args)).toEqual({
+          rows: rowsOf(`${AMOUNT} units of an unknown token`, recipient),
+          warnings: ['ONE_INCH_UNKNOWN_SENT_TOKEN']
+        })
+      )
+    })
+
+    test('shows the token that the call names when only a later pool is of Uniswap V3', () => {
+      const args = [USDT, AMOUNT, MIN_RETURN, 1n, (1n << 253n) | BigInt(POOL)]
+      const signature = 'function unoswap2(uint256,uint256,uint256,uint256,uint256)'
+      expect(getRows(ROUTERS.V6, signature, args)).toEqual(rowsOf(`${AMOUNT} of ${USDT}`))
+      // A first pool of Curve
+      const curveArgs = [USDT, AMOUNT, MIN_RETURN, 2n << 253n, flagged(POOL)]
+      expect(getRows(ROUTERS.V6, signature, curveArgs)).toEqual(rowsOf(`${AMOUNT} of ${USDT}`))
     })
   })
 
