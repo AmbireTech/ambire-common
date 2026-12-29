@@ -6,6 +6,8 @@ import { getOneInchContractName } from '../modules/1Inch/contracts'
 import {
   getOneInchOrderAmountWarning,
   getOneInchOtherRecipientWarning,
+  getOneInchReceivedRow,
+  getOneInchReceivedTokenWarnings,
   getOneInchRow,
   getOneInchTokenRow,
   hasOneInchExtension
@@ -129,6 +131,7 @@ const humanizeOrderV6: OrderHumanizer = (message, chainId) => {
   const makerTraits = toBigIntOrNull(values.makerTraits)
   if (!order || makerTraits === null) return null
 
+  const tokenWarnings = getOneInchReceivedTokenWarnings(order.takerAsset)
   // The extension is not a part of the signed message, only its hash is, so there is no way to tell
   // what it does
   if (hasOneInchExtension(makerTraits))
@@ -137,11 +140,11 @@ const humanizeOrderV6: OrderHumanizer = (message, chainId) => {
         [getAction('1inch Order')],
         getOrderRows(
           order,
-          getOneInchTokenRow('Token to Receive', order.takerAsset, chainId),
+          getOneInchReceivedRow('Token to Receive', order.takerAsset, chainId),
           chainId
         )
       ),
-      warnings: [getOneInchOrderAmountWarning()],
+      warnings: [...tokenWarnings, getOneInchOrderAmountWarning()],
       canHideDropdownArrow: true,
       preferredOverErc7730: true
     }
@@ -151,11 +154,14 @@ const humanizeOrderV6: OrderHumanizer = (message, chainId) => {
       [getAction('1inch Order')],
       getOrderRows(
         order,
-        getOneInchRow('Receive minimum', getToken(order.takerAsset, order.takingAmount, chainId)),
+        getOneInchReceivedRow('Receive minimum', order.takerAsset, chainId, order.takingAmount),
         chainId
       )
     ),
-    warnings: isPaidToOther(order, message.accountAddr) ? [getOneInchOtherRecipientWarning()] : [],
+    warnings: [
+      ...tokenWarnings,
+      ...(isPaidToOther(order, message.accountAddr) ? [getOneInchOtherRecipientWarning()] : [])
+    ],
     canHideDropdownArrow: true,
     preferredOverErc7730: true
   }

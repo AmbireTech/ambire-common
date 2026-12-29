@@ -13,6 +13,9 @@ export const ONE_INCH_FILL_AMOUNT_WARNING_CODE = 'ONE_INCH_FILL_AMOUNT_NOT_GUARA
 /** The code of the warning shown when the tokens of an order go to another address */
 export const ONE_INCH_OTHER_RECIPIENT_WARNING_CODE = 'ONE_INCH_OTHER_RECIPIENT'
 
+/** The code of the warning shown when an order names no token to receive */
+export const ONE_INCH_NO_RECEIVED_TOKEN_WARNING_CODE = 'ONE_INCH_NO_RECEIVED_TOKEN'
+
 /**
  * The flag in the `makerTraits` of an order (`MakerTraitsLib`) for an extension: data outside of the
  * order that can name contracts which set the amounts when the order is filled. Without it, the
@@ -58,6 +61,34 @@ export const getOneInchRow = (label: string, value: HumanizerVisualization): Hum
 /** A row with a token and no amount, for an amount that is not known when the user signs */
 export const getOneInchTokenRow = (label: string, token: string, chainId: bigint): HumanizerRow =>
   getOneInchRow(label, getToken(token, 0n, chainId, { isTickerOnly: true }))
+
+/**
+ * A row with the token that the account receives, without an amount when it is not known. The zero
+ * address is not the native token here: the router pays nothing for it. An order that pays the native
+ * token names its wrapped token.
+ */
+export const getOneInchReceivedRow = (
+  label: string,
+  token: string,
+  chainId: bigint,
+  amount?: bigint
+): HumanizerRow => {
+  if (isSameAddr(token, ZeroAddress)) return getOneInchRow('Token to Receive', getText('None'))
+  if (amount === undefined) return getOneInchTokenRow(label, token, chainId)
+
+  return getOneInchRow(label, getToken(token, amount, chainId))
+}
+
+/** The warning for an order that names no token to receive, see `getOneInchReceivedRow` */
+export const getOneInchReceivedTokenWarnings = (token: string): HumanizerWarning[] =>
+  isSameAddr(token, ZeroAddress)
+    ? [
+        getWarning(
+          'You would pay for this order and receive nothing: it does not name a token to pay you with. Do not continue.',
+          ONE_INCH_NO_RECEIVED_TOKEN_WARNING_CODE
+        )
+      ]
+    : []
 
 export const getOneInchOrderAmountWarning = (): HumanizerWarning =>
   getWarning(
@@ -106,9 +137,11 @@ const getExtensionFillAmounts = (
   }: { sentToken: string; receivedToken: string; chainId: bigint }
 ): { fields: HumanizerRow[]; warnings: HumanizerWarning[] } => {
   if (isMakingAmount) {
-    const receiveRow = getOneInchRow(
+    const receiveRow = getOneInchReceivedRow(
       'Amount to Receive',
-      getToken(receivedToken, fillAmount, chainId)
+      receivedToken,
+      chainId,
+      fillAmount
     )
     if (limit)
       return {
@@ -130,15 +163,12 @@ const getExtensionFillAmounts = (
   const sendRow = getOneInchRow('Amount to Send', getToken(sentToken, fillAmount, chainId))
   if (limit)
     return {
-      fields: [
-        sendRow,
-        getOneInchRow('Minimum to Receive', getToken(receivedToken, limit, chainId))
-      ],
+      fields: [sendRow, getOneInchReceivedRow('Minimum to Receive', receivedToken, chainId, limit)],
       warnings: []
     }
 
   return {
-    fields: [sendRow, getOneInchTokenRow('Token to Receive', receivedToken, chainId)],
+    fields: [sendRow, getOneInchReceivedRow('Token to Receive', receivedToken, chainId)],
     warnings: [
       getWarning(
         'The amount you would receive is not guaranteed: the other side can decide it, and it can be far less than you expect. Only continue on a site you fully trust.',
@@ -187,7 +217,7 @@ export const getOneInchFill = ({
     return {
       fields: [
         getOneInchRow('Amount to Send', getToken(sentToken, sendAmount, chainId)),
-        getOneInchRow('Amount to Receive', getToken(receivedToken, receiveAmount, chainId))
+        getOneInchReceivedRow('Amount to Receive', receivedToken, chainId, receiveAmount)
       ],
       warnings: []
     }
@@ -209,6 +239,7 @@ export const getOneInchFill = ({
         : [])
     ],
     warnings: [
+      ...getOneInchReceivedTokenWarnings(receivedToken),
       ...amounts.warnings,
       ...(isOtherRecipient ? [getOneInchOtherRecipientWarning()] : [])
     ]
@@ -232,22 +263,26 @@ export const getOneInchNativeOrder = ({
 }): { fields: HumanizerRow[]; warnings: HumanizerWarning[] } => {
   const sendRow = getOneInchRow('Amount to Send', getToken(ZeroAddress, nativeValue, chainId))
   const recipientRow = getOneInchRow('Beneficiary', getAddressVisualization(order.receiver))
+  const tokenWarnings = getOneInchReceivedTokenWarnings(order.takerAsset)
   if (hasOneInchExtension(order.makerTraits))
     return {
       fields: [
         sendRow,
-        getOneInchTokenRow('Token to Receive', order.takerAsset, chainId),
+        getOneInchReceivedRow('Token to Receive', order.takerAsset, chainId),
         recipientRow
       ],
-      warnings: [getOneInchOrderAmountWarning()]
+      warnings: [...tokenWarnings, getOneInchOrderAmountWarning()]
     }
 
   return {
     fields: [
       sendRow,
-      getOneInchRow('Receive amount', getToken(order.takerAsset, order.takingAmount, chainId)),
+      getOneInchReceivedRow('Receive amount', order.takerAsset, chainId, order.takingAmount),
       recipientRow
     ],
-    warnings: isSameAddr(order.receiver, accountAddr) ? [] : [getOneInchOtherRecipientWarning()]
+    warnings: [
+      ...tokenWarnings,
+      ...(isSameAddr(order.receiver, accountAddr) ? [] : [getOneInchOtherRecipientWarning()])
+    ]
   }
 }
