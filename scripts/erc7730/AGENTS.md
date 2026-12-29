@@ -31,7 +31,7 @@ change here as a security change.
     descriptors Ambire changed. It applies to **every** key that uses the descriptor (adds of it
     too), also keys upstream adds later (the summary lists those as "is also amended for"). Code
     that checks a descriptor's path must remove Ambire's prefixes first, with
-    `getErc7730RegistryPath` (see `isOneInchDescriptor` in `humanize.ts`).
+    `getErc7730RegistryPath` (see `consts.ts`).
   - **add** (`addCalldataDescriptors`, `addEip712Descriptors`): points a key
     (`eip155:{chainId}:{address}`) at a descriptor, e.g. on a network upstream does not list.
   - **own descriptor** (`descriptors/registry/<project>/`): only when upstream has no descriptor for

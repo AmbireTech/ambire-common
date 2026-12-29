@@ -68,6 +68,8 @@ import {
 // const address1 = '0x6942069420694206942069420694206942069420'
 const address2 = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 const WETH_ADDRESS = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
+/** A contract that no humanizer module describes */
+const UNDESCRIBED_CONTRACT = '0x1234567890123456789012345678901234567890'
 
 const accountOp: AccountOp = {
   accountAddr: '0xB674F3fd5F43464dB0448a57529eAF37F04cceA5',
@@ -700,10 +702,10 @@ describe('ERC-7730 descriptors', () => {
     })
   })
 
-  test('resolves the ERC-7730 call sender metadata used by 1inch unoswap2', () => {
+  test('resolves the call sender metadata of ERC-7730', () => {
     accountOp.calls = [
       {
-        to: '0x111111125421cA6dc452d289314280a0f8842A65',
+        to: UNDESCRIBED_CONTRACT,
         value: 0n,
         data: '0x8770ba91000000000000000000000000ade00c28244d5ce17d72e40330b1c318cd12b7c3000000000000000000000000000000000000000000000000d02ab486cedc000000000000000000000000000000000000000000000000000000000000000ca06d08800000000000003b6d0340d3772a963790fede65646cfdae08734a17cd0f4700000000000000003b6d0340397ff1542f962076d0bfe58ea045ffa2d347aca0ab0003904a82836d'
       }
@@ -712,7 +714,6 @@ describe('ERC-7730 descriptors', () => {
     const irCalls = humanizeAccountOp(accountOp, {
       erc7730Descriptors: {
         0: {
-          path: 'registry/1inch/calldata-AggregationRouterV6.json',
           descriptor: {
             display: {
               definitions: {
@@ -786,6 +787,9 @@ describe('ERC-7730 descriptors', () => {
             label: 'Amount to Send',
             value: getToken('0xade00c28244d5ce17d72e40330b1c318cd12b7c3', 15000000000000000000n, 1n)
           }
+        },
+        {
+          content: { type: 'single', label: 'Minimum to Receive', value: getText('827501') }
         },
         {
           content: {
@@ -1218,19 +1222,13 @@ describe('ERC-7730 descriptors', () => {
       ])
     ])
   })
-  // Also for a descriptor Ambire amended, which keeps the 1inch handling
-  test.each([
-    'registry/1inch/calldata-AggregationRouterV6.json',
-    'ambire-change/registry/1inch/calldata-AggregationRouterV6.json'
-  ])('resolves uint byte slices and uint-encoded token addresses (%s)', async (oneInchPath) => {
-    const maker = '0x4446adc0b8136ffc55ddb7a488ba5509ace2a5ef'
-    const oneInchAccountOp = {
+  test('resolves uint byte slices and uint-encoded token addresses', async () => {
+    const fillAccountOp = {
       ...accountOp,
-      accountAddr: maker,
       chainId: 8453n,
       calls: [
         {
-          to: '0x111111125421cA6dc452d289314280a0f8842A65',
+          to: UNDESCRIBED_CONTRACT,
           value: 0n,
           data: '0x9fda64bd000000000000000000000000000000000000000053dc0eddc512ea796b81a63b0000000000000000000000004446adc0b8136ffc55ddb7a488ba5509ace2a5ef0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000cbb7c0000ab88b473b1f5afd9ef808440eed33bf00000000000000000000000042000000000000000000000000000000000000060000000000000000000000000000000000000000000000000000000000000ca300000000000000000000000000000000000000000000000000042025afe2dc9a0000000000000000000000000000ae9d1b006a213db339b4b62d38e514a03b78971de43fda13dd255b976f1a611cc28cfcd418db951a07e107a85a0aa534ef8cf175f9598b8fdfd328af71786a6fe537d7e29938372c7b39e9fc0109c7029de300000000000000000000000000000000000000000000000000042025afe2dc9a6000000000000000000000000000000000000000000000000000000000000000ab0003904a82836d'
         }
@@ -1239,10 +1237,9 @@ describe('ERC-7730 descriptors', () => {
     const makerAsset = '0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf'
     const takerAsset = '0x4200000000000000000000000000000000000006'
 
-    const irCalls = humanizeAccountOp(oneInchAccountOp, {
+    const irCalls = humanizeAccountOp(fillAccountOp, {
       erc7730Descriptors: {
         0: {
-          path: oneInchPath,
           descriptor: {
             metadata: {
               enums: {
@@ -1323,14 +1320,21 @@ describe('ERC-7730 descriptors', () => {
         {
           content: {
             type: 'single',
-            label: 'Amount to Send',
+            label: 'Order selling amount',
+            value: getToken(takerAsset, 1161246143601818n, 8453n)
+          }
+        },
+        {
+          content: {
+            type: 'single',
+            label: 'Order purchasing amt',
             value: getToken(makerAsset, 3235n, 8453n)
           }
         },
         {
           content: {
             type: 'single',
-            label: 'Minimum to Receive',
+            label: 'Amount to sell',
             value: getToken(takerAsset, 1161246143601818n, 8453n)
           }
         },
@@ -1483,72 +1487,7 @@ describe('ERC-7730 descriptors', () => {
       ])
     ])
   })
-  test('shows the native token for a nativeCurrencyAddress-only field of 1inch when the call sends it', async () => {
-    const uniswapRouter = '0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45'
-    const tokenIn = transactions.erc20[1]!.to
-    const swapIface = new ethers.Interface([
-      'function exactInput((bytes path,address recipient,uint256 amountIn,uint256 amountOutMinimum) params)'
-    ])
-
-    accountOp.calls = [
-      {
-        to: uniswapRouter,
-        value: 1000000n,
-        data: swapIface.encodeFunctionData('exactInput', [
-          {
-            path: ethers.concat([tokenIn, '0x000bb8', WETH_ADDRESS]),
-            recipient: accountOp.accountAddr,
-            amountIn: 1000000n,
-            amountOutMinimum: 1341586354762554134n
-          }
-        ])
-      }
-    ]
-
-    const descriptor = {
-      display: {
-        formats: {
-          'exactInput((bytes path, address recipient, uint256 amountIn, uint256 amountOutMinimum) params)':
-            {
-              intent: 'Swap',
-              fields: [
-                {
-                  path: 'params.amountIn',
-                  label: 'Amount to Send',
-                  format: 'tokenAmount',
-                  params: { nativeCurrencyAddress: ZeroAddress }
-                },
-                {
-                  path: 'params.amountOutMinimum',
-                  label: 'Minimum to Receive',
-                  format: 'tokenAmount',
-                  params: { nativeCurrencyAddress: ZeroAddress }
-                }
-              ]
-            }
-        }
-      }
-    }
-
-    const irCalls = humanizeAccountOp(accountOp, {
-      erc7730Descriptors: {
-        0: { descriptor, path: 'registry/1inch/calldata-test.json' }
-      }
-    }).calls
-
-    compareStructuredVisualizations(irCalls, [
-      getErc7730Visualization('Swap', [
-        {
-          content: {
-            type: 'single',
-            label: 'Amount to Send',
-            value: getToken(ZeroAddress, 1000000n, 1n)
-          }
-        }
-      ])
-    ])
-  })
-  test('does not assume the native token for other descriptors when the call sends the amount', async () => {
+  test('does not assume the native token when the call sends the amount of a field with no token', async () => {
     const uniswapRouter = '0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45'
     const tokenIn = transactions.erc20[1]!.to
     const swapIface = new ethers.Interface([
@@ -4313,118 +4252,6 @@ describe('ERC-7730 descriptors', () => {
             type: 'single',
             label: 'Approval expires',
             value: getText(new Date(1888888888 * 1000).toLocaleString())
-          }
-        }
-      ])
-    )
-  })
-
-  test('humanizes 1inch Order EIP-712 and hides zero address To row', async () => {
-    const aggregationRouter = '0x111111125421ca6dc452d289314280a0f8842a65'
-    const makerAsset = '0x350a791bfc2c21f9ed5d10980dad2e2638ffa7f6'
-    const takerAsset = '0x76fb31fb4af56892a25e32cfc43de717950c9278'
-    const oneInchOrderMessage = {
-      fromRequestId: 1,
-      accountAddr: accountOp.accountAddr,
-      content: {
-        kind: 'typedMessage',
-        types: {
-          Order: [
-            { name: 'salt', type: 'uint256' },
-            { name: 'maker', type: 'address' },
-            { name: 'receiver', type: 'address' },
-            { name: 'makerAsset', type: 'address' },
-            { name: 'takerAsset', type: 'address' },
-            { name: 'makingAmount', type: 'uint256' },
-            { name: 'takingAmount', type: 'uint256' },
-            { name: 'makerTraits', type: 'uint256' }
-          ],
-          EIP712Domain: [
-            { name: 'name', type: 'string' },
-            { name: 'version', type: 'string' },
-            { name: 'chainId', type: 'uint256' },
-            { name: 'verifyingContract', type: 'address' }
-          ]
-        },
-        domain: {
-          name: '1inch Aggregation Router',
-          version: '6',
-          chainId: '0xa',
-          verifyingContract: aggregationRouter
-        },
-        message: {
-          salt: '77345521712855512255420844903274714029333070352494440782855394858654424276150',
-          maker: '0xd8293ad21678c6f09da139b4b62d38e514a03b78',
-          receiver: ZeroAddress,
-          makerAsset,
-          takerAsset,
-          makingAmount: '366891214241290415',
-          takingAmount: '39061263450812873',
-          makerTraits:
-            '62419173104490761595518734106350460423656760415424099978067514748855868456960'
-        },
-        primaryType: 'Order'
-      },
-      signature: null,
-      chainId: 10n
-    }
-
-    const irMessage = humanizeMessage(oneInchOrderMessage as any, {
-      erc7730Descriptor: {
-        descriptor: {
-          display: {
-            formats: {
-              'Order(uint256 salt,address maker,address receiver,address makerAsset,address takerAsset,uint256 makingAmount,uint256 takingAmount,uint256 makerTraits)':
-                {
-                  intent: '1inch Order',
-                  fields: [
-                    { path: 'maker', label: 'From', format: 'raw' },
-                    {
-                      path: 'makingAmount',
-                      label: 'Send',
-                      format: 'tokenAmount',
-                      params: { tokenPath: 'makerAsset' }
-                    },
-                    {
-                      path: 'takingAmount',
-                      label: 'Receive minimum',
-                      format: 'tokenAmount',
-                      params: { tokenPath: 'takerAsset' }
-                    },
-                    { path: 'receiver', label: 'To', format: 'raw' },
-                    { label: 'Salt', path: 'salt', visible: 'never' },
-                    { label: 'Maker Traits', path: 'makerTraits', visible: 'never' }
-                  ]
-                }
-            }
-          }
-        }
-      }
-    })
-
-    expect(irMessage.canHideDropdownArrow).toBe(true)
-    compareStructuredVisualization(
-      irMessage.fullVisualization,
-      getErc7730Visualization('1inch Order', [
-        {
-          content: {
-            type: 'single',
-            label: 'From',
-            value: getAddressVisualization('0xd8293ad21678c6f09da139b4b62d38e514a03b78')
-          }
-        },
-        {
-          content: {
-            type: 'single',
-            label: 'Send',
-            value: getToken(makerAsset, 366891214241290415n, 10n)
-          }
-        },
-        {
-          content: {
-            type: 'single',
-            label: 'Receive minimum',
-            value: getToken(takerAsset, 39061263450812873n, 10n)
           }
         }
       ])

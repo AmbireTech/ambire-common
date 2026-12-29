@@ -952,7 +952,7 @@ describe('SignMessageController', () => {
     expect(signMessageController.isHumanizing).toBe(false)
   })
 
-  test('humanizes a 1inch Order EIP-712 message with its ERC-7730 descriptor from the registry', async () => {
+  test('humanizes a 1inch Order EIP-712 message with the 1inch module and not its ERC-7730 descriptor', async () => {
     const aggregationRouter = '0x111111125421ca6dc452d289314280a0f8842a65'
     const registryPath = 'registry/1inch/eip712-AggregationRouterV6.json'
     const typedMessageToSign: Message = {
@@ -1070,8 +1070,12 @@ describe('SignMessageController', () => {
     expect(visualization.fields.map((row: any) => row.content.label)).toEqual([
       'From',
       'Send',
-      'Receive minimum'
+      'Token to Receive'
     ])
+    // The order has an extension (see its `makerTraits`), which can change the amount it asks for
+    expect(
+      signMessageController.humanizedMessage?.warnings?.map((warning) => warning.code)
+    ).toEqual(['ONE_INCH_ORDER_AMOUNT_NOT_GUARANTEED'])
     expect(visualization.fields).not.toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -1088,7 +1092,8 @@ describe('SignMessageController', () => {
     expect(visualization.fields[2].content.value).toMatchObject({
       type: 'token',
       address: '0x76fb31fb4af56892a25e32cfc43de717950c9278',
-      value: 39061263450812873n,
+      value: 0n,
+      isTickerOnly: true,
       chainId: 10n
     })
   })
