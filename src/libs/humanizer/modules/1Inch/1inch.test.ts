@@ -218,7 +218,8 @@ describe('1Inch', () => {
       `Last pool: ${POOL}`
     ]
 
-    test.each([
+    type SwapCase = [version: keyof typeof ROUTERS, signature: string, args: unknown[]]
+    const swapsToAccount: SwapCase[] = [
       [
         'V3',
         'unoswap(address,uint256,uint256,bytes32[])',
@@ -250,13 +251,16 @@ describe('1Inch', () => {
         'unoswap3(uint256,uint256,uint256,uint256,uint256,uint256)',
         [flagged(USDT), AMOUNT, MIN_RETURN, 1n, 1n, flagged(POOL)]
       ]
-    ] as const)('shows the sent token of %s %s', (version, signature, args) => {
-      expect(getRows(ROUTERS[version], `function ${signature}`, [...args])).toEqual(
-        rowsOf(`${AMOUNT} of ${USDT}`)
-      )
+    ]
+    swapsToAccount.forEach(([version, signature, args]) => {
+      test(`shows the sent token of ${version} ${signature}`, () => {
+        expect(getRows(ROUTERS[version], `function ${signature}`, args)).toEqual(
+          rowsOf(`${AMOUNT} of ${USDT}`)
+        )
+      })
     })
 
-    test.each([
+    const swapsToOther: SwapCase[] = [
       [
         'V4',
         'uniswapV3SwapToWithPermit(address,address,uint256,uint256,uint256[],bytes)',
@@ -287,10 +291,13 @@ describe('1Inch', () => {
         'unoswapTo3(uint256,uint256,uint256,uint256,uint256,uint256,uint256)',
         [flagged(OTHER), flagged(USDT), AMOUNT, MIN_RETURN, 1n, 1n, flagged(POOL)]
       ]
-    ] as const)('shows the receiver of %s %s', (version, signature, args) => {
-      expect(getRows(ROUTERS[version], `function ${signature}`, [...args])).toEqual(
-        rowsOf(`${AMOUNT} of ${USDT}`, OTHER)
-      )
+    ]
+    swapsToOther.forEach(([version, signature, args]) => {
+      test(`shows the receiver of ${version} ${signature}`, () => {
+        expect(getRows(ROUTERS[version], `function ${signature}`, args)).toEqual(
+          rowsOf(`${AMOUNT} of ${USDT}`, OTHER)
+        )
+      })
     })
 
     test('shows the ETH that the call sends', () => {
