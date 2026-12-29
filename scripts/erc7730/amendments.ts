@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'util'
 
 import { Erc7730DisplayFormat } from '../../src/libs/humanizer/erc7730/types'
 import { getRegistryKey } from '../../src/libs/humanizer/erc7730/utils'
+import { BUNDLER3_DEPLOYMENTS } from '../../src/libs/humanizer/modules/Bundler3/deployments'
 import {
   ONE_INCH_CONTRACTS,
   OneInchContractName
@@ -226,6 +227,10 @@ export const amendments: Amendments = {
         'eip155:1:0x6566194141eefa99af43bb5aa71460ca2dc90245',
         'eip155:8453:0x6bfd8137e702540e7a42b74178a4a49ba43920c4'
       ],
+      // The contracts that the module knows. On any other one, the steps would not be shown
+      allowedAddresses: Object.entries(BUNDLER3_DEPLOYMENTS).map(([chainId, { bundler3 }]) =>
+        getRegistryKey(chainId, bundler3)
+      ),
       amend: ({ descriptor, expectEqual }) => {
         // `reenter` is listed only to be removed with `multicall`: Bundler3 accepts it only from
         // the adapter that a step of a running `multicall` calls, never in a signed transaction
