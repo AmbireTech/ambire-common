@@ -2,7 +2,13 @@ import { ZeroAddress } from 'ethers'
 import { isDeepStrictEqual } from 'util'
 
 import { Erc7730DisplayFormat } from '../../src/libs/humanizer/erc7730/types'
-import { Amendments } from './amend'
+import { getRegistryKey } from '../../src/libs/humanizer/erc7730/utils'
+import { BUNDLER3_DEPLOYMENTS } from '../../src/libs/humanizer/modules/Bundler3/deployments'
+import {
+  ONE_INCH_CONTRACTS,
+  OneInchContractName
+} from '../../src/libs/humanizer/modules/1Inch/contracts'
+import { Amendment, Amendments } from './amend'
 import cowSwapEthFlowFormats from './amendments/cowSwapEthFlow.json'
 import lifi from './amendments/lifi.json'
 
@@ -92,8 +98,106 @@ const MORPHO_BUNDLER3_STEP_FIELD = {
   visible: 'always'
 }
 
+/** The registry keys of a 1inch contract that the 1inch humanizer modules know */
+const getOneInchKeys = (name: OneInchContractName): string[] =>
+  ONE_INCH_CONTRACTS.filter((contract) => contract.name === name).flatMap(({ address, chainIds }) =>
+    chainIds.map((chainId) => getRegistryKey(chainId, address))
+  )
+
+/**
+ * Leaves functions of a 1inch contract to the 1inch humanizer module, which shows only what the
+ * contract enforces. The module knows the contract only at the addresses in its `contracts.ts`, so
+ * the update fails when the registry adds another one
+ */
+const leaveToOneInchModule = (
+  name: OneInchContractName,
+  addresses: string[],
+  functionNames: string[]
+): Amendment => ({
+  reason:
+    'leave the functions that the 1inch humanizer module describes to it: the descriptor shows amounts that an order does not guarantee, or a minimum without its token (drop this if upstream fixes both)',
+  addresses,
+  allowedAddresses: getOneInchKeys(name),
+  amend: ({ descriptor, expectMatches }) => {
+    const formats = descriptor.display?.formats ?? {}
+    functionNames.forEach((functionName) =>
+      expectMatches(
+        `${functionName} formats`,
+        Object.keys(formats).filter((signature) => signature.startsWith(`${functionName}(`)),
+        1
+      ).forEach((signature) => {
+        delete formats[signature]
+      })
+    )
+  }
+})
+
+const ONE_INCH_ROUTER_V4 = '0x1111111254fb6c44bac0bed2854e76f90643097d'
+const ONE_INCH_ROUTER_V4_FUNCTIONS = [
+  'unoswap',
+  'unoswapWithPermit',
+  'uniswapV3Swap',
+  'uniswapV3SwapTo',
+  'uniswapV3SwapToWithPermit'
+]
+
 export const amendments: Amendments = {
   amendCalldataDescriptors: {
+    'registry/1inch/calldata-AggregationRouterV3.json': leaveToOneInchModule(
+      'routerV3',
+      ['eip155:1:0x11111112542d85b3ef69ae05771c2dccff4faa26'],
+      ['unoswap', 'unoswapWithPermit']
+    ),
+    // The registry has two descriptors of the Aggregation Router V4
+    'registry/1inch/calldata-AggregationRouterV4-eth.json': leaveToOneInchModule(
+      'routerV4',
+      [`eip155:1:${ONE_INCH_ROUTER_V4}`],
+      ONE_INCH_ROUTER_V4_FUNCTIONS
+    ),
+    'registry/1inch/calldata-AggregationRouterV4.json': leaveToOneInchModule(
+      'routerV4',
+      [`eip155:56:${ONE_INCH_ROUTER_V4}`],
+      ONE_INCH_ROUTER_V4_FUNCTIONS
+    ),
+    'registry/1inch/calldata-AggregationRouterV5.json': leaveToOneInchModule(
+      'routerV5',
+      ['eip155:1:0x1111111254eeb25477b68fb85ed929f73a960582'],
+      [
+        'unoswap',
+        'unoswapTo',
+        'unoswapToWithPermit',
+        'uniswapV3Swap',
+        'uniswapV3SwapTo',
+        'uniswapV3SwapToWithPermit'
+      ]
+    ),
+    'registry/1inch/calldata-AggregationRouterV6.json': leaveToOneInchModule(
+      'routerV6',
+      ['eip155:1:0x111111125421ca6dc452d289314280a0f8842a65'],
+      [
+        'unoswap',
+        'unoswap2',
+        'unoswap3',
+        'unoswapTo',
+        'unoswapTo2',
+        'unoswapTo3',
+        'ethUnoswap',
+        'ethUnoswap2',
+        'ethUnoswap3',
+        'ethUnoswapTo',
+        'ethUnoswapTo2',
+        'ethUnoswapTo3',
+        'fillOrder',
+        'fillOrderArgs',
+        'fillContractOrder',
+        'fillContractOrderArgs'
+      ]
+    ),
+    'registry/1inch/calldata-NativeOrderFactory.json': leaveToOneInchModule(
+      'nativeOrderFactory',
+      ['eip155:1:0xe12e0f117d23a5ccc57f8935cd8c4e80cd91ff01'],
+      ['create']
+    ),
     'registry/uniswap/calldata-UniswapV3NonfungiblePositionManager.json': {
       reason:
         'show the ETH sent instead of refusing the call, as `multicall` passes its ETH on to each call it makes (upstream PR #3185; drop this once it is merged)',
@@ -123,6 +227,10 @@ export const amendments: Amendments = {
         'eip155:1:0x6566194141eefa99af43bb5aa71460ca2dc90245',
         'eip155:8453:0x6bfd8137e702540e7a42b74178a4a49ba43920c4'
       ],
+      // The contracts that the module knows. On any other one, the steps would not be shown
+      allowedAddresses: Object.entries(BUNDLER3_DEPLOYMENTS).map(([chainId, { bundler3 }]) =>
+        getRegistryKey(chainId, bundler3)
+      ),
       amend: ({ descriptor, expectEqual }) => {
         // `reenter` is listed only to be removed with `multicall`: Bundler3 accepts it only from
         // the adapter that a step of a running `multicall` calls, never in a signed transaction
@@ -353,6 +461,22 @@ export const amendments: Amendments = {
     'eip155:59144:0xbd89a1ce4dde368ffab0ec35506eece0b1ffdc54': SAFE_TO_L2_SETUP_1_4_1_NAME,
     'eip155:534352:0xbd89a1ce4dde368ffab0ec35506eece0b1ffdc54': SAFE_TO_L2_SETUP_1_4_1_NAME
   },
-  amendEip712Descriptors: {},
+  amendEip712Descriptors: {
+    'registry/1inch/eip712-AggregationRouterV6.json': {
+      reason:
+        'say that the amount an order asks for is not guaranteed, as an extension can change it when the order is filled. The 1inch humanizer module describes these orders better on the contracts it knows (drop this if upstream tells apart orders with an extension)',
+      addresses: ['eip155:1:0x111111125421ca6dc452d289314280a0f8842a65'],
+      allowedAddresses: getOneInchKeys('routerV6'),
+      amend: ({ fields, expectMatches }) => {
+        expectMatches(
+          'rows with the amount the order asks for',
+          fields((field) => field.path === 'takingAmount' && field.label === 'Receive minimum'),
+          1
+        ).forEach(({ field }) => {
+          field.label = 'Asked amount (not guaranteed)'
+        })
+      }
+    }
+  },
   addEip712Descriptors: {}
 }

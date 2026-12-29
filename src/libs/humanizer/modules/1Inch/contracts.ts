@@ -1,6 +1,6 @@
 import isSameAddr from '../../../../utils/isSameAddr'
 
-type OneInchContractName =
+export type OneInchContractName =
   | 'routerV3'
   | 'routerV4'
   | 'routerV5'
@@ -12,9 +12,15 @@ type OneInchContractName =
  * The 1inch contracts and the networks each one is on. Matched by network too, because some of these
  * addresses hold a different contract on another network. The addresses are from the 1inch
  * limit-order-protocol README and SDKs, and the contract at each one was checked on its network. A
- * new contract or network is not described by the 1inch modules until it is added here.
+ * new contract or network is not described by the 1inch modules until it is added here. The update of
+ * the ERC-7730 registry fails when it adds a 1inch address that is not here (see
+ * `scripts/erc7730/amendments.ts`).
  */
-const ONE_INCH_CONTRACTS: { name: OneInchContractName; address: string; chainIds: bigint[] }[] = [
+export const ONE_INCH_CONTRACTS: {
+  name: OneInchContractName
+  address: string
+  chainIds: bigint[]
+}[] = [
   {
     name: 'routerV6',
     address: '0x111111125421cA6dc452d289314280a0f8842A65',

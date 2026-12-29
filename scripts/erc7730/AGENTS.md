@@ -102,6 +102,9 @@ the descriptor, not only the ones in `addresses`.
   descriptor.
 - Keys upstream points at an amended descriptor get the copy on their own, also ones it adds later.
   Add them to `addresses` once you audited them, so the update fails if they ever stop using it.
+- `allowedAddresses` (optional): the only keys, besides `addresses`, that may use the descriptor. The
+  update fails on any other key, instead of only noting it. Set it when a humanizer module must know
+  the contract first, and take the list from the module, so that it is in one place (see 1inch).
 - Adds have no `reason` field. Put a comment above each group of adds that says why the keys are
   added and when they can be removed (usually: once the registry lists them, which fails the update).
 - Check what you change so that a relevant upstream change fails the build:

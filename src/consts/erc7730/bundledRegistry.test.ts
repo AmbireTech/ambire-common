@@ -115,6 +115,32 @@ describe("Ambire's changes to the bundled ERC-7730 registry", () => {
     ])
   })
 
+  // The 1inch humanizer module shows only what the contracts enforce (see `amendments.ts`)
+  test('leaves 1inch orders, fills and swaps with no received token to the 1inch humanizer module', () => {
+    const getFunctionNames = (name: string) =>
+      Object.keys(
+        getMergedDescriptor(`ambire-change/registry/1inch/${name}`).display?.formats ?? {}
+      ).map((signature) => signature.split('(')[0])
+
+    expect(getFunctionNames('calldata-AggregationRouterV3.json')).toEqual(['swap'])
+    expect(getFunctionNames('calldata-AggregationRouterV4.json')).toEqual(['swap'])
+    expect(getFunctionNames('calldata-NativeOrderFactory.json')).toEqual([])
+    expect(getFunctionNames('calldata-AggregationRouterV6.json').sort()).toEqual([
+      'cancelOrder',
+      'cancelOrders',
+      'clipperSwap',
+      'clipperSwapTo',
+      'increaseEpoch',
+      'permitAndCall',
+      'swap'
+    ])
+    expect(
+      getFields(
+        getMergedDescriptor('ambire-change/registry/1inch/eip712-AggregationRouterV6.json')
+      ).find(({ path: fieldPath }) => fieldPath === 'takingAmount')?.label
+    ).toBe('Asked amount (not guaranteed)')
+  })
+
   test('shows the destination network of LiFi by its name', () => {
     const lifi = getMergedDescriptor('ambire-change/registry/lifi/calldata-LIFIDiamond.json')
     const chainIdFields = getFields(lifi).filter((field) =>

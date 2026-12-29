@@ -60,6 +60,13 @@ export type Amendment = {
    * copy. Use an add, with the upstream path, for a key the upstream `deployments` don't list
    */
   addresses: string[]
+  /**
+   * The only registry keys that may use the descriptor, besides `addresses`. Set it when a new key
+   * needs a change of the wallet's code first, e.g. in the address list of a humanizer module: the
+   * build then fails on any other key, instead of only noting it. Unlike in `addresses`, a key can
+   * be here before the registry lists it
+   */
+  allowedAddresses?: string[]
   amend: (context: AmendContext) => void
 }
 
@@ -503,8 +510,17 @@ export const applyAmendments = (
     if (gone.length) {
       problems.push(`${reference}: ${gone.join(', ')} no longer use it`)
     }
-    const unlisted = keys.filter((key) => !amendment.addresses.includes(key))
-    if (unlisted.length) notes.push(`${name} is also amended for ${unlisted.join(', ')}`)
+    const { addresses, allowedAddresses } = amendment
+    const unlisted = keys.filter(
+      (key) => !addresses.includes(key) && !allowedAddresses?.includes(key)
+    )
+    if (unlisted.length && allowedAddresses) {
+      problems.push(
+        `${reference}: ${unlisted.join(', ')} not in its \`allowedAddresses\`. Check the contract, then add it where that list comes from`
+      )
+    } else if (unlisted.length) {
+      notes.push(`${name} is also amended for ${unlisted.join(', ')}`)
+    }
 
     const run = () => {
       const descriptor = structuredClone(original)
