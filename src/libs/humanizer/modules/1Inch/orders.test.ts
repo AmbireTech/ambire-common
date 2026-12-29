@@ -369,6 +369,18 @@ describe('filling a 1inch order', () => {
     ).toEqual(wholeOrder)
   })
 
+  test('shows all that the account pays when it is not enough for more than the whole order', async () => {
+    const order = { makingAmount: 1n, takingAmount: USDC_AMOUNT }
+    expect((await humanizeFill({ ...order, amount: 2n * USDC_AMOUNT - 1n })).rows).toEqual([
+      `Amount to Send: ${2n * USDC_AMOUNT - 1n} of ${USDC}`,
+      `Amount to Receive: 1 of ${WETH}`
+    ])
+    expect((await humanizeFill({ ...order, amount: 2n * USDC_AMOUNT })).rows).toEqual([
+      `Amount to Send: ${USDC_AMOUNT} of ${USDC}`,
+      `Amount to Receive: 1 of ${WETH}`
+    ])
+  })
+
   test('shows the account as the one that pays, also when it is the maker', async () => {
     expect((await humanizeFill({ maker: ACCOUNT })).rows).toEqual((await humanizeFill({})).rows)
   })

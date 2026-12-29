@@ -112,17 +112,19 @@ const getProportionalAmounts = (
   // The router does not fill an order without amounts
   if (!makingAmount || !takingAmount) return { sendAmount: 0n, receiveAmount: 0n }
 
-  const total = isMakingAmount ? makingAmount : takingAmount
-  // The router fills at most the whole order
-  if (fillAmount >= total) return { sendAmount: takingAmount, receiveAmount: makingAmount }
-
+  const wholeOrder = { sendAmount: takingAmount, receiveAmount: makingAmount }
   // Rounded as `AmountCalculatorLib`: up for what the taker pays, down for what it gets
-  return isMakingAmount
-    ? {
-        sendAmount: (fillAmount * takingAmount + makingAmount - 1n) / makingAmount,
-        receiveAmount: fillAmount
-      }
-    : { sendAmount: fillAmount, receiveAmount: (fillAmount * makingAmount) / takingAmount }
+  if (isMakingAmount)
+    return fillAmount >= makingAmount
+      ? wholeOrder
+      : {
+          sendAmount: (fillAmount * takingAmount + makingAmount - 1n) / makingAmount,
+          receiveAmount: fillAmount
+        }
+
+  // The router lowers what the taker pays only when it is enough for more than the whole order
+  const receiveAmount = (fillAmount * makingAmount) / takingAmount
+  return receiveAmount > makingAmount ? wholeOrder : { sendAmount: fillAmount, receiveAmount }
 }
 
 /** The rows and the warnings for the amounts of a fill of an order with an extension */
