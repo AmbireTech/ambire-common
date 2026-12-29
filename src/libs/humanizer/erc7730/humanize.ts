@@ -32,8 +32,6 @@ import {
   getAddressVisualization,
   getChain,
   getErc7730Visualization,
-  getRowLabel,
-  getRowValues,
   getStructuredVisualization,
   getText,
   getToken,
@@ -41,11 +39,7 @@ import {
   toBigIntOrNull,
   uintToAddress
 } from '../utils'
-import {
-  getErc7730RegistryPath,
-  MAX_DISPLAYED_NESTED_CALLDATA_DEPTH,
-  SAFE_TX_PRIMARY_TYPE
-} from './consts'
+import { MAX_DISPLAYED_NESTED_CALLDATA_DEPTH, SAFE_TX_PRIMARY_TYPE } from './consts'
 import { getEip712EncodeType, getEip712EncodeTypeHashFromString } from './eip712'
 import {
   Erc7730Descriptor,
@@ -551,30 +545,6 @@ const getNativeCurrencyAddressesFromField = (
     .filter((value): value is string => typeof value === 'string' && isAddress(value))
 }
 
-/**
- * Whether a descriptor is one of 1inch's, by its path in the registry (`registry/1inch/...`), also
- * when Ambire amended it (`ambire-change/registry/1inch/...`) or wrote it (`ambire-new/...`)
- */
-const isOneInchDescriptor = (descriptorPath?: string) => {
-  if (!descriptorPath) return false
-
-  return getErc7730RegistryPath(descriptorPath).startsWith('registry/1inch/')
-}
-
-/**
- * Whether the amount of a field that names no token is the native token which the call sends. 1inch
- * describes this way the input of swaps whose router takes the native token only when the call sends
- * exactly that amount
- */
-const isSentNativeAmount = (field: Erc7730Field, amount: bigint, context: FormatContext) => {
-  if (!isOneInchDescriptor(context.descriptorPath)) return false
-
-  const isTokenNamed = field.params?.tokenPath !== undefined || field.params?.token !== undefined
-  if (isTokenNamed || field.params?.nativeCurrencyAddress === undefined) return false
-
-  return amount > 0n && resolvePath('@.value', context, context.root) === amount
-}
-
 const getTokenAddressFromField = (
   field: Erc7730Field,
   context: FormatContext,
@@ -698,10 +668,7 @@ const formatFieldValue = (
 
   if (field.format === 'tokenAmount') {
     const amount = toBigIntOrNull(value)
-    const tokenAddress =
-      amount !== null && isSentNativeAmount(field, amount, context)
-        ? ZeroAddress
-        : getTokenAddressFromField(field, context, base)
+    const tokenAddress = getTokenAddressFromField(field, context, base)
     const amountLabel = getThresholdAmountLabel(
       field,
       amount,
@@ -826,6 +793,14 @@ const getNestedErc7730CalldataValue = (
     context.nestedCallDescriptors?.[getRegistryKey(context.chainId, callee)] ||
     (isSameContract ? { descriptor: context.descriptor, path: context.descriptorPath } : null)
   if (!nestedDescriptor) return null
+
+  const preferredModuleValue = getPreferredModuleValue(
+    nestedCall,
+    context.chainId,
+    accountAddr,
+    context.collectedWarnings
+  )
+  if (preferredModuleValue) return preferredModuleValue
 
   const humanizedCall = humanizeCallWithErc7730(
     nestedCall,
@@ -1231,24 +1206,6 @@ const formatToVisualizations = (
   )
 }
 
-const isOneInchFillOrderFormat = (formatKey: string, descriptorPath?: string) =>
-  isOneInchDescriptor(descriptorPath) && formatKey.startsWith('fillOrder(')
-
-const hasResolvableTokenReference = (field: Erc7730Field, context: FormatContext): boolean => {
-  const resolvedField = resolveFieldReference(field, context)
-  const tokenPath =
-    typeof resolvedField.params?.tokenPath === 'string'
-      ? resolvePath(resolvedField.params.tokenPath, context, context.root)
-      : undefined
-  const token = resolveParamValue(resolvedField.params?.token, context, context.root)
-  const tokenReference = tokenPath ?? token
-
-  return (
-    typeof tokenReference === 'bigint' ||
-    (typeof tokenReference === 'string' && isAddress(tokenReference))
-  )
-}
-
 // Applies a structural edit (stripping a row, appending one, replacing one) to `fields` - the only
 // stored row array. The displayed rows are derived from `fields` elsewhere, so they stay in sync
 // automatically.
@@ -1259,96 +1216,6 @@ const updateErc7730Rows = (
   ...visualization,
   fields: transform(visualization.fields)
 })
-
-const hideOneInchMinimumReceiveWithoutToken = (
-  match: DescriptorFormatMatch,
-  context: FormatContext,
-  fullVisualization: HumanizerStructuredVisualization
-): HumanizerStructuredVisualization => {
-  if (!isOneInchDescriptor(context.descriptorPath)) return fullVisualization
-
-  const minimumReceiveField = match.format.fields
-    ?.map((field) => resolveFieldReference(field, context))
-    .find(
-      (field) =>
-        field.format === 'tokenAmount' &&
-        (field.label || field.path || '').trim().toLowerCase() === 'minimum to receive'
-    )
-
-  if (!minimumReceiveField || hasResolvableTokenReference(minimumReceiveField, context)) {
-    return fullVisualization
-  }
-
-  return updateErc7730Rows(fullVisualization, (rows) =>
-    rows.filter((row) => getRowLabel(row).trim().toLowerCase() !== 'minimum to receive')
-  )
-}
-
-const getUintAddressValue = (value: unknown): string | null => {
-  if (typeof value === 'bigint') return uintToAddress(value)
-  if (typeof value === 'string' && isAddress(value)) return value
-
-  return null
-}
-
-const getOneInchFillOrderSwapVisualization = (
-  match: DescriptorFormatMatch,
-  context: FormatContext,
-  fullVisualization: HumanizerStructuredVisualization,
-  dapp?: Call['dapp']
-): HumanizerStructuredVisualization => {
-  if (!isOneInchFillOrderFormat(match.formatKey, context.descriptorPath)) return fullVisualization
-
-  const order = match.values.order
-  if (!isPlainObject(order)) return fullVisualization
-
-  const maker = getUintAddressValue(order.maker)
-  const makerAsset = getUintAddressValue(order.makerAsset)
-  const takerAsset = getUintAddressValue(order.takerAsset)
-  const makingAmount = toBigIntOrNull(order.makingAmount)
-  const takingAmount = toBigIntOrNull(order.takingAmount)
-
-  if (!maker || !makerAsset || !takerAsset || makingAmount === null || takingAmount === null) {
-    return fullVisualization
-  }
-
-  const metadata = context.root['@']
-  const accountAddr = isPlainObject(metadata) ? metadata.accountAddr : undefined
-  const isMakerAccount =
-    typeof accountAddr === 'string' && maker.toLowerCase() === accountAddr.toLowerCase()
-  const outgoingToken = isMakerAccount ? makerAsset : takerAsset
-  const outgoingAmount = isMakerAccount ? makingAmount : toBigIntOrNull(match.values.amount)
-  const incomingToken = isMakerAccount ? takerAsset : makerAsset
-  const incomingAmount = isMakerAccount ? takingAmount : makingAmount
-
-  if (outgoingAmount === null) return fullVisualization
-
-  const additionalRows = fullVisualization.fields.filter(
-    (row) => !getRowValues(row).some((value) => value.type === 'token')
-  )
-
-  return getErc7730Visualization(
-    fullVisualization.intent[0]?.content || 'Fill order',
-    [
-      {
-        content: {
-          type: 'single',
-          label: 'Amount to Send',
-          value: getToken(outgoingToken, outgoingAmount, context.chainId)
-        }
-      },
-      {
-        content: {
-          type: 'single',
-          label: 'Minimum to Receive',
-          value: getToken(incomingToken, incomingAmount, context.chainId)
-        }
-      },
-      ...additionalRows
-    ],
-    dapp
-  )
-}
 
 // A humanizer module describes a call with an `intent` that starts with the action verb. A `call`
 // row renders it as the module built it - `break`s included, since they are where the module wanted
@@ -1367,7 +1234,9 @@ const getModuleFallbackValue = (
   collectedWarnings?: HumanizerWarning[],
   // All calls of the transaction the call is part of, so the modules know it isn't the whole
   // transaction when there are others (e.g. an empty call to the Safe in a batch isn't a cancel)
-  transactionCalls: Call[] = [call]
+  transactionCalls: Call[] = [call],
+  // Only take the module's wording when it asks to be kept over a descriptor
+  isPreferredOnly = false
 ): HumanizerStructuredVisualization | null => {
   const accountOp = {
     accountAddr,
@@ -1376,6 +1245,8 @@ const getModuleFallbackValue = (
   } as AccountOp
 
   const humanizedCall = humanizeCallWithModules(accountOp, call as IrCall)
+
+  if (isPreferredOnly && !humanizedCall.preferredOverErc7730) return null
 
   const value = humanizedCall?.fullVisualization
   if (!hasActionIntent(value)) return null
@@ -1392,6 +1263,19 @@ const getModuleFallbackValue = (
 
   return valueWithReset
 }
+
+/**
+ * What the humanizer modules show for a nested call when they ask to be kept over its ERC-7730
+ * descriptor (`preferredOverErc7730`), as for a call that is not nested. Null otherwise.
+ */
+const getPreferredModuleValue = (
+  call: Call,
+  chainId: bigint,
+  accountAddr: string,
+  collectedWarnings?: HumanizerWarning[],
+  transactionCalls?: Call[]
+): HumanizerStructuredVisualization | null =>
+  getModuleFallbackValue(call, chainId, accountAddr, collectedWarnings, transactionCalls, true)
 
 const hasDisplayedNativeTransactionValue = (
   fullVisualization: HumanizerStructuredVisualization,
@@ -1552,6 +1436,15 @@ const getInnerCallRows = (
       const innerCallDescriptor = resolvedDescriptor.innerCallDescriptors?.[index]
 
       if (innerCallDescriptor) {
+        const preferredModuleValue = getPreferredModuleValue(
+          innerCall,
+          chainId,
+          safeAddr,
+          collectedWarnings,
+          innerCalls
+        )
+        if (preferredModuleValue) return preferredModuleValue
+
         const humanizedCall = humanizeCallWithErc7730(
           innerCall,
           chainId,
@@ -1709,14 +1602,8 @@ export const humanizeCallWithErc7730 = (
     collectedNestedCalls
   }
   const fullVisualization = formatToVisualizations(match.format, context, call.dapp)
-  const normalizedVisualization = fullVisualization
-    ? getOneInchFillOrderSwapVisualization(match, context, fullVisualization, call.dapp)
-    : null
-  const oneInchVisualization = normalizedVisualization
-    ? hideOneInchMinimumReceiveWithoutToken(match, context, normalizedVisualization)
-    : null
-  const visualizationWithNativeValue = oneInchVisualization
-    ? appendNativeValueRow(oneInchVisualization, call.value, chainId)
+  const visualizationWithNativeValue = fullVisualization
+    ? appendNativeValueRow(fullVisualization, call.value, chainId)
     : null
   if (!visualizationWithNativeValue) return null
 

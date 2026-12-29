@@ -6,6 +6,7 @@ import { humanizeEntryPointAuthorization } from './entryPointModule'
 import { fallbackShortPlaintext } from './fallbackShortPlaintext'
 import { hashMessageModule } from './hashMessageModule'
 import { legendsMessageModule } from './legendsModule'
+import { humanizeOneInchOrder } from './oneInchModule'
 import { humanizeSeaportOrder, openseaLoginMessageModule } from './openseaModule'
 import { humanizePermit } from './permitModule'
 import {
@@ -55,7 +56,7 @@ const typedMessageHumanizers: Readonly<Record<string, HumanizerTypedMessageFunct
   PermitTransferFrom: humanizePermit2Transfer,
   PermitWitnessTransferFrom: humanizePermit2WitnessTransfer,
   PermitBatchWitnessTransferFrom: humanizePermit2BatchWitnessTransfer,
-  Order: humanizeCowSwapOrder,
+  Order: (message) => humanizeCowSwapOrder(message) ?? humanizeOneInchOrder(message),
   OrderCancellations: humanizeCowSwapOrderCancellations,
   OrderComponents: humanizeSeaportOrder,
   SafeTx: humanizeSafeTx,
