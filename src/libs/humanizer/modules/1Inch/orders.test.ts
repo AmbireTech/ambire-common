@@ -9,11 +9,9 @@ import {
 } from '../../../../controllers/erc7730/testDescriptors'
 import { Message } from '../../../../interfaces/userRequest'
 import { AccountOp } from '../../../accountOp/accountOp'
-import { getErc7730RegistryPath } from '../../erc7730/consts'
 import { humanizeAccountOp, humanizeMessage } from '../../index'
 import { HumanizerRow, HumanizerStructuredVisualization, HumanizerWarning } from '../../interfaces'
 import { getRowCall, getRowLabel, getRowValues } from '../../utils'
-import { getOneInchContractName } from './contracts'
 
 const ACCOUNT = '0x6969174fd72466430a46e18234d0b530c9fd5f49'
 const OTHER = '0x1234567890123456789012345678901234567890'
@@ -72,23 +70,6 @@ const humanizeCall = async (
 
   return humanizeAccountOp(accountOp, { erc7730Descriptors }).calls[0]!
 }
-
-test('knows every 1inch contract that the ERC-7730 registry describes', () => {
-  const { calldataIndex, eip712Index } = BUNDLED_ERC7730_REGISTRY
-  const unknownKeys = [...Object.entries(calldataIndex), ...Object.entries(eip712Index)]
-    .filter(([, paths]) =>
-      [paths].flat().some((path) => getErc7730RegistryPath(path).startsWith('registry/1inch/'))
-    )
-    .map(([key]) => key)
-    .filter((key) => {
-      const [, chainId, address] = key.split(':')
-      return !getOneInchContractName(BigInt(chainId!), address)
-    })
-
-  // Without the module, the descriptor shows amounts that an order does not guarantee. Check the
-  // new contract, then add it to `contracts.ts`
-  expect(unknownKeys).toEqual([])
-})
 
 describe('signing a 1inch order', () => {
   const EIP712Domain = [

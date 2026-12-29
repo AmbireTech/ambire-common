@@ -90,6 +90,19 @@ describe('applyAmendments: amends', () => {
     expect(notes).toContain(`pool/calldata-Pool.json is also amended for ${OTHER_KEY}`)
   })
 
+  test('fails for a key that is not one of the allowed ones, when the amend lists them', () => {
+    const getProblemsWith = (allowedAddresses: string[]) =>
+      getProblems({
+        amendCalldataDescriptors: { 'pool/calldata-Pool.json': { ...fixValue, allowedAddresses } }
+      })
+
+    expect(getProblemsWith([])).toEqual([
+      expect.stringContaining(`${OTHER_KEY} not in its \`allowedAddresses\``)
+    ])
+    // A key can be allowed before the registry lists it
+    expect(getProblemsWith([OTHER_KEY, NEW_KEY])).toEqual([])
+  })
+
   test('gives an add of an amended descriptor its ambire-change/ copy', () => {
     const { registry } = applyAmendments(
       upstreamRegistry(),
