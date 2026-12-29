@@ -475,8 +475,8 @@ describe('selectEip712DescriptorPath', () => {
     ).toBe(null)
   })
 
-  test('without a type hash, picks only the sole descriptor of the primary type', () => {
-    expect(selectEip712DescriptorPath(candidates, 'Permit', null)).toBe('permit.json')
+  test('without a type hash, picks none, even when one descriptor has a format of the type', () => {
+    expect(selectEip712DescriptorPath(candidates, 'Permit', null)).toBe(null)
     expect(selectEip712DescriptorPath(candidates, 'Order', null)).toBe(null)
   })
 })

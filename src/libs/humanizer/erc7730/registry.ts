@@ -414,17 +414,18 @@ export const getAddressFromStorageSlot = (slotValue: string): string | null => {
 /**
  * Picks the descriptor of a typed message among the candidates the index lists for its contract:
  * the one with a format for the message's primary type and encoded type hash. A message whose hash
- * could not be computed falls back to the sole candidate with a format of its primary type.
+ * could not be computed, e.g. as its types aren't valid, gets none.
  */
 export const selectEip712DescriptorPath = (
   candidates: { path: string; formats: string[] }[],
   primaryType: string,
   encodeTypeHash: string | null
 ): string | null => {
+  if (!encodeTypeHash) return null
+
   const ofPrimaryType = candidates.filter(({ formats }) =>
     formats.some((format) => getEip712FormatPrimaryType(format) === primaryType)
   )
-  if (!encodeTypeHash) return ofPrimaryType.length === 1 ? ofPrimaryType[0]!.path : null
 
   const selected = ofPrimaryType.find(({ formats }) =>
     formats.some((format) => getEip712EncodeTypeHashFromString(format) === encodeTypeHash)

@@ -125,6 +125,10 @@ import {
   AMBIRE_OPERATION_SIGNING_NOT_ALLOWED_MESSAGE,
   isCallToSelfOrAmbireOp
 } from '../../libs/signMessage/signMessage'
+import {
+  INVALID_TYPED_DATA_TYPES_MESSAGE,
+  isValidTypedDataTypes
+} from '../../libs/signMessage/typedDataTypes'
 import { getSwapAndBridgeRequestParams } from '../../libs/swapAndBridge/swapAndBridge'
 import {
   getClaimWalletRequestParams,
@@ -2978,6 +2982,8 @@ export class RequestsController extends EventEmitter implements IRequestsControl
 
     if (!typedData.types[typedData.primaryType])
       throw ethErrors.rpc.invalidParams('The primary data type is missing from the provided types')
+    if (!isValidTypedDataTypes(typedData.types))
+      throw ethErrors.rpc.invalidParams(INVALID_TYPED_DATA_TYPES_MESSAGE)
     try {
       // we ignore the result because we only care if the func will fail
       hashTypedData({

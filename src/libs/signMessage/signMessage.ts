@@ -38,6 +38,7 @@ import {
 } from '../accountOp/accountOp'
 import { stringify } from '../richJson/richJson'
 import { PackedUserOperation } from '../userOperation/types'
+import { INVALID_TYPED_DATA_TYPES_MESSAGE, isValidTypedDataTypes } from './typedDataTypes'
 import { getActivatorCall } from '../userOperation/userOperation'
 import { get7702SigV } from './utils'
 
@@ -483,6 +484,7 @@ export async function getEIP712Signature(
       'The primaryType is missing in the typed data message incoming. Please try again with a valid EIP712 message.'
     )
   }
+  if (!isValidTypedDataTypes(message.types)) throw new Error(INVALID_TYPED_DATA_TYPES_MESSAGE)
 
   if (!!account.safeCreation) {
     // Safe wraps the EIP-712 message in it's own EIP-712

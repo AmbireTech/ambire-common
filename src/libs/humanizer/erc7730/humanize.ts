@@ -454,10 +454,13 @@ const getTypedMessageFormatMatch = (
     encodeType = null
   }
 
+  // A message whose encoded type can't be computed matches no format, as nothing else ties the
+  // values it shows to the ones that are signed
+  if (!encodeType || !encodeTypeHash) return null
+
   const entry = Object.entries(formats).find(([formatKey]) => {
-    if (encodeType && formatKey === encodeType) return true
+    if (formatKey === encodeType) return true
     if (!formatKey.startsWith(`${primaryType}(`)) return false
-    if (!encodeTypeHash) return true
 
     return getEip712EncodeTypeHashFromString(formatKey) === encodeTypeHash
   })
