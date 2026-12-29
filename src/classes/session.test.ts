@@ -1,6 +1,6 @@
 import { expect } from '@jest/globals'
 
-import { getSessionConnectionSource, Session } from './session'
+import { getSessionConnectionSource, isWcOriginUnverified, Session } from './session'
 
 describe('getSessionConnectionSource', () => {
   test('a session without a WalletConnect topic is injected', () => {
@@ -36,5 +36,36 @@ describe('Session', () => {
     const external = new Session({ url: 'https://aave.com', tabId: 3, wcTopic: 'topic' })
     expect(external.isWcFromInAppBrowser).toBe(false)
     expect(getSessionConnectionSource(external)).toBe('wc')
+  })
+})
+
+describe('isWcOriginUnverified', () => {
+  test('an injected session is never a WalletConnect one to confirm', () => {
+    expect(isWcOriginUnverified({})).toBe(false)
+    expect(isWcOriginUnverified({ wcOriginVerification: 'INVALID' })).toBe(false)
+  })
+
+  test('a WalletConnect session is unconfirmed unless WalletConnect confirmed its site', () => {
+    expect(isWcOriginUnverified({ wcTopic: 'topic', wcOriginVerification: 'VALID' })).toBe(false)
+    expect(isWcOriginUnverified({ wcTopic: 'topic', wcOriginVerification: 'UNKNOWN' })).toBe(true)
+    expect(isWcOriginUnverified({ wcTopic: 'topic', wcOriginVerification: 'INVALID' })).toBe(true)
+    expect(isWcOriginUnverified({ wcTopic: 'topic', wcOriginVerification: 'SCAM' })).toBe(true)
+    // e.g. a session restored after a restart, before its app sent a request
+    expect(isWcOriginUnverified({ wcTopic: 'topic' })).toBe(true)
+  })
+
+  test('follows the check of the latest request, and keeps it when a caller did not check', () => {
+    const session = new Session({
+      url: 'https://aave.com',
+      tabId: 1,
+      wcTopic: 'topic',
+      wcOriginVerification: 'VALID'
+    })
+
+    session.updateWcOriginVerification(undefined)
+    expect(isWcOriginUnverified(session)).toBe(false)
+
+    session.updateWcOriginVerification('UNKNOWN')
+    expect(isWcOriginUnverified(session)).toBe(true)
   })
 })

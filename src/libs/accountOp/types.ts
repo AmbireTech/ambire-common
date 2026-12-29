@@ -36,6 +36,12 @@ export interface Call {
   }
   validationError?: string
   dapp?: Dapp
+  /**
+   * Set when the call came over WalletConnect from an app that could not be confirmed to be the
+   * website in `dapp` (see `isWcOriginUnverified`). Such a call gets none of that website's trust,
+   * e.g. its catalog trust or the user's signing confirmation for it.
+   */
+  isDappOriginUnverified?: boolean
   dappPromiseId?: string
   activeRouteId?: string
   /**

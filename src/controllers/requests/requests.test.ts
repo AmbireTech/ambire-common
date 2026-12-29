@@ -7028,6 +7028,63 @@ describe('SIWE auto-login and signing authentication', () => {
     jest.restoreAllMocks()
   })
 
+  // The site of a WalletConnect app is the app's own claim, so only an app that WalletConnect
+  // confirmed to be that site may use its auto-login
+  test.each([['UNKNOWN'], ['INVALID'], ['SCAM'], [undefined]] as const)(
+    'does not sign on the user behalf for a WalletConnect app not confirmed to be the site (%s)',
+    async (wcOriginVerification) => {
+      const { controller, autoLoginCtrl, dappsCtrl } = await prepareTest(true, false, 'mobile-ios')
+      dappsCtrl.updateDapp(MOCK_SESSION.id, { signingAuthenticated: true })
+      const wcSession = new Session({
+        tabId: 1_000_001,
+        url: 'https://test-dApp.com',
+        wcTopic: 'wc-topic',
+        wcOriginVerification
+      })
+
+      jest.spyOn(autoLoginCtrl, 'getAutoLoginStatus').mockReturnValue('active')
+      const autoLoginSpy = jest
+        .spyOn(autoLoginCtrl, 'autoLogin')
+        .mockResolvedValue({ signature: '0xdeadbeef' } as any)
+
+      const resolve = await buildSiweRequest(controller, wcSession)
+
+      expect(autoLoginSpy).not.toHaveBeenCalled()
+      expect(resolve).not.toHaveBeenCalled()
+      expect(controller.userRequests.length).toBe(1)
+      expect(controller.userRequests[0]!.kind).toBe('siwe')
+      // Nor is it offered to turn auto-login on for the site it claims to be
+      expect((controller.userRequests[0] as any).meta.params.autoLoginStatus).toBe('unsupported')
+      expect((controller.userRequests[0] as any).meta.params.isAutoLoginEnabledByUser).toBe(false)
+
+      jest.restoreAllMocks()
+    }
+  )
+
+  test('signs on the user behalf for a WalletConnect app confirmed to be the site', async () => {
+    const { controller, autoLoginCtrl, dappsCtrl } = await prepareTest(true, false, 'mobile-ios')
+    dappsCtrl.updateDapp(MOCK_SESSION.id, { signingAuthenticated: true })
+    const wcSession = new Session({
+      tabId: 1_000_001,
+      url: 'https://test-dApp.com',
+      wcTopic: 'wc-topic',
+      wcOriginVerification: 'VALID'
+    })
+
+    jest.spyOn(autoLoginCtrl, 'getAutoLoginStatus').mockReturnValue('active')
+    const autoLoginSpy = jest
+      .spyOn(autoLoginCtrl, 'autoLogin')
+      .mockResolvedValue({ signature: '0xdeadbeef' } as any)
+
+    const resolve = await buildSiweRequest(controller, wcSession)
+
+    expect(autoLoginSpy).toHaveBeenCalled()
+    expect(resolve).toHaveBeenCalledWith({ hash: '0xdeadbeef' })
+    expect(controller.userRequests.length).toBe(0)
+
+    jest.restoreAllMocks()
+  })
+
   test('signs on the user behalf without a confirmation outside of mobile', async () => {
     const { controller, autoLoginCtrl } = await prepareTest(true, false, 'browser-webkit')
 

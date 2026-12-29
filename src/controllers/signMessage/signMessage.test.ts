@@ -1606,6 +1606,60 @@ describe('SignMessageController', () => {
       dappsCtrl.updateDapp(verifiedDapp.id, { signingAuthenticated: false })
     })
 
+    // The site of a WalletConnect app is the app's own claim, so a confirmation the user gave to
+    // that site must not carry over to an app that could not be confirmed to be it
+    test.each([['UNKNOWN'], ['INVALID'], [undefined]] as const)(
+      'a confirmed dapp requires it again over WalletConnect when the app is not confirmed to be it (%s)',
+      async (wcOriginVerification) => {
+        const wcSession = new Session({
+          tabId: 300,
+          url: verifiedDapp.url,
+          wcTopic: 'wc-topic',
+          wcOriginVerification
+        })
+        dappsCtrl.dappSessions[wcSession.sessionId] = wcSession
+        dappsCtrl.updateDapp(verifiedDapp.id, { signingAuthenticated: true })
+
+        try {
+          await signMessageController.init({
+            messageToSign,
+            dapp: { ...getDappRequestData(verifiedDapp), sessionId: wcSession.sessionId }
+          })
+
+          expect(signMessageController.signingAuthRequirement).toEqual({
+            firstTimeRecipients: [],
+            unauthenticatedDapps: [{ id: verifiedDapp.id, name: verifiedDapp.name }]
+          })
+        } finally {
+          dappsCtrl.updateDapp(verifiedDapp.id, { signingAuthenticated: false })
+          delete dappsCtrl.dappSessions[wcSession.sessionId]
+        }
+      }
+    )
+
+    test('a confirmed dapp does not require it again over WalletConnect when the app is confirmed to be it', async () => {
+      const wcSession = new Session({
+        tabId: 301,
+        url: verifiedDapp.url,
+        wcTopic: 'wc-topic',
+        wcOriginVerification: 'VALID'
+      })
+      dappsCtrl.dappSessions[wcSession.sessionId] = wcSession
+      dappsCtrl.updateDapp(verifiedDapp.id, { signingAuthenticated: true })
+
+      try {
+        await signMessageController.init({
+          messageToSign,
+          dapp: { ...getDappRequestData(verifiedDapp), sessionId: wcSession.sessionId }
+        })
+
+        expect(signMessageController.signingAuthRequirement).toBe(null)
+      } finally {
+        dappsCtrl.updateDapp(verifiedDapp.id, { signingAuthenticated: false })
+        delete dappsCtrl.dappSessions[wcSession.sessionId]
+      }
+    })
+
     // The dapp id is the hostname while the domain is the registrable one, so the two differ for
     // anything not sitting on a bare domain - which is most real dapps
     test('a dapp on a subdomain requires it, the same as one on a bare domain', async () => {

@@ -2,6 +2,7 @@ import { toUtf8String } from 'ethers'
 
 import EmittableError from '../../classes/EmittableError'
 import ExternalSignerError, { isRejectedOnDevice } from '../../classes/ExternalSignerError'
+import { isWcOriginUnverified } from '../../classes/session'
 import {
   ACCOUNT_DATA_REFRESH_AGE,
   ACCOUNT_STATE_FETCH_FALLBACK_TIMEOUT_MS
@@ -37,6 +38,7 @@ import { AuthorizationUserRequest, Message } from '../../interfaces/userRequest'
 import { getScamCheckableVisualizations, getScamCheckBanners } from '../../libs/banners/banners'
 import {
   getDappIdFromUrl,
+  getDappForSigningAuth,
   getUnauthenticatedDapps,
   isSigningAuthPlatform
 } from '../../libs/dapps/helpers'
@@ -1057,8 +1059,13 @@ export class SignMessageController
 
     // Looked up by dapp id, which is what dapps are stored under - looking up by the registrable
     // domain silently found nothing for every dapp on a subdomain
+    // A WalletConnect app that could not be confirmed to be this website is asked every time
+    const session = this.dapp.sessionId ? dapps.dappSessions[this.dapp.sessionId] : undefined
     const unauthenticatedDapps = getUnauthenticatedDapps([
-      dapps.getDapp(getDappIdFromUrl(this.dapp.url))
+      getDappForSigningAuth(
+        dapps.getDapp(getDappIdFromUrl(this.dapp.url)),
+        !!session && isWcOriginUnverified(session)
+      )
     ])
     if (!unauthenticatedDapps.length) return null
 

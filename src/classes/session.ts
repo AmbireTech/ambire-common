@@ -2,6 +2,16 @@ import type { ConnectionSource } from '../interfaces/dapp'
 import { Messenger } from '../interfaces/messenger'
 import { getDappIdFromUrl } from '../libs/dapps/helpers'
 
+/**
+ * What WalletConnect's Verify API says about the website a WalletConnect app claims to be:
+ * - `VALID`: the request came from a page on that website
+ * - `UNKNOWN`: it could not be checked (e.g. the website isn't registered with WalletConnect, or
+ *   the app isn't a website)
+ * - `INVALID`: the request came from a page on another website
+ * - `SCAM`: the website the request came from is a known scam
+ */
+export type WcOriginVerification = 'VALID' | 'UNKNOWN' | 'INVALID' | 'SCAM'
+
 export interface SessionInitProps {
   url?: string
   tabId?: number
@@ -12,6 +22,11 @@ export interface SessionInitProps {
    * Only meaningful together with `wcTopic`.
    */
   isWcFromInAppBrowser?: boolean
+  /**
+   * What WalletConnect could confirm about the website the app claims to be, read from the
+   * request being handled. Only meaningful together with `wcTopic`.
+   */
+  wcOriginVerification?: WcOriginVerification
   /**
    * The browser frame the dApp runs in: 0 is the tab's top frame, anything else is an iframe.
    * Only platforms that can report it from a trusted source pass it (the extension reads it
@@ -64,6 +79,31 @@ function getOriginFromUrl(url?: string): string | undefined {
     return undefined
   }
 }
+
+/**
+ * What could not be confirmed about the website the app of a WalletConnect session claims to be,
+ * or null when it was confirmed or the session isn't a WalletConnect one.
+ */
+export const getUnverifiedWcOrigin = (
+  session: Pick<SessionInitProps, 'wcTopic' | 'wcOriginVerification'>
+): Exclude<WcOriginVerification, 'VALID'> | null => {
+  if (!session.wcTopic) return null
+
+  const { wcOriginVerification } = session
+  if (wcOriginVerification === 'VALID') return null
+
+  return wcOriginVerification ?? 'UNKNOWN'
+}
+
+/**
+ * Whether the session is a WalletConnect one whose app could not be confirmed to be the website it
+ * claims to be. Its URL comes from the app itself, so such a session must get none of the trust of
+ * that website: no connection, auto-login, signing confirmation or catalog trust carried over
+ * from it. A session that was never checked counts as unconfirmed.
+ */
+export const isWcOriginUnverified = (
+  session: Pick<SessionInitProps, 'wcTopic' | 'wcOriginVerification'>
+): boolean => getUnverifiedWcOrigin(session) !== null
 
 /**
  * The channel a session's requests come through: WalletConnect sessions carry a `wcTopic`,
@@ -121,6 +161,9 @@ export class Session {
 
   isWcFromInAppBrowser: boolean = false
 
+  /** See `SessionInitProps.wcOriginVerification` */
+  wcOriginVerification?: WcOriginVerification
+
   lastHandledRequestIds: { [providerId: string]: number }
 
   isWeb3App: boolean = false
@@ -154,6 +197,7 @@ export class Session {
     url,
     wcTopic,
     isWcFromInAppBrowser,
+    wcOriginVerification,
     frameId,
     topFrameUrl
   }: SessionInitProps = {}) {
@@ -174,6 +218,7 @@ export class Session {
     this.windowId = windowId
     this.wcTopic = wcTopic
     this.isWcFromInAppBrowser = !!wcTopic && !!isWcFromInAppBrowser
+    this.updateWcOriginVerification(wcOriginVerification)
     this.updateFrameContext({ frameId, topFrameUrl })
 
     // Track requestIds per providerId, since we inject an EthereumProvider into all frames for the same session
@@ -205,6 +250,16 @@ export class Session {
 
     this.frameId = frameId
     this.topFrameOrigin = getOriginFromUrl(topFrameUrl)
+  }
+
+  /**
+   * Refreshes what WalletConnect confirmed about the app, as each request is checked on its own.
+   * Left untouched when the caller did not check (e.g. when a session is set up or restored).
+   */
+  updateWcOriginVerification(wcOriginVerification: SessionInitProps['wcOriginVerification']) {
+    if (wcOriginVerification === undefined) return
+
+    this.wcOriginVerification = wcOriginVerification
   }
 
   setMessenger(messenger: Messenger, isAmbireNext: boolean) {
