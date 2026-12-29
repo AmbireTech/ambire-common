@@ -77,8 +77,8 @@ const ENS_LATEST_RESOLVER = {
 }
 
 const ENS2 = {
-  address: '0xf9D6794F16CDbdC5b4873AEdeF4dC69d8D5edcaD',
-  name: 'josh.eth'
+  address: '0xb8c2C29ee19D8307cb7255e1Cd9CbDE883A267d5',
+  name: 'nick.eth'
 }
 
 const GNS_TEST = {
