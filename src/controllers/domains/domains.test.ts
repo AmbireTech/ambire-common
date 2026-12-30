@@ -86,6 +86,11 @@ const GNS_TEST = {
   name: 'donnoh.gwei'
 }
 
+const ASI_TEST = {
+  address: '0x0104c88Ea4f55c26df89F5cd3eC62F3C8288D69b',
+  name: 'x402.asi'
+}
+
 const NO_DOMAINS_ADDRESS = '0x1b9B9813C5805A60184091956F8b36E752272a93'
 
 const makeStorage = (initial: Record<string, any> = {}) => {
@@ -496,8 +501,8 @@ describe('Domains', () => {
       getNetwork: allNetworksEnabled
     })
     const reverseLookupEnsSpy = jest.spyOn(ensDomainsModule, 'reverseLookupEns')
-    // ENS and GNS both run on Ethereum, so the batch performs two lookups (ENS then GNS); Namoshi is
-    // skipped because there is no Citrea provider.
+    // ENS, GNS and ASI Names run on Ethereum, so the batch performs three lookups (in that order);
+    // Namoshi is skipped because there is no Citrea provider.
     reverseLookupEnsSpy
       .mockResolvedValueOnce({
         [getAddress(ENS_OLDEST_RESOLVER.address)]: {
@@ -514,6 +519,7 @@ describe('Domains', () => {
         }
       })
       .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
 
     try {
       await controller.batchReverseLookup([
@@ -522,7 +528,7 @@ describe('Domains', () => {
         ENS_LATEST_RESOLVER.address
       ])
 
-      expect(reverseLookupEnsSpy).toHaveBeenCalledTimes(2)
+      expect(reverseLookupEnsSpy).toHaveBeenCalledTimes(3)
 
       const firstCallArgs = reverseLookupEnsSpy.mock.calls[0]
       expect(firstCallArgs).toBeDefined()
@@ -551,8 +557,10 @@ describe('Domains', () => {
     })
     const reverseLookupEnsSpy = jest
       .spyOn(ensDomainsModule, 'reverseLookupEns')
-      // The ENS call stays pending; the GNS call (same Ethereum provider) resolves immediately.
+      // The ENS call stays pending; the GNS and ASI Names calls (same Ethereum provider) resolve
+      // immediately.
       .mockReturnValueOnce(deferred)
+      .mockResolvedValueOnce({})
       .mockResolvedValueOnce({})
     const getEnsAvatarSpy = jest.spyOn(ensDomainsModule, 'getEnsAvatar').mockResolvedValue(null)
 
@@ -567,9 +575,9 @@ describe('Domains', () => {
 
     await Promise.all([first, second])
 
-    // A single underlying lookup per service (ENS + GNS) despite two reverseLookup calls, and both
-    // calls only resolved once the data was written to state.
-    expect(reverseLookupEnsSpy).toHaveBeenCalledTimes(2)
+    // A single underlying lookup per service (ENS + GNS + ASI Names) despite two reverseLookup
+    // calls, and both calls only resolved once the data was written to state.
+    expect(reverseLookupEnsSpy).toHaveBeenCalledTimes(3)
     expect(controller.domains[address]!.names.ens).toBe(ENS_OLDEST_RESOLVER.name)
 
     reverseLookupEnsSpy.mockRestore()
@@ -590,13 +598,16 @@ describe('Domains', () => {
     })
     const reverseLookupEnsSpy = jest
       .spyOn(ensDomainsModule, 'reverseLookupEns')
-      // First lookup (addressInFlight): ENS call pending, its GNS call resolves immediately.
+      // First lookup (addressInFlight): ENS call pending, its GNS and ASI Names calls
+      // resolve immediately.
       .mockReturnValueOnce(deferred)
       .mockResolvedValueOnce({})
-      // Batch lookup for the remaining address: ENS then GNS.
+      .mockResolvedValueOnce({})
+      // Batch lookup for the remaining address: ENS, GNS, then ASI Names.
       .mockResolvedValueOnce({
         [addressInBatch]: { name: ENS_LATEST_RESOLVER.name, failed: false }
       })
+      .mockResolvedValueOnce({})
       .mockResolvedValueOnce({})
     const getEnsAvatarSpy = jest.spyOn(ensDomainsModule, 'getEnsAvatar').mockResolvedValue(null)
 
@@ -611,9 +622,9 @@ describe('Domains', () => {
 
     expect(controller.domains[addressInFlight]!.names.ens).toBe(ENS_OLDEST_RESOLVER.name)
     expect(controller.domains[addressInBatch]!.names.ens).toBe(ENS_LATEST_RESOLVER.name)
-    // One ENS + one GNS lookup for the in-flight address, and one pair for the rest of the batch -
-    // no duplicate.
-    expect(reverseLookupEnsSpy).toHaveBeenCalledTimes(4)
+    // One lookup per service (ENS + GNS + ASI Names) for the in-flight address, and one set for the
+    // rest of the batch - no duplicate.
+    expect(reverseLookupEnsSpy).toHaveBeenCalledTimes(6)
 
     reverseLookupEnsSpy.mockRestore()
     getEnsAvatarSpy.mockRestore()
@@ -707,6 +718,27 @@ describe('Domains', () => {
     expect(domainsController.domains[NO_DOMAINS_ADDRESS]!.names.gns).toBe(null)
   })
 
+  it('should resolve and reverse lookup a .asi domain (ASI Names) on ethereum', async () => {
+    await domainsController.resolveDomain({ domain: ASI_TEST.name })
+
+    expect(domainsController.domainToAddresses[ASI_TEST.name]?.address).toBe(ASI_TEST.address)
+    expect(domainsController.domainToAddresses[ASI_TEST.name]?.type).toBe('asi')
+
+    domainsController.domains = {}
+    await domainsController.reverseLookup(ASI_TEST.address)
+
+    expect(domainsController.domains[ASI_TEST.address]!.names.asi).toBe(ASI_TEST.name)
+  })
+  it('should not resolve an unregistered .asi domain, nor name an address without one', async () => {
+    const UNREGISTERED_NAME = 'surely-not-registered-1x2y.asi'
+
+    await domainsController.resolveDomain({ domain: UNREGISTERED_NAME })
+    await domainsController.reverseLookup(NO_DOMAINS_ADDRESS)
+
+    expect(domainsController.domainToAddresses[UNREGISTERED_NAME]).toBeUndefined()
+    expect(domainsController.domains[NO_DOMAINS_ADDRESS]!.names.asi).toBe(null)
+  })
+
   it('does not resolve a service left out of the resolvers', async () => {
     const { restore } = suppressConsole(true)
     const controller = new DomainsController({
@@ -718,9 +750,9 @@ describe('Domains', () => {
       .spyOn(ensDomainsModule, 'reverseLookupEns')
       .mockResolvedValue({})
 
-    // Reverse: with GNS disabled and no Citrea provider, only ENS is fetched.
+    // Reverse: with GNS disabled and no Citrea provider, only ENS and ASI Names are fetched.
     await controller.reverseLookup(GNS_TEST.address)
-    expect(reverseLookupEnsSpy).toHaveBeenCalledTimes(1)
+    expect(reverseLookupEnsSpy).toHaveBeenCalledTimes(2)
 
     reverseLookupEnsSpy.mockRestore()
     restore()
@@ -768,19 +800,19 @@ describe('Domains', () => {
     const start = Date.now()
     const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(start)
 
-    // Each refresh performs two Ethereum lookups: ENS and GNS.
+    // Each refresh performs three Ethereum lookups: ENS, GNS and ASI Names.
     await controller.reverseLookup(address)
-    expect(reverseLookupEnsSpy).toHaveBeenCalledTimes(2)
+    expect(reverseLookupEnsSpy).toHaveBeenCalledTimes(3)
 
     // Before the TTL even a whenStale lookup serves from cache.
     nowSpy.mockReturnValue(start + PERSIST_DOMAIN_FOR_IN_MS - 60000)
     await controller.reverseLookup(address, true, { privacyUpdateMode: 'whenStale' })
-    expect(reverseLookupEnsSpy).toHaveBeenCalledTimes(2)
+    expect(reverseLookupEnsSpy).toHaveBeenCalledTimes(3)
 
     // After the TTL a whenStale lookup refreshes.
     nowSpy.mockReturnValue(start + PERSIST_DOMAIN_FOR_IN_MS + 60000)
     await controller.reverseLookup(address, true, { privacyUpdateMode: 'whenStale' })
-    expect(reverseLookupEnsSpy).toHaveBeenCalledTimes(4)
+    expect(reverseLookupEnsSpy).toHaveBeenCalledTimes(6)
     expect(getEnsAvatarSpy).not.toHaveBeenCalled()
 
     nowSpy.mockRestore()
@@ -947,14 +979,14 @@ describe('Domains', () => {
     const start = Date.now()
     const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(start)
 
-    // Each refresh performs two Ethereum lookups: ENS and GNS.
+    // Each refresh performs three Ethereum lookups: ENS, GNS and ASI Names.
     await controller.reverseLookup(address)
-    expect(reverseLookupEnsSpy).toHaveBeenCalledTimes(2)
+    expect(reverseLookupEnsSpy).toHaveBeenCalledTimes(3)
 
     // Passive lookup past the TTL refreshes
     nowSpy.mockReturnValue(start + PERSIST_DOMAIN_FOR_IN_MS + 60000)
     await controller.reverseLookup(address)
-    expect(reverseLookupEnsSpy).toHaveBeenCalledTimes(4)
+    expect(reverseLookupEnsSpy).toHaveBeenCalledTimes(6)
 
     nowSpy.mockRestore()
     reverseLookupEnsSpy.mockRestore()

@@ -8,6 +8,7 @@ import {
   getIntentBanners,
   getCurrentAccountBanners,
   getDappUserRequestsBanners,
+  getNameExpiryBanner,
   getSafeMessageRequestBanners
 } from './banners'
 
@@ -245,5 +246,34 @@ describe('getIntentBanners', () => {
     const [banner] = getIntentBanners([getCowSwapRoute('route-1', 'failed', 10)], ACCOUNT_ADDR)
 
     expect(banner!.title).toBe('Bridge failed')
+  })
+})
+
+describe('getNameExpiryBanner', () => {
+  const DAY = 24 * 60 * 60 * 1000
+  const getAsiBanner = (expiresAt: number) =>
+    getNameExpiryBanner({
+      accountAddr: ACCOUNT_ADDR,
+      name: 'sub.x402.asi',
+      serviceId: 'asi',
+      serviceLabel: 'ASI Names',
+      expiresAt,
+      gracePeriodEndsAt: expiresAt + 90 * DAY
+    })
+
+  test('warns about a .asi name that is due for renewal, with a link to renew it', () => {
+    const expiring = getAsiBanner(Date.now() + 30 * DAY)
+
+    expect(expiring?.type).toBe('warning')
+    expect(expiring?.actions[0]).toMatchObject({
+      actionName: 'open-external-url',
+      meta: { url: 'https://asinames.xyz/name/?n=sub.x402.asi' }
+    })
+    expect(getAsiBanner(Date.now() - DAY)?.type).toBe('error')
+  })
+
+  test('shows nothing long before the expiry, or after the grace period', () => {
+    expect(getAsiBanner(Date.now() + 365 * DAY)).toBeNull()
+    expect(getAsiBanner(Date.now() - 91 * DAY)).toBeNull()
   })
 })

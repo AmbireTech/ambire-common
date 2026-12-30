@@ -121,7 +121,7 @@ async function resolveENSDomain({
      * Registrar/NameWrapper config for reading the registration expiry. Omit to use the ENS
      * defaults; pass `null` for services without an ENS registrar (they have no expiry to read).
      */
-    expiry?: { baseRegistrar?: string; nameWrapper?: string } | null
+    expiry?: { baseRegistrar?: string; nameWrapper?: string; registrarTld?: string } | null
   }
 }): Promise<{
   address: string
@@ -155,7 +155,8 @@ async function resolveENSDomain({
           addresses: {
             baseRegistrar: options?.expiry?.baseRegistrar,
             nameWrapper: options?.expiry?.nameWrapper
-          }
+          },
+          registrarTld: options?.expiry?.registrarTld
         })
   ])
 
@@ -290,7 +291,8 @@ export const toMs = (seconds: bigint): number => {
   return ms > BigInt(MAX_SAFE_MS) ? MAX_SAFE_MS : Number(ms)
 }
 
-const isDotEth2ld = (labels: string[]): boolean => labels.length === 2 && labels[1] === 'eth'
+const isRegistrar2ld = (labels: string[], registrarTld: string): boolean =>
+  labels.length === 2 && labels[1] === registrarTld
 
 export type GetEnsExpiryParams = {
   /** The name, e.g. `name.eth`, `sub.name.eth`, `name.com`. */
@@ -302,6 +304,8 @@ export type GetEnsExpiryParams = {
   contract?: 'registrar' | 'nameWrapper'
   /** Override contract addresses (defaults are Ethereum mainnet). */
   addresses?: { baseRegistrar?: string; nameWrapper?: string }
+  /** The TLD whose 2LDs are read from the registrar. Defaults to `eth`. */
+  registrarTld?: string
 }
 
 /**
@@ -309,18 +313,20 @@ export type GetEnsExpiryParams = {
  * Does two things depending on the name:
  *   - `.eth` 2LD (e.g. `name.eth`): read from the .eth BaseRegistrar, which gives the true
  *     registration expiry plus a separate GRACE_PERIOD. This holds whether or not the 2LD is wrapped.
+ *     An ENS-compatible service with its own registrar passes its TLD as `registrarTld`.
  *   - everything else (subnames like `sub.name.eth`, wrapped DNS names like `name.com`): read from
  *     the NameWrapper via `getData`, which has no grace period, so `gracePeriodEndsAt === expiresAt`.
  */
 async function getEnsExpiry(
   provider: RPCProvider,
-  { name, contract, addresses }: GetEnsExpiryParams
+  { name, contract, addresses, registrarTld = 'eth' }: GetEnsExpiryParams
 ): Promise<NameExpiry | null> {
   const normalized = normalize(name)
   const labels = normalized.split('.')
   const [firstLabel = ''] = labels
 
-  const useRegistrar = contract === 'registrar' || (contract === undefined && isDotEth2ld(labels))
+  const useRegistrar =
+    contract === 'registrar' || (contract === undefined && isRegistrar2ld(labels, registrarTld))
 
   const baseRegistrar = addresses?.baseRegistrar ?? ENS_BASE_REGISTRAR
   const nameWrapper = addresses?.nameWrapper ?? ENS_NAME_WRAPPER

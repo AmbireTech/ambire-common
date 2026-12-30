@@ -290,12 +290,14 @@ export const getKeySyncBanner = (addr: string, email: string, keys: string[]) =>
 export const ensExpiryBannerId = 'ens-expiry-banner'
 
 const WNS_APP_URL = 'https://wei.domains/'
+const ASI_NAMES_APP_URL = 'https://asinames.xyz/name/'
 
 /** Where the user renews an expiring name, per service. A service without one gets no Renew button. */
 const getNameRenewUrl = (serviceId: NameServiceId, name: string): string | null => {
   if (serviceId === 'ens') return `https://app.ens.domains/${name}?referrer=${FEE_COLLECTOR}`
   // The app prefills its search with the name in the hash
   if (serviceId === 'wns') return `${WNS_APP_URL}#${name}`
+  if (serviceId === 'asi') return `${ASI_NAMES_APP_URL}?n=${encodeURIComponent(name)}`
   return null
 }
 

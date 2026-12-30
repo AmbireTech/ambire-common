@@ -29,7 +29,12 @@ export type EnsCompatibleConfig = {
   chainId: { mainnet: string; testnet: string }
   isFallback?: boolean
   /** Present when the service has an ENS registrar/NameWrapper, which is what makes it expirable. */
-  expiry?: { baseRegistrar: string; nameWrapper: { mainnet: string; testnet: string } }
+  expiry?: {
+    baseRegistrar: string
+    nameWrapper: { mainnet: string; testnet: string }
+    /** The TLD whose names the registrar holds. Defaults to `eth`. */
+    registrarTld?: string
+  }
 }
 
 /**
@@ -100,7 +105,8 @@ export abstract class EnsCompatibleResolver implements NameResolver {
         expiry: this.expiryConfig
           ? {
               baseRegistrar: this.expiryConfig.baseRegistrar,
-              nameWrapper: this.expiryConfig.nameWrapper[ctx.networkMode]
+              nameWrapper: this.expiryConfig.nameWrapper[ctx.networkMode],
+              registrarTld: this.expiryConfig.registrarTld
             }
           : null
       }
@@ -141,7 +147,8 @@ export abstract class EnsCompatibleResolver implements NameResolver {
       addresses: {
         baseRegistrar: this.expiryConfig.baseRegistrar,
         nameWrapper: this.expiryConfig.nameWrapper[ctx.networkMode]
-      }
+      },
+      registrarTld: this.expiryConfig.registrarTld
     })
   }
 
