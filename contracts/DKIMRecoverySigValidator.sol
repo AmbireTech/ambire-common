@@ -438,10 +438,15 @@ contract DKIMRecoverySigValidator is ExternalSigValidator {
         require(!fromValidated, 'from: already validated');
         fromValidated = true;
         // from looks like this: from: name <email>
-        // so we take what's between <> and validate it
-        header.split('<'.toSlice());
+        // the address is the <email> at the end of the header, so we take what's after
+        // the last '<' and it must be exactly the account email followed by '>'.
+        // The part before it (the display name) may contain no '<' or '>',
+        // so an address written into the display name, or a second mailbox, never matches
+        Strings.slice memory emailFrom = header.rsplit('<'.toSlice());
         require(
-          header.startsWith(accountEmailFrom.toSlice().concat('>'.toSlice()).toSlice()),
+          emailFrom.equals(accountEmailFrom.toSlice().concat('>'.toSlice()).toSlice()) &&
+            !header.contains('<'.toSlice()) &&
+            !header.contains('>'.toSlice()),
           'emailFrom not valid'
         );
       }
