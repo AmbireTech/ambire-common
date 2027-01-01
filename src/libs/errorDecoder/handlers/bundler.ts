@@ -1,8 +1,10 @@
 import { DecodedError, ErrorHandler, ErrorType } from '../types'
 
+const getErrorMessage = (error: any): string => error?.error?.message ?? error?.message ?? ''
+
 class BundlerErrorHandler implements ErrorHandler {
   public matches(data: string, error: any) {
-    const { message } = error?.error || error || {}
+    const message = getErrorMessage(error)
 
     return (
       message.includes('UserOperation reverted during simulation with reason:') ||
@@ -13,7 +15,7 @@ class BundlerErrorHandler implements ErrorHandler {
   }
 
   public handle(data: string, error: any): DecodedError {
-    const { message } = error?.error || error || {}
+    const message = getErrorMessage(error)
     let reason = ''
 
     if (message.includes('pimlico_getUserOperationGasPrice')) {
