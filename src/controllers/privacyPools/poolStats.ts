@@ -1,23 +1,15 @@
-import { PRIVACY_POOLS_COVER_WINDOW_DAYS } from '../../consts/privacyPools'
-import { PrivacyPoolsPoolStats } from '../../interfaces/privacyPools'
+import type { PrivacyPoolsPluginFactory } from '../../libs/privacyPools/plugin'
 import {
-  getPrivacyPoolsCoverDeposits,
-  getPrivacyPoolsPoolLabels,
-  getPrivacyPoolsPoolStats,
+  createPrivacyPoolsChainPoolsReader,
+  PrivacyPoolsChainPools,
   PrivacyPoolsPoolCover,
-  readPrivacyPoolsPoolHistory
+  PrivacyPoolsPoolCoversByToken
 } from '../../libs/privacyPools/poolStats'
 import { getPrivacyPoolsChainStateKey } from '../../libs/privacyPools/storeKeys'
 import { getChainConfig, PrivacyPoolsContext } from './context'
 
-/** A chain's pool covers by token address in lowercase. */
-export type PrivacyPoolsPoolCoversByToken = { [tokenAddress: string]: PrivacyPoolsPoolCover }
-
-/** What `PrivacyPoolsPoolStatsReader.read` gives for a chain's pools, by token address in lowercase. */
-export type PrivacyPoolsChainPools = {
-  statsByToken: { [tokenAddress: string]: PrivacyPoolsPoolStats }
-  poolCovers: PrivacyPoolsPoolCoversByToken
-}
+/** Reads a chain's pools somewhere else - see `PrivacyPoolsPluginFactory.readPoolStats`. */
+type PrivacyPoolsReadPoolStats = NonNullable<PrivacyPoolsPluginFactory['readPoolStats']>
 
 /**
  * The numbers of the pools, the same for every account, from this device's copy of the pools'
@@ -27,8 +19,11 @@ export type PrivacyPoolsChainPools = {
 export class PrivacyPoolsPoolStatsReader {
   #ctx: PrivacyPoolsContext
 
-  /** Per pool (`chainId:poolAddress`), its deposits' labels by nonce. Grown as deposits come. */
-  #labels = new Map<string, bigint[]>()
+  /** Absent, the pools are read in this context. */
+  #readElsewhere: PrivacyPoolsReadPoolStats | undefined
+
+  /** Kept for every read in this context, as it keeps the pools' labels. */
+  #readChainPools = createPrivacyPoolsChainPoolsReader()
 
   /**
    * Per chain, each pool's deposits by its token's address in lowercase. Public data, the same for
@@ -43,8 +38,9 @@ export class PrivacyPoolsPoolStatsReader {
    */
   #fingerprints: { [chainId: string]: Map<string, boolean> } = {}
 
-  constructor(ctx: PrivacyPoolsContext) {
+  constructor(ctx: PrivacyPoolsContext, readElsewhere?: PrivacyPoolsReadPoolStats) {
     this.#ctx = ctx
+    this.#readElsewhere = readElsewhere
   }
 
   /** Replaces a chain's pool covers with ones read after its latest sync. */
@@ -85,49 +81,11 @@ export class PrivacyPoolsPoolStatsReader {
    */
   async read(chainId: string): Promise<PrivacyPoolsChainPools | null> {
     const config = getChainConfig(chainId)
+    if (this.#readElsewhere) return this.#readElsewhere(config)
+
     const storedState = await this.#ctx.chainStorage.get(getPrivacyPoolsChainStateKey(config))
     if (!storedState) return null
 
-    // Parsed once for all the chain's pools, as it holds the whole chain's history
-    const state = JSON.parse(storedState)
-    const pools: PrivacyPoolsChainPools = { statsByToken: {}, poolCovers: {} }
-    for (const [poolAddress, tokenAddress] of Object.entries(config.pools)) {
-      const history = readPrivacyPoolsPoolHistory(state, poolAddress)
-      if (!history) return null
-
-      const poolLabels = this.#getLabels(
-        `${chainId}:${poolAddress}`,
-        history.scope,
-        history.deposits.length
-      )
-      const tokenKey = tokenAddress.toLowerCase()
-      pools.poolCovers[tokenKey] = {
-        deposits: getPrivacyPoolsCoverDeposits(history, poolLabels),
-        coverWindowStartBlock:
-          history.lastSyncedBlock - PRIVACY_POOLS_COVER_WINDOW_DAYS * config.blocksPerDay,
-        dayAgoBlock: history.lastSyncedBlock - config.blocksPerDay
-      }
-      pools.statsByToken[tokenKey] = getPrivacyPoolsPoolStats({
-        history,
-        blocksPerDay: config.blocksPerDay,
-        poolLabels
-      })
-    }
-
-    return pools
-  }
-
-  /** Labels never change, so only the new deposits' are derived. */
-  #getLabels(poolKey: string, scope: bigint, depositsCount: number): bigint[] {
-    const labels = this.#labels.get(poolKey) || []
-    if (labels.length >= depositsCount) return labels
-
-    const allLabels = [
-      ...labels,
-      ...getPrivacyPoolsPoolLabels(scope, BigInt(labels.length) + 1n, BigInt(depositsCount))
-    ]
-    this.#labels.set(poolKey, allLabels)
-
-    return allLabels
+    return this.#readChainPools(config, storedState)
   }
 }

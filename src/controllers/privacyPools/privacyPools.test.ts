@@ -36,6 +36,11 @@ import {
   getDepositAmountWithVettingFee,
   getMaxDepositPoolValue
 } from '../../libs/privacyPools/entrypointAssetConfig'
+import {
+  CreatePrivacyPoolsPluginFactory,
+  PrivacyPoolsAppUpdateNeededError,
+  PrivacyPoolsPluginFactory
+} from '../../libs/privacyPools/plugin'
 import { getPrivacyPoolsPoolLabels } from '../../libs/privacyPools/poolStats'
 import { PrivacyPoolsProverFactory } from '../../libs/privacyPools/prover'
 import { POOL_RAGEQUIT_INTERFACE } from '../../libs/privacyPools/ragequit'
@@ -917,6 +922,7 @@ const prepareTest = async ({
   storage = new StorageController(produceMemoryStore()),
   proverFactory,
   merkleTreeBuilder,
+  createPluginFactory,
   // Adds `OTHER_CHAIN_ID` to the user's networks, with a provider
   hasOtherChain = false,
   // The paymaster, which most of these tests prove through. Null leaves the choice unset
@@ -926,6 +932,7 @@ const prepareTest = async ({
   storage?: StorageController
   proverFactory?: PrivacyPoolsProverFactory
   merkleTreeBuilder?: MerkleTreeBuilder
+  createPluginFactory?: CreatePrivacyPoolsPluginFactory
   hasOtherChain?: boolean
   storedBroadcaster?: string | null
 } = {}) => {
@@ -969,6 +976,7 @@ const prepareTest = async ({
     circuitsBaseUrl: '',
     proverFactory,
     merkleTreeBuilder,
+    createPluginFactory,
     onAccountsRemoved,
     getPendingAccountOps: () => pendingAccountOps,
     tokenPrices: new TokenPricesController({
@@ -1666,6 +1674,28 @@ describe('PrivacyPoolsController', () => {
       expect(protocols).toHaveLength(1)
     })
 
+    it('sends the new account state at once on a switch, before the selection reaches the UI', async () => {
+      const { controller, selectedAccount } = await prepareTest()
+
+      selectedAccount.select('seed-a')
+      const syncA = controller.syncChain('1')
+      await releaseSync('seed-a')
+      await syncA
+
+      const forcedHeldAmounts: bigint[][] = []
+      const unsubscribe = controller.onUpdate((forceEmit) => {
+        if (forceEmit) forcedHeldAmounts.push(getHeldAmounts(controller))
+      })
+
+      selectedAccount.select('seed-b')
+      // The same account again changes nothing the UI shows, so nothing is forced
+      selectedAccount.select('seed-b')
+      selectedAccount.select('seed-a')
+      unsubscribe()
+
+      expect(forcedHeldAmounts).toEqual([[], [10n]])
+    })
+
     it('does not bring back notes when a sync finishes after a lock', async () => {
       const { controller, keystore, selectedAccount } = await prepareTest()
 
@@ -1718,6 +1748,29 @@ describe('PrivacyPoolsController', () => {
       await Promise.all([syncA, syncB])
 
       expect(getHeldAmounts(controller)).toEqual([20n])
+    })
+
+    it("gives a platform's factory the chain storage, and tells the user to update an app it cannot run in", async () => {
+      const { restore } = suppressConsole()
+      const pluginFactory = Object.assign(
+        jest.fn<PrivacyPoolsPluginFactory>(async () => {
+          throw new PrivacyPoolsAppUpdateNeededError()
+        }),
+        { readPoolStats: jest.fn(async () => null) }
+      )
+      const createPluginFactory = jest.fn<CreatePrivacyPoolsPluginFactory>(() => pluginFactory)
+      const { controller, selectedAccount } = await prepareTest({ createPluginFactory })
+
+      selectedAccount.select('seed-a')
+      await controller.syncChain('1')
+
+      expect(createPluginFactory).toHaveBeenCalledTimes(1)
+      expect(createPluginFactory.mock.calls[0]![0]).toBeDefined()
+      expect(controller.chains['1']).toMatchObject({
+        syncStatus: 'idle',
+        error: 'Privacy Pools need the latest version of the app. Please update it.'
+      })
+      restore()
     })
 
     it("fails the syncs waiting for a failed first read, and reads the network's state again on the next one", async () => {

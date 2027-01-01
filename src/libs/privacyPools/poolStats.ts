@@ -1,6 +1,7 @@
 import { solidityPackedKeccak256 } from 'ethers'
 
-import { PrivacyPoolsPoolStats } from '../../interfaces/privacyPools'
+import { PRIVACY_POOLS_COVER_WINDOW_DAYS } from '../../consts/privacyPools'
+import { PrivacyPoolsChainConfig, PrivacyPoolsPoolStats } from '../../interfaces/privacyPools'
 import compareBigInts from '../../utils/numbers/compareBigInts'
 
 /** The field the pools reduce labels into, BN254's scalar field. */
@@ -252,3 +253,67 @@ export const countPrivacyPoolsDepositsOf = (deposits: StoredPoolEvent[], value: 
 /** How many of `deposits` put at least `value` into the pool, so any of them could pay a send of it. */
 export const countPrivacyPoolsDepositsOfAtLeast = (deposits: StoredPoolEvent[], value: bigint) =>
   deposits.filter((deposit) => deposit.value >= value).length
+
+/** A chain's pool covers by token address in lowercase. */
+export type PrivacyPoolsPoolCoversByToken = { [tokenAddress: string]: PrivacyPoolsPoolCover }
+
+/** The numbers and the covers of a chain's pools, by token address in lowercase. */
+export type PrivacyPoolsChainPools = {
+  statsByToken: { [tokenAddress: string]: PrivacyPoolsPoolStats }
+  poolCovers: PrivacyPoolsPoolCoversByToken
+}
+
+/**
+ * Reads the numbers and the covers of a chain's pools from its persisted state (stored under
+ * `getPrivacyPoolsChainStateKey`), as of its last sync. Null before the first one. Keeps the
+ * pools' labels between reads, as they never change and are the costliest part to derive, so use
+ * one reader for every read.
+ */
+export const createPrivacyPoolsChainPoolsReader = () => {
+  /** Per pool (`chainId:poolAddress`), its deposits' labels by nonce. Grown as deposits come. */
+  const labelsByPool = new Map<string, bigint[]>()
+
+  /** Labels never change, so only the new deposits' are derived. */
+  const getLabels = (poolKey: string, scope: bigint, depositsCount: number): bigint[] => {
+    const labels = labelsByPool.get(poolKey) || []
+    if (labels.length >= depositsCount) return labels
+
+    const allLabels = [
+      ...labels,
+      ...getPrivacyPoolsPoolLabels(scope, BigInt(labels.length) + 1n, BigInt(depositsCount))
+    ]
+    labelsByPool.set(poolKey, allLabels)
+
+    return allLabels
+  }
+
+  return (config: PrivacyPoolsChainConfig, storedState: string): PrivacyPoolsChainPools | null => {
+    // Parsed once for all the chain's pools, as it holds the whole chain's history
+    const state = JSON.parse(storedState)
+    const pools: PrivacyPoolsChainPools = { statsByToken: {}, poolCovers: {} }
+    for (const [poolAddress, tokenAddress] of Object.entries(config.pools)) {
+      const history = readPrivacyPoolsPoolHistory(state, poolAddress)
+      if (!history) return null
+
+      const poolLabels = getLabels(
+        `${config.chainId}:${poolAddress}`,
+        history.scope,
+        history.deposits.length
+      )
+      const tokenKey = tokenAddress.toLowerCase()
+      pools.poolCovers[tokenKey] = {
+        deposits: getPrivacyPoolsCoverDeposits(history, poolLabels),
+        coverWindowStartBlock:
+          history.lastSyncedBlock - PRIVACY_POOLS_COVER_WINDOW_DAYS * config.blocksPerDay,
+        dayAgoBlock: history.lastSyncedBlock - config.blocksPerDay
+      }
+      pools.statsByToken[tokenKey] = getPrivacyPoolsPoolStats({
+        history,
+        blocksPerDay: config.blocksPerDay,
+        poolLabels
+      })
+    }
+
+    return pools
+  }
+}

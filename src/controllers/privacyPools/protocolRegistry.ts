@@ -1,26 +1,19 @@
 import { JsonRpcProvider } from 'ethers'
 
-import {
-  MerkleTreeBuilder,
-  OxBowAspService,
-  PrivacyPoolsV1Protocol,
-  SignatureSecretManager
-} from '@kohaku-eth/privacy-pools'
 import type { Host, Keystore } from '@kohaku-eth/plugins'
 
-import {
-  getPrivacyPoolsBundlerUrl,
-  PRIVACY_POOLS_ACCOUNT_INDEX,
-  PRIVACY_POOLS_READ_TIMEOUT
-} from '../../consts/privacyPools'
+import { PRIVACY_POOLS_READ_TIMEOUT } from '../../consts/privacyPools'
 import { PrivacyPoolsChainConfig } from '../../interfaces/privacyPools'
 import {
   createKohakuKeystore,
   createKohakuNetwork,
   createKohakuProvider
 } from '../../libs/kohaku/host'
-import { createPrivacyPoolsDataService } from '../../libs/privacyPools/dataService'
-import { PrivacyPoolsProverFactory } from '../../libs/privacyPools/prover'
+import {
+  PrivacyPoolsPlugin,
+  PrivacyPoolsPluginFactory,
+  PrivacyPoolsPluginHandle
+} from '../../libs/privacyPools/plugin'
 import { getPrivacyPoolsChainStateKey } from '../../libs/privacyPools/storeKeys'
 import {
   getChainConfig,
@@ -29,20 +22,21 @@ import {
   PrivacyPoolsContext
 } from './context'
 
-/** The SDK's prover factory type, which it does not export. */
-type SdkProverFactory = NonNullable<
-  ConstructorParameters<typeof PrivacyPoolsV1Protocol>[1]['proverFactory']
->
-
 /** A plugin: it binds one chain's provider to one phrase's secrets. */
 type ProtocolEntry = {
   chainId: string
   seedId: string
-  protocol: PrivacyPoolsV1Protocol
+  handle: PrivacyPoolsPluginHandle
   /** The provider it was built against, so a provider swap can invalidate it. */
   provider: JsonRpcProvider
-  /** Whether it reads pool history from the CDN. See `markChainSynced`. */
-  isSagaHydrated: boolean
+}
+
+/** A plugin being built, so a second caller waits for it instead of building another. */
+type PendingBuild = {
+  seedId: string
+  promise: Promise<PrivacyPoolsPlugin>
+  /** Set when its phrase is forgotten or the wallet locks while it builds: it is then freed. */
+  isDropped: boolean
 }
 
 const toEntryKey = (chainId: string, seedId: string) => `${chainId}:${seedId}`
@@ -51,25 +45,21 @@ const toEntryKey = (chainId: string, seedId: string) => `${chainId}:${seedId}`
 export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
   #ctx: PrivacyPoolsContext
 
-  #proverFactory: PrivacyPoolsProverFactory
-
-  /** Absent, the SDK's own builder. One for all plugins, as the SDK caches its trees per builder. */
-  #merkleTreeBuilder?: MerkleTreeBuilder
+  /** Builds the plugins, in this context or wherever the platform runs them. */
+  #pluginFactory: PrivacyPoolsPluginFactory
 
   /** Per `${chainId}:${seedId}`. */
   #entries = new Map<string, ProtocolEntry>()
 
+  /** Per `${chainId}:${seedId}`, the plugin being built. */
+  #pendingBuilds = new Map<string, PendingBuild>()
+
   /** Per phrase, outliving its plugins, so a rebuilt plugin skips re-deriving keys (pbkdf2). */
   #kohakuKeystores = new Map<string, Keystore>()
 
-  constructor(
-    ctx: PrivacyPoolsContext,
-    proverFactory: PrivacyPoolsProverFactory,
-    merkleTreeBuilder?: MerkleTreeBuilder
-  ) {
+  constructor(ctx: PrivacyPoolsContext, pluginFactory: PrivacyPoolsPluginFactory) {
     this.#ctx = ctx
-    this.#proverFactory = proverFactory
-    this.#merkleTreeBuilder = merkleTreeBuilder
+    this.#pluginFactory = pluginFactory
   }
 
   getHost(chainId: string, seedId: string): Host {
@@ -80,57 +70,55 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
    * Kept when another phrase syncs the chain: the plugins share the chain's state, so that sync
    * updates it for this one too.
    */
-  async getProtocol(chainId: string, seedId: string): Promise<PrivacyPoolsV1Protocol> {
+  async getProtocol(chainId: string, seedId: string): Promise<PrivacyPoolsPlugin> {
     const key = toEntryKey(chainId, seedId)
     const existing = this.#entries.get(key)
-    if (existing) return existing.protocol
+    // One that can no longer be called (its page closed) is built again from the stored state
+    if (existing && existing.handle.isUsable?.() !== false) return existing.handle.plugin
+    if (existing) this.#dropWhere((entry) => entry === existing, { shouldFree: true })
 
+    // Another caller is building it: a second plugin would be kept by the engine, unused
+    const pendingBuild = this.#pendingBuilds.get(key)
+    if (pendingBuild) return pendingBuild.promise
+
+    // Its promise is set right below, as the build needs the object to see a drop
+    const build = { seedId, isDropped: false } as PendingBuild
+    build.promise = this.#build(chainId, seedId, build).finally(() => {
+      if (this.#pendingBuilds.get(key) === build) this.#pendingBuilds.delete(key)
+    })
+    this.#pendingBuilds.set(key, build)
+
+    return build.promise
+  }
+
+  async #build(chainId: string, seedId: string, build: PendingBuild): Promise<PrivacyPoolsPlugin> {
     const config = getChainConfig(chainId)
     const provider = getChainProvider(this.#ctx.providers, chainId)
     const host = this.#createHost(chainId, provider, seedId)
-    const { dataService, isSagaHydrated } = await this.#getDataService(config, host.provider)
-
-    const protocol = new PrivacyPoolsV1Protocol(host, {
-      accountIndex: PRIVACY_POOLS_ACCOUNT_INDEX,
-      // Pinned rather than the SDK's default: the schemes derive different notes, so a default that
-      // changes in a bump would hide every note made before it
-      secretManager: SignatureSecretManager,
-      // The same object for every plugin, so the phrases share one copy of the chain's state. Safe
-      // to share, as the SDK requires, since every phrase reads the chain through the same provider.
-      chainStorage: this.#ctx.chainStorage,
-      dataService,
-      // No `initialState`: the SDK starts a chain with nothing stored at `deploymentBlock` itself,
-      // instead of block zero (22M blocks of `eth_getLogs` before the first event)
-      entrypoint: {
-        address: BigInt(config.entrypointAddress),
-        deploymentBlock: config.deploymentBlock
-      },
-      // The SDK types it as the circuits package's whole `Prover`, but only ever calls `prove`
-      proverFactory: this.#proverFactory as SdkProverFactory,
-      merkleTreeBuilder: this.#merkleTreeBuilder,
-      // Not the SDK's IPFS default, which needs ipfs.io up and the last root update's CID pinned
-      aspServiceFactory: () =>
-        new OxBowAspService({ network: host.network, aspUrl: config.aspUrl }),
-      // Empty without relayers, so the SDK refuses a relayed withdrawal rather than guess one
-      relayersList: config.relayers ?? {},
-      // Not the SDK's built-in table: withdrawals are built with the adapters
-      // `readPaymasterWithdrawal` checks, and reach the bundler with our key. Empty without a
-      // paymaster, so the SDK refuses rather than falls back to its table.
-      paymasterConfig: config.paymaster
-        ? {
-            [Number(config.chainId)]: {
-              bundlerUrl: getPrivacyPoolsBundlerUrl(config.chainId),
-              entryPointAddress: config.paymaster.entryPointAddress,
-              paymasterAddress: config.paymaster.paymasterAddress,
-              poolsAccountsMap: config.paymaster.poolAdapters
-            }
-          }
-        : {}
+    const handle = await this.#pluginFactory({
+      config,
+      host,
+      // The CDN only for a cold chain: its reader replays a pool's whole history on every call,
+      // ignoring the start block. A warm chain reads new blocks from the provider. See
+      // `markChainSynced`.
+      canUseSaga: !!config.sagaSyncUrl && (await this.isChainCold(config)),
+      onSagaUnavailable: (error) =>
+        this.#ctx.emitError({
+          message:
+            'Loading your Privacy Pools history is taking the slow route on this network. It will still finish.',
+          level: 'silent',
+          error:
+            error instanceof Error ? error : new Error('privacyPools: saga hydration unavailable')
+        })
     })
+    // Nothing derived from the phrase may outlive a lock or its account
+    if (build.isDropped) {
+      handle.dispose?.()
+      throw new Error('privacyPools: the plugin was dropped while it was built')
+    }
+    this.#entries.set(toEntryKey(chainId, seedId), { chainId, seedId, handle, provider })
 
-    this.#entries.set(key, { chainId, seedId, protocol, provider, isSagaHydrated })
-
-    return protocol
+    return handle.plugin
   }
 
   /** Whether the plugin has stored nothing for this chain yet. */
@@ -147,29 +135,40 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
   /**
    * After a sync stored the chain's state: drops the plugins that hydrated the chain from the CDN,
    * whose reader would re-download the whole history on every sync. Their replacements read only
-   * the new blocks, from the provider.
+   * the new blocks, from the provider. Not freed: the sync that called this still reads the
+   * account's history from its plugin.
    */
   markChainSynced(chainId: string) {
-    this.#dropWhere((entry) => entry.chainId === chainId && entry.isSagaHydrated)
+    this.#dropWhere((entry) => entry.chainId === chainId && entry.handle.isSagaHydrated, {
+      shouldFree: false
+    })
   }
 
-  /** Drops the plugins built against a provider that has since been replaced. */
+  /**
+   * Drops the plugins built against a provider that has since been replaced. Not freed, as a call
+   * may still be running on them.
+   */
   dropStaleProviders() {
-    this.#dropWhere((entry) => this.#ctx.providers.providers[entry.chainId] !== entry.provider)
+    this.#dropWhere((entry) => this.#ctx.providers.providers[entry.chainId] !== entry.provider, {
+      shouldFree: false
+    })
   }
 
   hasPhraseDerivedState(): boolean {
-    return !!this.#entries.size || !!this.#kohakuKeystores.size
+    return !!this.#entries.size || !!this.#pendingBuilds.size || !!this.#kohakuKeystores.size
   }
 
   forgetSeed(seedId: string) {
-    this.#dropWhere((entry) => entry.seedId === seedId)
+    this.#dropPendingBuildsWhere((build) => build.seedId === seedId)
+    this.#dropWhere((entry) => entry.seedId === seedId, { shouldFree: true })
     this.#kohakuKeystores.delete(seedId)
   }
 
   clear() {
-    this.#entries.clear()
+    this.#dropPendingBuildsWhere(() => true)
+    this.#dropWhere(() => true, { shouldFree: true })
     this.#kohakuKeystores.clear()
+    this.#pluginFactory.clear?.()
   }
 
   #createHost(chainId: string, provider: JsonRpcProvider, seedId: string): Host {
@@ -201,33 +200,30 @@ export class PrivacyPoolsProtocolRegistry implements PhraseScopedModule {
     return keystore
   }
 
-  /**
-   * The CDN only for a cold chain: its reader replays a pool's whole history on every call,
-   * ignoring the start block. A warm chain reads new blocks from the provider. See
-   * `markChainSynced`.
-   */
-  async #getDataService(config: PrivacyPoolsChainConfig, provider: Host['provider']) {
-    const canUseSaga = !!config.sagaSyncUrl && (await this.isChainCold(config))
+  /** The builds still running free their plugin once built, and the next caller builds anew. */
+  #dropPendingBuildsWhere(shouldDrop: (build: PendingBuild) => boolean) {
+    this.#pendingBuilds.forEach((build, key) => {
+      if (!shouldDrop(build)) return
 
-    return createPrivacyPoolsDataService({
-      provider,
-      ...(canUseSaga
-        ? { saga: { sourceUrl: config.sagaSyncUrl as string, chainId: config.chainId } }
-        : {}),
-      onSagaUnavailable: (error) =>
-        this.#ctx.emitError({
-          message:
-            'Loading your Privacy Pools history is taking the slow route on this network. It will still finish.',
-          level: 'silent',
-          error:
-            error instanceof Error ? error : new Error('privacyPools: saga hydration unavailable')
-        })
+      build.isDropped = true
+      this.#pendingBuilds.delete(key)
     })
   }
 
-  #dropWhere(shouldDrop: (entry: ProtocolEntry) => boolean) {
+  /**
+   * `shouldFree` frees the plugins too (`dispose`), which fails any call still running on them:
+   * only for what nothing may use any more. Others are freed by the factory itself, e.g. when its
+   * page closes as idle.
+   */
+  #dropWhere(
+    shouldDrop: (entry: ProtocolEntry) => boolean,
+    { shouldFree }: { shouldFree: boolean }
+  ) {
     this.#entries.forEach((entry, key) => {
-      if (shouldDrop(entry)) this.#entries.delete(key)
+      if (!shouldDrop(entry)) return
+
+      this.#entries.delete(key)
+      if (shouldFree) entry.handle.dispose?.()
     })
   }
 }

@@ -110,6 +110,73 @@ describe('createKohakuNetwork', () => {
     await expect(quoting).rejects.toThrow('request-timeout')
   })
 
+  /** A response like React Native's fetch gives: no `body`, the whole body from `arrayBuffer()`. */
+  const createBodylessResponse = (text: string) => {
+    const arrayBuffer = jest.fn(async () => new TextEncoder().encode(text).buffer)
+    const json = jest.fn(async () => JSON.parse(text))
+
+    return {
+      response: { ok: true, status: 200, arrayBuffer, json } as unknown as Response,
+      arrayBuffer
+    }
+  }
+  const createAnsweringFetch = (response: Response) =>
+    jest.fn(async () => response) as unknown as Fetch
+
+  const readAll = async (response: Response) => {
+    const reader = response.body!.getReader()
+    const chunks: Uint8Array[] = []
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      chunks.push(value)
+    }
+    return chunks
+  }
+
+  test('gives a response without a body reader one that hands over the whole body once', async () => {
+    const { response } = createBodylessResponse('{"ok":true}')
+    const network = createKohakuNetwork(createAnsweringFetch(response), READ_TIMEOUT)
+
+    const received = await network.fetch('https://relayer.example/request', { method: 'POST' })
+    const chunks = await readAll(received)
+
+    expect(chunks).toHaveLength(1)
+    expect(new TextDecoder().decode(chunks[0])).toBe('{"ok":true}')
+  })
+
+  test('reads the body only when the reader is used, so json() still works', async () => {
+    const { response, arrayBuffer } = createBodylessResponse('{"ok":true}')
+    const network = createKohakuNetwork(createAnsweringFetch(response), READ_TIMEOUT)
+
+    const received = await network.fetch(ASP_URL, { method: 'GET' })
+
+    expect(arrayBuffer).not.toHaveBeenCalled()
+    expect(await received.json()).toEqual({ ok: true })
+  })
+
+  test('reads nothing after the reader is cancelled', async () => {
+    const { response, arrayBuffer } = createBodylessResponse('{"ok":true}')
+    const network = createKohakuNetwork(createAnsweringFetch(response), READ_TIMEOUT)
+
+    const reader = (await network.fetch(ASP_URL, { method: 'GET' })).body!.getReader()
+    await reader.cancel()
+
+    expect(await reader.read()).toEqual({ done: true, value: undefined })
+    expect(arrayBuffer).not.toHaveBeenCalled()
+  })
+
+  test('leaves a response that has a body reader as it is', async () => {
+    const body = { getReader: jest.fn() }
+    const response = { ok: true, body, arrayBuffer: jest.fn() } as unknown as Response
+    const network = createKohakuNetwork(createAnsweringFetch(response), READ_TIMEOUT)
+
+    const received = await network.fetch(ASP_URL, { method: 'GET' })
+
+    expect(received).toBe(response)
+    expect(received.body).toBe(body)
+  })
+
   test('keeps waiting on a POST to the same relayer that is not one of the listed URLs', async () => {
     jest.useFakeTimers()
     const network = createKohakuNetwork(createSilentFetch(), READ_TIMEOUT, [
