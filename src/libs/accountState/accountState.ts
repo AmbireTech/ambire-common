@@ -3,7 +3,7 @@ import { concat, isAddress, ZeroAddress } from 'ethers'
 import AmbireAccountState from '../../../contracts/compiled/AmbireAccountState.json'
 import { ProviderError } from '../../classes/ProviderError'
 import { EIP_7702_DELEGATION_PREFIX, eip7702AmbireContracts } from '../../consts/7702'
-import { EIP_7702_METAMASK, ERC_4337_ENTRYPOINT } from '../../consts/deploy'
+import { EIP_7702_METAMASK, ERC_4337_ENTRYPOINT, MAX_UINT256 } from '../../consts/deploy'
 import { Account, AccountOnchainState } from '../../interfaces/account'
 import { Key } from '../../interfaces/keystore'
 import { Network } from '../../interfaces/network'
@@ -105,11 +105,52 @@ export async function getAccountState(
     )
   }
 
+  const callBlockTag = blockTag === 'pending' ? getPendingBlockTagIfSupported(network) : blockTag
+
+  /** What the account state contract returns for basic accounts, read without calling it */
+  async function getEOAsStateWithoutContract() {
+    const [currentBlock, balances, codes] = await Promise.all([
+      provider.getBlockNumber(),
+      Promise.all(accounts.map(({ addr }) => provider.getBalance(addr, callBlockTag))),
+      Promise.all(accounts.map(({ addr }) => provider.getCode(addr, callBlockTag)))
+    ])
+
+    return accounts.map(({ associatedKeys }, index) => ({
+      isDeployed: codes[index] !== '0x',
+      associatedKeys,
+      isV2: false,
+      balance: balances[index],
+      isEOA: true,
+      // the contract returns this when it can't read the nonce from the entry point
+      erc4337Nonce: MAX_UINT256,
+      isErc4337Enabled: true,
+      currentBlock: BigInt(currentBlock),
+      threshold: 0n,
+      safeVersion: ''
+    }))
+  }
+
   const eoas = accounts.filter((account) => !isSmartAccount(account)).map((account) => account.addr)
+  // Without 7702 an EOA can't use ERC-4337, so regular requests can read all of its state
+  const canReadWithoutContract = eoas.length === accounts.length && !has7702(network)
   const [accountStateResult, eoaNonces, eoaCodes] = await Promise.all([
-    deploylessAccountState.call('getAccountsState', [args], {
-      blockTag: blockTag === 'pending' ? getPendingBlockTagIfSupported(network) : blockTag
-    }),
+    deploylessAccountState
+      .call('getAccountsState', [args], { blockTag: callBlockTag })
+      .catch((e) => {
+        if (!canReadWithoutContract) throw e
+
+        // Some networks can't execute the contract, e.g. zkSync chains without an EVM emulator
+        console.warn(`Account state call failed on ${network.name}, using regular requests`, e)
+        return withTimeout(getEOAsStateWithoutContract, {
+          timeoutMs: EOA_REQUESTS_TIMEOUT_MS,
+          message: RPC_HARDCODED_ERRORS.rpcTimeout
+        }).catch((error) => {
+          throw new ProviderError({
+            originalError: error,
+            providerUrl: provider._getConnection()?.url
+          })
+        })
+      }),
     withTimeout(() => getEOAsNonce(eoas), {
       timeoutMs: EOA_REQUESTS_TIMEOUT_MS,
       message: RPC_HARDCODED_ERRORS.rpcTimeout
