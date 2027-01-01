@@ -4876,6 +4876,20 @@ describe('unlimited approval warnings', () => {
     expect(hasUnlimitedApprovalWarning(controller)).toBe(false)
   })
 
+  // The site of a WalletConnect app is the app's own claim, so an app that could not be
+  // confirmed to be a catalog site gets none of its trust
+  test('warns on a maximum approval from an app that is not confirmed to be the catalog app it claims', async () => {
+    const { controller } = await initDappVerificationBannerTest(verifiedDapp, {
+      calls: [
+        { ...approveCall(MaxUint256, verifiedDapp), isDappOriginUnverified: true }
+      ] as AccountOp['calls'],
+      erc7730Registry: EMPTY_ERC7730_REGISTRY
+    })
+    await wait(0)
+
+    expect(hasUnlimitedApprovalWarning(controller)).toBe(true)
+  })
+
   test('warns on a maximum approval when the call carries no app', async () => {
     const controller = await humanizeApproval(MaxUint256, verifiedDapp, false)
 
@@ -5738,6 +5752,20 @@ describe('SignAccountOp signing authentication', () => {
     )
 
     expect(controller.signingAuthRequirement).toBe(null)
+  })
+
+  // The site of a WalletConnect app is the app's own claim, so a confirmation the user gave to
+  // that site must not carry over to an app that could not be confirmed to be it
+  test('an authenticated dapp has to be confirmed again for a call from an app not confirmed to be it', async () => {
+    const controller = await initSigningAuth(
+      [{ to: USDC, value: 0n, data: approveData, dapp: dappA, isDappOriginUnverified: true }],
+      { dapps: [{ ...dappA, signingAuthenticated: true }] }
+    )
+
+    expect(controller.signingAuthRequirement).toEqual({
+      firstTimeRecipients: [],
+      unauthenticatedDapps: [{ id: dappA.id, name: dappA.name }]
+    })
   })
 
   test('a batch lists every unauthenticated dapp once', async () => {

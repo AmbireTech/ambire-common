@@ -1310,6 +1310,70 @@ describe('DappsController', () => {
     })
   })
 
+  describe('WalletConnect origin verification', () => {
+    test('getOrCreateDappSession follows the check of each request on a reused session', async () => {
+      const { controller } = await prepareTest()
+
+      const session = await controller.getOrCreateDappSession({
+        tabId: 1_000_070,
+        url: 'https://app.aave.com',
+        wcTopic: 'wc-topic',
+        wcOriginVerification: 'VALID'
+      })
+      const reusedSession = await controller.getOrCreateDappSession({
+        tabId: 1_000_070,
+        url: 'https://app.aave.com',
+        wcTopic: 'wc-topic',
+        wcOriginVerification: 'UNKNOWN'
+      })
+
+      expect(reusedSession).toBe(session)
+      expect(reusedSession.wcOriginVerification).toBe('UNKNOWN')
+    })
+
+    const connectFrom = async (session: Session) => {
+      const { controller } = await prepareTest()
+      await controller.setDappToConnectIfNeeded({
+        id: 1,
+        kind: 'dappConnect',
+        meta: { params: {} },
+        dappPromises: [{ id: '', resolve: () => {}, reject: () => {}, meta: {}, session }]
+      })
+
+      return controller
+    }
+
+    test('the connect prompt tells when a WalletConnect app is not confirmed to be its site', async () => {
+      const controller = await connectFrom(
+        new Session({
+          tabId: 1_000_071,
+          url: 'https://app.aave.com',
+          wcTopic: 'temp_wallet_connect_session_1',
+          wcOriginVerification: 'INVALID'
+        })
+      )
+
+      expect(controller.dappToConnectWcOriginVerification).toBe('INVALID')
+    })
+
+    test('the connect prompt shows nothing extra for a confirmed or injected app', async () => {
+      const wcController = await connectFrom(
+        new Session({
+          tabId: 1_000_072,
+          url: 'https://app.aave.com',
+          wcTopic: 'temp_wallet_connect_session_2',
+          wcOriginVerification: 'VALID'
+        })
+      )
+      const injectedController = await connectFrom(
+        new Session({ tabId: 73, windowId: 1, url: 'https://app.aave.com' })
+      )
+
+      expect(wcController.dappToConnectWcOriginVerification).toBe(null)
+      expect(injectedController.dappToConnectWcOriginVerification).toBe(null)
+    })
+  })
+
   describe('dApp session frame context', () => {
     test('getOrCreateDappSession refreshes the frame context of a reused session', async () => {
       const { controller } = await prepareTest()

@@ -15,6 +15,7 @@ import { BindedRelayerCall } from '@/libs/relayerCall/relayerCall'
 import { SwapAndBridgeFormStatus } from '@/libs/swapAndBridge/constants'
 
 import EmittableError from '../../classes/EmittableError'
+import { isWcOriginUnverified } from '../../classes/session'
 import SwapAndBridgeError from '../../classes/SwapAndBridgeError'
 import { ACCOUNT_STATE_FETCH_FALLBACK_TIMEOUT_MS } from '../../consts/account'
 import {
@@ -2735,6 +2736,8 @@ export class RequestsController extends EventEmitter implements IRequestsControl
     if (calls.some(({ to }) => to && !isAddress(to)))
       throw ethErrors.rpc.invalidParams('A call has invalid "to" field ')
 
+    const isDappOriginUnverified = isWcOriginUnverified(request.session)
+
     const paymasterService =
       isWalletSendCalls && !!request.params[0].capabilities?.paymasterService
         ? getPaymasterService(network.chainId, request.params[0].capabilities)
@@ -2749,6 +2752,7 @@ export class RequestsController extends EventEmitter implements IRequestsControl
         data: c.data?.toLowerCase() || '0x',
         value: c.value ? getBigInt(c.value) : 0n,
         dapp: dapp ?? undefined,
+        ...(isDappOriginUnverified && { isDappOriginUnverified }),
         dappPromiseId: dappPromise.id
       })),
       meta: {
@@ -2866,10 +2870,11 @@ export class RequestsController extends EventEmitter implements IRequestsControl
       )
     }
 
-    const isAutoLoginAllowedForOrigin = AutoLoginController.isAutoLoginAllowedForOrigin(
-      parsedSiwe,
-      request.session.origin
-    )
+    // A WalletConnect app that could not be confirmed to be the website it claims to be must not
+    // use that website's auto-login, nor be offered one for it
+    const isAutoLoginAllowedForOrigin =
+      AutoLoginController.isAutoLoginAllowedForOrigin(parsedSiwe, request.session.origin) &&
+      !isWcOriginUnverified(request.session)
     if (!isAutoLoginAllowedForOrigin) autoLoginStatus = 'unsupported'
 
     // Try to auto-login

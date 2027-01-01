@@ -7,9 +7,11 @@ import {
 import {
   getSessionConnectionSource,
   getSessionId,
+  getUnverifiedWcOrigin,
   Session,
   SessionInitProps,
-  SessionProp
+  SessionProp,
+  WcOriginVerification
 } from '../../classes/session'
 import {
   categoriesNotToFilterOut,
@@ -193,6 +195,12 @@ export class DappsController extends EventEmitter implements IDappsController {
    * on them gets the stronger warning.
    */
   dappToConnectImpersonation: Impersonation | null = null
+
+  /**
+   * Set when `dappToConnect` connects over WalletConnect and WalletConnect could not confirm it is
+   * the website it claims to be (see `WcOriginVerification`). Null otherwise.
+   */
+  dappToConnectWcOriginVerification: Exclude<WcOriginVerification, 'VALID'> | null = null
 
   /**
    * When the website of `dappToConnect` was last replaced. Null unless it's served from an ENS
@@ -955,6 +963,7 @@ export class DappsController extends EventEmitter implements IDappsController {
     url,
     wcTopic,
     isWcFromInAppBrowser,
+    wcOriginVerification,
     frameId,
     topFrameUrl
   }: SessionInitProps) {
@@ -968,6 +977,7 @@ export class DappsController extends EventEmitter implements IDappsController {
       // The session id has no per-document component, so a reused session may come from an
       // earlier visit. Refresh the frame context instead of trusting what it was created with.
       existingSession.updateFrameContext({ frameId, topFrameUrl })
+      existingSession.updateWcOriginVerification(wcOriginVerification)
       return existingSession
     }
 
@@ -977,6 +987,7 @@ export class DappsController extends EventEmitter implements IDappsController {
       url,
       wcTopic,
       isWcFromInAppBrowser,
+      wcOriginVerification,
       frameId,
       topFrameUrl
     })
@@ -1986,6 +1997,7 @@ export class DappsController extends EventEmitter implements IDappsController {
           this.#dappToConnectContextStatus = undefined
           this.dappToConnectImpersonation = null
           this.#dappToConnectSession = dappPromises[0].session
+          this.dappToConnectWcOriginVerification = getUnverifiedWcOrigin(dappPromises[0].session)
           const ensName = getEnsNameFromGatewayUrl(dapp.url)
           this.dappToConnectWebsiteContentUpdate = ensName ? { status: 'LOADING' } : null
           this.emitUpdate()
@@ -2006,6 +2018,7 @@ export class DappsController extends EventEmitter implements IDappsController {
         this.#dappToConnectContextStatus = undefined
         this.dappToConnectImpersonation = null
         this.#dappToConnectSession = undefined
+        this.dappToConnectWcOriginVerification = null
         this.dappToConnectWebsiteContentUpdate = null
         this.emitUpdate()
       }

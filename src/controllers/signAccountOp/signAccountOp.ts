@@ -112,7 +112,11 @@ import {
   buildRawTransaction,
   isTxnAlreadyKnown
 } from '../../libs/broadcast/broadcast'
-import { getUnauthenticatedDapps, isSigningAuthPlatform } from '../../libs/dapps/helpers'
+import {
+  getDappForSigningAuth,
+  getUnauthenticatedDapps,
+  isSigningAuthPlatform
+} from '../../libs/dapps/helpers'
 import { withDecodedCalls } from '../../libs/decodeCall'
 import { PaymasterErrorReponse, PaymasterSuccessReponse, Sponsor } from '../../libs/erc7677/types'
 import { getHumanReadableBroadcastError } from '../../libs/errorHumanizer'
@@ -492,9 +496,16 @@ export class SignAccountOpController
     let didSuppressWarning = false
 
     const humanization = this.#humanization.map((call, index) => {
-      const dappUrl = this.accountOp.calls[index]?.dapp?.url
-      // an app with no url is never trusted - a request of unknown origin is not a safer one
-      if (!dappUrl || !this.#dapps.isDappInDefaultCatalog(dappUrl)) return call
+      const accountOpCall = this.accountOp.calls[index]
+      const dappUrl = accountOpCall?.dapp?.url
+      // an app with no url is never trusted - a request of unknown origin is not a safer one.
+      // Neither is an app that could not be confirmed to be the website it claims to be
+      if (
+        !dappUrl ||
+        accountOpCall.isDappOriginUnverified ||
+        !this.#dapps.isDappInDefaultCatalog(dappUrl)
+      )
+        return call
 
       const warnings = call.warnings?.filter(
         (warning) => warning.code !== UNLIMITED_APPROVAL_WARNING_CODE
@@ -966,7 +977,9 @@ export class SignAccountOpController
 
     const unauthenticatedDapps = getUnauthenticatedDapps(
       this.#accountOp.calls.map((call) =>
-        call.dapp?.id ? this.#dapps.getDapp(call.dapp.id) : undefined
+        call.dapp?.id
+          ? getDappForSigningAuth(this.#dapps.getDapp(call.dapp.id), !!call.isDappOriginUnverified)
+          : undefined
       )
     )
 

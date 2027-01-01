@@ -310,6 +310,19 @@ export function isSigningAuthPlatform(platform?: Platform): boolean {
 }
 
 /**
+ * The stored dapp as a signing request from an app that could not be confirmed to be it should
+ * see it: never confirmed for signing, as the user's confirmation was given to the real website.
+ */
+export function getDappForSigningAuth(
+  dapp: Dapp | undefined,
+  isDappOriginUnverified: boolean
+): Dapp | undefined {
+  if (!dapp || !isDappOriginUnverified) return dapp
+
+  return { ...dapp, signingAuthenticated: false }
+}
+
+/**
  * Which of these stored dapps the user has not yet confirmed their password/biometrics to sign
  * for, deduplicated and in the order they came in. A dapp the catalog does not know (`undefined`)
  * is skipped: there is nowhere to remember the confirmation, so asking would repeat on every request.
