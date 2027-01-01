@@ -65,6 +65,7 @@ import {
   MainKeyOld,
   ReadyToAddKeys,
   SigningAuthResult,
+  StoredDeviceSecret,
   StoredKey,
   StoredKeystoreSeed,
   StoredLatticeSession,
@@ -147,6 +148,17 @@ const getLatticeSessionPayload = (stored: StoredLatticeSession): AESGCMEncrypted
   return tryParseGcmPayload(stored.encrypted)
 }
 
+/** The `version` of a saved device secret (see `StoredDeviceSecret`) this app writes and reads */
+const DEVICE_SECRET_VERSION = 1
+
+/** A device secret saved before the first password is set, not encrypted yet */
+type DeviceSecretToAdd = Pick<StoredDeviceSecret, 'keyType' | 'deviceId'> & { secret: string }
+
+const isSameDevice = (
+  a: Pick<StoredDeviceSecret, 'keyType' | 'deviceId'>,
+  b: Pick<StoredDeviceSecret, 'keyType' | 'deviceId'>
+) => a.keyType === b.keyType && a.deviceId === b.deviceId
+
 const KEYSTORE_UNEXPECTED_ERROR_MESSAGE =
   'Keystore unexpected error. If the problem persists, please contact support.'
 
@@ -226,6 +238,21 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
    * would otherwise bring back an older session
    */
   #latticeSessionChanges: Promise<void> = Promise.resolve()
+
+  /** The saved device secrets, still encrypted. Read through `getDeviceSecrets` */
+  #deviceSecrets: StoredDeviceSecret[] = []
+
+  /**
+   * The device secrets saved before the first password is set (on the first setup). Saved once
+   * it is set (see `#addQueuedKeysAndSeeds`).
+   */
+  #deviceSecretsToAddOnKeystoreReady: DeviceSecretToAdd[] = []
+
+  /**
+   * The writes of `#deviceSecrets` to the storage, chained so that a slower write finishing
+   * last can't bring back an older list
+   */
+  #deviceSecretWrites: Promise<void> = Promise.resolve()
 
   /**
    * Whether the stored recovery phrases have been read. False if reading failed, when `seeds` may
@@ -315,12 +342,14 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
   async #load() {
     try {
-      const [keystoreSeeds, keyStoreUid, keystoreKeys, latticeSession] = await Promise.all([
-        this.#storage.get('keystoreSeeds', []),
-        this.#storage.get('keyStoreUid', null),
-        this.#storage.get('keystoreKeys', []),
-        this.#storage.get('keystoreLatticeSession', null)
-      ])
+      const [keystoreSeeds, keyStoreUid, keystoreKeys, latticeSession, deviceSecrets] =
+        await Promise.all([
+          this.#storage.get('keystoreSeeds', []),
+          this.#storage.get('keyStoreUid', null),
+          this.#storage.get('keystoreKeys', []),
+          this.#storage.get('keystoreLatticeSession', null),
+          this.#storage.get('keystoreDeviceSecrets', [])
+        ])
       this.keyStoreUid = keyStoreUid
       this.#keystoreSeeds = keystoreSeeds.map((s) => {
         if (s.id) return s
@@ -332,6 +361,7 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
       this.areSeedsLoaded = true
       this.#keystoreKeys = keystoreKeys
       this.#latticeSession = latticeSession
+      this.#deviceSecrets = deviceSecrets
     } catch (e: any) {
       this.emitError({
         message:
@@ -362,6 +392,7 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
     this.#seedsToAddOnKeystoreReady = []
     this.#internalKeysToAddOnKeystoreReady = []
+    this.#deviceSecretsToAddOnKeystoreReady = []
     this.emitUpdate()
   }
 
@@ -1189,7 +1220,8 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     const hasQueuedData =
       !!this.#seedsToAddOnKeystoreReady.length ||
       !!this.#internalKeysToAddOnKeystoreReady.length ||
-      !!this.#externalKeysToAddOnKeystoreReady.length
+      !!this.#externalKeysToAddOnKeystoreReady.length ||
+      !!this.#deviceSecretsToAddOnKeystoreReady.length
 
     if (!hasQueuedData) return
 
@@ -1205,6 +1237,7 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
       await this.#addSeeds(seedsToAdd, false)
       await this.#addKeys(internalKeysToAdd)
       await this.#addKeysExternallyStored(externalKeysToAdd)
+      await this.#addQueuedDeviceSecrets()
     } catch (error: any) {
       this.emitError({
         level: 'major',
@@ -1573,11 +1606,13 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
   async removeKey(addr: Key['addr'], type: Key['type']) {
     await this.initialLoadPromise
-    this.#removeKeyFromMemory(addr, type)
+    const removedKey = this.#removeKeyFromMemory(addr, type)
     await this.#storage.set('keystoreKeys', this.#keystoreKeys)
+    await this.#removeUnusedDeviceSecret(removedKey)
   }
 
-  #removeKeyFromMemory(addr: Key['addr'], type: Key['type']) {
+  /** Removes the key from memory only, and returns it */
+  #removeKeyFromMemory(addr: Key['addr'], type: Key['type']): StoredKey {
     if (!this.isUnlocked)
       throw new EmittableError({
         message:
@@ -1586,7 +1621,8 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
         error: new Error('keystore: not unlocked')
       })
     const keys = this.#keystoreKeys
-    if (!keys.find((x) => x.addr === addr && x.type === type))
+    const keyToRemove = keys.find((x) => x.addr === addr && x.type === type)
+    if (!keyToRemove)
       throw new EmittableError({
         message: KEYSTORE_UNEXPECTED_ERROR_MESSAGE,
         level: 'major',
@@ -1600,6 +1636,8 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
 
       return !isMatching
     })
+
+    return keyToRemove
   }
 
   /**
@@ -1609,9 +1647,10 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
   async deleteKey(addr: Key['addr'], type: Key['type']) {
     await this.withStatus('deleteKey', async () => {
       await this.initialLoadPromise
-      this.#removeKeyFromMemory(addr, type)
+      const removedKey = this.#removeKeyFromMemory(addr, type)
       this.emitUpdate()
       await this.#storage.set('keystoreKeys', this.#keystoreKeys)
+      await this.#removeUnusedDeviceSecret(removedKey)
     })
   }
 
@@ -2087,6 +2126,178 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
     await this.#storage.set('keystoreLatticeSession', session)
   }
 
+  /**
+   * The key types that have a device secret saved, or waiting for the first password. E.g. the
+   * Ambire Ice connect screen checks for `ambire` to know if it has to pair first.
+   */
+  get keyTypesWithDeviceSecrets(): ExternalKey['type'][] {
+    const keyTypes = [...this.#deviceSecrets, ...this.#deviceSecretsToAddOnKeystoreReady].map(
+      ({ keyType }) => keyType
+    )
+
+    return [...new Set(keyTypes)]
+  }
+
+  /**
+   * Saves a secret a hardware wallet needs to stay connected to this app (e.g. the pairing of
+   * an Ambire Ice), encrypted, in place of the one saved for that device before. The keystore
+   * doesn't read it: the caller decides what's in it. Before the first password is set, it's
+   * kept in memory and saved once the password is. Replies to `requestId` when the UI waits for
+   * it. A failure is reported, and the caller then has to get the secret again.
+   */
+  async saveDeviceSecret(
+    keyType: ExternalKey['type'],
+    deviceId: string,
+    secret: string,
+    requestId?: string
+  ) {
+    try {
+      await this.#saveDeviceSecret({ keyType, deviceId, secret })
+      if (requestId) this.#ui.message.sendUiMessage({ requestId, ok: true })
+    } catch (error: any) {
+      const message = "Couldn't save the connection to your hardware wallet. Please try again."
+      this.emitError({
+        level: 'silent',
+        message,
+        error: error instanceof Error ? error : new Error('keystore: saving a device secret failed')
+      })
+      if (requestId) this.#ui.message.sendUiMessage({ requestId, ok: false, error: message })
+    }
+  }
+
+  async #saveDeviceSecret(toAdd: DeviceSecretToAdd) {
+    await this.initialLoadPromise
+    if (!toAdd.keyType) throw new Error('keystore: no key type for the device secret')
+    if (!toAdd.deviceId) throw new Error('keystore: no device id for the device secret')
+    if (!toAdd.secret) throw new Error('keystore: no device secret to save')
+
+    if (!this.isReadyToStoreKeys) {
+      this.#deviceSecretsToAddOnKeystoreReady = [
+        ...this.#deviceSecretsToAddOnKeystoreReady.filter((queued) => !isSameDevice(queued, toAdd)),
+        toAdd
+      ]
+      this.emitUpdate()
+      return
+    }
+    if (!this.#mainKey) throw new Error('keystore: not unlocked')
+
+    const encrypted = await encryptWithKey(this.#mainKey, toUtf8Bytes(toAdd.secret))
+    this.#deviceSecrets = [
+      ...this.#deviceSecrets.filter((stored) => !isSameDevice(stored, toAdd)),
+      {
+        keyType: toAdd.keyType,
+        deviceId: toAdd.deviceId,
+        version: DEVICE_SECRET_VERSION,
+        encrypted
+      }
+    ]
+    this.emitUpdate()
+    await this.#writeDeviceSecrets()
+  }
+
+  /**
+   * The saved secrets of the devices of a key type, decrypted, and the ones waiting for the
+   * first password. A saved secret this app can't read (damaged, or saved by another version)
+   * is removed and reported, so that device has to be connected again. Throws when locked.
+   */
+  async getDeviceSecrets(keyType: ExternalKey['type']): Promise<string[]> {
+    await this.initialLoadPromise
+    const queuedSecrets = this.#deviceSecretsToAddOnKeystoreReady
+      .filter((queued) => queued.keyType === keyType)
+      .map(({ secret }) => secret)
+    // Nothing can be saved before the first password, so only the queued ones exist
+    if (!this.isReadyToStoreKeys) return queuedSecrets
+    if (!this.#mainKey) throw new Error('keystore: not unlocked')
+
+    const mainKey = this.#mainKey
+    const secrets: string[] = []
+    const unreadableEntries: StoredDeviceSecret[] = []
+    for (const stored of this.#deviceSecrets.filter((entry) => entry.keyType === keyType)) {
+      try {
+        // `tryParseGcmPayload` throws when it looks encrypted but is malformed
+        const payload =
+          stored.version === DEVICE_SECRET_VERSION ? tryParseGcmPayload(stored.encrypted) : null
+        if (!payload) throw new Error('keystore: unsupported device secret format')
+        secrets.push(toUtf8String(await decryptWithKey(mainKey, payload)))
+      } catch {
+        // The original error isn't reported, as the decoding ones can include the decrypted bytes
+        unreadableEntries.push(stored)
+      }
+    }
+
+    if (unreadableEntries.length) {
+      this.emitError({
+        level: 'silent',
+        message: 'A saved connection to your hardware wallet could not be read, so it was removed.',
+        error: new Error('keystore: could not read a saved device secret')
+      })
+      // A secret saved meanwhile is a new entry, not the one that couldn't be read
+      this.#deviceSecrets = this.#deviceSecrets.filter(
+        (stored) => !unreadableEntries.includes(stored)
+      )
+      this.emitUpdate()
+      await this.#writeDeviceSecrets()
+    }
+
+    return [...secrets, ...queuedSecrets]
+  }
+
+  /** Saves the device secrets saved before the first password was set */
+  async #addQueuedDeviceSecrets() {
+    for (const queued of this.#deviceSecretsToAddOnKeystoreReady) {
+      await this.#saveDeviceSecret(queued)
+      // Dropped from the queue only once saved, so it can be read all along. Unless a newer
+      // secret was queued for that device meanwhile.
+      this.#deviceSecretsToAddOnKeystoreReady = this.#deviceSecretsToAddOnKeystoreReady.filter(
+        (entry) => entry !== queued
+      )
+    }
+  }
+
+  /**
+   * Removes the secret of the device a removed key was on, once no key left is on that device.
+   * A failure is only reported, as the key is removed anyway.
+   */
+  async #removeUnusedDeviceSecret(removedKey: StoredKey) {
+    if (removedKey.type === 'internal') return
+
+    const device = { keyType: removedKey.type, deviceId: removedKey.meta.deviceId }
+    const isDeviceStillUsed = this.#keystoreKeys.some(
+      (key) =>
+        key.type !== 'internal' &&
+        isSameDevice({ keyType: key.type, deviceId: key.meta.deviceId }, device)
+    )
+    if (isDeviceStillUsed) return
+
+    // Only a saved secret can be here: keys are removed only when unlocked, so after the first
+    // password was set and the secrets queued before it were saved
+    if (!this.#deviceSecrets.some((stored) => isSameDevice(stored, device))) return
+
+    this.#deviceSecrets = this.#deviceSecrets.filter((stored) => !isSameDevice(stored, device))
+    this.emitUpdate()
+    try {
+      await this.#writeDeviceSecrets()
+    } catch (error: any) {
+      this.emitError({
+        level: 'silent',
+        message: 'Could not remove the saved connection to your hardware wallet.',
+        error:
+          error instanceof Error ? error : new Error('keystore: removing a device secret failed')
+      })
+    }
+  }
+
+  /** Stores `#deviceSecrets`, as it is once the writes called before are done */
+  #writeDeviceSecrets(): Promise<void> {
+    const result = this.#deviceSecretWrites.then(() =>
+      this.#storage.set('keystoreDeviceSecrets', this.#deviceSecrets)
+    )
+    // The caller gets a failed write's error through `result`, while the queue moves on
+    this.#deviceSecretWrites = result.catch(() => undefined)
+
+    return result
+  }
+
   async getSavedSeed(id: string): Promise<KeystoreSeed> {
     await this.initialLoadPromise
 
@@ -2474,7 +2685,8 @@ export class KeystoreController extends EventEmitter implements IKeystoreControl
       isPasswordUnlockRequired: this.isPasswordUnlockRequired,
       hasKeystoreTempSeed: this.hasKeystoreTempSeed,
       hasTempSeed: this.hasTempSeed,
-      isReadyToStoreKeys: this.isReadyToStoreKeys
+      isReadyToStoreKeys: this.isReadyToStoreKeys,
+      keyTypesWithDeviceSecrets: this.keyTypesWithDeviceSecrets
     }
   }
 }

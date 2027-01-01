@@ -181,6 +181,20 @@ export type StoredLatticeSession = {
   encrypted: AESGCMEncrypted
 }
 
+/**
+ * A secret a hardware wallet needs to stay connected to this app (e.g. the pairing of an Ambire
+ * Ice: the host key and the credential the device issued for it), one per key type and device
+ * id (the `meta.deviceId` of its keys). The keystore doesn't read it, the app that saved it
+ * does. It is encrypted with the main key, stored apart from the keys and seeds and never
+ * synced. `version` changes when the stored shape does, as in `StoredLatticeSession`.
+ */
+export type StoredDeviceSecret = {
+  keyType: ExternalKey['type']
+  deviceId: string
+  version: number
+  encrypted: AESGCMEncrypted
+}
+
 export type MainKeyEncryptedWithSecret = {
   id: string
   scryptParams: ScryptParams

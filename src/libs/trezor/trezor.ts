@@ -63,6 +63,9 @@ export const getMessageFromTrezorErrorCode = (
   if (errorCode === 'Device_CallInProgress')
     return `${deviceName} device busy. Please make sure there are no pending requests on the device.`
 
+  // A message without a code is Ambire's own (e.g. from the Ambire Ice), already written for the user
+  if (!errorCode && errorMsg) return errorMsg
+
   return `${errorMsg} (${errorCode ?? 'no error code incoming'})`
 }
 

@@ -2453,3 +2453,215 @@ describe('KeystoreController keys this device cannot sign with', () => {
     })
   })
 })
+
+describe('KeystoreController device secrets', () => {
+  suppressConsoleBeforeEach()
+
+  // Shaped like what the extension saves for an Ambire Ice: the host key and the credential the
+  // device issued. The keystore doesn't read it.
+  const PAIRING = JSON.stringify({ hostStaticKey: 'ab'.repeat(32), credential: 'c0ffee' })
+  const NEWER_PAIRING = JSON.stringify({ hostStaticKey: 'cd'.repeat(32), credential: 'beef' })
+  const OTHER_DEVICE_PAIRING = JSON.stringify({
+    hostStaticKey: 'ef'.repeat(32),
+    credential: 'f00d'
+  })
+  // Saved for another key type under the same device id, to check they're kept apart
+  const OTHER_KEY_TYPE_SECRET = 'other-key-type-secret'
+
+  let storage: ReturnType<typeof produceMemoryStore>
+  let storageCtrl: StorageController
+  let keystoreCtrl: IKeystoreController
+
+  const createKeystore = () =>
+    new KeystoreController(
+      'default',
+      storageCtrl,
+      { ...keystoreSigners, ambire: LedgerSigner },
+      new UiController({ uiManager })
+    )
+
+  const getStoredEntries = () => storage.get('keystoreDeviceSecrets', [])
+  const getStoredDevices = async () =>
+    (await getStoredEntries()).map(({ keyType, deviceId }) => `${keyType}:${deviceId}`)
+
+  const createIceKey = (
+    addr: string,
+    deviceId: string
+  ): HdExternalKey & { dedicatedToOneSA: boolean } => ({
+    addr,
+    type: 'ambire',
+    label: `Ambire Ice ${addr}`,
+    dedicatedToOneSA: false,
+    meta: {
+      deviceId,
+      deviceModel: 'Ice',
+      hdPathTemplate: BIP44_STANDARD_DERIVATION_TEMPLATE,
+      index: 0,
+      createdAt: null
+    }
+  })
+  const FIRST_KEY = createIceKey('0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045', 'ICE-1')
+  const SECOND_KEY = createIceKey('0xe95DB32209A2E132B262Ab12BAFf8F6007e30254', 'ICE-1')
+  const OTHER_DEVICE_KEY = createIceKey('0x77777777789A8BBEE6C64381e5E89E501fb0e4c8', 'ICE-2')
+
+  beforeEach(async () => {
+    storage = produceMemoryStore()
+    storageCtrl = new StorageController(storage)
+    keystoreCtrl = createKeystore()
+    await keystoreCtrl.addSecret('password', pass, '', false)
+    await keystoreCtrl.unlockWithSecret('password', pass)
+  })
+
+  test('saves one encrypted secret per key type and device, and reads them back after a restart', async () => {
+    expect(keystoreCtrl.keyTypesWithDeviceSecrets).toEqual([])
+    await expect(keystoreCtrl.getDeviceSecrets('ambire')).resolves.toEqual([])
+
+    await keystoreCtrl.saveDeviceSecret('ambire', 'ICE-1', PAIRING)
+    await keystoreCtrl.saveDeviceSecret('ambire', 'ICE-2', OTHER_DEVICE_PAIRING)
+    await keystoreCtrl.saveDeviceSecret('lattice', 'ICE-1', OTHER_KEY_TYPE_SECRET)
+    // Saving for the same device again replaces its secret, not the other devices' ones
+    await keystoreCtrl.saveDeviceSecret('ambire', 'ICE-1', NEWER_PAIRING)
+
+    expect(keystoreCtrl.keyTypesWithDeviceSecrets).toEqual(['ambire', 'lattice'])
+    await expect(getStoredDevices()).resolves.toEqual([
+      'ambire:ICE-2',
+      'lattice:ICE-1',
+      'ambire:ICE-1'
+    ])
+    const stored = await getStoredEntries()
+    expect(stored[0]).toEqual({
+      keyType: 'ambire',
+      deviceId: 'ICE-2',
+      version: 1,
+      encrypted: { cipherType: 'AES-GCM', ciphertext: expect.any(String), iv: expect.any(String) }
+    })
+    const storedText = JSON.stringify(stored)
+    ;[
+      'ab'.repeat(32),
+      'cd'.repeat(32),
+      'ef'.repeat(32),
+      'c0ffee',
+      'beef',
+      'f00d',
+      OTHER_KEY_TYPE_SECRET
+    ].forEach((secret) => expect(storedText).not.toContain(secret))
+
+    const restartedKeystore = createKeystore()
+    await restartedKeystore.unlockWithSecret('password', pass)
+    expect(restartedKeystore.keyTypesWithDeviceSecrets).toEqual(['ambire', 'lattice'])
+    await expect(restartedKeystore.getDeviceSecrets('ambire')).resolves.toEqual([
+      OTHER_DEVICE_PAIRING,
+      NEWER_PAIRING
+    ])
+    await expect(restartedKeystore.getDeviceSecrets('lattice')).resolves.toEqual([
+      OTHER_KEY_TYPE_SECRET
+    ])
+  })
+
+  test('replies to the UI that waits for the save', async () => {
+    const sendUiMessage = jest.spyOn(uiManager.message, 'sendUiMessage')
+
+    await keystoreCtrl.saveDeviceSecret('ambire', 'ICE-1', PAIRING, 'request-id')
+    // Read from the calls, as the mocked `sendUiMessage` is typed without parameters
+    expect(sendUiMessage.mock.calls).toContainEqual([{ requestId: 'request-id', ok: true }])
+
+    keystoreCtrl.lock()
+    await keystoreCtrl.saveDeviceSecret('ambire', 'ICE-1', NEWER_PAIRING, 'locked-request-id')
+    expect(sendUiMessage.mock.calls).toContainEqual([
+      {
+        requestId: 'locked-request-id',
+        ok: false,
+        error: "Couldn't save the connection to your hardware wallet. Please try again."
+      }
+    ])
+    sendUiMessage.mockRestore()
+  })
+
+  test('when locked, refuses to save or read, and keeps what is saved', async () => {
+    await keystoreCtrl.saveDeviceSecret('ambire', 'ICE-1', PAIRING)
+    const storedBefore = await getStoredEntries()
+    keystoreCtrl.lock()
+
+    await keystoreCtrl.saveDeviceSecret('ambire', 'ICE-1', NEWER_PAIRING)
+    await expect(keystoreCtrl.getDeviceSecrets('ambire')).rejects.toThrow('keystore: not unlocked')
+    await expect(getStoredEntries()).resolves.toEqual(storedBefore)
+
+    await keystoreCtrl.unlockWithSecret('password', pass)
+    await expect(keystoreCtrl.getDeviceSecrets('ambire')).resolves.toEqual([PAIRING])
+  })
+
+  test('keeps a secret saved before the first password in memory, and saves it once the password is set', async () => {
+    storage = produceMemoryStore()
+    storageCtrl = new StorageController(storage)
+    const newKeystore = createKeystore()
+
+    await newKeystore.saveDeviceSecret('ambire', 'ICE-1', PAIRING)
+    // Saving for the same device again replaces the queued one
+    await newKeystore.saveDeviceSecret('ambire', 'ICE-1', NEWER_PAIRING)
+
+    expect(newKeystore.keyTypesWithDeviceSecrets).toEqual(['ambire'])
+    await expect(newKeystore.getDeviceSecrets('ambire')).resolves.toEqual([NEWER_PAIRING])
+    await expect(newKeystore.getDeviceSecrets('lattice')).resolves.toEqual([])
+    await expect(getStoredEntries()).resolves.toEqual([])
+
+    await newKeystore.addSecret('password', pass, '', true)
+
+    await expect(getStoredDevices()).resolves.toEqual(['ambire:ICE-1'])
+    expect(JSON.stringify(await getStoredEntries())).not.toContain('cd'.repeat(32))
+    await expect(newKeystore.getDeviceSecrets('ambire')).resolves.toEqual([NEWER_PAIRING])
+  })
+
+  test("removes a device's secret once its last key is removed", async () => {
+    await keystoreCtrl.addKeysExternallyStored([FIRST_KEY, SECOND_KEY, OTHER_DEVICE_KEY])
+    await keystoreCtrl.saveDeviceSecret('ambire', 'ICE-1', PAIRING)
+    await keystoreCtrl.saveDeviceSecret('ambire', 'ICE-2', OTHER_DEVICE_PAIRING)
+    await keystoreCtrl.saveDeviceSecret('lattice', 'ICE-1', OTHER_KEY_TYPE_SECRET)
+
+    await keystoreCtrl.removeKey(FIRST_KEY.addr, 'ambire')
+    // Still has a key on that device
+    await expect(getStoredDevices()).resolves.toEqual([
+      'ambire:ICE-1',
+      'ambire:ICE-2',
+      'lattice:ICE-1'
+    ])
+
+    await keystoreCtrl.deleteKey(SECOND_KEY.addr, 'ambire')
+    // The secret of another key type under the same device id stays
+    await expect(getStoredDevices()).resolves.toEqual(['ambire:ICE-2', 'lattice:ICE-1'])
+    await expect(keystoreCtrl.getDeviceSecrets('ambire')).resolves.toEqual([OTHER_DEVICE_PAIRING])
+
+    await keystoreCtrl.removeKey(OTHER_DEVICE_KEY.addr, 'ambire')
+    expect(keystoreCtrl.keyTypesWithDeviceSecrets).toEqual(['lattice'])
+    await expect(getStoredDevices()).resolves.toEqual(['lattice:ICE-1'])
+  })
+
+  describe('a saved secret this app cannot read', () => {
+    test("is removed and reported without its contents, keeping the other devices' secrets", async () => {
+      await keystoreCtrl.saveDeviceSecret('ambire', 'ICE-1', PAIRING)
+      await keystoreCtrl.saveDeviceSecret('ambire', 'ICE-2', OTHER_DEVICE_PAIRING)
+      const [firstDeviceEntry, otherDeviceEntry] = await getStoredEntries()
+      await storage.set('keystoreDeviceSecrets', [
+        { ...firstDeviceEntry!, version: 2 },
+        otherDeviceEntry!,
+        {
+          keyType: 'ambire',
+          deviceId: 'ICE-3',
+          version: 1,
+          encrypted: { cipherType: 'AES-GCM', ciphertext: 42 }
+        }
+      ])
+      const restartedKeystore = createKeystore()
+      await restartedKeystore.unlockWithSecret('password', pass)
+      const emittedErrors: ErrorRef[] = []
+      restartedKeystore.onError((error) => emittedErrors.push(error))
+
+      await expect(restartedKeystore.getDeviceSecrets('ambire')).resolves.toEqual([
+        OTHER_DEVICE_PAIRING
+      ])
+
+      await expect(getStoredDevices()).resolves.toEqual(['ambire:ICE-2'])
+      expect(emittedErrors).toEqual([expect.objectContaining({ level: 'silent' })])
+      expect(emittedErrors[0]!.error.message).toBe('keystore: could not read a saved device secret')
+    })
+  })
+})
