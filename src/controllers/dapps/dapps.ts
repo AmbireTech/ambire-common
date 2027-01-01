@@ -1578,7 +1578,9 @@ export class DappsController extends EventEmitter implements IDappsController {
     )
   }
 
-  removeAccountData(address: string) {
+  async removeAccountData(address: string) {
+    const dappIdsWithoutAllowedAccounts: string[] = []
+
     this.#dapps.forEach((dapp) => {
       if (!dapp.accountPreferences) return
 
@@ -1599,25 +1601,34 @@ export class DappsController extends EventEmitter implements IDappsController {
         return
       }
 
+      // Disconnect the dapp if the removed account was the only one with access. Its
+      // preferences go with the connection, so it never falls back to seeing every account
+      if (!newAccounts.length) {
+        dappIdsWithoutAllowedAccounts.push(dapp.id)
+        return
+      }
+
       this.#dapps.set(dapp.id, {
         ...dapp,
-        // Disconnect the dapp if the removed account was the only one with access
-        isConnected: newAccounts.length > 0,
-        // Also delete preferences in this case
-        accountPreferences: newAccounts.length
-          ? {
-              ...dapp.accountPreferences,
-              accounts: newAccounts,
-              selectedAccount: isSelectedAccountRemoved
-                ? newAccounts[0]!
-                : dapp.accountPreferences.selectedAccount,
-              // The account picked for the dapp is gone, so it follows the wallet again
-              ...(isSelectedAccountRemoved && { isSelectedAccountPinned: false })
-            }
-          : undefined
+        accountPreferences: {
+          ...dapp.accountPreferences,
+          accounts: newAccounts,
+          selectedAccount: isSelectedAccountRemoved
+            ? newAccounts[0]!
+            : dapp.accountPreferences.selectedAccount,
+          // The account picked for the dapp is gone, so it follows the wallet again
+          ...(isSelectedAccountRemoved && { isSelectedAccountPinned: false })
+        }
       })
     })
 
+    for (const id of dappIdsWithoutAllowedAccounts) {
+      // Only a connected dapp gets events, so it's told before its connection is removed
+      await this.broadcastDappSessionEvent('disconnect', undefined, id)
+      this.updateDapp(id, { connectedSources: [], accountPreferences: undefined })
+    }
+
+    await this.#storage.set('dappsV2', Array.from(this.#dapps.values()))
     this.emitUpdate()
   }
 
