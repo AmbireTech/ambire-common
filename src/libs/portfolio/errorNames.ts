@@ -8,5 +8,7 @@ export const PORTFOLIO_LIB_ERROR_NAMES = {
   /** One or more cena request has failed */
   PriceFetchError: 'PriceFetchError',
   /** Defi discovery failed */
-  DefiDiscoveryError: 'DefiDiscoveryError'
+  DefiDiscoveryError: 'DefiDiscoveryError',
+  /** One or more NFT requests failed, the tokens and the other NFTs are still returned */
+  NftFetchError: 'NftFetchError'
 }
