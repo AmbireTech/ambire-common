@@ -245,6 +245,22 @@ describe('getEnsExpiry', () => {
     expect(id).toBe(BigInt(labelhash('alice')))
   })
 
+  it('reads the 2LDs of `registrarTld` from the registrar, and every other name from the NameWrapper', async () => {
+    const callMock = mockGetExpiry(() => ({
+      expiry: 2_000_000_000n,
+      gracePeriod: GRACE_PERIOD_SECONDS,
+      blockTimestamp: BLOCK_TIMESTAMP
+    }))
+
+    await getEnsExpiry(STUB_PROVIDER, { name: 'alice.asi', registrarTld: 'asi' })
+    await getEnsExpiry(STUB_PROVIDER, { name: 'sub.alice.asi', registrarTld: 'asi' })
+    await getEnsExpiry(STUB_PROVIDER, { name: 'alice.eth', registrarTld: 'asi' })
+    await getEnsExpiry(STUB_PROVIDER, { name: 'alice.asi' })
+
+    expect(callMock.mock.calls.map(([, args]) => args[0])).toEqual([true, false, false, false])
+    expect(callMock.mock.calls[0]![1][3]).toBe(BigInt(labelhash('alice')))
+  })
+
   it('honours the `contract` override: forces the NameWrapper for a .eth 2LD', async () => {
     const wrapperExpirySeconds = BigInt(
       Math.floor(new Date('2034-09-01T00:00:00Z').getTime() / 1000)

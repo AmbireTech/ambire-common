@@ -1,7 +1,7 @@
 import { RPCProvider } from '@/interfaces/provider'
 import { NameExpiry, ReverseLookupResult } from '@/services/ensDomains/ensDomains'
 
-export type NameServiceId = 'ens' | 'namoshi' | 'gns' | 'wns'
+export type NameServiceId = 'ens' | 'namoshi' | 'gns' | 'wns' | 'asi'
 
 export type NetworkMode = 'mainnet' | 'testnet'
 

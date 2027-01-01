@@ -18,6 +18,7 @@ const ensResolver = DEFAULT_RESOLVERS.find((r) => r.id === 'ens')!
 const namoshiResolver = DEFAULT_RESOLVERS.find((r) => r.id === 'namoshi')!
 const gnsResolver = DEFAULT_RESOLVERS.find((r) => r.id === 'gns')!
 const wnsResolver = DEFAULT_RESOLVERS.find((r) => r.id === 'wns')!
+const asiResolver = DEFAULT_RESOLVERS.find((r) => r.id === 'asi')!
 
 describe('matchNameResolver / getNameService', () => {
   it('routes a specific TLD to its service and everything else to the ENS fallback', () => {
@@ -27,6 +28,11 @@ describe('matchNameResolver / getNameService', () => {
     expect(getNameService('satoshi.btc')?.id).toBe('namoshi')
     expect(getNameService('donnoh.gwei')?.id).toBe('gns')
     expect(getNameService('ross.wei')?.id).toBe('wns')
+    expect(getNameService('x402.asi')?.id).toBe('asi')
+    expect(getNameService('sub.x402.ASI')?.id).toBe('asi')
+    // Only the TLD counts
+    expect(getNameService('x402.asi.eth')?.id).toBe('ens')
+    expect(getNameService('basi')?.id).toBe('ens')
   })
 
   it('does not confuse .gwei (GNS) with .wei (WNS)', () => {
@@ -110,7 +116,8 @@ describe('name service metadata (derived from resolvers)', () => {
       ens: 'ENS',
       namoshi: 'Namoshi',
       gns: 'GNS',
-      wns: 'WNS'
+      wns: 'WNS',
+      asi: 'ASI Names'
     })
     // Kept in sync with the id list, so a new service is covered without extra edits.
     expect(Object.keys(NAME_SERVICE_LABELS).sort()).toEqual([...NAME_SERVICE_IDS].sort())
@@ -137,9 +144,10 @@ describe('getSearchableNames', () => {
 })
 
 describe('resolver capabilities', () => {
-  it('marks ENS and WNS as expirable (ENS-compatible services share the ENS path but have no registrar)', () => {
+  it('marks ENS, WNS and ASI Names as expirable (ENS-compatible services share the ENS path but have no registrar)', () => {
     expect(ensResolver.capabilities.expiry).toBe(true)
     expect(wnsResolver.capabilities.expiry).toBe(true)
+    expect(asiResolver.capabilities.expiry).toBe(true)
     expect(namoshiResolver.capabilities.expiry).toBe(false)
     expect(gnsResolver.capabilities.expiry).toBe(false)
 
@@ -198,6 +206,20 @@ describe('isNameExpiryStale (generic staleness policy)', () => {
       updatedAt: Date.now() - EXPIRY_CLOSE_TO_DEADLINE_POLL_IN_MS - 60_000
     }
     expect(isNameExpiryStale(renewableName)).toBe(true)
+  })
+})
+
+describe('AsiResolver shouldRefetchExpiry', () => {
+  it('re-polls a wrapped subname on a TTL, but not a 2LD far from its deadline', () => {
+    const staleFar: NameExpiry = {
+      expiresAt: Date.now() + WARN_WINDOW * 2,
+      gracePeriodEndsAt: Date.now() + WARN_WINDOW * 2,
+      updatedAt: Date.now() - ENS_SUBNAME_EXPIRY_TTL_IN_MS - 60_000
+    }
+
+    expect(asiResolver.shouldRefetchExpiry!('sub.x402.asi', staleFar)).toBe(true)
+    expect(asiResolver.shouldRefetchExpiry!('x402.asi', staleFar)).toBe(false)
+    expect(asiResolver.shouldRefetchExpiry!('x402.asi', undefined)).toBe(true)
   })
 })
 

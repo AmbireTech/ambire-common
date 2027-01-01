@@ -10,18 +10,19 @@ export type Domains = {
   [address: string]: {
     /**
      * Resolved primary names keyed by service. ENS-compatible services share the ENS resolution
-     * path with a different universal resolver and TLDs (Namoshi: .btc/.citrea, GNS: .gwei).
+     * path with a different universal resolver and TLDs (Namoshi: .btc/.citrea, GNS: .gwei, ASI
+     * Names: .asi).
      */
     names: ResolvedNames
     /**
-     * Avatar of the primary name (ENS, Namoshi and GNS all expose one).
+     * Avatar of the primary name (ENS, Namoshi, GNS and ASI Names all expose one).
      */
     avatar?: string | null
     createdAt?: number
     updatedAt?: number
     updateFailedAt?: number
     /**
-     * Registration expiry of the primary name (only ENS and WNS names have one today):
+     * Registration expiry of the primary name (only ENS, WNS and ASI names have one today):
      * - undefined: not fetched yet
      * - a value: fetched; the name has a registration expiry
      * - null: fetched, but not relevant (no expirable primary name / unregistered)

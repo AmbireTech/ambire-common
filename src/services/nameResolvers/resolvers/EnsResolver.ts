@@ -14,6 +14,15 @@ export const ENS_SUBNAME_EXPIRY_TTL_IN_MS = 24 * 60 * 60 * 1000
 
 const isEnsSubname = (name: string) => name.split('.').length > 2
 
+/** Whether the cached expiry of a wrapped subname is due for its periodic refetch. */
+export const isSubnameExpiryStale = (
+  name: string,
+  cachedExpiry: NameExpiry | null | undefined
+): boolean =>
+  isEnsSubname(name) &&
+  !!cachedExpiry &&
+  cachedExpiry.updatedAt + ENS_SUBNAME_EXPIRY_TTL_IN_MS < Date.now()
+
 /**
  * Ethereum Name Service. The fallback resolver: it owns `.eth` and any DNS name not claimed by a
  * more specific service.
@@ -41,13 +50,7 @@ export class EnsResolver extends EnsCompatibleResolver {
   override shouldRefetchExpiry(name: string, cachedExpiry: NameExpiry | null | undefined): boolean {
     // Poll wrapped subnames on a TTL even far from the deadline; everything else follows the generic
     // staleness policy.
-    if (
-      isEnsSubname(name) &&
-      cachedExpiry &&
-      cachedExpiry.updatedAt + ENS_SUBNAME_EXPIRY_TTL_IN_MS < Date.now()
-    ) {
-      return true
-    }
+    if (isSubnameExpiryStale(name, cachedExpiry)) return true
 
     return super.shouldRefetchExpiry(name, cachedExpiry)
   }
