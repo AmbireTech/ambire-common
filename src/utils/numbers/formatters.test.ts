@@ -3,6 +3,7 @@ import { parseUnits } from 'ethers'
 
 import {
   convertTokenPriceToBigInt,
+  getSafeAmountFromFieldValue,
   numberToDecimalString,
   truncateFiatAmountDecimals
 } from './formatters'
@@ -46,6 +47,22 @@ describe('convertTokenPriceToBigInt', () => {
       tokenPriceBigInt: 1_500_000_000_000_000_000_000n,
       tokenPriceDecimals: 0
     })
+  })
+})
+
+describe('getSafeAmountFromFieldValue', () => {
+  it('removes the decimals the token does not support', () => {
+    expect(getSafeAmountFromFieldValue('1.123456', 2)).toBe('1.12')
+    expect(getSafeAmountFromFieldValue('.5', 2)).toBe('0.5')
+  })
+
+  it('BUG: removes all decimals for tokens with 0 decimals', () => {
+    expect(parseUnits(getSafeAmountFromFieldValue('1.5', 0), 0)).toBe(1n)
+    expect(parseUnits(getSafeAmountFromFieldValue('3.', 0), 0)).toBe(3n)
+  })
+
+  it('keeps all decimals when no token is selected', () => {
+    expect(getSafeAmountFromFieldValue('1.123456')).toBe('1.123456')
   })
 })
 

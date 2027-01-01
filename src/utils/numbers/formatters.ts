@@ -74,7 +74,7 @@ const getSafeAmountFromFieldValue = (fieldValue: string, tokenDecimals?: number)
   }
 
   // Don't sanitize the amount if there is no selected token
-  if (!tokenDecimals) return parsedFieldValue
+  if (typeof tokenDecimals !== 'number') return parsedFieldValue
 
   return getSanitizedAmount(parsedFieldValue, tokenDecimals)
 }

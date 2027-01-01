@@ -5,7 +5,8 @@ import { Account, AccountStates } from '../../interfaces/account'
 import { networks as defaultNetworks } from '../../consts/networks'
 import { Network } from '../../interfaces/network'
 import { AddressPoisoningMatch, DomainTypoMatch } from '../../interfaces/transfer'
-import { validateSendTransferAddress } from './validate'
+import { TokenResult } from '../../libs/portfolio'
+import { validateSendTransferAddress, validateSendTransferAmount } from './validate'
 
 const RECIPIENT = '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045'
 const SELECTED_ACCOUNT = '0xf9D6794F16CDbdC5b4873AEdeF4dC69d8D5edcaD'
@@ -497,5 +498,37 @@ describe('validateSendTransferAddress - recipient account not supported on the n
 
     expect(result.message).toBe(BLACKLISTED_MESSAGE)
     expect(result.severity).toBe('error')
+  })
+})
+
+describe('validateSendTransferAmount', () => {
+  const token: TokenResult = {
+    symbol: 'TEST',
+    name: 'Test token',
+    decimals: 6,
+    address: '0x0000000000000000000000000000000000000001',
+    chainId: 1n,
+    amount: 5_000_000n,
+    priceIn: [],
+    marketDataIn: [],
+    flags: { onGasTank: false, rewardsType: null, canTopUpGasTank: false, isFeeToken: false }
+  }
+  const tokenWithoutDecimals: TokenResult = { ...token, decimals: 0, amount: 5n }
+
+  it('accepts amounts up to the balance and rejects higher ones', () => {
+    expect(validateSendTransferAmount('5', token).severity).toBe('success')
+    expect(validateSendTransferAmount('5.000001', token).id).toBe('insufficient_amount')
+  })
+
+  it('BUG: rejects amounts above the balance of tokens with 0 decimals', () => {
+    expect(validateSendTransferAmount('5', tokenWithoutDecimals).severity).toBe('success')
+    expect(validateSendTransferAmount('6', tokenWithoutDecimals).id).toBe('insufficient_amount')
+  })
+
+  it('rejects amounts below one whole token with 0 decimals', () => {
+    expect(validateSendTransferAmount('0.5', tokenWithoutDecimals)).toEqual({
+      severity: 'error',
+      message: 'The amount must be greater than 0.'
+    })
   })
 })
