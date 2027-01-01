@@ -32,6 +32,7 @@ import {
 import { AccountOpStatus } from '../../libs/accountOp/types'
 import { POOL_RAGEQUIT_INTERFACE } from '../../libs/privacyPools/ragequit'
 import * as safeLib from '../../libs/safe/safe'
+import { INVALID_TYPED_DATA_TYPES_MESSAGE } from '../../libs/signMessage/typedDataTypes'
 import { SwapAndBridgeFormStatus } from '../../libs/swapAndBridge/constants'
 import { generateUuid } from '../../utils/uuid'
 import wait from '../../utils/wait'
@@ -6816,6 +6817,37 @@ describe('RequestsController ', () => {
       await expect(buildSignTypedDataRequest(controller, typedData)).rejects.toThrow(
         'The message contents did not match the provided types.'
       )
+      restore()
+    })
+
+    test('rejects typed data whose type or member names are not identifiers', async () => {
+      const { restore } = suppressConsole()
+      const { controller } = await prepareTest(true)
+      const withMailMembers = (members: { name: string; type: string }[]) => ({
+        ...VALID_TYPED_DATA,
+        types: { ...VALID_TYPED_DATA.types, Mail: members }
+      })
+
+      await expect(
+        buildSignTypedDataRequest(
+          controller,
+          withMailMembers([
+            { name: 'from,address to', type: 'address' },
+            { name: 'contents', type: 'string' }
+          ])
+        )
+      ).rejects.toThrow(INVALID_TYPED_DATA_TYPES_MESSAGE)
+      await expect(
+        buildSignTypedDataRequest(controller, {
+          ...VALID_TYPED_DATA,
+          types: {
+            ...VALID_TYPED_DATA.types,
+            Mail: [...VALID_TYPED_DATA.types.Mail, { name: 'person', type: 'Per son' }],
+            'Per son': [{ name: 'wallet', type: 'address' }]
+          }
+        })
+      ).rejects.toThrow(INVALID_TYPED_DATA_TYPES_MESSAGE)
+      expect(controller.userRequests.length).toBe(0)
       restore()
     })
 

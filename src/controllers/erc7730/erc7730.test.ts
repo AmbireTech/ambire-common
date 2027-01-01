@@ -5,6 +5,7 @@ import { IUiController } from '../../interfaces/ui'
 import { Message } from '../../interfaces/userRequest'
 import { AccountOp } from '../../libs/accountOp/accountOp'
 import { ERC7730_DESCRIPTOR_WAIT_MS } from '../../libs/humanizer/erc7730/consts'
+import { humanizeMessageWithErc7730 } from '../../libs/humanizer/erc7730/humanize'
 import { Erc7730Registry } from '../../libs/humanizer/erc7730/types'
 import { Erc7730Controller } from './erc7730'
 import { SAFE_PROXY_V1_4_1_RUNTIME_CODE } from './testDescriptors'
@@ -147,6 +148,46 @@ describe('Erc7730Controller', () => {
     expect(descriptor?.descriptor.display?.formats?.['Order(uint256 amount)']?.intent).toBe(
       'Place order'
     )
+  })
+
+  test('describes no typed message whose names are not identifiers, even with the encoded type of a format', async () => {
+    const orderFormat = 'Order(address maker,uint256 amount)'
+    const descriptor = {
+      display: { formats: { [orderFormat]: { intent: 'Place order', fields: [] } } }
+    }
+    const controller = makeController(
+      makeRegistry({
+        eip712Index: { [`eip155:1:${VERIFYING_CONTRACT}`]: [EIP712_PATH] },
+        descriptors: { [EIP712_PATH]: descriptor }
+      })
+    )
+    const messageOf = (types: Record<string, { name: string; type: string }[]>) =>
+      ({
+        content: {
+          kind: 'typedMessage',
+          types,
+          domain: { chainId: 1, verifyingContract: VERIFYING_CONTRACT },
+          message: {},
+          primaryType: 'Order'
+        },
+        chainId: 1n
+      }) as unknown as Message
+    const declared = messageOf({
+      Order: [
+        { name: 'maker', type: 'address' },
+        { name: 'amount', type: 'uint256' }
+      ]
+    })
+    // Encodes to the same `Order(address maker,uint256 amount)` with one member
+    const nonIdentifier = messageOf({ Order: [{ name: 'maker,uint256 amount', type: 'address' }] })
+
+    expect((await controller.getDescriptorForMessage(declared))?.path).toBe(EIP712_PATH)
+    expect(await controller.getDescriptorForMessage(nonIdentifier)).toBe(null)
+    expect(humanizeMessageWithErc7730(nonIdentifier, { descriptor, path: EIP712_PATH })).toBe(null)
+    expect(
+      humanizeMessageWithErc7730(declared, { descriptor, path: EIP712_PATH })?.fullVisualization
+        ?.intent
+    ).toMatchObject([{ content: 'Place order' }])
   })
 
   describe('versions of ERC-7730', () => {
