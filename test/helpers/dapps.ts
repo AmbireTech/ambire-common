@@ -1,3 +1,6 @@
+import { PhishingController } from '../../src/controllers/phishing/phishing'
+import { getDappIdFromUrl } from '../../src/libs/dapps/helpers'
+
 import type { Dapp } from '../../src/interfaces/dapp'
 
 export const makeDapp = ({
@@ -105,6 +108,23 @@ export const getDappVerificationTestDapps = () => [
   }),
   suspiciousHostingDapp
 ]
+
+/**
+ * Makes the scam check answer with the `blacklisted` of the test apps above, as no single scam list
+ * gives all of these statuses. The other sites are checked as usual. Restore the returned spy.
+ */
+export const mockDappVerificationStatuses = () => {
+  const statuses = new Map(
+    getDappVerificationTestDapps().map(({ id, blacklisted }) => [id, blacklisted])
+  )
+  const getStatus = PhishingController.prototype.getDomainBlacklistedStatus
+
+  return jest
+    .spyOn(PhishingController.prototype, 'getDomainBlacklistedStatus')
+    .mockImplementation(function (this: PhishingController, url) {
+      return statuses.get(getDappIdFromUrl(url)) ?? getStatus.call(this, url)
+    })
+}
 
 export const getDappRequestData = (dapp: Dapp) => ({
   name: dapp.name,

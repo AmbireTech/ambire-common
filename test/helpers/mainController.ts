@@ -11,11 +11,13 @@ import { PhishingController } from '../../src/controllers/phishing/phishing'
 import { PortfolioController } from '../../src/controllers/portfolio/portfolio'
 import { StorageController } from '../../src/controllers/storage/storage'
 import { KeystoreSigner } from '../../src/libs/keystoreSigner/keystoreSigner'
+import { ComputeSha256 } from '../../src/libs/phishingList/phishingList'
 import { LiFiAPI } from '../../src/services/lifi/api'
 import { SocketV3API } from '../../src/services/socketv3/api'
 import wait from '../../src/utils/wait'
 import { relayerUrl, velcroUrl } from '../config'
 import { produceMemoryStore } from '../helpers'
+import { makeBundledPhishingListLoader } from './phishing'
 import { mockUiManager } from './ui'
 
 import type { FeatureFlags } from '../../src/consts/featureFlags'
@@ -77,6 +79,10 @@ export interface MakeMainControllerOpts {
     relayerUrl?: string
     velcroUrl?: string
     fetch?: any
+    /** The phishing list the test app ships with. Default: an empty list. */
+    getBundledPhishingList?: () => Promise<Uint8Array>
+    /** The SHA-256 for the phishing list lookups. Default: the JS one. */
+    computeSha256?: ComputeSha256
   }
 }
 
@@ -209,6 +215,8 @@ export const makeMainController = async (
     uiManager,
     eventEmitterRegistry,
     privacyPoolsCircuitsBaseUrl: '',
+    getBundledPhishingList: overrides.getBundledPhishingList ?? makeBundledPhishingListLoader(),
+    computeSha256: overrides.computeSha256,
     options: {
       withContinuousUpdatesController: !skipContinuousUpdates,
       ...overrides.options

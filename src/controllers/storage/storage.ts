@@ -110,6 +110,7 @@ export class StorageController extends EventEmitter implements IStorageControlle
       // Runs before #removeUnknownFeatureFlags, which would drop the old names as unknown flags
       await this.#renameFeatureFlags() // As of the domains privacy opt-outs release
       await this.#removeUnknownFeatureFlags() // As of the MainController options release
+      await this.#removeStoredPhishingList() // As of the bundled phishing list release
     } catch (error) {
       // Reported, because a failed migration skips all the ones after it on every start — and
       // the failure is invisible in the meantime, which for #indexSentToHistoryFromAccountsOps
@@ -253,6 +254,21 @@ export class StorageController extends EventEmitter implements IStorageControlle
     if (this.#passedMigrations.has(MIGRATION_KEY)) return
 
     await this.#storage.remove('erc7730RegistryCache')
+    await this.#markMigrationPassed(MIGRATION_KEY)
+  }
+
+  /**
+   * Removes the whole phishing list stored by older versions (about 10 MB). The app ships with the
+   * list now and stores only the changes downloaded since, under `phishingListChanges`, so the old
+   * key is not used after this migration.
+   *
+   * Safe to re-run: removing a key that is not stored does nothing.
+   */
+  async #removeStoredPhishingList() {
+    const MIGRATION_KEY = 'removeStoredPhishingList'
+    if (this.#passedMigrations.has(MIGRATION_KEY)) return
+
+    await this.#storage.remove('phishing')
     await this.#markMigrationPassed(MIGRATION_KEY)
   }
 
