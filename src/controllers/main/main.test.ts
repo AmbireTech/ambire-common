@@ -210,6 +210,46 @@ describe('Main Controller ', () => {
     expect(mainCtrl.signMessage.signers).toEqual(signers)
   })
 
+  describe('signing a transaction of an app', () => {
+    const CHANGED_AFTER_REVIEW =
+      'The transaction changed after you reviewed it. Please review the updated transaction and try again.'
+
+    const makeWithAppTransaction = async () => {
+      const { mainCtrl } = await makeMainController(async (storageCtrl) => {
+        await storageCtrl.set('accounts', accounts)
+      })
+      // The app added calls after the review, so the live transaction has a new id
+      const signAccountOp = { fromRequestId: 1, accountOp: { id: 'op-with-appended-calls' } }
+      jest
+        .spyOn(mainCtrl.requests, 'currentUserRequest', 'get')
+        .mockReturnValue({ kind: 'calls', signAccountOp } as any)
+      const errors: ErrorRef[] = []
+      mainCtrl.onError((error) => errors.push(error))
+
+      return { mainCtrl, errors }
+    }
+
+    test('does not sign when the transaction changed after the review', async () => {
+      const { mainCtrl, errors } = await makeWithAppTransaction()
+      const { restore } = suppressConsole()
+
+      await mainCtrl.handleSignAndBroadcastAccountOp('default', 1, 'reviewed-op')
+      restore()
+
+      expect(errors.map(({ message }) => message)).toEqual([CHANGED_AFTER_REVIEW])
+    })
+
+    test('does not sign when no reviewed transaction is given', async () => {
+      const { mainCtrl, errors } = await makeWithAppTransaction()
+      const { restore } = suppressConsole()
+
+      await mainCtrl.handleSignAndBroadcastAccountOp('default', 1)
+      restore()
+
+      expect(errors.map(({ message }) => message)).toEqual([CHANGED_AFTER_REVIEW])
+    })
+  })
+
   describe('portfolio update after the auto discovery setting changes', () => {
     test('marks every account as outdated and updates the portfolio right away when the setting is turned off and on', async () => {
       const { mainCtrl } = await makeMainController(async (storageCtrl) => {
