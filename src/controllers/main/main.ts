@@ -1585,12 +1585,9 @@ export class MainController extends EventEmitter implements IMainController {
 
     // Security: a dapp can append calls before signing starts. The accountOp id
     // changes on every calls change, so a mismatch with the reviewed id means the
-    // live op differs from the screen - abort so the user re-reviews.
-    if (
-      isDappCallsRequest &&
-      reviewedAccountOpId &&
-      signAccountOp.accountOp.id !== reviewedAccountOpId
-    ) {
+    // live op differs from the screen - abort so the user re-reviews. A missing
+    // reviewed id is a mismatch too, so the check can't be skipped.
+    if (isDappCallsRequest && signAccountOp.accountOp.id !== reviewedAccountOpId) {
       return this.emitError({
         level: 'major',
         message:
